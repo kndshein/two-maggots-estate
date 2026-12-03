@@ -32,6 +32,7 @@ npm start
 8. The **Terminal** tab opens the real `claude` on the same session, in the agent's folder. Chat pauses while it's open; **Close terminal** hands the session back to chat.
 9. **Archive** removes the agent's worktree and keeps its branch. If the worktree has uncommitted changes, it asks first.
 10. Agents aren't tied to a room, but they stay put by default so they keep their context: the majordomo only moves one when nothing in the target room fits. Pick another room in the chat header to move one yourself. In a repo it gets a fresh worktree; its old branch is kept. Its next message starts a fresh Claude session with a recap of its chat, because Claude sessions belong to a folder.
+11. **Needs you** in the sidebar lists everything waiting on you, with a Windows notification for each. Set do-not-disturb hours at the top of that panel.
 
 App data (one SQLite file) lives in `%APPDATA%\Two Maggots Estate`. Set `ESTATE_USER_DATA` to use a different folder.
 
@@ -50,9 +51,10 @@ App data (one SQLite file) lives in `%APPDATA%\Two Maggots Estate`. Set `ESTATE_
 - Phase 1: rooms, Claude agents, chat with streaming text, tool-call cards, permission buttons, interrupt and steering, login status.
 - Phase 3: many agents at once with a concurrency cap and queue, a git worktree per agent in repo rooms, the Terminal tab, per-agent permission mode. Agents and chats survive a restart; quitting interrupts and closes every session.
 
-- Phase 5, early (this version): the Majordomo lead agent, and moving agents between rooms.
+- Phase 4 (this version): the Needs-you list, Windows notifications, taskbar badge, do-not-disturb hours, and the majordomo's `ask_papa`.
+- Phase 5, early: the Majordomo lead agent, and moving agents between rooms.
 
-Phase 2 (the pixel office) and phase 4 (notifications) are set aside for now. See [CHANGELOG.md](CHANGELOG.md).
+Phase 2 (the pixel office) is set aside for now. Phase 4's optional Claude Code hooks (to show sessions started outside the app) aren't built: they'd write to your global `~/.claude/settings.json`. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Known issues
 
@@ -61,6 +63,5 @@ Phase 2 (the pixel office) and phase 4 (notifications) are set aside for now. Se
 - No Electron end-to-end (Playwright) test yet.
 - The first time Claude opens a new worktree in the terminal, it asks whether you trust the folder. Answer once per agent.
 - Opening the terminal for an agent that has never chatted starts a fresh Claude session; chat can't pick that one up afterwards.
-- The majordomo has no `ask_papa` tool yet (that needs phase 4's Needs-you list); it asks its questions in its own chat.
 - When an agent finishes a task, the majordomo is told straight away and takes a turn, which uses a little of your plan.
 - Removing a room leaves any worktree with uncommitted changes on disk (clean ones are removed).

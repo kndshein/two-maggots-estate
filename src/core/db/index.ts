@@ -8,6 +8,9 @@ import {
   type Agent,
   type ChatMessage,
   type Delegation,
+  type NeedsYouItem,
+  type NeedsYouKind,
+  type NeedsYouPayload,
   type MessageBody,
   type Room,
   type RoomKind,
@@ -386,8 +389,66 @@ export class DelegationRepo {
   }
 }
 
+interface NeedsYouRow {
+  id: string;
+  agent_id: string;
+  kind: NeedsYouKind;
+  payload_json: string;
+  created_at: number;
+  resolved_at: number | null;
+}
+
+function toNeedsYou(r: NeedsYouRow): NeedsYouItem {
+  const payload = JSON.parse(r.payload_json) as Omit<NeedsYouPayload, 'kind'>;
+  return {
+    ...payload,
+    kind: r.kind,
+    id: r.id,
+    agentId: r.agent_id,
+    createdAt: r.created_at,
+    resolvedAt: r.resolved_at,
+  } as NeedsYouItem;
+}
+
+export class NeedsYouRepo {
+  constructor(private readonly db: Db) {}
+
+  add(agentId: string, payload: NeedsYouPayload): NeedsYouItem {
+    const id = randomUUID();
+    const { kind, ...rest } = payload;
+    this.db
+      .prepare('INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(id, agentId, kind, JSON.stringify(rest), Date.now());
+    return this.get(id) as NeedsYouItem;
+  }
+
+  get(id: string): NeedsYouItem | undefined {
+    const row = this.db.prepare('SELECT * FROM needs_you WHERE id = ?').get(id) as NeedsYouRow | undefined;
+    return row && toNeedsYou(row);
+  }
+
+  /** Open items, oldest first. */
+  open(): NeedsYouItem[] {
+    return (
+      this.db
+        .prepare('SELECT * FROM needs_you WHERE resolved_at IS NULL ORDER BY created_at, rowid')
+        .all() as NeedsYouRow[]
+    ).map(toNeedsYou);
+  }
+
+  /** Resolves items; returns how many were open. */
+  resolve(ids: string[]): number {
+    const stmt = this.db.prepare('UPDATE needs_you SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL');
+    let n = 0;
+    const now = Date.now();
+    for (const id of ids) n += stmt.run(now, id).changes;
+    return n;
+  }
+}
+
 export interface Repos {
   db: Db;
+  needsYou: NeedsYouRepo;
   delegations: DelegationRepo;
   rooms: RoomRepo;
   agents: AgentRepo;
@@ -399,6 +460,7 @@ export function createRepos(db: Db): Repos {
   return {
     db,
     delegations: new DelegationRepo(db),
+    needsYou: new NeedsYouRepo(db),
     rooms: new RoomRepo(db),
     agents: new AgentRepo(db),
     messages: new MessageRepo(db),

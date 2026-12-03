@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0 — Phase 4: Notifications
+
+- **Needs you**: one list of everything waiting on you (permission prompts, the majordomo's questions, errors, finished turns), stored in a new `needs_you` table. Open it from the sidebar; Allow/Deny there works the same as in chat.
+- Windows notifications for each new item; clicking one brings the app forward and opens that agent. The taskbar icon shows the open count, and the window flashes when it's in the background.
+- Kept quiet: no "finished" item for the agent you're looking at, opening an agent's chat clears its finished and error items, and work the majordomo handed out reports to the majordomo instead of to you.
+- Do-not-disturb hours (set at the top of the Needs-you panel): notifications wait silently, the badge still counts, and one summary follows when the hours end.
+- The majordomo's `ask_papa` tool: asks you a question (with optional choices), notifies you, and waits for the answer, from the Needs-you panel or its chat.
+- Rooms and the data folder are stored as full real paths. On Windows, short names like `AURARO~1` made Claude Code treat files in the agent's own folder as outside it, so even "Accept file edits" asked about every write.
+
 ## 0.4.0 — Majordomo and roaming agents
 
 - Renamed from Twerkspace to **Two Maggots Estate**, everywhere: window title, package (`two-maggots-estate`), app ID, the renderer API (`window.estate`), IPC channels (`estate:*`), agent branches (`estate/<name>`), the majordomo's tools (`mcp__estate__*`), and `ESTATE_USER_DATA`. Data now lives in `%APPDATA%\Two Maggots Estate`; on first start the old `%APPDATA%\Twerkspace` database is copied over (the old folder is left alone). Existing agents keep their old `twerk/<name>` branches and worktrees.

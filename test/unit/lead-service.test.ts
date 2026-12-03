@@ -74,6 +74,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       'check',
       'collect',
       'cancel',
+      'ask_papa',
     ]);
   });
 

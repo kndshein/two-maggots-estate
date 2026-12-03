@@ -5,6 +5,8 @@ import { BrowserWindow, dialog, ipcMain } from 'electron';
 import { INVOKE_CHANNEL } from '../shared/channels';
 import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/ipc';
 import type { PermissionMode } from '../shared/agent-events';
+import type { DoNotDisturb } from '../shared/models';
+import { setBadge } from './notifier';
 import type { App } from './app';
 
 type Handlers = { [C in Channel]: (input: never) => Outputs[C] | Promise<Outputs[C]> };
@@ -48,6 +50,14 @@ function handlers(app: App): Handlers {
       agents.move(input.id, input.roomId, { discardChanges: input.discardChanges }),
     'agents.setPermissionMode': (input: { id: string; mode: PermissionMode }) =>
       agents.setPermissionMode(input.id, input.mode),
+    'needsYou.list': () => app.needsYou.list(),
+    'needsYou.dismiss': (input: { id: string }) => app.needsYou.dismiss(input.id),
+    'needsYou.answer': (input: { id: string; answer: string }) => app.needsYou.answer(input.id, input.answer),
+    'notify.getDnd': () => app.needsYou.getDnd(),
+    'notify.setDnd': (input: DoNotDisturb) => app.needsYou.setDnd(input),
+    'ui.viewing': (input: { agentId: string | null; focused: boolean }) =>
+      app.needsYou.setViewing(input.agentId, input.focused),
+    'ui.setBadge': (input: { count: number; image: string | null }) => setBadge(input.count, input.image),
     'terminal.open': (input: { agentId: string; cols: number; rows: number }) =>
       app.terminals.openFor(input.agentId, { cols: input.cols, rows: input.rows }),
     'terminal.write': (input: { id: string; data: string }) => app.terminals.write(input.id, input.data),

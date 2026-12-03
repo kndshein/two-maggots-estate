@@ -1,6 +1,7 @@
 // Wires core together for the main process. No Electron window code here, so
 // tests and e2e can build the same graph.
 
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { AgentManager, DEFAULT_CONCURRENCY } from '../core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../core/db';
@@ -8,7 +9,8 @@ import { ClaudeEngine } from '../core/engines/claude/engine';
 import type { EngineId, EngineInfo, LoginStatus } from '../core/engines/types';
 import { EventHub } from '../core/events/event-hub';
 import { LeadService } from '../core/lead/lead-service';
-import { RoomRegistry } from '../core/rooms/room-registry';
+import { NeedsYouService, type Notice } from '../core/notify/needs-you';
+import { realFolder, RoomRegistry } from '../core/rooms/room-registry';
 import { TerminalService, type SpawnPty, type TerminalEvents } from '../core/terminal/terminal-service';
 import type { EngineLogin } from '../shared/ipc';
 import { DB_FILE } from './legacy-data';
@@ -19,6 +21,7 @@ export interface App {
   rooms: RoomRegistry;
   agents: AgentManager;
   lead: LeadService;
+  needsYou: NeedsYouService;
   terminals: TerminalService;
   logins(): EngineLogin[];
   refreshLogins(): Promise<EngineLogin[]>;
@@ -30,10 +33,15 @@ export function createApp(opts: {
   engines?: Partial<Record<EngineId, EngineInfo>>;
   /** Starts a pseudo-terminal (node-pty in the app). Without it, terminals can't open. */
   spawnPty?: SpawnPty;
+  /** Shows a notification (Electron's, in the app). */
+  notify?: (notice: Notice) => void;
   /** Where terminal output goes (the window). */
   terminalData?: TerminalEvents['data'];
 }): App {
-  const repos = createRepos(openDatabase(join(opts.dataDir, DB_FILE)));
+  // Full real path, so agents' worktrees and the majordomo's folder never use Windows short names.
+  mkdirSync(opts.dataDir, { recursive: true });
+  const dataDir = realFolder(opts.dataDir);
+  const repos = createRepos(openDatabase(join(dataDir, DB_FILE)));
   // Nothing is live after a restart; agents resume their session on the next message.
   repos.agents.resetStatuses();
 
@@ -48,8 +56,8 @@ export function createApp(opts: {
     hub,
     engines,
     loginStatus: (engine): LoginStatus | undefined => loginState.get(engine),
-    worktreesDir: join(opts.dataDir, 'worktrees'),
-    leadDir: join(opts.dataDir, 'majordomo'),
+    worktreesDir: join(dataDir, 'worktrees'),
+    leadDir: join(dataDir, 'majordomo'),
     concurrency: (engine) => {
       const v = repos.settings.get(`engines.${engine}.concurrency`);
       return typeof v === 'number' && v >= 1 ? v : DEFAULT_CONCURRENCY;
@@ -57,7 +65,8 @@ export function createApp(opts: {
   });
 
   // The majordomo is always there, and it alone gets the app's tools.
-  const lead = new LeadService({ agents, repos, rooms });
+  const needsYou = new NeedsYouService({ repos, hub, agents, notify: (n) => opts.notify?.(n) });
+  const lead = new LeadService({ agents, repos, rooms, ask: (id, q, o) => needsYou.ask(id, q, o) });
   agents.setLeadTools(() => lead.tools());
   agents.ensureLead();
 
@@ -100,11 +109,13 @@ export function createApp(opts: {
     rooms,
     agents,
     lead,
+    needsYou,
     terminals,
     logins,
     refreshLogins,
     async close() {
       terminals.closeAll();
+      needsYou.close();
       await agents.shutdown();
       repos.db.close();
     },

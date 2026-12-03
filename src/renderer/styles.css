@@ -883,3 +883,110 @@ code.branch {
   background: var(--plank);
   border-color: var(--honey);
 }
+
+/* Needs you */
+.needs-you-btn {
+  margin-bottom: 10px;
+}
+.ny-count {
+  margin-left: auto;
+  min-width: 22px;
+  padding: 0 7px;
+  border-radius: 11px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 700;
+  background: rgb(255 255 255 / 0.1);
+  color: var(--paper-dim);
+}
+.ny-count.on {
+  background: var(--berry);
+  color: var(--cream);
+}
+.needs-you {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.ny-list {
+  list-style: none;
+  margin: 0;
+  padding: 16px 24px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ny-item {
+  background: var(--cream);
+  border: 1px solid #e3d3b3;
+  border-left: 4px solid var(--honey);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+}
+.ny-item.ny-error {
+  border-left-color: var(--berry);
+}
+.ny-item.ny-done {
+  border-left-color: var(--leaf);
+}
+.ny-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.ny-room,
+.ny-kind,
+.ny-time {
+  color: var(--ink-soft);
+  font-size: 13px;
+}
+.ny-time {
+  margin-left: auto;
+}
+.ny-body {
+  margin: 4px 0;
+  white-space: pre-wrap;
+}
+.ny-actions {
+  display: flex;
+  gap: 14px;
+  margin-top: 6px;
+}
+.ny-item .permission {
+  margin: 6px 0;
+}
+.question {
+  background: var(--cream);
+  border: 1px solid var(--honey);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  margin: 8px 0;
+}
+.question-text {
+  margin: 0 0 8px;
+  white-space: pre-wrap;
+}
+.question-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.question-answer {
+  display: flex;
+  gap: 8px;
+}
+.question-answer input {
+  flex: 1;
+}
+.dnd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--ink-soft);
+}

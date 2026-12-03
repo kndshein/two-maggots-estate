@@ -3,7 +3,7 @@
 
 import { z } from 'zod';
 import { PERMISSION_MODES, type AgentEvent, type PermissionDecision } from './agent-events';
-import type { Agent, ChatMessage, Room } from './models';
+import type { Agent, ChatMessage, DoNotDisturb, NeedsYouItem, Room } from './models';
 
 const id = z.string().min(1).max(100);
 const path = z.string().min(1).max(4096);
@@ -35,6 +35,26 @@ export const schemas = {
   'agents.uncommitted': z.object({ id }),
   'agents.move': z.object({ id, roomId: id, discardChanges: z.boolean().optional() }),
   'agents.setPermissionMode': z.object({ id, mode: z.enum(PERMISSION_MODES) }),
+  'needsYou.list': z.object({}),
+  'needsYou.dismiss': z.object({ id }),
+  'needsYou.answer': z.object({ id, answer: z.string().trim().min(1).max(20_000) }),
+  'notify.getDnd': z.object({}),
+  'notify.setDnd': z.object({
+    enabled: z.boolean(),
+    start: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+    end: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  }),
+  /** Which agent's chat the person has open, and whether the window has focus. */
+  'ui.viewing': z.object({ agentId: id.nullable(), focused: z.boolean() }),
+  /** The taskbar badge: an image the renderer drew, or none. */
+  'ui.setBadge': z.object({
+    count: z.number().int().min(0),
+    image: z
+      .string()
+      .max(100_000)
+      .regex(/^data:image\/png;base64,/)
+      .nullable(),
+  }),
   'terminal.open': z.object({ agentId: id, cols, rows }),
   'terminal.write': z.object({ id, data: z.string().max(100_000) }),
   'terminal.resize': z.object({ id, cols, rows }),
@@ -80,6 +100,13 @@ export interface Outputs {
   'agents.uncommitted': string[];
   'agents.move': Agent;
   'agents.setPermissionMode': void;
+  'needsYou.list': NeedsYouItem[];
+  'needsYou.dismiss': void;
+  'needsYou.answer': void;
+  'notify.getDnd': DoNotDisturb;
+  'notify.setDnd': void;
+  'ui.viewing': void;
+  'ui.setBadge': void;
   'terminal.open': { id: string; backlog: string };
   'terminal.write': void;
   'terminal.resize': void;
@@ -107,7 +134,11 @@ export type AppEvent =
   | { type: 'agents-changed'; agents: Agent[] }
   | { type: 'login-changed'; logins: EngineLogin[] }
   /** Which agents have their terminal open. */
-  | { type: 'terminals-changed'; terminals: OpenTerminal[] };
+  | { type: 'terminals-changed'; terminals: OpenTerminal[] }
+  /** The open Needs-you items changed. */
+  | { type: 'needs-you-changed'; items: NeedsYouItem[] }
+  /** Show this agent (a notification was clicked). */
+  | { type: 'open-agent'; agentId: string };
 
 /** A terminal running an agent's session. */
 export interface OpenTerminal {

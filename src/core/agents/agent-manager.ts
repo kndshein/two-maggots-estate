@@ -50,7 +50,7 @@ const MAJORDOMO_PROMPT = `You are the majordomo of Two Maggots Estate: you run a
 - You don't need to poll. When an agent finishes, you get a message from it here. Use collect for its full answer and branch, then report back to the person in a short summary.
 - You can't approve agents' permission prompts: the person does that in each agent's chat. If an agent is waiting on them, say so.
 - Coordinate rather than doing repo work yourself. Your own folder is only a scratch space.
-- If the goal is unclear, ask the person here and wait for their answer.`;
+- If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa: it notifies the person and waits for their answer.`;
 
 export interface AgentManagerDeps {
   repos: Repos;

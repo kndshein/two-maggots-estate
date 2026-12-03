@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { ChatView } from './chat/ChatView';
 import { Sidebar } from './rooms/Sidebar';
 import { StatusBar } from './StatusBar';
@@ -6,6 +6,58 @@ import { useAgents } from './store/agents';
 import { useAppState } from './store/app';
 import { connect } from './store/bridge';
 import { useRooms } from './store/rooms';
+import { estate } from './estate';
+import { NeedsYouView } from './needs-you/NeedsYouView';
+import { useNeedsYou } from './store/needs-you';
+
+/** A red disc with the count, for the taskbar overlay. */
+function badgeImage(count: number): string | null {
+  const c = document.createElement('canvas');
+  c.width = c.height = 32;
+  const g = c.getContext('2d');
+  if (!g) return null;
+  g.fillStyle = '#b9493c';
+  g.beginPath();
+  g.arc(16, 16, 15, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = '#fff8e8';
+  g.font = 'bold 20px Segoe UI, sans-serif';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText(count > 9 ? '9+' : String(count), 16, 17);
+  return c.toDataURL('image/png');
+}
+
+/** Tells main what the person is looking at, and keeps the taskbar badge current. */
+function useNeedsYouSync() {
+  const selectedId = useAgents((s) => s.selectedId);
+  const panelOpen = useNeedsYou((s) => s.open);
+  const count = useNeedsYou((s) => s.items.length);
+  const [focused, setFocused] = useState(document.hasFocus());
+
+  useEffect(() => {
+    const on = () => setFocused(true);
+    const off = () => setFocused(false);
+    window.addEventListener('focus', on);
+    window.addEventListener('blur', off);
+    return () => {
+      window.removeEventListener('focus', on);
+      window.removeEventListener('blur', off);
+    };
+  }, []);
+
+  useEffect(() => {
+    void estate
+      .invoke('ui.viewing', { agentId: panelOpen ? null : selectedId, focused })
+      .catch(() => undefined);
+  }, [selectedId, panelOpen, focused]);
+
+  useEffect(() => {
+    void estate
+      .invoke('ui.setBadge', { count, image: count ? badgeImage(count) : null })
+      .catch(() => undefined);
+  }, [count]);
+}
 
 function Toast() {
   const error = useAppState((s) => s.error);
@@ -27,10 +79,12 @@ function Toast() {
 }
 
 function Main() {
+  const panelOpen = useNeedsYou((s) => s.open);
   const agent = useAgents((s) => s.agents.find((a) => a.id === s.selectedId));
   const hasRooms = useRooms((s) => s.rooms.length > 0);
   const hasAgents = useAgents((s) => s.agents.length > 0);
 
+  if (panelOpen) return <NeedsYouView />;
   if (agent) return <ChatView key={agent.id} agent={agent} />;
   return (
     <section className="main-empty">
@@ -45,6 +99,7 @@ function Main() {
 
 export function App() {
   useEffect(() => connect(), []);
+  useNeedsYouSync();
 
   return (
     <div className="app">

@@ -5,6 +5,7 @@ import { estate } from '../estate';
 import { useAgents } from './agents';
 import { attempt, useAppState } from './app';
 import { useChat } from './chat';
+import { useNeedsYou } from './needs-you';
 import { useRooms } from './rooms';
 
 export function handleEvent(e: AppEvent): void {
@@ -20,6 +21,12 @@ export function handleEvent(e: AppEvent): void {
       break;
     case 'terminals-changed':
       useAppState.getState().setTerminals(e.terminals);
+      break;
+    case 'needs-you-changed':
+      useNeedsYou.getState().setItems(e.items);
+      break;
+    case 'open-agent':
+      useAgents.getState().select(e.agentId);
       break;
     case 'message':
       useChat.getState().upsertMessage(e.message);
@@ -46,12 +53,14 @@ export function handleEvent(e: AppEvent): void {
 export function connect(): () => void {
   const off = estate.onEvent(handleEvent);
   void attempt(async () => {
-    const [rooms, agents, logins, terminals] = await Promise.all([
+    const [rooms, agents, logins, terminals, needsYou] = await Promise.all([
       estate.invoke('rooms.list', {}),
       estate.invoke('agents.list', {}),
       estate.invoke('engines.loginStatus', {}),
       estate.invoke('terminal.list', {}),
+      estate.invoke('needsYou.list', {}),
     ]);
+    useNeedsYou.getState().setItems(needsYou);
     useAppState.getState().setTerminals(terminals);
     useRooms.getState().setRooms(rooms);
     useAgents.getState().setAgents(agents);

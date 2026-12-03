@@ -5,6 +5,7 @@ import { STATUS_LABEL } from '../status';
 import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
 import { useChat } from '../store/chat';
+import { isBlocking, useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { estate } from '../estate';
 import { AddRoomDialog } from './AddRoomDialog';
@@ -68,6 +69,8 @@ function RoomItem({ room }: { room: Room }) {
   const selectedId = useAgents((s) => s.selectedId);
   const select = useAgents((s) => s.select);
   const permissions = useChat((s) => s.permissions);
+  const waiting = useNeedsYou((s) => s.items);
+  const panelOpen = useNeedsYou((s) => s.open);
   const [adding, setAdding] = useState(false);
 
   const remove = () => {
@@ -90,11 +93,12 @@ function RoomItem({ room }: { room: Room }) {
       </div>
       <ul className="agent-list">
         {agents.map((a) => {
-          const needsYou = (permissions[a.id]?.length ?? 0) > 0;
+          const needsYou =
+            (permissions[a.id]?.length ?? 0) > 0 || waiting.some((i) => i.agentId === a.id && isBlocking(i));
           return (
             <li key={a.id}>
               <button
-                className={`agent ${selectedId === a.id ? 'selected' : ''}`}
+                className={`agent ${selectedId === a.id && !panelOpen ? 'selected' : ''}`}
                 onClick={() => select(a.id)}
               >
                 <span className={`dot status-${needsYou ? 'waiting_permission' : a.status}`} aria-hidden />
@@ -118,15 +122,31 @@ function RoomItem({ room }: { room: Room }) {
 
 function MajordomoItem() {
   const lead = useAgents((s) => s.agents.find((a) => a.role === 'lead'));
-  const selected = useAgents((s) => Boolean(lead && s.selectedId === lead.id));
+  const panelOpen = useNeedsYou((s) => s.open);
+  const selected = useAgents((s) => Boolean(lead && s.selectedId === lead.id)) && !panelOpen;
   const select = useAgents((s) => s.select);
-  const needsYou = useChat((s) => Boolean(lead && (s.permissions[lead.id]?.length ?? 0) > 0));
+  const waiting = useNeedsYou((s) =>
+    Boolean(lead && s.items.some((i) => i.agentId === lead.id && isBlocking(i))),
+  );
+  const needsYou = useChat((s) => Boolean(lead && (s.permissions[lead.id]?.length ?? 0) > 0)) || waiting;
   if (!lead) return null;
   return (
     <button className={`agent majordomo ${selected ? 'selected' : ''}`} onClick={() => select(lead.id)}>
       <span className={`dot status-${needsYou ? 'waiting_permission' : lead.status}`} aria-hidden />
       <span className="agent-name">{lead.name}</span>
       <span className="agent-status">{needsYou ? 'Needs you' : STATUS_LABEL[lead.status]}</span>
+    </button>
+  );
+}
+
+function NeedsYouButton() {
+  const count = useNeedsYou((s) => s.items.length);
+  const open = useNeedsYou((s) => s.open);
+  const setOpen = useNeedsYou((s) => s.setOpen);
+  return (
+    <button className={`agent needs-you-btn ${open ? 'selected' : ''}`} onClick={() => setOpen(true)}>
+      <span className="agent-name">Needs you</span>
+      <span className={`ny-count ${count ? 'on' : ''}`}>{count}</span>
     </button>
   );
 }
@@ -144,6 +164,7 @@ export function Sidebar() {
         </button>
       </div>
       <MajordomoItem />
+      <NeedsYouButton />
       {rooms.length === 0 ? (
         <p className="hint sidebar-empty">
           Add a room to get started. A room is a repo or a workspace folder.

@@ -1,0 +1,262 @@
+// Needs-you (BUILD_SPEC phase 4): everything waiting on the person, in one
+// list backed by the `needs_you` table. Items come from the agents' events:
+// permission prompts, the majordomo's questions, errors and finished turns.
+// New items raise a notification, except during do-not-disturb hours, when
+// they wait silently and one summary follows when the hours end.
+//
+// Kept quiet on purpose: no "finished" item for an agent the person is looking
+// at, and none (nor errors) for work the majordomo handed out: it hears about
+// those itself and reports back.
+
+import type { AgentManager } from '../agents/agent-manager';
+import type { Repos } from '../db';
+import type { EventHub } from '../events/event-hub';
+import type { AppEvent } from '../../shared/ipc';
+import type { DoNotDisturb, NeedsYouItem, NeedsYouPayload } from '../../shared/models';
+
+export const DND_SETTING = 'notify.dnd';
+export const DEFAULT_DND: DoNotDisturb = { enabled: false, start: '22:00', end: '08:00' };
+
+/** A notification to show. Clicking it should open `agentId`, if set. */
+export interface Notice {
+  title: string;
+  body: string;
+  agentId?: string;
+}
+
+const clip = (t: string, n: number) => {
+  const one = t.replace(/\s+/g, ' ').trim();
+  return one.length > n ? `${one.slice(0, n - 1)}…` : one;
+};
+
+function minutes(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  return (h ?? 0) * 60 + (m ?? 0);
+}
+
+/** Whether `now` falls in the do-not-disturb window (which may cross midnight). */
+export function inDoNotDisturb(dnd: DoNotDisturb, now: Date): boolean {
+  if (!dnd.enabled) return false;
+  const t = now.getHours() * 60 + now.getMinutes();
+  const start = minutes(dnd.start);
+  const end = minutes(dnd.end);
+  if (start === end) return true;
+  return start < end ? t >= start && t < end : t >= start || t < end;
+}
+
+export class NeedsYouService {
+  private viewing: { agentId: string | null; focused: boolean } = { agentId: null, focused: false };
+  private answers = new Map<string, (answer: string) => void>();
+  /** Notifications held back during do-not-disturb. */
+  private held = 0;
+  private timer: ReturnType<typeof setInterval> | undefined;
+
+  constructor(
+    private readonly deps: {
+      repos: Repos;
+      hub: EventHub;
+      agents: AgentManager;
+      notify: (notice: Notice) => void;
+      now?: () => Date;
+    },
+  ) {
+    // Nothing is live after a restart: open prompts and questions can't be answered any more.
+    const stale = deps.repos.needsYou.open().filter((i) => i.kind === 'permission' || i.kind === 'question');
+    deps.repos.needsYou.resolve(stale.map((i) => i.id));
+    deps.hub.subscribe((e) => this.handle(e));
+    this.timer = setInterval(() => this.flushHeld(), 60_000);
+    this.timer.unref?.();
+  }
+
+  list(): NeedsYouItem[] {
+    return this.deps.repos.needsYou.open();
+  }
+
+  /** The person is looking at this agent (or none): its finished/error items are seen. */
+  setViewing(agentId: string | null, focused: boolean): void {
+    this.viewing = { agentId, focused };
+    if (agentId && focused) this.seen(agentId);
+  }
+
+  /** Clears a finished or error item. Prompts and questions need an answer instead. */
+  dismiss(id: string): void {
+    const item = this.deps.repos.needsYou.get(id);
+    if (!item || item.resolvedAt) return;
+    if (item.kind === 'permission' || item.kind === 'question') {
+      throw new Error('That needs an answer, not a dismissal.');
+    }
+    this.resolve([id]);
+  }
+
+  /** Asks the person a question for an agent; resolves with their answer. */
+  ask(agentId: string, question: string, options?: string[]): Promise<string> {
+    const item = this.add(agentId, {
+      kind: 'question',
+      question,
+      options: options?.length ? options : undefined,
+    });
+    return new Promise((resolve) => this.answers.set(item.id, resolve));
+  }
+
+  answer(id: string, answer: string): void {
+    const resolve = this.answers.get(id);
+    const item = this.deps.repos.needsYou.get(id);
+    if (!resolve || !item || item.resolvedAt) throw new Error('That question is no longer open.');
+    this.answers.delete(id);
+    this.resolve([id]);
+    resolve(answer);
+  }
+
+  getDnd(): DoNotDisturb {
+    const v = this.deps.repos.settings.get(DND_SETTING) as Partial<DoNotDisturb> | undefined;
+    return { ...DEFAULT_DND, ...(v ?? {}) };
+  }
+
+  setDnd(dnd: DoNotDisturb): void {
+    this.deps.repos.settings.set(DND_SETTING, dnd);
+    this.flushHeld();
+  }
+
+  close(): void {
+    if (this.timer) clearInterval(this.timer);
+  }
+
+  private handle(e: AppEvent): void {
+    if (e.type === 'permission-resolved') {
+      this.resolve(
+        this.openFor(e.agentId, 'permission')
+          .filter((i) => i.requestId === e.requestId)
+          .map((i) => i.id),
+      );
+      return;
+    }
+    if (e.type !== 'agent-event') return;
+    const { agentId, event } = e;
+    switch (event.kind) {
+      case 'permission_request':
+        this.add(agentId, {
+          kind: 'permission',
+          requestId: event.requestId,
+          tool: event.tool,
+          input: event.input,
+        });
+        break;
+      case 'error':
+        this.turnProblem(agentId, event.message);
+        break;
+      case 'turn_end':
+        // A question can't outlive the turn that asked it.
+        for (const q of this.openFor(agentId, 'question')) this.answers.delete(q.id);
+        this.resolve(this.openFor(agentId, 'question').map((i) => i.id));
+        if (event.result === 'error')
+          this.turnProblem(agentId, event.text ?? 'The turn ended with an error.');
+        else if (event.result === 'success') this.finished(agentId);
+        break;
+    }
+  }
+
+  private finished(agentId: string): void {
+    if (this.isLookingAt(agentId) || this.delegated(agentId)) return;
+    // One "finished" per agent: the newest replaces the last.
+    this.resolve(
+      this.openFor(agentId, 'done').map((i) => i.id),
+      false,
+    );
+    const reply = this.deps.agents.lastReply(agentId);
+    this.add(agentId, { kind: 'done', summary: reply ? clip(reply, 300) : 'Finished.' });
+  }
+
+  private turnProblem(agentId: string, message: string): void {
+    if (this.delegated(agentId)) return;
+    // An error usually arrives twice (the error, then the turn ending with it): notify once.
+    const prev = this.openFor(agentId, 'error');
+    const repeat = prev.some((i) => Date.now() - i.createdAt < 5_000);
+    this.resolve(
+      prev.map((i) => i.id),
+      false,
+    );
+    this.add(agentId, { kind: 'error', message: clip(message, 500) }, !repeat);
+  }
+
+  /** A worker on a task from the majordomo: it reports to the majordomo, not to the person. */
+  private delegated(agentId: string): boolean {
+    return this.deps.repos.delegations.list({ workerAgentId: agentId, status: 'running' }).length > 0;
+  }
+
+  private isLookingAt(agentId: string): boolean {
+    return this.viewing.focused && this.viewing.agentId === agentId;
+  }
+
+  private seen(agentId: string): void {
+    const items = [...this.openFor(agentId, 'done'), ...this.openFor(agentId, 'error')];
+    this.resolve(items.map((i) => i.id));
+  }
+
+  private openFor<K extends NeedsYouItem['kind']>(
+    agentId: string,
+    kind: K,
+  ): Array<NeedsYouItem & { kind: K }> {
+    return this.list().filter(
+      (i): i is NeedsYouItem & { kind: K } => i.agentId === agentId && i.kind === kind,
+    );
+  }
+
+  private add(agentId: string, payload: NeedsYouPayload, ping = true): NeedsYouItem {
+    const item = this.deps.repos.needsYou.add(agentId, payload);
+    this.publish();
+    if (ping) this.ping(item);
+    return item;
+  }
+
+  private resolve(ids: string[], publish = true): void {
+    if (ids.length === 0) return;
+    if (this.deps.repos.needsYou.resolve(ids) > 0 && publish) this.publish();
+  }
+
+  private publish(): void {
+    this.deps.hub.publish({ type: 'needs-you-changed', items: this.list() });
+  }
+
+  private ping(item: NeedsYouItem): void {
+    // Looking right at it: the chat shows it already.
+    if (this.isLookingAt(item.agentId)) return;
+    if (inDoNotDisturb(this.getDnd(), this.now())) {
+      this.held++;
+      return;
+    }
+    const name = this.deps.agents.get(item.agentId)?.name ?? 'An agent';
+    this.deps.notify({ ...this.noticeFor(item, name), agentId: item.agentId });
+  }
+
+  private noticeFor(item: NeedsYouItem, name: string): Notice {
+    switch (item.kind) {
+      case 'permission':
+        return {
+          title: `${name} needs you`,
+          body: `Wants to use ${item.tool}. Allow or deny it in the app.`,
+        };
+      case 'question':
+        return { title: `${name} has a question`, body: clip(item.question, 200) };
+      case 'error':
+        return { title: `${name} hit an error`, body: clip(item.message, 200) };
+      case 'done':
+        return { title: `${name} finished`, body: clip(item.summary, 200) };
+    }
+  }
+
+  /** Do-not-disturb ended: one summary for everything held back. */
+  private flushHeld(): void {
+    if (this.held === 0 || inDoNotDisturb(this.getDnd(), this.now())) return;
+    const open = this.list().length;
+    this.held = 0;
+    if (open === 0) return;
+    this.deps.notify({
+      title: 'Two Maggots Estate',
+      body: `${open} thing${open === 1 ? '' : 's'} need${open === 1 ? 's' : ''} you.`,
+    });
+  }
+
+  private now(): Date {
+    return this.deps.now?.() ?? new Date();
+  }
+}

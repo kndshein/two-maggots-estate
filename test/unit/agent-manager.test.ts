@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -30,7 +30,8 @@ describe('AgentManager', () => {
   let roomId: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'estate-mgr-'));
+    // Full path: rooms store folders that way (no Windows short names).
+    dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'estate-mgr-')));
     mkdirSync(join(dir, 'repo', '.git'), { recursive: true });
     repos = createRepos(openDatabase(':memory:'));
     hub = new EventHub();

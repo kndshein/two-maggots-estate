@@ -5,6 +5,7 @@ import { spawn } from 'node-pty';
 import { EVENT_CHANNEL, PTY_CHANNEL_PREFIX } from '../shared/channels';
 import { createApp, type App } from './app';
 import { registerIpc } from './ipc';
+import { showNotice } from './notifier';
 import { carryOverLegacyData, LEGACY_DIR_NAME } from './legacy-data';
 
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
@@ -57,6 +58,7 @@ app.whenReady().then(() => {
     dataDir: app.getPath('userData'),
     spawnPty: (file, args, o) =>
       spawn(file, args, { name: 'xterm-256color', cwd: o.cwd, cols: o.cols, rows: o.rows, env: o.env }),
+    notify: (notice) => showNotice(notice, (agentId) => core?.hub.publish({ type: 'open-agent', agentId })),
     terminalData: (id, data) => {
       for (const win of BrowserWindow.getAllWindows()) win.webContents.send(PTY_CHANNEL_PREFIX + id, data);
     },

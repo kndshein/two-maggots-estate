@@ -44,7 +44,15 @@ const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…` : t
 const json = (v: unknown) => JSON.stringify(v, null, 2);
 
 export class LeadService {
-  constructor(private readonly deps: { agents: AgentManager; repos: Repos; rooms: RoomRegistry }) {
+  constructor(
+    private readonly deps: {
+      agents: AgentManager;
+      repos: Repos;
+      rooms: RoomRegistry;
+      /** Asks the person (Needs-you item + notification); resolves with the answer. */
+      ask?: (agentId: string, question: string, options?: string[]) => Promise<string>;
+    },
+  ) {
     deps.agents.onTurnEnd((agentId, result) => this.turnEnded(agentId, result));
   }
 
@@ -97,6 +105,22 @@ export class LeadService {
         description: 'Interrupts the agent working on a delegation and marks it cancelled.',
         input: { delegationId: z.string().min(1).max(100) },
         run: async (a) => this.cancel(String(a.delegationId)),
+      },
+      {
+        name: 'ask_papa',
+        description:
+          'Asks the person a question and waits for the answer. They get a notification, so use it when you need a decision to go on, for example mid-way through a goal. Offer short options when the choice is clear.',
+        input: {
+          question: z.string().min(1).max(2_000),
+          options: z.array(z.string().min(1).max(200)).max(6).optional().describe('Choices to offer.'),
+        },
+        run: async (a) => {
+          const lead = this.deps.agents.lead();
+          if (!lead || !this.deps.ask)
+            throw new Error("Can't reach the person from here; ask in your reply.");
+          const answer = await this.deps.ask(lead.id, String(a.question), a.options as string[] | undefined);
+          return `The person answered: ${answer}`;
+        },
       },
     ];
   }

@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import type { RoomRepo } from '../db';
 import type { Room } from '../../shared/models';
@@ -8,12 +8,21 @@ export function isRepoRoot(folder: string): boolean {
   return existsSync(resolve(folder, '.git'));
 }
 
+/**
+ * The folder's full, real path. On Windows this expands short names like
+ * C:\Users\AURARO~1: Claude Code compares paths against its working folder,
+ * and a short form makes files in the room look like they're outside it.
+ */
+export function realFolder(folder: string): string {
+  return realpathSync.native(resolve(folder));
+}
+
 function assertFolder(folder: string): string {
   const full = resolve(folder);
   if (!existsSync(full) || !statSync(full).isDirectory()) {
     throw new Error(`Folder not found: ${full}`);
   }
-  return full;
+  return realFolder(full);
 }
 
 function samePath(a: string, b: string): boolean {

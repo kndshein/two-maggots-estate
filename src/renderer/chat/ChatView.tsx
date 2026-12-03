@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import type { PermissionMode } from '../../shared/agent-events';
 import type { Agent, ChatMessage, Room } from '../../shared/models';
 import { useAgents } from '../store/agents';
+import { QuestionCard } from '../needs-you/NeedsYouView';
+import { useNeedsYou } from '../store/needs-you';
 import { attempt, useAppState } from '../store/app';
 import { loadTranscript } from '../store/bridge';
 import { useChat } from '../store/chat';
@@ -111,6 +113,8 @@ export function ChatView({ agent }: { agent: Agent }) {
   const messages = useChat((s) => s.messages[agent.id] ?? NO_MESSAGES);
   const streaming = useChat((s) => s.streaming[agent.id] ?? '');
   const permissions = useChat((s) => s.permissions[agent.id]);
+  const allWaiting = useNeedsYou((s) => s.items);
+  const questions = allWaiting.flatMap((i) => (i.agentId === agent.id && i.kind === 'question' ? [i] : []));
   const rooms = useRooms((s) => s.rooms);
   const room = rooms.find((r) => r.id === agent.roomId);
   const isLead = agent.role === 'lead';
@@ -131,7 +135,7 @@ export function ChatView({ agent }: { agent: Agent }) {
   useEffect(() => {
     const el = scroller.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, streaming, permissions?.length]);
+  }, [messages.length, streaming, permissions?.length, questions.length]);
 
   // Esc interrupts, after a second press to confirm.
   useEffect(() => {
@@ -304,6 +308,9 @@ export function ChatView({ agent }: { agent: Agent }) {
         {streaming && <div className="msg msg-assistant msg-streaming">{streaming}</div>}
         {permissions?.map((p) => (
           <PermissionPrompt key={p.requestId} p={p} />
+        ))}
+        {questions.map((q) => (
+          <QuestionCard key={q.id} item={q} />
         ))}
       </div>
 

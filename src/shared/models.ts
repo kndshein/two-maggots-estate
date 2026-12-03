@@ -87,3 +87,27 @@ export interface Delegation {
   createdAt: number;
   finishedAt: number | null;
 }
+
+/** What a Needs-you item is about. */
+export type NeedsYouPayload =
+  | { kind: 'permission'; requestId: string; tool: string; input: unknown }
+  | { kind: 'question'; question: string; options?: string[] }
+  | { kind: 'error'; message: string }
+  | { kind: 'done'; summary: string };
+
+export type NeedsYouKind = NeedsYouPayload['kind'];
+
+/** Something waiting on the person. Open until resolved. */
+export type NeedsYouItem = NeedsYouPayload & {
+  id: string;
+  agentId: string;
+  createdAt: number;
+  resolvedAt: number | null;
+};
+
+/** Do-not-disturb hours, local time, as HH:MM. The window may cross midnight. */
+export interface DoNotDisturb {
+  enabled: boolean;
+  start: string;
+  end: string;
+}
