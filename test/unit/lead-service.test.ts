@@ -1,0 +1,170 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { AgentManager } from '../../src/core/agents/agent-manager';
+import { createRepos, openDatabase, type Repos } from '../../src/core/db';
+import { EventHub } from '../../src/core/events/event-hub';
+import { LeadService } from '../../src/core/lead/lead-service';
+import { RoomRegistry } from '../../src/core/rooms/room-registry';
+import type { Agent, MessageBody, Room } from '../../src/shared/models';
+import { FakeEngine } from '../fakes/fake-engine';
+import { PROMPTS } from '../fakes/scripts';
+
+async function until(pred: () => boolean, ms = 2000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error('condition not met in time');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+describe('LeadService (the majordomo’s tools)', () => {
+  let dir: string;
+  let repos: Repos;
+  let engine: FakeEngine;
+  let agents: AgentManager;
+  let lead: LeadService;
+  let majordomo: Agent;
+  let workshop: Room;
+  let garden: Room;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'estate-lead-'));
+    mkdirSync(join(dir, 'workshop'));
+    mkdirSync(join(dir, 'garden'));
+    repos = createRepos(openDatabase(':memory:'));
+    engine = new FakeEngine();
+    const rooms = new RoomRegistry(repos.rooms);
+    workshop = rooms.createWorkspaceRoom({ path: join(dir, 'workshop'), name: 'Workshop' });
+    garden = rooms.createWorkspaceRoom({ path: join(dir, 'garden'), name: 'Garden' });
+    agents = new AgentManager({
+      repos,
+      rooms,
+      hub: new EventHub(),
+      engines: { claude: engine },
+      loginStatus: () => ({ ok: true, detail: 'ok' }),
+      leadDir: join(dir, 'majordomo'),
+    });
+    lead = new LeadService({ agents, repos, rooms });
+    agents.setLeadTools(() => lead.tools());
+    majordomo = agents.ensureLead();
+  });
+
+  afterEach(async () => {
+    await agents.shutdown();
+    repos.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const transcript = (id: string): MessageBody[] => repos.messages.list(id).map((m) => m.body);
+  const delegationId = (out: string) => /Delegation id: (\S+)/.exec(out)?.[1] as string;
+
+  it('gives only the majordomo its tools', async () => {
+    const pip = await agents.create({ roomId: workshop.id, name: 'Pip' });
+    await agents.send(pip.id, PROMPTS.hello);
+    await agents.send(majordomo.id, PROMPTS.hello);
+    const workerStart = engine.started.find((s) => s.agentId === pip.id);
+    const leadStart = engine.started.find((s) => s.agentId === majordomo.id);
+    expect(workerStart?.appTools).toBeUndefined();
+    expect(leadStart?.appTools?.map((t) => t.name)).toEqual([
+      'list_rooms',
+      'list_agents',
+      'delegate',
+      'check',
+      'collect',
+      'cancel',
+    ]);
+  });
+
+  it('creates an agent for a task, and tells the majordomo when it’s done', async () => {
+    const out = await lead.delegate({ room: 'garden', task: 'Water the plants' });
+    expect(out).toContain('Delegated to Pip in Garden');
+    const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
+    expect(pip.roomId).toBe(garden.id);
+    expect(transcript(pip.id)[0]).toMatchObject({
+      type: 'user',
+      from: 'Majordomo',
+      text: expect.stringContaining('Water the plants'),
+    });
+
+    // The worker's reply comes back to the majordomo as a message from it.
+    await until(() => transcript(majordomo.id).some((b) => b.type === 'user' && b.from === 'Pip'));
+    const report = transcript(majordomo.id).find((b) => b.type === 'user' && b.from === 'Pip');
+    expect(report).toMatchObject({ text: expect.stringContaining('Pip finished the task') });
+    expect(transcript(majordomo.id)).toContainEqual(
+      expect.objectContaining({ type: 'note', agentId: pip.id }),
+    );
+
+    const id = delegationId(out);
+    expect(lead.check(id)).toMatchObject({ status: 'done', agent: 'Pip' });
+    const collected = await lead.collect(id);
+    expect(collected.answer).toContain('Water the plants');
+    expect(lead.listAgents()).toEqual([
+      expect.objectContaining({
+        name: 'Pip',
+        room: 'Garden',
+        currentTask: null,
+        lastTask: 'Water the plants',
+      }),
+    ]);
+  });
+
+  it('moves an existing agent to the task’s room', async () => {
+    const moss = await agents.create({ roomId: workshop.id, name: 'Moss' });
+    // Moss keeps its context in the Workshop unless moving is asked for outright.
+    await expect(lead.delegate({ agent: 'moss', room: 'Garden', task: 'Weed the beds' })).rejects.toThrow(
+      /keeps its context there.*move: true/,
+    );
+    expect(agents.get(moss.id)?.roomId).toBe(workshop.id);
+    await lead.delegate({ agent: 'moss', room: 'Garden', task: 'Weed the beds', move: true });
+    expect(agents.get(moss.id)?.roomId).toBe(garden.id);
+  });
+
+  it('won’t give a busy agent more work, and cancels on request', async () => {
+    const out = await lead.delegate({ room: 'Workshop', name: 'Wren', task: PROMPTS.long });
+    await expect(lead.delegate({ agent: 'Wren', task: 'Something else' })).rejects.toThrow(/busy/);
+    expect(await lead.cancel(delegationId(out))).toMatch(/Cancelled/);
+    expect(lead.check(delegationId(out)).status).toBe('cancelled');
+    await until(() => !agents.isBusy(agents.list().find((a) => a.name === 'Wren')?.id ?? ''));
+    // Cancelling doesn't send the majordomo a report.
+    expect(transcript(majordomo.id).some((b) => b.type === 'user' && b.from === 'Wren')).toBe(false);
+  });
+
+  it('stops re-delegating to an agent that keeps not finishing', async () => {
+    for (let i = 0; i < 3; i++) {
+      const out = await lead.delegate({
+        room: 'Workshop',
+        agent: i ? 'Wren' : undefined,
+        name: 'Wren',
+        task: PROMPTS.long,
+      });
+      await lead.cancel(delegationId(out));
+      await until(() => !agents.isBusy(agents.list().find((a) => a.name === 'Wren')?.id ?? ''));
+    }
+    await expect(lead.delegate({ agent: 'Wren', task: 'Try again' })).rejects.toThrow(/ask the person/);
+  });
+
+  it('stops handing out tasks after the per-goal limit, until the person speaks again', async () => {
+    for (let i = 0; i < 10; i++) {
+      const d = repos.delegations.create({
+        leadAgentId: majordomo.id,
+        workerAgentId: `w${i % 3}`,
+        goalId: 'none',
+        task: 't',
+      });
+      repos.delegations.finish(d.id, 'done', 'ok');
+    }
+    await expect(lead.delegate({ room: 'Workshop', task: 'One more' })).rejects.toThrow(
+      /report back to the person/,
+    );
+    await agents.send(majordomo.id, PROMPTS.hello);
+    await expect(lead.delegate({ room: 'Workshop', task: 'New goal' })).resolves.toContain('Delegated');
+  });
+
+  it('needs a room or an agent, and names that exist', async () => {
+    await expect(lead.delegate({ task: 'x' })).rejects.toThrow(/which room/);
+    await expect(lead.delegate({ room: 'Attic', task: 'x' })).rejects.toThrow(/No room called "Attic"/);
+    await expect(lead.delegate({ agent: 'Nobody', task: 'x' })).rejects.toThrow(/No agent called/);
+  });
+});

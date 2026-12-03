@@ -36,7 +36,7 @@ async function branchExists(repo: string, branch: string): Promise<boolean> {
 
 /**
  * Adds a worktree for an agent: `<root>/<roomId>/<name>` on branch
- * `twerk/<name>`, from the repo's current HEAD. A name already taken (folder
+ * `estate/<name>`, from the repo's current HEAD. A name already taken (folder
  * or branch) gets a number on the end.
  */
 export async function addWorktree(opts: {
@@ -49,7 +49,7 @@ export async function addWorktree(opts: {
   for (let i = 1; i < 100; i++) {
     const name = i === 1 ? base : `${base}-${i}`;
     const path = join(opts.root, opts.roomId, name);
-    const branch = `twerk/${name}`;
+    const branch = `estate/${name}`;
     if (existsSync(path) || (await branchExists(opts.repo, branch))) continue;
     try {
       await git(opts.repo, ['worktree', 'add', path, '-b', branch]);

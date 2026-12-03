@@ -17,7 +17,8 @@ export interface Room {
 
 export interface Agent {
   id: string;
-  roomId: string;
+  /** Null for the majordomo, which isn't in any room. Workers can be moved between rooms. */
+  roomId: string | null;
   name: string;
   engine: EngineId;
   model: string | null;
@@ -34,7 +35,8 @@ export interface Agent {
 
 /** One entry in an agent's chat transcript. */
 export type MessageBody =
-  | { type: 'user'; text: string }
+  /** `from`: who sent it when it wasn't the person (the majordomo, or a worker reporting back). */
+  | { type: 'user'; text: string; from?: string }
   | { type: 'assistant'; text: string }
   | {
       type: 'tool';
@@ -47,7 +49,9 @@ export type MessageBody =
       endedAt?: number;
     }
   | { type: 'turn_end'; result: 'success' | 'error' | 'interrupted'; text?: string }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string }
+  /** Something the app did, such as moving the agent or handing it a task. Links to `agentId` if set. */
+  | { type: 'note'; text: string; agentId?: string };
 
 export type MessageRole = 'user' | 'assistant' | 'tool' | 'system';
 
@@ -70,4 +74,16 @@ export function roleForBody(body: MessageBody): MessageRole {
     default:
       return 'system';
   }
+}
+
+/** A task the majordomo handed to a worker. */
+export interface Delegation {
+  id: string;
+  leadAgentId: string;
+  workerAgentId: string;
+  task: string;
+  status: 'running' | 'done' | 'failed' | 'cancelled';
+  resultText: string | null;
+  createdAt: number;
+  finishedAt: number | null;
 }

@@ -13,10 +13,14 @@ interface AgentsState {
 export const useAgents = create<AgentsState>((set) => ({
   agents: [],
   selectedId: null,
+  // With nothing else picked, the majordomo is.
   setAgents: (agents) =>
     set((s) => ({
       agents,
-      selectedId: s.selectedId && agents.some((a) => a.id === s.selectedId) ? s.selectedId : null,
+      selectedId:
+        s.selectedId && agents.some((a) => a.id === s.selectedId)
+          ? s.selectedId
+          : (agents.find((a) => a.role === 'lead')?.id ?? null),
     })),
   setStatus: (agentId, status) =>
     set((s) => ({ agents: s.agents.map((a) => (a.id === agentId ? { ...a, status } : a)) })),

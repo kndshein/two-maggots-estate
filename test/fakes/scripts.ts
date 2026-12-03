@@ -7,8 +7,8 @@ export const TOOL_PREFIX = 'Use your Bash tool to run exactly this command, once
 export const PROMPTS = {
   hello: 'Reply with exactly the word: pong',
   /** Each should make the engine ask permission for one shell command (mkdir is never auto-allowed). */
-  toolAllow: `${TOOL_PREFIX} mkdir twerk-contract-allow`,
-  toolDeny: `${TOOL_PREFIX} mkdir twerk-contract-deny`,
+  toolAllow: `${TOOL_PREFIX} mkdir estate-contract-allow`,
+  toolDeny: `${TOOL_PREFIX} mkdir estate-contract-deny`,
   /** Should keep the engine busy long enough to interrupt. */
   long: 'Count from 1 to 400, one number per line, with no other text.',
 } as const;

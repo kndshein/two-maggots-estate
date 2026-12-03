@@ -15,6 +15,7 @@ import {
   statusForTool,
   type AgentEvent,
   type AgentSession,
+  type AppTool,
   type EngineInfo,
   type LoginStatus,
   type PermissionDecision,
@@ -43,6 +44,34 @@ export interface ClaudeEngineDeps {
   settingSources?: SettingSource[];
   /** How long stop() waits for a graceful exit before aborting. */
   stopTimeoutMs?: number;
+}
+
+/** The name app tools are served under: the model sees them as `mcp__estate__<tool>`. */
+export const APP_MCP_NAME = 'estate';
+
+interface AppMcp {
+  name: string;
+  server: NonNullable<Options['mcpServers']>[string];
+  allowed: string[];
+}
+
+/** Serves the app's tools from an in-process MCP server. */
+async function appMcp(tools: AppTool[]): Promise<AppMcp> {
+  const sdk = await import('@anthropic-ai/claude-agent-sdk');
+  const server = sdk.createSdkMcpServer({
+    name: APP_MCP_NAME,
+    alwaysLoad: true,
+    tools: tools.map((t) =>
+      sdk.tool(t.name, t.description, t.input, async (args) => {
+        try {
+          return { content: [{ type: 'text' as const, text: await t.run(args as Record<string, unknown>) }] };
+        } catch (err) {
+          return { content: [{ type: 'text' as const, text: (err as Error).message }], isError: true };
+        }
+      }),
+    ),
+  });
+  return { name: APP_MCP_NAME, server, allowed: tools.map((t) => `mcp__${APP_MCP_NAME}__${t.name}`) };
 }
 
 async function sdkQuery(): Promise<QueryFn> {
@@ -101,6 +130,7 @@ export class ClaudeEngine implements EngineInfo {
       executable,
       settingSources: this.deps.settingSources ?? ['user', 'project', 'local'],
       stopTimeoutMs: this.deps.stopTimeoutMs ?? 5_000,
+      mcp: opts.appTools?.length ? await appMcp(opts.appTools) : undefined,
     });
   }
 }
@@ -120,7 +150,12 @@ class ClaudeSession implements AgentSession {
   constructor(
     queryFn: QueryFn,
     private readonly opts: StartOptions,
-    cfg: { executable: string | null; settingSources: SettingSource[]; stopTimeoutMs: number },
+    cfg: {
+      executable: string | null;
+      settingSources: SettingSource[];
+      stopTimeoutMs: number;
+      mcp?: AppMcp;
+    },
   ) {
     this.stopTimeoutMs = cfg.stopTimeoutMs;
     this.sessionId = new Promise<string>((resolve, reject) => {
@@ -145,7 +180,11 @@ class ClaudeSession implements AgentSession {
     if (opts.model) options.model = opts.model;
     if (opts.resumeSessionId) options.resume = opts.resumeSessionId;
     if (cfg.executable) options.pathToClaudeCodeExecutable = cfg.executable;
-    if (opts.mcpServers) options.mcpServers = opts.mcpServers as Options['mcpServers'];
+    if (cfg.mcp) {
+      options.mcpServers = { [cfg.mcp.name]: cfg.mcp.server };
+      // The app's own tools only read and message other agents; they never approve anything.
+      options.allowedTools = cfg.mcp.allowed;
+    }
 
     this.events.push({ kind: 'status', status: 'starting' });
     this.query = queryFn({ prompt: this.input, options });

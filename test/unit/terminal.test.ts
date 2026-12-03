@@ -45,7 +45,7 @@ describe('TerminalService', () => {
   let agentId: string;
 
   beforeEach(async () => {
-    dir = mkdtempSync(join(tmpdir(), 'twerk-term-'));
+    dir = mkdtempSync(join(tmpdir(), 'estate-term-'));
     mkdirSync(join(dir, 'repo', '.git'), { recursive: true });
     repos = createRepos(openDatabase(':memory:'));
     const rooms = new RoomRegistry(repos.rooms);

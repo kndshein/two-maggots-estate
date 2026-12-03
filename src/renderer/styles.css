@@ -858,3 +858,28 @@ code.branch {
 .terminal {
   min-width: 0;
 }
+
+/* Majordomo */
+.agent.majordomo {
+  width: 100%;
+  margin-bottom: 10px;
+  background: var(--wood-light);
+  border: 1px solid var(--plank);
+  font-weight: 600;
+}
+.msg-from .from {
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0.7;
+  margin-bottom: 2px;
+}
+.msg-note .link {
+  font-size: inherit;
+}
+.agent.majordomo:hover {
+  background: var(--plank);
+}
+.agent.majordomo.selected {
+  background: var(--plank);
+  border-color: var(--honey);
+}

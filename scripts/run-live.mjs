@@ -4,7 +4,7 @@
 import { spawnSync } from 'node:child_process';
 
 const res = spawnSync('npx', ['vitest', 'run', 'test/unit/engines/contract.test.ts', '-t', 'live'], {
-  env: { ...process.env, TWERK_LIVE: '1' },
+  env: { ...process.env, ESTATE_LIVE: '1' },
   stdio: 'inherit',
   shell: process.platform === 'win32',
 });

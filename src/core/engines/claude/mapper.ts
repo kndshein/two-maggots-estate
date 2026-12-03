@@ -55,7 +55,7 @@ export class ClaudeEventMapper {
       this.apiKeyDetected = true;
       out.push({
         kind: 'error',
-        message: `Claude reported an API-key login (${msg.apiKeySource}). Twerkspace only runs agents on a Claude subscription, so this session was stopped.`,
+        message: `Claude reported an API-key login (${msg.apiKeySource}). Two Maggots Estate only runs agents on a Claude subscription, so this session was stopped.`,
       });
       out.push(...this.setStatus('error'));
       return out;

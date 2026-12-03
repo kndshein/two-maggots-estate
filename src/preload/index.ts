@@ -1,10 +1,10 @@
-// The renderer's only door to core. Exposes `window.twerk`; nothing else.
+// The renderer's only door to core. Exposes `window.estate`; nothing else.
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import { EVENT_CHANNEL, INVOKE_CHANNEL, PTY_CHANNEL_PREFIX } from '../shared/channels';
-import type { AppEvent, IpcResult, TwerkApi } from '../shared/ipc';
+import type { AppEvent, IpcResult, EstateApi } from '../shared/ipc';
 
-const api: TwerkApi = {
+const api: EstateApi = {
   async invoke(channel, input) {
     const res = (await ipcRenderer.invoke(INVOKE_CHANNEL, channel, input)) as IpcResult<never>;
     if (!res.ok) throw new Error(res.error);
@@ -25,4 +25,4 @@ const api: TwerkApi = {
   },
 };
 
-contextBridge.exposeInMainWorld('twerk', api);
+contextBridge.exposeInMainWorld('estate', api);

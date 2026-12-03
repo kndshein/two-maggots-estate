@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { attempt, useAppState } from './store/app';
-import { twerk } from './twerk';
+import { estate } from './estate';
 
 export function StatusBar() {
   const logins = useAppState((s) => s.logins);
@@ -9,7 +9,7 @@ export function StatusBar() {
 
   const refresh = async () => {
     setChecking(true);
-    const res = await attempt(() => twerk.invoke('engines.loginStatus', { refresh: true }));
+    const res = await attempt(() => estate.invoke('engines.loginStatus', { refresh: true }));
     if (res) setLogins(res);
     setChecking(false);
   };

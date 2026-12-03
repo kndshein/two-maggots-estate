@@ -7,15 +7,18 @@ import { createRepos, openDatabase, type Repos } from '../core/db';
 import { ClaudeEngine } from '../core/engines/claude/engine';
 import type { EngineId, EngineInfo, LoginStatus } from '../core/engines/types';
 import { EventHub } from '../core/events/event-hub';
+import { LeadService } from '../core/lead/lead-service';
 import { RoomRegistry } from '../core/rooms/room-registry';
 import { TerminalService, type SpawnPty, type TerminalEvents } from '../core/terminal/terminal-service';
 import type { EngineLogin } from '../shared/ipc';
+import { DB_FILE } from './legacy-data';
 
 export interface App {
   repos: Repos;
   hub: EventHub;
   rooms: RoomRegistry;
   agents: AgentManager;
+  lead: LeadService;
   terminals: TerminalService;
   logins(): EngineLogin[];
   refreshLogins(): Promise<EngineLogin[]>;
@@ -30,7 +33,7 @@ export function createApp(opts: {
   /** Where terminal output goes (the window). */
   terminalData?: TerminalEvents['data'];
 }): App {
-  const repos = createRepos(openDatabase(join(opts.dataDir, 'twerkspace.sqlite')));
+  const repos = createRepos(openDatabase(join(opts.dataDir, DB_FILE)));
   // Nothing is live after a restart; agents resume their session on the next message.
   repos.agents.resetStatuses();
 
@@ -46,11 +49,17 @@ export function createApp(opts: {
     engines,
     loginStatus: (engine): LoginStatus | undefined => loginState.get(engine),
     worktreesDir: join(opts.dataDir, 'worktrees'),
+    leadDir: join(opts.dataDir, 'majordomo'),
     concurrency: (engine) => {
       const v = repos.settings.get(`engines.${engine}.concurrency`);
       return typeof v === 'number' && v >= 1 ? v : DEFAULT_CONCURRENCY;
     },
   });
+
+  // The majordomo is always there, and it alone gets the app's tools.
+  const lead = new LeadService({ agents, repos, rooms });
+  agents.setLeadTools(() => lead.tools());
+  agents.ensureLead();
 
   const terminals: TerminalService = new TerminalService({
     agents,
@@ -90,6 +99,7 @@ export function createApp(opts: {
     hub,
     rooms,
     agents,
+    lead,
     terminals,
     logins,
     refreshLogins,

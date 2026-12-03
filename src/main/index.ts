@@ -5,14 +5,17 @@ import { spawn } from 'node-pty';
 import { EVENT_CHANNEL, PTY_CHANNEL_PREFIX } from '../shared/channels';
 import { createApp, type App } from './app';
 import { registerIpc } from './ipc';
+import { carryOverLegacyData, LEGACY_DIR_NAME } from './legacy-data';
 
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
 if (started) app.quit();
 
-app.setAppUserModelId('com.twerkspace.app');
+app.setAppUserModelId('com.twomaggotsestate.app');
 
 // Tests and trial runs can point the app at a throwaway data folder.
-if (process.env.TWERK_USER_DATA) app.setPath('userData', process.env.TWERK_USER_DATA);
+if (process.env.ESTATE_USER_DATA) app.setPath('userData', process.env.ESTATE_USER_DATA);
+// Otherwise, bring the database over from the app's old name, once.
+else carryOverLegacyData(path.join(app.getPath('appData'), LEGACY_DIR_NAME), app.getPath('userData'));
 
 let core: App | undefined;
 
@@ -22,7 +25,7 @@ function createWindow(): BrowserWindow {
     height: 820,
     minWidth: 900,
     minHeight: 560,
-    title: 'Twerkspace',
+    title: 'Two Maggots Estate',
     backgroundColor: '#2b1d14',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -80,7 +83,7 @@ app.on('before-quit', (e) => {
   if (quitting || !core) return;
   e.preventDefault();
   quitting = true;
-  const done = core.close().catch((err) => console.error('[twerk] shutdown failed', err));
+  const done = core.close().catch((err) => console.error('[estate] shutdown failed', err));
   const timeout = new Promise((r) => setTimeout(r, 8_000));
   void Promise.race([done, timeout]).finally(() => app.quit());
 });

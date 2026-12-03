@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import type { PermissionMode } from '../../shared/agent-events';
-import type { Agent, ChatMessage } from '../../shared/models';
+import type { Agent, ChatMessage, Room } from '../../shared/models';
+import { useAgents } from '../store/agents';
 import { attempt, useAppState } from '../store/app';
 import { loadTranscript } from '../store/bridge';
 import { useChat } from '../store/chat';
 import { useRooms } from '../store/rooms';
-import { twerk } from '../twerk';
+import { estate } from '../estate';
 import { PermissionPrompt } from './PermissionPrompt';
 import { TerminalView } from './TerminalView';
 import { ToolCard } from './ToolCard';
@@ -21,7 +22,7 @@ const MODE_LABEL: Record<PermissionMode, string> = {
 
 /** Archives the agent, asking first if its worktree has uncommitted changes. */
 async function archiveAgent(agent: Agent): Promise<void> {
-  const files = await attempt(() => twerk.invoke('agents.uncommitted', { id: agent.id }));
+  const files = await attempt(() => estate.invoke('agents.uncommitted', { id: agent.id }));
   if (files === undefined) return;
   let discardChanges = false;
   if (files.length > 0) {
@@ -38,14 +39,60 @@ async function archiveAgent(agent: Agent): Promise<void> {
   ) {
     return;
   }
-  await attempt(() => twerk.invoke('agents.archive', { id: agent.id, discardChanges }));
+  await attempt(() => estate.invoke('agents.archive', { id: agent.id, discardChanges }));
+}
+
+/** Moves the agent to another room, asking first (and again if its worktree has uncommitted changes). */
+async function moveAgent(agent: Agent, from: Room | undefined, to: Room): Promise<void> {
+  const files = await attempt(() => estate.invoke('agents.uncommitted', { id: agent.id }));
+  if (files === undefined) return;
+  const branch = agent.branch ? ` Its branch ${agent.branch} stays in ${from?.name ?? 'the old repo'}.` : '';
+  const fresh = `It starts a fresh session in ${to.name}, with a recap of this chat.`;
+  let discardChanges = false;
+  if (files.length > 0) {
+    const list = files.slice(0, 8).join('\n') + (files.length > 8 ? `\n…and ${files.length - 8} more` : '');
+    const ok = window.confirm(
+      `${agent.name}'s worktree has uncommitted changes:\n\n${list}\n\nMove it to ${to.name} anyway? These changes are deleted.${branch} ${fresh}`,
+    );
+    if (!ok) return;
+    discardChanges = true;
+  } else if (!window.confirm(`Move ${agent.name} to ${to.name}? ${fresh}${branch}`)) {
+    return;
+  }
+  await attempt(() => estate.invoke('agents.move', { id: agent.id, roomId: to.id, discardChanges }));
 }
 
 function Message({ m }: { m: ChatMessage }) {
   const b = m.body;
+  const select = useAgents((s) => s.select);
+  const linked = useAgents((s) =>
+    b.type === 'note' && b.agentId ? s.agents.find((a) => a.id === b.agentId) : undefined,
+  );
   switch (b.type) {
     case 'user':
+      if (b.from) {
+        return (
+          <div className="msg msg-user msg-from">
+            <div className="from">{b.from}</div>
+            {b.text}
+          </div>
+        );
+      }
       return <div className="msg msg-user">{b.text}</div>;
+    case 'note':
+      return (
+        <div className="msg-note">
+          {b.text}
+          {linked && (
+            <>
+              {' '}
+              <button className="link" onClick={() => select(linked.id)}>
+                Open {linked.name}
+              </button>
+            </>
+          )}
+        </div>
+      );
     case 'assistant':
       return <div className="msg msg-assistant">{b.text}</div>;
     case 'tool':
@@ -64,7 +111,9 @@ export function ChatView({ agent }: { agent: Agent }) {
   const messages = useChat((s) => s.messages[agent.id] ?? NO_MESSAGES);
   const streaming = useChat((s) => s.streaming[agent.id] ?? '');
   const permissions = useChat((s) => s.permissions[agent.id]);
-  const room = useRooms((s) => s.rooms.find((r) => r.id === agent.roomId));
+  const rooms = useRooms((s) => s.rooms);
+  const room = rooms.find((r) => r.id === agent.roomId);
+  const isLead = agent.role === 'lead';
   const terminal = useAppState((s) => s.terminals.find((t) => t.agentId === agent.id));
   const [tab, setTab] = useState<'chat' | 'terminal'>(terminal ? 'terminal' : 'chat');
   const [draft, setDraft] = useState('');
@@ -96,7 +145,7 @@ export function ChatView({ agent }: { agent: Agent }) {
       if (e.key !== 'Escape' || !busy) return;
       if (escArmed) {
         setEscArmed(false);
-        void attempt(() => twerk.invoke('agents.interrupt', { id: agent.id }));
+        void attempt(() => estate.invoke('agents.interrupt', { id: agent.id }));
       } else {
         setEscArmed(true);
       }
@@ -109,7 +158,7 @@ export function ChatView({ agent }: { agent: Agent }) {
     const text = draft.trim();
     if (!text) return;
     setDraft('');
-    const ok = await attempt(() => twerk.invoke('agents.send', { id: agent.id, text }));
+    const ok = await attempt(() => estate.invoke('agents.send', { id: agent.id, text }));
     if (ok === undefined) setDraft(text);
   };
 
@@ -119,7 +168,7 @@ export function ChatView({ agent }: { agent: Agent }) {
         <div>
           <h2>{agent.name}</h2>
           <div className="chat-sub">
-            {room?.name ?? 'Unknown room'}
+            {isLead ? 'Hands your goals to the agents and reports back' : (room?.name ?? 'Unknown room')}
             {agent.branch && (
               <>
                 {' · '}
@@ -135,6 +184,25 @@ export function ChatView({ agent }: { agent: Agent }) {
           </div>
         </div>
         <div className="chat-actions">
+          {!isLead && (
+            <select
+              className="mode-select"
+              aria-label="Room"
+              title={busy || terminal ? 'Wait for it to finish to move it' : 'Move it to another room'}
+              value={agent.roomId ?? ''}
+              disabled={busy || Boolean(terminal)}
+              onChange={(e) => {
+                const to = rooms.find((r) => r.id === e.target.value);
+                if (to) void moveAgent(agent, room, to);
+              }}
+            >
+              {rooms.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.id === agent.roomId ? `In ${r.name}` : `Move to ${r.name}`}
+                </option>
+              ))}
+            </select>
+          )}
           <select
             className="mode-select"
             aria-label="Permissions"
@@ -142,7 +210,7 @@ export function ChatView({ agent }: { agent: Agent }) {
             value={agent.permissionMode}
             onChange={(e) =>
               void attempt(() =>
-                twerk.invoke('agents.setPermissionMode', {
+                estate.invoke('agents.setPermissionMode', {
                   id: agent.id,
                   mode: e.target.value as PermissionMode,
                 }),
@@ -158,18 +226,20 @@ export function ChatView({ agent }: { agent: Agent }) {
           {busy && !terminal && (
             <button
               className="btn"
-              onClick={() => void attempt(() => twerk.invoke('agents.interrupt', { id: agent.id }))}
+              onClick={() => void attempt(() => estate.invoke('agents.interrupt', { id: agent.id }))}
             >
               Interrupt
             </button>
           )}
-          <button className="btn" onClick={() => void archiveAgent(agent)} disabled={Boolean(terminal)}>
-            Archive
-          </button>
+          {!isLead && (
+            <button className="btn" onClick={() => void archiveAgent(agent)} disabled={Boolean(terminal)}>
+              Archive
+            </button>
+          )}
         </div>
       </header>
 
-      <nav className="tabs" role="tablist">
+      <nav className="tabs" role="tablist" hidden={isLead}>
         <button
           role="tab"
           aria-selected={tab === 'chat'}
@@ -190,7 +260,7 @@ export function ChatView({ agent }: { agent: Agent }) {
           <button
             className="btn small tab-action"
             onClick={() => {
-              void attempt(() => twerk.invoke('terminal.close', { id: terminal.id }));
+              void attempt(() => estate.invoke('terminal.close', { id: terminal.id }));
               setTab('chat');
             }}
           >
@@ -210,10 +280,22 @@ export function ChatView({ agent }: { agent: Agent }) {
       <div className="transcript" ref={scroller} hidden={tab !== 'chat'}>
         {messages.length === 0 && !streaming && (
           <div className="empty">
-            <p>Say hello to {agent.name}.</p>
-            <p className="hint">
-              It works in {agent.worktreePath ?? room?.path ?? 'its room'} and asks before running tools.
-            </p>
+            {isLead ? (
+              <>
+                <p>Give the majordomo a goal.</p>
+                <p className="hint">
+                  It hands the work to your agents, moving or adding them as needed, and reports back. You can
+                  still message any agent directly.
+                </p>
+              </>
+            ) : (
+              <>
+                <p>Say hello to {agent.name}.</p>
+                <p className="hint">
+                  It works in {agent.worktreePath ?? room?.path ?? 'its room'} and asks before running tools.
+                </p>
+              </>
+            )}
           </div>
         )}
         {messages.map((m) => (

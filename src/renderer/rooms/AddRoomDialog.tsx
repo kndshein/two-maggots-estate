@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { RoomKind } from '../../shared/models';
 import { attempt } from '../store/app';
-import { twerk } from '../twerk';
+import { estate } from '../estate';
 
 function baseName(p: string): string {
   return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
@@ -14,7 +14,7 @@ export function AddRoomDialog({ onClose }: { onClose: () => void }) {
   const [repos, setRepos] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
 
-  const pick = async (title: string) => attempt(() => twerk.invoke('system.pickFolder', { title }));
+  const pick = async (title: string) => attempt(() => estate.invoke('system.pickFolder', { title }));
 
   const pickMain = async () => {
     const folder = await pick(kind === 'repo' ? 'Pick the repo folder' : 'Pick the workspace folder');
@@ -35,7 +35,7 @@ export function AddRoomDialog({ onClose }: { onClose: () => void }) {
         kind === 'repo'
           ? { kind, path, name: name.trim() || undefined }
           : { kind, path, name: name.trim() || undefined, repos };
-      await twerk.invoke('rooms.create', input);
+      await estate.invoke('rooms.create', input);
       onClose();
     } catch (err) {
       setError((err as Error).message);

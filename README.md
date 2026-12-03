@@ -1,4 +1,4 @@
-# Twerkspace
+# Two Maggots Estate
 
 A local Windows desktop app for running several coding agents at once. Agents live in rooms (a repo or a workspace folder); you chat with each one, approve its tool calls, and interrupt or steer it mid-task.
 
@@ -22,16 +22,18 @@ npm start
 
 ## Using it
 
-1. Click **+ Room** and pick a git repo (or a workspace folder, optionally with repos attached).
-2. Click **+ Add agent** under the room, name it, optionally pick a model.
-3. Type a message and press **Ctrl+Enter**. Tool calls ask first: click **Allow** or **Deny**. Click **Interrupt** (or press **Esc** twice) to stop a turn, and send a new message at any time to steer.
-4. Run several agents at once. Up to 3 Claude turns run together; more wait as **Queued** and start when one finishes. (Change the cap with the `engines.claude.concurrency` setting.)
-5. In a repo room, each agent works in its own git worktree on its own branch (`twerk/<name>`), shown in the chat header. Worktrees live in the app data folder, under `worktrees`.
-6. Pick how an agent asks before using tools in the chat header: **Ask before every tool** (the default), **Accept file edits**, or **Plan only**.
-7. The **Terminal** tab opens the real `claude` on the same session, in the agent's folder. Chat pauses while it's open; **Close terminal** hands the session back to chat.
-8. **Archive** removes the agent's worktree and keeps its branch. If the worktree has uncommitted changes, it asks first.
+1. The **Majordomo** at the top of the sidebar is open by default. Give it a goal: it sees your rooms and agents, hands tasks to them (adding an agent, or moving one to the right room, when needed), hears back when each finishes, and reports to you. It can't approve tool calls; agents still ask you.
+2. Click **+ Room** and pick a git repo (or a workspace folder, optionally with repos attached).
+3. Click **+ Add agent** under the room, name it, optionally pick a model.
+4. You can message any agent directly. Type a message and press **Ctrl+Enter**. Tool calls ask first: click **Allow** or **Deny**. Click **Interrupt** (or press **Esc** twice) to stop a turn, and send a new message at any time to steer.
+5. Run several agents at once. Up to 3 Claude turns run together; more wait as **Queued** and start when one finishes. (Change the cap with the `engines.claude.concurrency` setting.)
+6. In a repo room, each agent works in its own git worktree on its own branch (`estate/<name>`), shown in the chat header. Worktrees live in the app data folder, under `worktrees`.
+7. Pick how an agent asks before using tools in the chat header: **Ask before every tool** (the default), **Accept file edits**, or **Plan only**.
+8. The **Terminal** tab opens the real `claude` on the same session, in the agent's folder. Chat pauses while it's open; **Close terminal** hands the session back to chat.
+9. **Archive** removes the agent's worktree and keeps its branch. If the worktree has uncommitted changes, it asks first.
+10. Agents aren't tied to a room, but they stay put by default so they keep their context: the majordomo only moves one when nothing in the target room fits. Pick another room in the chat header to move one yourself. In a repo it gets a fresh worktree; its old branch is kept. Its next message starts a fresh Claude session with a recap of its chat, because Claude sessions belong to a folder.
 
-App data (one SQLite file) lives in `%APPDATA%\Twerkspace`. Set `TWERK_USER_DATA` to use a different folder.
+App data (one SQLite file) lives in `%APPDATA%\Two Maggots Estate`. Set `ESTATE_USER_DATA` to use a different folder.
 
 ## Scripts
 
@@ -46,9 +48,11 @@ App data (one SQLite file) lives in `%APPDATA%\Twerkspace`. Set `TWERK_USER_DATA
 ## Phases so far
 
 - Phase 1: rooms, Claude agents, chat with streaming text, tool-call cards, permission buttons, interrupt and steering, login status.
-- Phase 3 (this version): many agents at once with a concurrency cap and queue, a git worktree per agent in repo rooms, the Terminal tab, per-agent permission mode. Agents and chats survive a restart; quitting interrupts and closes every session.
+- Phase 3: many agents at once with a concurrency cap and queue, a git worktree per agent in repo rooms, the Terminal tab, per-agent permission mode. Agents and chats survive a restart; quitting interrupts and closes every session.
 
-Phase 2 (the pixel office) is set aside for now. See [CHANGELOG.md](CHANGELOG.md).
+- Phase 5, early (this version): the Majordomo lead agent, and moving agents between rooms.
+
+Phase 2 (the pixel office) and phase 4 (notifications) are set aside for now. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Known issues
 
@@ -57,4 +61,6 @@ Phase 2 (the pixel office) is set aside for now. See [CHANGELOG.md](CHANGELOG.md
 - No Electron end-to-end (Playwright) test yet.
 - The first time Claude opens a new worktree in the terminal, it asks whether you trust the folder. Answer once per agent.
 - Opening the terminal for an agent that has never chatted starts a fresh Claude session; chat can't pick that one up afterwards.
+- The majordomo has no `ask_papa` tool yet (that needs phase 4's Needs-you list); it asks its questions in its own chat.
+- When an agent finishes a task, the majordomo is told straight away and takes a turn, which uses a little of your plan.
 - Removing a room leaves any worktree with uncommitted changes on disk (clean ones are removed).

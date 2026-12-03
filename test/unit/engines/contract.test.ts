@@ -1,5 +1,5 @@
 // Shared adapter contract suite (BUILD_SPEC 4.3). Every engine must pass it
-// before it ships. Runs against fakes in CI; set TWERK_LIVE=1 to also run it
+// before it ships. Runs against fakes in CI; set ESTATE_LIVE=1 to also run it
 // against the real Claude CLI on this machine's subscription login.
 
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -18,7 +18,7 @@ import { fakeClaudeQuery } from '../../fakes/fake-claude-query';
 import { FakeEngine } from '../../fakes/fake-engine';
 import { PROMPTS } from '../../fakes/scripts';
 
-const LIVE = process.env.TWERK_LIVE === '1';
+const LIVE = process.env.ESTATE_LIVE === '1';
 const WAIT_MS = LIVE ? 150_000 : 3_000;
 
 interface Harness {
@@ -156,7 +156,7 @@ for (const h of harnesses) {
     beforeAll(() => {
       engine = h.make();
       approver = new Approver();
-      cwd = mkdtempSync(join(tmpdir(), 'twerk-contract-'));
+      cwd = mkdtempSync(join(tmpdir(), 'estate-contract-'));
     });
 
     afterAll(async () => {

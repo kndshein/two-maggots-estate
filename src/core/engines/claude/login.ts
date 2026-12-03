@@ -25,7 +25,7 @@ export function parseAuthStatus(stdout: string): LoginStatus {
     const method = typeof s.authMethod === 'string' ? s.authMethod : 'unknown';
     return {
       ok: false,
-      detail: `Logged in with ${method}, not a Claude subscription. Twerkspace won't start agents on API billing. Run \`claude auth login\` and pick your Claude account.`,
+      detail: `Logged in with ${method}, not a Claude subscription. Two Maggots Estate won't start agents on API billing. Run \`claude auth login\` and pick your Claude account.`,
     };
   }
   const plan = typeof s.subscriptionType === 'string' ? ` (${s.subscriptionType})` : '';

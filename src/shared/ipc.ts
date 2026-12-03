@@ -33,6 +33,7 @@ export const schemas = {
   'agents.resume': z.object({ id }),
   'agents.archive': z.object({ id, discardChanges: z.boolean().optional() }),
   'agents.uncommitted': z.object({ id }),
+  'agents.move': z.object({ id, roomId: id, discardChanges: z.boolean().optional() }),
   'agents.setPermissionMode': z.object({ id, mode: z.enum(PERMISSION_MODES) }),
   'terminal.open': z.object({ agentId: id, cols, rows }),
   'terminal.write': z.object({ id, data: z.string().max(100_000) }),
@@ -77,6 +78,7 @@ export interface Outputs {
   'agents.resume': void;
   'agents.archive': void;
   'agents.uncommitted': string[];
+  'agents.move': Agent;
   'agents.setPermissionMode': void;
   'terminal.open': { id: string; backlog: string };
   'terminal.write': void;
@@ -90,7 +92,7 @@ export interface Outputs {
   'system.pickFolder': string | null;
 }
 
-/** Events main pushes to the renderer on the `twerk:event` channel. */
+/** Events main pushes to the renderer on the `estate:event` channel. */
 export type AppEvent =
   | { type: 'agent-event'; agentId: string; event: AgentEvent }
   /** A transcript entry was added or changed. Upsert by id. */
@@ -116,8 +118,8 @@ export interface OpenTerminal {
 /** Result envelope: main never throws across IPC, so messages stay readable. */
 export type IpcResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
-/** The API preload exposes as `window.twerk`. */
-export interface TwerkApi {
+/** The API preload exposes as `window.estate`. */
+export interface EstateApi {
   invoke<C extends Channel>(channel: C, input: Input<C>): Promise<Outputs[C]>;
   onEvent(listener: (event: AppEvent) => void): () => void;
   /** Output from one terminal. */

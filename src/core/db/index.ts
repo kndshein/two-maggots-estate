@@ -7,6 +7,7 @@ import {
   roleForBody,
   type Agent,
   type ChatMessage,
+  type Delegation,
   type MessageBody,
   type Room,
   type RoomKind,
@@ -29,6 +30,9 @@ export function openDatabase(file: string): Db {
   return db;
 }
 
+/** Put this line in a migration that rebuilds a table. */
+const FOREIGN_KEYS_OFF = '-- migrate: foreign keys off';
+
 export function migrate(db: Db): void {
   db.exec(
     'CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)',
@@ -44,10 +48,22 @@ export function migrate(db: Db): void {
     .filter((m) => !applied.has(m.name))
     .sort((a, b) => a.name.localeCompare(b.name));
   for (const m of pending) {
-    db.transaction(() => {
-      db.exec(m.sql);
-      db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(m.name, Date.now());
-    })();
+    // A migration that rebuilds a table needs foreign keys off (SQLite can't
+    // switch them inside a transaction), and is checked before it commits.
+    const rebuild = m.sql.includes(FOREIGN_KEYS_OFF);
+    const fkWas = db.pragma('foreign_keys', { simple: true }) as number;
+    if (rebuild) db.pragma('foreign_keys = OFF');
+    try {
+      db.transaction(() => {
+        db.exec(m.sql);
+        if (rebuild && (db.pragma('foreign_key_check') as unknown[]).length > 0) {
+          throw new Error(`Migration ${m.name} broke a foreign key.`);
+        }
+        db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(m.name, Date.now());
+      })();
+    } finally {
+      if (rebuild) db.pragma(`foreign_keys = ${fkWas ? 'ON' : 'OFF'}`);
+    }
   }
 }
 
@@ -61,7 +77,7 @@ interface RoomRow {
 
 interface AgentRow {
   id: string;
-  room_id: string;
+  room_id: string | null;
   name: string;
   engine: EngineId;
   model: string | null;
@@ -190,14 +206,33 @@ export class AgentRepo {
     return row && toAgent(row);
   }
 
-  create(input: { roomId: string; name: string; engine: EngineId; model?: string | null }): Agent {
+  create(input: {
+    roomId: string | null;
+    name: string;
+    engine: EngineId;
+    model?: string | null;
+    role?: Agent['role'];
+  }): Agent {
     const id = randomUUID();
     this.db
       .prepare(
-        "INSERT INTO agents (id, room_id, name, engine, model, status, created_at) VALUES (?, ?, ?, ?, ?, 'idle', ?)",
+        "INSERT INTO agents (id, room_id, name, engine, model, role, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?)",
       )
-      .run(id, input.roomId, input.name, input.engine, input.model ?? null, Date.now());
+      .run(
+        id,
+        input.roomId,
+        input.name,
+        input.engine,
+        input.model ?? null,
+        input.role ?? 'worker',
+        Date.now(),
+      );
     return this.get(id) as Agent;
+  }
+
+  /** Moves the agent to another room. Its old session belonged to the old folder, so it's dropped. */
+  setRoom(id: string, roomId: string): void {
+    this.db.prepare('UPDATE agents SET room_id = ?, session_id = NULL WHERE id = ?').run(roomId, id);
   }
 
   setStatus(id: string, status: AgentStatus): void {
@@ -275,8 +310,85 @@ export class SettingsRepo {
   }
 }
 
+interface DelegationRow {
+  id: string;
+  lead_agent_id: string;
+  worker_agent_id: string;
+  goal_id: string;
+  task: string;
+  status: Delegation['status'];
+  result_text: string | null;
+  created_at: number;
+  finished_at: number | null;
+}
+
+function toDelegation(r: DelegationRow): Delegation & { goalId: string } {
+  return {
+    id: r.id,
+    leadAgentId: r.lead_agent_id,
+    workerAgentId: r.worker_agent_id,
+    goalId: r.goal_id,
+    task: r.task,
+    status: r.status,
+    resultText: r.result_text,
+    createdAt: r.created_at,
+    finishedAt: r.finished_at,
+  };
+}
+
+export class DelegationRepo {
+  constructor(private readonly db: Db) {}
+
+  create(input: { leadAgentId: string; workerAgentId: string; goalId: string; task: string }): Delegation {
+    const id = randomUUID();
+    this.db
+      .prepare(
+        "INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at) VALUES (?, ?, ?, ?, ?, 'running', ?)",
+      )
+      .run(id, input.leadAgentId, input.workerAgentId, input.goalId, input.task, Date.now());
+    return this.get(id) as Delegation;
+  }
+
+  get(id: string): (Delegation & { goalId: string }) | undefined {
+    const row = this.db.prepare('SELECT * FROM delegations WHERE id = ?').get(id) as
+      DelegationRow | undefined;
+    return row && toDelegation(row);
+  }
+
+  /** Newest first. */
+  list(
+    filter: { workerAgentId?: string; goalId?: string; status?: Delegation['status'] } = {},
+  ): Array<Delegation & { goalId: string }> {
+    const where: string[] = [];
+    const args: string[] = [];
+    if (filter.workerAgentId) {
+      where.push('worker_agent_id = ?');
+      args.push(filter.workerAgentId);
+    }
+    if (filter.goalId) {
+      where.push('goal_id = ?');
+      args.push(filter.goalId);
+    }
+    if (filter.status) {
+      where.push('status = ?');
+      args.push(filter.status);
+    }
+    const sql = `SELECT * FROM delegations${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, rowid DESC`;
+    return (this.db.prepare(sql).all(...args) as DelegationRow[]).map(toDelegation);
+  }
+
+  finish(id: string, status: Exclude<Delegation['status'], 'running'>, resultText: string | null): void {
+    this.db
+      .prepare(
+        "UPDATE delegations SET status = ?, result_text = ?, finished_at = ? WHERE id = ? AND status = 'running'",
+      )
+      .run(status, resultText, Date.now(), id);
+  }
+}
+
 export interface Repos {
   db: Db;
+  delegations: DelegationRepo;
   rooms: RoomRepo;
   agents: AgentRepo;
   messages: MessageRepo;
@@ -286,6 +398,7 @@ export interface Repos {
 export function createRepos(db: Db): Repos {
   return {
     db,
+    delegations: new DelegationRepo(db),
     rooms: new RoomRepo(db),
     agents: new AgentRepo(db),
     messages: new MessageRepo(db),

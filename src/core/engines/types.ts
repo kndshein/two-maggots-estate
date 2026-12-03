@@ -2,6 +2,7 @@
 // here knows a vendor's wire format. Every engine (Claude now, Codex and
 // Antigravity in phase 6) implements EngineInfo.
 
+import type { ZodRawShape } from 'zod';
 import type {
   AgentEvent,
   AgentStatus,
@@ -43,8 +44,18 @@ export interface StartOptions {
   /** How it asks before using tools. Default: ask every time. */
   permissionMode?: PermissionMode;
   systemPromptAppend?: string; // e.g. agent name/role
-  mcpServers?: Record<string, unknown>; // app-provided tools (lead)
+  /** App-provided tools (the majordomo's). Engines with `mcpTools` expose them to the model, allowed without asking. */
+  appTools?: AppTool[];
   onPermission: (req: PermissionRequest) => Promise<PermissionDecision>;
+}
+
+/** A tool the app gives an agent, described without any engine's wire format. */
+export interface AppTool {
+  name: string;
+  description: string;
+  input: ZodRawShape;
+  /** Returns text for the model. A thrown error goes back to the model as a failed call. */
+  run(args: Record<string, unknown>): Promise<string>;
 }
 
 export interface AgentSession {

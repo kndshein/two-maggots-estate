@@ -163,6 +163,34 @@ describe('ClaudeEngine options', () => {
     }
   });
 
+  it('serves app tools from an in-process MCP server, allowing only those', async () => {
+    const query = fakeClaudeQuery();
+    const session = await new ClaudeEngine({ query }).start({
+      agentId: 'lead',
+      cwd: process.cwd(),
+      appTools: [{ name: 'list_rooms', description: 'Lists rooms.', input: {}, run: async () => '[]' }],
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    const opts = query.calls[0]!;
+    expect(Object.keys(opts.mcpServers ?? {})).toEqual(['estate']);
+    expect(opts.mcpServers?.estate).toMatchObject({ type: 'sdk', name: 'estate' });
+    expect(opts.allowedTools).toEqual(['mcp__estate__list_rooms']);
+    expect(opts.permissionMode).toBe('default');
+    await session.stop();
+  });
+
+  it('gives workers no app tools', async () => {
+    const query = fakeClaudeQuery();
+    const session = await new ClaudeEngine({ query }).start({
+      agentId: 'a1',
+      cwd: process.cwd(),
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    expect(query.calls[0]?.mcpServers).toBeUndefined();
+    expect(query.calls[0]?.allowedTools).toBeUndefined();
+    await session.stop();
+  });
+
   it('passes the session id when resuming', async () => {
     const query = fakeClaudeQuery();
     const session = await new ClaudeEngine({ query }).start({

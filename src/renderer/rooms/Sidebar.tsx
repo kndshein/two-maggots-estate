@@ -6,7 +6,7 @@ import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
 import { useChat } from '../store/chat';
 import { useRooms } from '../store/rooms';
-import { twerk } from '../twerk';
+import { estate } from '../estate';
 import { AddRoomDialog } from './AddRoomDialog';
 
 function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
@@ -16,7 +16,11 @@ function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
 
   const create = async () => {
     const agent = await attempt(() =>
-      twerk.invoke('agents.create', { roomId: room.id, name: name.trim(), model: model.trim() || undefined }),
+      estate.invoke('agents.create', {
+        roomId: room.id,
+        name: name.trim(),
+        model: model.trim() || undefined,
+      }),
     );
     if (agent) {
       select(agent.id);
@@ -58,7 +62,9 @@ function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
 }
 
 function RoomItem({ room }: { room: Room }) {
-  const agents = useAgents(useShallow((s) => s.agents.filter((a) => a.roomId === room.id)));
+  const agents = useAgents(
+    useShallow((s) => s.agents.filter((a) => a.roomId === room.id && a.role !== 'lead')),
+  );
   const selectedId = useAgents((s) => s.selectedId);
   const select = useAgents((s) => s.select);
   const permissions = useChat((s) => s.permissions);
@@ -68,7 +74,7 @@ function RoomItem({ room }: { room: Room }) {
     const what = agents.length
       ? `Remove "${room.name}" and its ${agents.length} agent(s), including their chat history? Files on disk are not touched.`
       : `Remove "${room.name}"? Files on disk are not touched.`;
-    if (window.confirm(what)) void attempt(() => twerk.invoke('rooms.remove', { id: room.id }));
+    if (window.confirm(what)) void attempt(() => estate.invoke('rooms.remove', { id: room.id }));
   };
 
   return (
@@ -110,6 +116,21 @@ function RoomItem({ room }: { room: Room }) {
   );
 }
 
+function MajordomoItem() {
+  const lead = useAgents((s) => s.agents.find((a) => a.role === 'lead'));
+  const selected = useAgents((s) => Boolean(lead && s.selectedId === lead.id));
+  const select = useAgents((s) => s.select);
+  const needsYou = useChat((s) => Boolean(lead && (s.permissions[lead.id]?.length ?? 0) > 0));
+  if (!lead) return null;
+  return (
+    <button className={`agent majordomo ${selected ? 'selected' : ''}`} onClick={() => select(lead.id)}>
+      <span className={`dot status-${needsYou ? 'waiting_permission' : lead.status}`} aria-hidden />
+      <span className="agent-name">{lead.name}</span>
+      <span className="agent-status">{needsYou ? 'Needs you' : STATUS_LABEL[lead.status]}</span>
+    </button>
+  );
+}
+
 export function Sidebar() {
   const rooms = useRooms((s) => s.rooms);
   const [dialog, setDialog] = useState(false);
@@ -117,11 +138,12 @@ export function Sidebar() {
   return (
     <nav className="sidebar" aria-label="Rooms">
       <div className="sidebar-head">
-        <h1>Twerkspace</h1>
+        <h1>Two Maggots Estate</h1>
         <button className="btn small" onClick={() => setDialog(true)}>
           + Room
         </button>
       </div>
+      <MajordomoItem />
       {rooms.length === 0 ? (
         <p className="hint sidebar-empty">
           Add a room to get started. A room is a repo or a workspace folder.

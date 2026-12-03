@@ -36,7 +36,7 @@ describe.skipIf(!hasGit)('worktrees', () => {
   let roomId: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'twerk-wt-'));
+    dir = mkdtempSync(join(tmpdir(), 'estate-wt-'));
     repo = join(dir, 'repo');
     mkdirSync(repo);
     git(repo, 'init', '-q', '-b', 'main');
@@ -63,11 +63,11 @@ describe.skipIf(!hasGit)('worktrees', () => {
   it('gives each agent in a repo room its own worktree and branch', async () => {
     const a = await manager.create({ roomId, name: 'Pip' });
     const b = await manager.create({ roomId, name: 'Pip' });
-    expect(a.branch).toBe('twerk/pip');
-    expect(b.branch).toBe('twerk/pip-2');
+    expect(a.branch).toBe('estate/pip');
+    expect(b.branch).toBe('estate/pip-2');
     expect(a.worktreePath).toBe(join(dir, 'worktrees', roomId, 'pip'));
     expect(existsSync(join(a.worktreePath!, '.git'))).toBe(true);
-    expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('twerk/pip');
+    expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('estate/pip');
   });
 
   it('asks before archiving an agent with uncommitted changes, and keeps its branch', async () => {
@@ -78,7 +78,7 @@ describe.skipIf(!hasGit)('worktrees', () => {
     expect(existsSync(a.worktreePath!)).toBe(true);
     await manager.archive(a.id, { discardChanges: true });
     expect(existsSync(a.worktreePath!)).toBe(false);
-    expect(git(repo, 'branch', '--list', 'twerk/pip').trim()).toContain('twerk/pip');
+    expect(git(repo, 'branch', '--list', 'estate/pip').trim()).toContain('estate/pip');
   });
 
   it('removes a clean worktree on archive', async () => {

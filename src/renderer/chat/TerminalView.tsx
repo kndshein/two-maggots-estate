@@ -7,7 +7,7 @@ import { Terminal } from '@xterm/xterm';
 import { useEffect, useRef } from 'react';
 import type { Agent } from '../../shared/models';
 import { attempt } from '../store/app';
-import { twerk } from '../twerk';
+import { estate } from '../estate';
 
 const FONT_SIZE = 13;
 
@@ -33,12 +33,12 @@ export function TerminalView({ agent }: { agent: Agent }) {
     let disposed = false;
 
     void attempt(async () => {
-      const opened = await twerk.invoke('terminal.open', { agentId: agent.id, ...size });
+      const opened = await estate.invoke('terminal.open', { agentId: agent.id, ...size });
       if (disposed) return;
       id = opened.id;
-      off = twerk.onTerminalData(opened.id, (data) => term.write(data));
+      off = estate.onTerminalData(opened.id, (data) => term.write(data));
       // Output may have arrived before we were listening: redraw from what main kept.
-      const again = await twerk.invoke('terminal.open', { agentId: agent.id, ...size });
+      const again = await estate.invoke('terminal.open', { agentId: agent.id, ...size });
       if (disposed) return;
       term.reset();
       term.write(again.backlog);
@@ -46,14 +46,16 @@ export function TerminalView({ agent }: { agent: Agent }) {
     });
 
     const input = term.onData((data) => {
-      if (id) void twerk.invoke('terminal.write', { id, data }).catch(() => undefined);
+      if (id) void estate.invoke('terminal.write', { id, data }).catch(() => undefined);
     });
     const ro = new ResizeObserver(() => {
       const before = { cols: term.cols, rows: term.rows };
       fitter.fit();
       if (term.cols === before.cols && term.rows === before.rows) return;
       if (id)
-        void twerk.invoke('terminal.resize', { id, cols: term.cols, rows: term.rows }).catch(() => undefined);
+        void estate
+          .invoke('terminal.resize', { id, cols: term.cols, rows: term.rows })
+          .catch(() => undefined);
     });
     ro.observe(el);
 

@@ -15,11 +15,11 @@ const db = new Database(':memory:');
 const v = db.prepare('select sqlite_version() v').get().v;
 const pty = require('node-pty');
 const win = process.platform === 'win32';
-const p = pty.spawn(win ? 'cmd.exe' : 'sh', win ? ['/c', 'echo twerk-pty'] : ['-c', 'echo twerk-pty'], {});
+const p = pty.spawn(win ? 'cmd.exe' : 'sh', win ? ['/c', 'echo estate-pty'] : ['-c', 'echo estate-pty'], {});
 let out = '';
 p.onData((d) => (out += d));
 p.onExit(({ exitCode }) => {
-  if (exitCode !== 0 || !out.includes('twerk-pty')) {
+  if (exitCode !== 0 || !out.includes('estate-pty')) {
     console.error('node-pty: unexpected output', JSON.stringify(out), exitCode);
     process.exit(1);
   }

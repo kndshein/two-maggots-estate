@@ -19,7 +19,7 @@ describe('RoomRegistry', () => {
   };
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'twerk-rooms-'));
+    dir = mkdtempSync(join(tmpdir(), 'estate-rooms-'));
     repos = createRepos(openDatabase(':memory:'));
     rooms = new RoomRegistry(repos.rooms);
   });

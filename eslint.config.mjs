@@ -20,14 +20,14 @@ export default tseslint.config(
     plugins: { 'react-hooks': reactHooks },
     rules: {
       ...reactHooks.configs.recommended.rules,
-      // The renderer never touches Node: core is reached only through window.twerk.
+      // The renderer never touches Node: core is reached only through window.estate.
       'no-restricted-imports': [
         'error',
         {
           patterns: [
             {
               group: ['node:*', 'electron', 'better-sqlite3', 'node-pty'],
-              message: 'The renderer has no Node access. Use window.twerk.',
+              message: 'The renderer has no Node access. Use window.estate.',
             },
             {
               group: ['**/core/**', '**/main/**'],

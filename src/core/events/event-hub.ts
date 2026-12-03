@@ -16,7 +16,7 @@ export class EventHub {
       try {
         listener(event);
       } catch (err) {
-        console.error('[twerk] event listener failed', err);
+        console.error('[estate] event listener failed', err);
       }
     }
   }

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { attempt } from '../store/app';
 import type { PendingPermission } from '../store/chat';
-import { twerk } from '../twerk';
+import { estate } from '../estate';
 import { toolTarget } from './tool-format';
 
 export function PermissionPrompt({ p }: { p: PendingPermission }) {
@@ -11,7 +11,7 @@ export function PermissionPrompt({ p }: { p: PendingPermission }) {
   const respond = async (allow: boolean) => {
     setBusy(true);
     await attempt(() =>
-      twerk.invoke('permissions.respond', {
+      estate.invoke('permissions.respond', {
         requestId: p.requestId,
         decision: allow ? { behavior: 'allow' } : { behavior: 'deny', message: 'The person denied this.' },
       }),

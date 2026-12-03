@@ -108,7 +108,7 @@ export class FakeSession implements AgentSession {
 
     if (isToolPrompt(text)) {
       const toolUseId = `tool-${randomUUID()}`;
-      const input = { command: 'echo twerk-contract' };
+      const input = { command: 'echo estate-contract' };
       this.emit({ kind: 'tool_start', toolUseId, tool: 'Bash', input });
       const requestId = randomUUID();
       const decision = this.opts.onPermission({ requestId, agentId: this.opts.agentId, tool: 'Bash', input });
@@ -118,9 +118,9 @@ export class FakeSession implements AgentSession {
       if (d.behavior === 'allow') {
         this.setStatus('running_command');
         await this.tick();
-        this.emit({ kind: 'tool_end', toolUseId, ok: true, summary: 'twerk-contract' });
+        this.emit({ kind: 'tool_end', toolUseId, ok: true, summary: 'estate-contract' });
         this.setStatus('thinking');
-        this.emit({ kind: 'assistant_text', text: 'It printed twerk-contract.' });
+        this.emit({ kind: 'assistant_text', text: 'It printed estate-contract.' });
       } else {
         this.emit({ kind: 'tool_end', toolUseId, ok: false, summary: d.message });
         this.setStatus('thinking');

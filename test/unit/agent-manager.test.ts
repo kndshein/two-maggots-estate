@@ -30,7 +30,7 @@ describe('AgentManager', () => {
   let roomId: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'twerk-mgr-'));
+    dir = mkdtempSync(join(tmpdir(), 'estate-mgr-'));
     mkdirSync(join(dir, 'repo', '.git'), { recursive: true });
     repos = createRepos(openDatabase(':memory:'));
     hub = new EventHub();
@@ -234,5 +234,62 @@ and then?`,
     await manager.send(agent.id, PROMPTS.hello);
     expect(engine.started).toHaveLength(2);
     expect(engine.started[1]?.resumeSessionId).toBe(repos.agents.get(agent.id)?.sessionId);
+  });
+
+  it('keeps one majordomo, outside any room and outside the cap', async () => {
+    const capped = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      concurrency: () => 1,
+      leadDir: join(dir, 'majordomo'),
+    });
+    try {
+      const lead = capped.ensureLead();
+      expect(capped.ensureLead().id).toBe(lead.id);
+      expect(lead).toMatchObject({ role: 'lead', roomId: null, name: 'Majordomo' });
+      const pip = await capped.create({ roomId, name: 'Pip' });
+      await capped.send(pip.id, PROMPTS.long);
+      // The cap is full, but the majordomo still answers straight away.
+      await capped.send(lead.id, PROMPTS.hello);
+      expect(repos.agents.get(lead.id)?.status).not.toBe('queued');
+      expect(engine.started.at(-1)).toMatchObject({ cwd: join(dir, 'majordomo') });
+      expect(engine.started.at(-1)?.systemPromptAppend).toContain('majordomo');
+      await expect(capped.archive(lead.id)).rejects.toThrow(/stays/);
+      await expect(capped.move(lead.id, roomId)).rejects.toThrow(/isn’t in a room/);
+      await capped.interrupt(pip.id);
+    } finally {
+      await capped.shutdown();
+    }
+  });
+
+  it('moves an agent to another room, with a fresh session and a recap', async () => {
+    mkdirSync(join(dir, 'garden'));
+    const garden = new RoomRegistry(repos.rooms).createWorkspaceRoom({
+      path: join(dir, 'garden'),
+      name: 'Garden',
+    });
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, PROMPTS.hello);
+    await until(() => transcript(agent.id).some((m) => m.type === 'turn_end'));
+
+    await manager.send(agent.id, PROMPTS.long);
+    await expect(manager.move(agent.id, garden.id)).rejects.toThrow(/is working/);
+    await manager.interrupt(agent.id);
+    await until(() => transcript(agent.id).filter((m) => m.type === 'turn_end').length === 2);
+
+    const moved = await manager.move(agent.id, garden.id);
+    expect(moved).toMatchObject({ roomId: garden.id, sessionId: null });
+    expect(transcript(agent.id).at(-1)).toMatchObject({
+      type: 'note',
+      text: expect.stringContaining('Garden'),
+    });
+    await manager.send(agent.id, 'hi again');
+    const started = engine.started.at(-1);
+    expect(started).toMatchObject({ cwd: join(dir, 'garden'), resumeSessionId: undefined });
+    expect(started?.systemPromptAppend).toContain('"Garden"');
+    expect(started?.systemPromptAppend).toContain('You: pong');
   });
 });

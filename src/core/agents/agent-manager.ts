@@ -2,8 +2,11 @@
 // transcript, and routes permission prompts to the UI (only a click approves).
 // Also keeps each engine under its concurrency cap (extra turns queue), gives
 // agents in repo rooms their own git worktree, and hands a session over to
-// the terminal and back.
+// the terminal and back. One agent is the majordomo (role 'lead'): it has no
+// room, gets the app's tools, and doesn't count toward the cap. Workers can be
+// moved between rooms.
 
+import { mkdirSync } from 'node:fs';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
 import type { RoomRegistry } from '../rooms/room-registry';
@@ -12,6 +15,7 @@ import type {
   AgentEvent,
   AgentSession,
   AgentStatus,
+  AppTool,
   EngineId,
   EngineInfo,
   LoginStatus,
@@ -34,6 +38,20 @@ interface LiveAgent {
 /** Default number of turns one engine runs at once (BUILD_SPEC phase 3). */
 export const DEFAULT_CONCURRENCY = 3;
 
+export const MAJORDOMO_NAME = 'Majordomo';
+
+export type TurnResult = 'success' | 'error' | 'interrupted';
+
+const MAJORDOMO_PROMPT = `You are the majordomo of Two Maggots Estate: you run a household of coding agents for the person you're talking to. Each agent works in a room (a git repo, where it gets its own worktree and branch, or a workspace folder).
+
+- Use list_rooms and list_agents to see what there is.
+- Hand work out with delegate. Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. Split big goals across agents when the parts are independent.
+- Agents keep their context in the room they work in, so keep them there. To pick who does a task, prefer, in order: an idle agent already in that room that worked on something related (see lastTask in list_agents); any idle agent in that room; a new agent in that room. Move an agent to another room only when the person asks for it, or when nothing else fits: moving starts it on a fresh session with only a short recap.
+- You don't need to poll. When an agent finishes, you get a message from it here. Use collect for its full answer and branch, then report back to the person in a short summary.
+- You can't approve agents' permission prompts: the person does that in each agent's chat. If an agent is waiting on them, say so.
+- Coordinate rather than doing repo work yourself. Your own folder is only a scratch space.
+- If the goal is unclear, ask the person here and wait for their answer.`;
+
 export interface AgentManagerDeps {
   repos: Repos;
   rooms: RoomRegistry;
@@ -45,6 +63,8 @@ export interface AgentManagerDeps {
   worktreesDir?: string;
   /** Turns each engine may run at once; more wait in a queue. */
   concurrency?: (engine: EngineId) => number;
+  /** The majordomo's own folder (it has no room). */
+  leadDir?: string;
 }
 
 export class AgentManager {
@@ -56,8 +76,76 @@ export class AgentManager {
   private queue: Array<{ agentId: string; texts: string[] }> = [];
   /** Agents whose session is open in the terminal: chat can't drive it meanwhile. */
   private inTerminal = new Set<string>();
+  /** The majordomo's tools; set once the lead service exists. */
+  private leadTools: (() => AppTool[]) | null = null;
+  private turnListeners: Array<(agentId: string, result: TurnResult) => void> = [];
+  /** Event pumps still running, so shutdown can wait for their last events. */
+  private pumps = new Set<Promise<void>>();
+  private closing = false;
 
   constructor(private readonly deps: AgentManagerDeps) {}
+
+  /** Gives the majordomo its tools (from its next session on). */
+  setLeadTools(tools: () => AppTool[]): void {
+    this.leadTools = tools;
+  }
+
+  /** Calls `listener` whenever an agent's turn ends. */
+  onTurnEnd(listener: (agentId: string, result: TurnResult) => void): void {
+    this.turnListeners.push(listener);
+  }
+
+  /** The majordomo, if there is one. */
+  lead(): Agent | undefined {
+    return this.list().find((a) => a.role === 'lead');
+  }
+
+  /** Makes sure the majordomo exists. There is always exactly one. */
+  ensureLead(): Agent {
+    const existing = this.lead();
+    if (existing) return existing;
+    const agent = this.deps.repos.agents.create({
+      roomId: null,
+      name: MAJORDOMO_NAME,
+      engine: 'claude',
+      role: 'lead',
+    });
+    this.publishAgents();
+    return agent;
+  }
+
+  get(agentId: string): Agent | undefined {
+    const agent = this.deps.repos.agents.get(agentId);
+    return agent && !agent.archivedAt ? agent : undefined;
+  }
+
+  /** The room the agent is in (none for the majordomo). */
+  roomOf(agent: Agent): Room | undefined {
+    return agent.roomId ? this.deps.rooms.get(agent.roomId) : undefined;
+  }
+
+  /** It has a turn running or waiting in the queue. */
+  isBusy(agentId: string): boolean {
+    return this.running.has(agentId) || this.queue.some((q) => q.agentId === agentId);
+  }
+
+  /** Its last reply in chat, if any. */
+  lastReply(agentId: string): string | null {
+    const msgs = this.deps.repos.messages.list(agentId);
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const b = msgs[i]?.body;
+      if (b?.type === 'assistant') return b.text;
+    }
+    return null;
+  }
+
+  /** Adds a note from the app to the agent's chat, linking to `linkAgentId` if given. */
+  note(agentId: string, text: string, linkAgentId?: string): void {
+    this.addMessage(
+      agentId,
+      linkAgentId ? { type: 'note', text, agentId: linkAgentId } : { type: 'note', text },
+    );
+  }
 
   list(): Agent[] {
     return this.deps.repos.agents.list();
@@ -95,20 +183,25 @@ export class AgentManager {
    * Sends a message. Mid-turn it steers; otherwise it starts a turn, or waits
    * in the queue while the engine is at its cap.
    */
-  async send(agentId: string, text: string): Promise<void> {
+  async send(agentId: string, text: string, opts: { from?: string } = {}): Promise<void> {
     const agent = this.requireAgent(agentId);
+    const userMsg: MessageBody = opts.from ? { type: 'user', text, from: opts.from } : { type: 'user', text };
     if (this.inTerminal.has(agentId)) {
       throw new Error(`${agent.name} is open in the terminal. Close the terminal to chat here again.`);
     }
     const queued = this.queue.find((q) => q.agentId === agentId);
     if (queued) {
       queued.texts.push(text);
-      this.addMessage(agentId, { type: 'user', text });
+      this.addMessage(agentId, userMsg);
       return;
     }
-    if (!this.running.has(agentId) && this.runningCount(agent.engine) >= this.cap(agent.engine)) {
+    if (
+      agent.role !== 'lead' &&
+      !this.running.has(agentId) &&
+      this.runningCount(agent.engine) >= this.cap(agent.engine)
+    ) {
       this.queue.push({ agentId, texts: [text] });
-      this.addMessage(agentId, { type: 'user', text });
+      this.addMessage(agentId, userMsg);
       this.setStatus(agentId, 'queued');
       return;
     }
@@ -122,7 +215,7 @@ export class AgentManager {
       if (!steering) this.turnDone(agentId);
       throw err;
     }
-    this.addMessage(agentId, { type: 'user', text });
+    this.addMessage(agentId, userMsg);
     await session.send(text);
   }
 
@@ -171,6 +264,7 @@ export class AgentManager {
    */
   async archive(agentId: string, opts: { discardChanges?: boolean } = {}): Promise<void> {
     const agent = this.requireAgent(agentId);
+    if (agent.role === 'lead') throw new Error('The majordomo stays: it can’t be archived.');
     if (this.inTerminal.has(agentId)) throw new Error(`Close ${agent.name}'s terminal first.`);
     if (agent.worktreePath && !opts.discardChanges) {
       const files = await uncommittedFiles(agent.worktreePath);
@@ -181,11 +275,64 @@ export class AgentManager {
       }
     }
     await this.stop(agentId);
-    const room = this.deps.rooms.get(agent.roomId);
+    const room = this.roomOf(agent);
     if (agent.worktreePath && room) await removeWorktree(room.path, agent.worktreePath);
     this.deps.repos.agents.setWorktree(agentId, null, agent.branch);
     this.deps.repos.agents.archive(agentId);
     this.publishAgents();
+  }
+
+  /**
+   * Moves a worker to another room. Its worktree in the old repo is removed
+   * (the branch is kept) and it gets a new one if the new room is a repo. Its
+   * engine session belonged to the old folder, so the next message starts a
+   * fresh one with a recap of the chat. Refuses while it's working, or if the
+   * old worktree has uncommitted changes, unless told to discard them.
+   */
+  async move(agentId: string, roomId: string, opts: { discardChanges?: boolean } = {}): Promise<Agent> {
+    const agent = this.requireAgent(agentId);
+    if (agent.role === 'lead') throw new Error('The majordomo isn’t in a room, so it can’t be moved.');
+    if (agent.roomId === roomId) return agent;
+    const to = this.deps.rooms.get(roomId);
+    if (!to) throw new Error('That room no longer exists.');
+    if (this.inTerminal.has(agentId)) throw new Error(`Close ${agent.name}'s terminal first.`);
+    if (this.isBusy(agentId)) {
+      throw new Error(`${agent.name} is working. Wait for it to finish, or interrupt it, before moving it.`);
+    }
+    if (agent.worktreePath && !opts.discardChanges) {
+      const files = await uncommittedFiles(agent.worktreePath);
+      if (files.length > 0) {
+        throw new Error(
+          `${agent.name} has uncommitted changes in ${files.length} file${files.length === 1 ? '' : 's'}. Commit them first, or move it anyway to discard them.`,
+        );
+      }
+    }
+    // Make the new worktree first: if that fails, nothing has changed.
+    const worktree =
+      to.kind === 'repo' && this.deps.worktreesDir
+        ? await addWorktree({
+            repo: to.path,
+            root: this.deps.worktreesDir,
+            roomId: to.id,
+            agentName: agent.name,
+          })
+        : null;
+    await this.stop(agentId);
+    const from = this.roomOf(agent);
+    if (agent.worktreePath && from)
+      await removeWorktree(from.path, agent.worktreePath).catch(() => undefined);
+    this.deps.repos.agents.setRoom(agentId, to.id);
+    this.deps.repos.agents.setWorktree(agentId, worktree?.path ?? null, worktree?.branch ?? null);
+    this.deps.repos.agents.setStatus(agentId, 'idle');
+    const kept = agent.branch
+      ? ` Its old branch ${agent.branch} is kept in ${from?.name ?? 'the old repo'}.`
+      : '';
+    this.note(
+      agentId,
+      `Moved from ${from?.name ?? 'another room'} to ${to.name}. It starts a fresh session there${this.recap(agentId) ? ', with a recap of this chat' : ''}.${kept}`,
+    );
+    this.publishAgents();
+    return this.requireAgent(agentId);
   }
 
   /**
@@ -224,7 +371,8 @@ export class AgentManager {
    */
   async enterTerminal(agentId: string): Promise<{ agent: Agent; room: Room; cwd: string }> {
     const agent = this.requireAgent(agentId);
-    const room = this.deps.rooms.get(agent.roomId);
+    if (agent.role === 'lead') throw new Error('The majordomo’s tools only work in chat.');
+    const room = this.roomOf(agent);
     if (!room) throw new Error('This agent’s room no longer exists.');
     if (this.queue.some((q) => q.agentId === agentId)) {
       throw new Error(`${agent.name} has a message waiting in the queue. Interrupt it first.`);
@@ -242,17 +390,23 @@ export class AgentManager {
 
   /** Interrupts and closes every live session (app quit). */
   async shutdown(): Promise<void> {
+    this.closing = true;
     this.queue = [];
     await Promise.all([...this.live.keys()].map((id) => this.stop(id).catch(() => undefined)));
+    await Promise.allSettled([...this.pumps]);
   }
 
   private cap(engine: EngineId): number {
     return Math.max(1, this.deps.concurrency?.(engine) ?? DEFAULT_CONCURRENCY);
   }
 
+  /** Turns under way for an engine. The majordomo doesn't count: it only hands out work. */
   private runningCount(engine: EngineId): number {
     let n = 0;
-    for (const id of this.running) if (this.deps.repos.agents.get(id)?.engine === engine) n++;
+    for (const id of this.running) {
+      const a = this.deps.repos.agents.get(id);
+      if (a?.engine === engine && a.role !== 'lead') n++;
+    }
     return n;
   }
 
@@ -264,10 +418,22 @@ export class AgentManager {
   }
 
   /** A turn ended: free its slot and start the next queued agent of that engine. */
-  private turnDone(agentId: string): void {
-    if (!this.running.delete(agentId)) return;
+  private turnDone(agentId: string): boolean {
+    if (!this.running.delete(agentId)) return false;
     const engine = this.deps.repos.agents.get(agentId)?.engine;
     if (engine) this.drain(engine);
+    return true;
+  }
+
+  private emitTurnEnd(agentId: string, result: TurnResult): void {
+    if (this.closing) return;
+    for (const l of this.turnListeners) {
+      try {
+        l(agentId, result);
+      } catch {
+        // A listener's failure mustn't break the agent's event stream.
+      }
+    }
   }
 
   private drain(engine: EngineId): void {
@@ -304,6 +470,7 @@ export class AgentManager {
   private ensureSession(agent: Agent): Promise<AgentSession> {
     const existing = this.live.get(agent.id);
     if (existing) return existing.session;
+    if (this.closing) return Promise.reject(new Error('Two Maggots Estate is closing.'));
 
     const engine = this.deps.engines[agent.engine];
     if (!engine) return Promise.reject(new Error(`${agent.engine} isn't available yet.`));
@@ -313,19 +480,34 @@ export class AgentManager {
         new Error(`${engine.displayName} isn't ready: ${login?.detail ?? 'login not checked yet.'}`),
       );
     }
-    const room = this.deps.rooms.get(agent.roomId);
-    if (!room) return Promise.reject(new Error('This agent’s room no longer exists.'));
+    let cwd: string;
+    let prompt: string;
+    let appTools: AppTool[] | undefined;
+    if (agent.role === 'lead') {
+      if (!this.deps.leadDir) return Promise.reject(new Error('The majordomo has no folder to work in.'));
+      mkdirSync(this.deps.leadDir, { recursive: true });
+      cwd = this.deps.leadDir;
+      prompt = MAJORDOMO_PROMPT;
+      appTools = this.leadTools?.();
+    } else {
+      const room = this.roomOf(agent);
+      if (!room) return Promise.reject(new Error('This agent’s room no longer exists.'));
+      cwd = agent.worktreePath ?? room.path;
+      const where = agent.branch ? ` on the git branch "${agent.branch}" (its own worktree)` : '';
+      prompt = `You are "${agent.name}", one of several agents working in Two Maggots Estate, in the room "${room.name}"${where}. Tasks may come from the person or from the majordomo, which coordinates the agents.`;
+    }
+    if (!agent.sessionId) prompt += this.recap(agent.id);
 
-    const where = agent.branch ? ` on the git branch "${agent.branch}" (its own worktree)` : '';
     const live: LiveAgent = {
       tools: new Map(),
       session: engine.start({
         agentId: agent.id,
-        cwd: agent.worktreePath ?? room.path,
+        cwd,
         model: agent.model ?? undefined,
         resumeSessionId: agent.sessionId ?? undefined,
         permissionMode: agent.permissionMode,
-        systemPromptAppend: `You are "${agent.name}", one of several agents working in Twerkspace, in the room "${room.name}"${where}.`,
+        systemPromptAppend: prompt,
+        appTools,
         onPermission: (req) =>
           new Promise<PermissionDecision>((resolve) => {
             this.pending.set(req.requestId, { agentId: req.agentId, resolve });
@@ -334,7 +516,11 @@ export class AgentManager {
     };
     this.live.set(agent.id, live);
     live.session.then(
-      (session) => void this.pump(agent.id, live, session),
+      (session) => {
+        const pumping = this.pump(agent.id, live, session);
+        this.pumps.add(pumping);
+        void pumping.finally(() => this.pumps.delete(pumping));
+      },
       () => {
         this.live.delete(agent.id);
         this.turnDone(agent.id);
@@ -351,7 +537,8 @@ export class AgentManager {
     } finally {
       if (this.live.get(agentId) === live) this.live.delete(agentId);
       this.cancelPermissions(agentId);
-      this.turnDone(agentId);
+      // The session ended mid-turn (it crashed, or was stopped): that turn is over too.
+      if (this.turnDone(agentId)) this.emitTurnEnd(agentId, 'error');
     }
   }
 
@@ -397,6 +584,7 @@ export class AgentManager {
           text: event.result === 'error' ? event.text : undefined,
         });
         this.turnDone(agentId);
+        this.emitTurnEnd(agentId, event.result);
         break;
       case 'error':
         this.addMessage(agentId, { type: 'error', message: event.message });
@@ -404,6 +592,25 @@ export class AgentManager {
       case 'permission_request':
         break;
     }
+  }
+
+  /**
+   * When a session can't be resumed (the agent moved, or never had one), the
+   * end of its chat so far, so the new session knows what was going on.
+   */
+  private recap(agentId: string): string {
+    const msgs = this.deps.repos.messages
+      .list(agentId)
+      .map((m) => m.body)
+      .filter((b) => b.type === 'user' || b.type === 'assistant');
+    if (!msgs.some((b) => b.type === 'assistant')) return '';
+    const clip = (t: string) => (t.length > 1500 ? `${t.slice(0, 1500)}…` : t);
+    const lines = msgs.slice(-8).map((b) => {
+      if (b.type === 'assistant') return `You: ${clip(b.text)}`;
+      if (b.type === 'user') return `${b.from ?? 'The person'}: ${clip(b.text)}`;
+      return '';
+    });
+    return `\n\nYour earlier conversation was in a session that can't be resumed here. This is how it ended:\n\n${lines.join('\n\n')}`;
   }
 
   private addMessage(agentId: string, body: MessageBody): ChatMessage {
