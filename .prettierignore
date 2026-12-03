@@ -1,0 +1,6 @@
+.vite/
+out/
+node_modules/
+assets/vendor/
+package-lock.json
+BUILD_SPEC.md

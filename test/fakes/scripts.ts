@@ -1,0 +1,16 @@
+// Prompts the fakes understand. The contract suite uses the same prompts for
+// every engine, so a live engine gets wording a real model will follow.
+
+/** Tool prompts start with this, so the fakes can spot them. */
+export const TOOL_PREFIX = 'Use your Bash tool to run exactly this command, once, and nothing else:';
+
+export const PROMPTS = {
+  hello: 'Reply with exactly the word: pong',
+  /** Each should make the engine ask permission for one shell command (mkdir is never auto-allowed). */
+  toolAllow: `${TOOL_PREFIX} mkdir twerk-contract-allow`,
+  toolDeny: `${TOOL_PREFIX} mkdir twerk-contract-deny`,
+  /** Should keep the engine busy long enough to interrupt. */
+  long: 'Count from 1 to 400, one number per line, with no other text.',
+} as const;
+
+export const isToolPrompt = (text: string) => text.startsWith(TOOL_PREFIX);

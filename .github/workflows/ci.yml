@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # The native modules ship N-API prebuilds; prove they load in this Electron.
+      - name: Native modules load in Electron
+        if: runner.os == 'Windows'
+        run: npm run check:native
+      - name: Native modules load in Electron
+        if: runner.os == 'Linux'
+        run: xvfb-run -a npm run check:native
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - name: App bundles build
+        run: npx electron-forge package

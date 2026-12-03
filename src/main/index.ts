@@ -1,0 +1,78 @@
+import { app, BrowserWindow, shell } from 'electron';
+import path from 'node:path';
+import started from 'electron-squirrel-startup';
+import { EVENT_CHANNEL } from '../shared/channels';
+import { createApp, type App } from './app';
+import { registerIpc } from './ipc';
+
+// Handle creating/removing shortcuts on Windows when installing/uninstalling.
+if (started) app.quit();
+
+app.setAppUserModelId('com.twerkspace.app');
+
+// Tests and trial runs can point the app at a throwaway data folder.
+if (process.env.TWERK_USER_DATA) app.setPath('userData', process.env.TWERK_USER_DATA);
+
+let core: App | undefined;
+
+function createWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 1280,
+    height: 820,
+    minWidth: 900,
+    minHeight: 560,
+    title: 'Twerkspace',
+    backgroundColor: '#2b1d14',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  // Links open in the person's browser, never inside the app.
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('https://')) void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  win.webContents.on('will-navigate', (e, url) => {
+    if (url !== win.webContents.getURL()) e.preventDefault();
+  });
+
+  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
+    void win.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
+  } else {
+    void win.loadFile(path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`));
+  }
+  return win;
+}
+
+app.whenReady().then(() => {
+  core = createApp({ dataDir: app.getPath('userData') });
+  registerIpc(core);
+  core.hub.subscribe((event) => {
+    for (const win of BrowserWindow.getAllWindows()) win.webContents.send(EVENT_CHANNEL, event);
+  });
+  void core.refreshLogins();
+
+  createWindow();
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
+
+// Graceful shutdown: interrupt and close every session before exiting.
+let quitting = false;
+app.on('before-quit', (e) => {
+  if (quitting || !core) return;
+  e.preventDefault();
+  quitting = true;
+  const done = core.close().catch((err) => console.error('[twerk] shutdown failed', err));
+  const timeout = new Promise((r) => setTimeout(r, 8_000));
+  void Promise.race([done, timeout]).finally(() => app.quit());
+});

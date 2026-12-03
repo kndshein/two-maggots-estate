@@ -1,0 +1,62 @@
+// Feeds main's events into the stores. Called once at startup.
+
+import type { AppEvent } from '../../shared/ipc';
+import { twerk } from '../twerk';
+import { useAgents } from './agents';
+import { attempt, useAppState } from './app';
+import { useChat } from './chat';
+import { useRooms } from './rooms';
+
+export function handleEvent(e: AppEvent): void {
+  switch (e.type) {
+    case 'rooms-changed':
+      useRooms.getState().setRooms(e.rooms);
+      break;
+    case 'agents-changed':
+      useAgents.getState().setAgents(e.agents);
+      break;
+    case 'login-changed':
+      useAppState.getState().setLogins(e.logins);
+      break;
+    case 'message':
+      useChat.getState().upsertMessage(e.message);
+      break;
+    case 'permission-resolved':
+      useChat.getState().removePermission(e.agentId, e.requestId);
+      break;
+    case 'agent-event': {
+      const ev = e.event;
+      if (ev.kind === 'status') useAgents.getState().setStatus(e.agentId, ev.status);
+      else if (ev.kind === 'assistant_text' && ev.partial)
+        useChat.getState().appendStreaming(e.agentId, ev.text);
+      else if (ev.kind === 'permission_request') {
+        useChat
+          .getState()
+          .addPermission(e.agentId, { requestId: ev.requestId, tool: ev.tool, input: ev.input });
+      }
+      break;
+    }
+  }
+}
+
+/** Subscribes to main's events and loads the initial state. Returns the unsubscribe. */
+export function connect(): () => void {
+  const off = twerk.onEvent(handleEvent);
+  void attempt(async () => {
+    const [rooms, agents, logins] = await Promise.all([
+      twerk.invoke('rooms.list', {}),
+      twerk.invoke('agents.list', {}),
+      twerk.invoke('engines.loginStatus', {}),
+    ]);
+    useRooms.getState().setRooms(rooms);
+    useAgents.getState().setAgents(agents);
+    if (logins.length > 0) useAppState.getState().setLogins(logins);
+  });
+  return off;
+}
+
+export async function loadTranscript(agentId: string): Promise<void> {
+  if (useChat.getState().loaded[agentId]) return;
+  const messages = await attempt(() => twerk.invoke('agents.messages', { id: agentId }));
+  if (messages) useChat.getState().setTranscript(agentId, messages);
+}

@@ -1,0 +1,79 @@
+import { existsSync, statSync } from 'node:fs';
+import { basename, resolve } from 'node:path';
+import type { RoomRepo } from '../db';
+import type { Room } from '../../shared/models';
+
+/** A git repo root has `.git` (a folder, or a file in a worktree). */
+export function isRepoRoot(folder: string): boolean {
+  return existsSync(resolve(folder, '.git'));
+}
+
+function assertFolder(folder: string): string {
+  const full = resolve(folder);
+  if (!existsSync(full) || !statSync(full).isDirectory()) {
+    throw new Error(`Folder not found: ${full}`);
+  }
+  return full;
+}
+
+function samePath(a: string, b: string): boolean {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/** Validates folders before rooms are stored. */
+export class RoomRegistry {
+  constructor(private readonly repo: RoomRepo) {}
+
+  list(): Room[] {
+    return this.repo.list();
+  }
+
+  get(id: string): Room | undefined {
+    return this.repo.get(id);
+  }
+
+  createRepoRoom(input: { path: string; name?: string }): Room {
+    const path = assertFolder(input.path);
+    if (!isRepoRoot(path)) {
+      throw new Error(`${path} isn't a git repo (no .git folder). Pick the repo's root folder.`);
+    }
+    this.assertNotTaken(path);
+    return this.repo.create({ kind: 'repo', path, name: input.name ?? basename(path) });
+  }
+
+  createWorkspaceRoom(input: { path: string; name?: string; repos?: string[] }): Room {
+    const path = assertFolder(input.path);
+    this.assertNotTaken(path);
+    const repos = this.validateRepos(input.repos ?? []);
+    return this.repo.create({ kind: 'workspace', path, name: input.name ?? basename(path), repos });
+  }
+
+  update(id: string, patch: { name?: string; repos?: string[] }): Room {
+    const room = this.repo.get(id);
+    if (!room) throw new Error('That room no longer exists.');
+    if (patch.repos && room.kind !== 'workspace') {
+      throw new Error('Only workspace rooms have attached repos.');
+    }
+    return this.repo.update(id, {
+      name: patch.name,
+      repos: patch.repos && this.validateRepos(patch.repos),
+    });
+  }
+
+  remove(id: string): void {
+    this.repo.remove(id);
+  }
+
+  private validateRepos(repos: string[]): string[] {
+    return repos.map((r) => {
+      const full = assertFolder(r);
+      if (!isRepoRoot(full)) throw new Error(`${full} isn't a git repo (no .git folder).`);
+      return full;
+    });
+  }
+
+  private assertNotTaken(path: string): void {
+    const existing = this.repo.list().find((r) => samePath(r.path, path));
+    if (existing) throw new Error(`"${existing.name}" already uses that folder.`);
+  }
+}

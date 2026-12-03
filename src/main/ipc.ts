@@ -1,0 +1,86 @@
+// IPC wiring: one invoke channel, every input validated with zod before it
+// reaches core. Errors come back as readable messages, never stack traces.
+
+import { BrowserWindow, dialog, ipcMain } from 'electron';
+import { INVOKE_CHANNEL } from '../shared/channels';
+import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/ipc';
+import type { App } from './app';
+
+type Handlers = { [C in Channel]: (input: never) => Outputs[C] | Promise<Outputs[C]> };
+
+function handlers(app: App): Handlers {
+  const { agents, rooms, hub, repos } = app;
+  const publishRooms = () => hub.publish({ type: 'rooms-changed', rooms: rooms.list() });
+
+  const h = {
+    'rooms.list': () => rooms.list(),
+    'rooms.create': (input: {
+      kind: 'repo' | 'workspace';
+      path: string;
+      name?: string;
+      repos?: string[];
+    }) => {
+      const room = input.kind === 'repo' ? rooms.createRepoRoom(input) : rooms.createWorkspaceRoom(input);
+      publishRooms();
+      return room;
+    },
+    'rooms.update': (input: { id: string; name?: string; repos?: string[] }) => {
+      const room = rooms.update(input.id, input);
+      publishRooms();
+      return room;
+    },
+    'rooms.remove': async (input: { id: string }) => {
+      await agents.removeRoom(input.id);
+      publishRooms();
+    },
+    'agents.list': () => agents.list(),
+    'agents.create': (input: { roomId: string; name: string; model?: string }) => agents.create(input),
+    'agents.messages': (input: { id: string }) => agents.messages(input.id),
+    'agents.send': (input: { id: string; text: string }) => agents.send(input.id, input.text),
+    'agents.interrupt': (input: { id: string }) => agents.interrupt(input.id),
+    'agents.stop': (input: { id: string }) => agents.stop(input.id),
+    'agents.resume': (input: { id: string }) => agents.resume(input.id),
+    'agents.archive': (input: { id: string }) => agents.archive(input.id),
+    'permissions.respond': (input: {
+      requestId: string;
+      decision: { behavior: 'allow' } | { behavior: 'deny'; message: string };
+    }) => agents.respondPermission(input.requestId, input.decision),
+    'engines.loginStatus': (input: { refresh?: boolean }) =>
+      input.refresh ? app.refreshLogins() : app.logins(),
+    'settings.get': (input: { key: string }) => repos.settings.get(input.key),
+    'settings.set': (input: { key: string; value: unknown }) => repos.settings.set(input.key, input.value),
+    'system.pickFolder': async (input: { title?: string }) => {
+      const win = BrowserWindow.getFocusedWindow();
+      const opts = { title: input.title, properties: ['openDirectory' as const] };
+      const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+      return res.canceled ? null : (res.filePaths[0] ?? null);
+    },
+  };
+  return h as unknown as Handlers;
+}
+
+export function registerIpc(app: App): void {
+  const table = handlers(app);
+  ipcMain.handle(
+    INVOKE_CHANNEL,
+    async (_e, channel: unknown, input: unknown): Promise<IpcResult<unknown>> => {
+      if (typeof channel !== 'string' || !(channel in schemas)) {
+        return { ok: false, error: `Unknown request: ${String(channel)}` };
+      }
+      const c = channel as Channel;
+      const parsed = schemas[c].safeParse(input ?? {});
+      if (!parsed.success) {
+        return {
+          ok: false,
+          error: `Invalid input for ${c}: ${parsed.error.issues.map((i) => i.message).join('; ')}`,
+        };
+      }
+      try {
+        const value = await (table[c] as (i: unknown) => unknown)(parsed.data);
+        return { ok: true, value };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+}

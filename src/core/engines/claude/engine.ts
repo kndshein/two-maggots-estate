@@ -1,0 +1,247 @@
+// Claude Code adapter (BUILD_SPEC section 5), built on the Agent SDK's
+// streaming-input query().
+
+import { randomUUID } from 'node:crypto';
+import type {
+  Options,
+  PermissionResult,
+  SDKMessage,
+  SDKUserMessage,
+  SettingSource,
+} from '@anthropic-ai/claude-agent-sdk';
+import { buildAgentEnv } from '../../env';
+import { AsyncQueue } from '../../util/async-queue';
+import {
+  statusForTool,
+  type AgentEvent,
+  type AgentSession,
+  type EngineInfo,
+  type LoginStatus,
+  type PermissionDecision,
+  type StartOptions,
+} from '../types';
+import { resolveClaudeExecutable, runAuthStatus } from './cli';
+import { parseAuthStatus } from './login';
+import { ClaudeEventMapper } from './mapper';
+
+/** The part of the SDK's Query object the adapter uses. */
+export interface QueryLike extends AsyncIterable<SDKMessage> {
+  interrupt(): Promise<unknown>;
+  close(): void;
+}
+
+export type QueryFn = (params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => QueryLike;
+
+export interface ClaudeEngineDeps {
+  /** Defaults to the Agent SDK's query(). Tests pass a recorded/fake transport. */
+  query?: QueryFn;
+  resolveExecutable?: () => Promise<string | null>;
+  authStatus?: (executable: string) => Promise<string>;
+  /** Which Claude settings files apply. Default: user, project and local. */
+  settingSources?: SettingSource[];
+  /** How long stop() waits for a graceful exit before aborting. */
+  stopTimeoutMs?: number;
+}
+
+async function sdkQuery(): Promise<QueryFn> {
+  const sdk = await import('@anthropic-ai/claude-agent-sdk');
+  return (params) => sdk.query(params);
+}
+
+export class ClaudeEngine implements EngineInfo {
+  readonly id = 'claude' as const;
+  readonly displayName = 'Claude Code';
+  readonly capabilities = {
+    structuredChat: true,
+    permissionRequests: true,
+    interrupt: true,
+    resume: true,
+    mcpTools: true,
+  };
+
+  private executable: Promise<string | null> | undefined;
+
+  constructor(private readonly deps: ClaudeEngineDeps = {}) {}
+
+  private resolveExecutable(): Promise<string | null> {
+    this.executable ??= (this.deps.resolveExecutable ?? resolveClaudeExecutable)();
+    return this.executable;
+  }
+
+  async checkLogin(): Promise<LoginStatus> {
+    const exe = await this.resolveExecutable();
+    if (!exe) {
+      return {
+        ok: false,
+        detail: 'Claude Code CLI not found on PATH. Install it, run `claude` once and log in.',
+      };
+    }
+    try {
+      return parseAuthStatus(await (this.deps.authStatus ?? runAuthStatus)(exe));
+    } catch (err) {
+      return { ok: false, detail: `Could not run \`claude auth status\`: ${(err as Error).message}` };
+    }
+  }
+
+  terminalCommand(opts: { cwd: string; sessionId?: string }): { file: string; args: string[] } {
+    return { file: 'claude', args: opts.sessionId ? ['--resume', opts.sessionId] : [] };
+  }
+
+  async start(opts: StartOptions): Promise<AgentSession> {
+    const query = this.deps.query ?? (await sdkQuery());
+    const executable = this.deps.query ? null : await this.resolveExecutable();
+    return new ClaudeSession(query, opts, {
+      executable,
+      settingSources: this.deps.settingSources ?? ['user', 'project', 'local'],
+      stopTimeoutMs: this.deps.stopTimeoutMs ?? 5_000,
+    });
+  }
+}
+
+class ClaudeSession implements AgentSession {
+  readonly sessionId: Promise<string>;
+  readonly events = new AsyncQueue<AgentEvent>();
+
+  private readonly input = new AsyncQueue<SDKUserMessage>();
+  private readonly abort = new AbortController();
+  private readonly mapper = new ClaudeEventMapper();
+  private readonly query: QueryLike;
+  private readonly done: Promise<void>;
+  private resolveSessionId!: (id: string) => void;
+  private rejectSessionId!: (err: Error) => void;
+
+  constructor(
+    queryFn: QueryFn,
+    private readonly opts: StartOptions,
+    cfg: { executable: string | null; settingSources: SettingSource[]; stopTimeoutMs: number },
+  ) {
+    this.stopTimeoutMs = cfg.stopTimeoutMs;
+    this.sessionId = new Promise<string>((resolve, reject) => {
+      this.resolveSessionId = resolve;
+      this.rejectSessionId = reject;
+    });
+    // Avoid an unhandled rejection if nobody awaits the id.
+    this.sessionId.catch(() => undefined);
+
+    const options: Options = {
+      cwd: opts.cwd,
+      env: buildAgentEnv(),
+      abortController: this.abort,
+      // Never omit this: without it Claude Code may pick 'auto', where a
+      // classifier approves tools. Only a click in the UI approves (rule 5).
+      permissionMode: 'default',
+      settingSources: cfg.settingSources,
+      systemPrompt: { type: 'preset', preset: 'claude_code', append: opts.systemPromptAppend },
+      includePartialMessages: true,
+      canUseTool: (toolName, input, { signal }) => this.askPermission(toolName, input, signal),
+    };
+    if (opts.model) options.model = opts.model;
+    if (opts.resumeSessionId) options.resume = opts.resumeSessionId;
+    if (cfg.executable) options.pathToClaudeCodeExecutable = cfg.executable;
+    if (opts.mcpServers) options.mcpServers = opts.mcpServers as Options['mcpServers'];
+
+    this.events.push({ kind: 'status', status: 'starting' });
+    this.query = queryFn({ prompt: this.input, options });
+    this.done = this.pump();
+    // Streaming input accepts messages straight away; the CLI boots on the first one.
+    this.emit(this.mapper.setStatus('idle'));
+  }
+
+  private readonly stopTimeoutMs: number;
+
+  private emit(events: AgentEvent[]): void {
+    for (const ev of events) {
+      if (ev.kind === 'session') this.resolveSessionId(ev.sessionId);
+      this.events.push(ev);
+    }
+  }
+
+  private async pump(): Promise<void> {
+    try {
+      for await (const msg of this.query) {
+        this.emit(this.mapper.map(msg));
+        if (this.mapper.apiKeyDetected) {
+          this.input.close();
+          this.abort.abort();
+          break;
+        }
+      }
+    } catch (err) {
+      if (!this.abort.signal.aborted) {
+        this.emit([{ kind: 'error', message: (err as Error).message }, ...this.mapper.setStatus('error')]);
+      }
+    } finally {
+      this.input.close();
+      this.rejectSessionId(new Error('Session ended before Claude reported a session id'));
+      if (this.mapper.status !== 'error') this.emit(this.mapper.setStatus('stopped'));
+      this.events.close();
+    }
+  }
+
+  private async askPermission(
+    tool: string,
+    input: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<PermissionResult> {
+    const requestId = randomUUID();
+    const decision = this.opts.onPermission({ requestId, agentId: this.opts.agentId, tool, input });
+    this.emit([
+      { kind: 'permission_request', requestId, tool, input },
+      ...this.mapper.setStatus('waiting_permission'),
+    ]);
+    const cancelled = new Promise<PermissionDecision>((resolve) => {
+      if (signal.aborted) resolve({ behavior: 'deny', message: 'Cancelled' });
+      signal.addEventListener('abort', () => resolve({ behavior: 'deny', message: 'Cancelled' }), {
+        once: true,
+      });
+    });
+    let result: PermissionDecision;
+    try {
+      result = await Promise.race([decision, cancelled]);
+    } catch (err) {
+      result = { behavior: 'deny', message: `Permission check failed: ${(err as Error).message}` };
+    }
+    this.emit(this.mapper.setStatus(result.behavior === 'allow' ? statusForTool(tool) : 'thinking'));
+    if (result.behavior === 'allow') {
+      const updated = result.updatedInput;
+      return {
+        behavior: 'allow',
+        updatedInput: updated && typeof updated === 'object' ? (updated as Record<string, unknown>) : input,
+      };
+    }
+    return { behavior: 'deny', message: result.message };
+  }
+
+  async send(text: string): Promise<void> {
+    if (this.input.isClosed) throw new Error('This session has ended');
+    this.input.push({
+      type: 'user',
+      message: { role: 'user', content: text },
+      parent_tool_use_id: null,
+    });
+    if (this.mapper.status === 'idle') this.emit(this.mapper.setStatus('thinking'));
+  }
+
+  async interrupt(): Promise<void> {
+    if (this.input.isClosed) return;
+    this.mapper.markInterrupting();
+    await this.query.interrupt();
+  }
+
+  async stop(): Promise<void> {
+    const busy = !['idle', 'starting', 'stopped', 'error'].includes(this.mapper.status);
+    if (busy && !this.input.isClosed) {
+      await this.interrupt().catch(() => undefined);
+    }
+    this.input.close();
+    const timedOut = await Promise.race([
+      this.done.then(() => false),
+      new Promise<boolean>((r) => setTimeout(() => r(true), this.stopTimeoutMs).unref?.()),
+    ]);
+    if (timedOut) {
+      this.abort.abort();
+      this.query.close();
+      await this.done;
+    }
+  }
+}

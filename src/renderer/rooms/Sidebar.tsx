@@ -1,0 +1,139 @@
+import { useState } from 'react';
+import type { Room } from '../../shared/models';
+import { useShallow } from 'zustand/react/shallow';
+import { STATUS_LABEL } from '../status';
+import { useAgents } from '../store/agents';
+import { attempt } from '../store/app';
+import { useChat } from '../store/chat';
+import { useRooms } from '../store/rooms';
+import { twerk } from '../twerk';
+import { AddRoomDialog } from './AddRoomDialog';
+
+function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
+  const [name, setName] = useState('');
+  const [model, setModel] = useState('');
+  const select = useAgents((s) => s.select);
+
+  const create = async () => {
+    const agent = await attempt(() =>
+      twerk.invoke('agents.create', { roomId: room.id, name: name.trim(), model: model.trim() || undefined }),
+    );
+    if (agent) {
+      select(agent.id);
+      onDone();
+    }
+  };
+
+  return (
+    <form
+      className="new-agent"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (name.trim()) void create();
+      }}
+    >
+      <input
+        autoFocus
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        placeholder="Agent name"
+        maxLength={80}
+      />
+      <input
+        value={model}
+        onChange={(e) => setModel(e.target.value)}
+        placeholder="Model (optional)"
+        maxLength={100}
+      />
+      <div className="new-agent-actions">
+        <button type="button" className="link" onClick={onDone}>
+          Cancel
+        </button>
+        <button type="submit" className="btn primary small" disabled={!name.trim()}>
+          Add agent
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function RoomItem({ room }: { room: Room }) {
+  const agents = useAgents(useShallow((s) => s.agents.filter((a) => a.roomId === room.id)));
+  const selectedId = useAgents((s) => s.selectedId);
+  const select = useAgents((s) => s.select);
+  const permissions = useChat((s) => s.permissions);
+  const [adding, setAdding] = useState(false);
+
+  const remove = () => {
+    const what = agents.length
+      ? `Remove "${room.name}" and its ${agents.length} agent(s), including their chat history? Files on disk are not touched.`
+      : `Remove "${room.name}"? Files on disk are not touched.`;
+    if (window.confirm(what)) void attempt(() => twerk.invoke('rooms.remove', { id: room.id }));
+  };
+
+  return (
+    <li className="room">
+      <div className="room-head">
+        <span className="room-sign" title={room.path}>
+          {room.name}
+        </span>
+        <span className="room-kind">{room.kind}</span>
+        <button className="icon" title="Remove room" aria-label={`Remove ${room.name}`} onClick={remove}>
+          ×
+        </button>
+      </div>
+      <ul className="agent-list">
+        {agents.map((a) => {
+          const needsYou = (permissions[a.id]?.length ?? 0) > 0;
+          return (
+            <li key={a.id}>
+              <button
+                className={`agent ${selectedId === a.id ? 'selected' : ''}`}
+                onClick={() => select(a.id)}
+              >
+                <span className={`dot status-${needsYou ? 'waiting_permission' : a.status}`} aria-hidden />
+                <span className="agent-name">{a.name}</span>
+                <span className="agent-status">{needsYou ? 'Needs you' : STATUS_LABEL[a.status]}</span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {adding ? (
+        <NewAgentForm room={room} onDone={() => setAdding(false)} />
+      ) : (
+        <button className="link add-agent" onClick={() => setAdding(true)}>
+          + Add agent
+        </button>
+      )}
+    </li>
+  );
+}
+
+export function Sidebar() {
+  const rooms = useRooms((s) => s.rooms);
+  const [dialog, setDialog] = useState(false);
+
+  return (
+    <nav className="sidebar" aria-label="Rooms">
+      <div className="sidebar-head">
+        <h1>Twerkspace</h1>
+        <button className="btn small" onClick={() => setDialog(true)}>
+          + Room
+        </button>
+      </div>
+      {rooms.length === 0 ? (
+        <p className="hint sidebar-empty">
+          Add a room to get started. A room is a repo or a workspace folder.
+        </p>
+      ) : (
+        <ul className="room-list">
+          {rooms.map((r) => (
+            <RoomItem key={r.id} room={r} />
+          ))}
+        </ul>
+      )}
+      {dialog && <AddRoomDialog onClose={() => setDialog(false)} />}
+    </nav>
+  );
+}
