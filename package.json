@@ -1,7 +1,7 @@
 {
   "name": "twerkspace",
   "productName": "Twerkspace",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Run several coding agents at once in a cozy community hall.",
   "keywords": [],
@@ -55,6 +55,7 @@
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.335",
+    "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
     "better-sqlite3": "13.2.0",
     "electron-squirrel-startup": "^1.0.1",

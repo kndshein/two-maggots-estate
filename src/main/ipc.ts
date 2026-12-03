@@ -4,6 +4,7 @@
 import { BrowserWindow, dialog, ipcMain } from 'electron';
 import { INVOKE_CHANNEL } from '../shared/channels';
 import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/ipc';
+import type { PermissionMode } from '../shared/agent-events';
 import type { App } from './app';
 
 type Handlers = { [C in Channel]: (input: never) => Outputs[C] | Promise<Outputs[C]> };
@@ -40,7 +41,18 @@ function handlers(app: App): Handlers {
     'agents.interrupt': (input: { id: string }) => agents.interrupt(input.id),
     'agents.stop': (input: { id: string }) => agents.stop(input.id),
     'agents.resume': (input: { id: string }) => agents.resume(input.id),
-    'agents.archive': (input: { id: string }) => agents.archive(input.id),
+    'agents.archive': (input: { id: string; discardChanges?: boolean }) =>
+      agents.archive(input.id, { discardChanges: input.discardChanges }),
+    'agents.uncommitted': (input: { id: string }) => agents.uncommitted(input.id),
+    'agents.setPermissionMode': (input: { id: string; mode: PermissionMode }) =>
+      agents.setPermissionMode(input.id, input.mode),
+    'terminal.open': (input: { agentId: string; cols: number; rows: number }) =>
+      app.terminals.openFor(input.agentId, { cols: input.cols, rows: input.rows }),
+    'terminal.write': (input: { id: string; data: string }) => app.terminals.write(input.id, input.data),
+    'terminal.resize': (input: { id: string; cols: number; rows: number }) =>
+      app.terminals.resize(input.id, input.cols, input.rows),
+    'terminal.close': (input: { id: string }) => app.terminals.close(input.id),
+    'terminal.list': () => app.terminals.list(),
     'permissions.respond': (input: {
       requestId: string;
       decision: { behavior: 'allow' } | { behavior: 'deny'; message: string };

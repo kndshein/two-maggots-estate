@@ -18,6 +18,9 @@ export function handleEvent(e: AppEvent): void {
     case 'login-changed':
       useAppState.getState().setLogins(e.logins);
       break;
+    case 'terminals-changed':
+      useAppState.getState().setTerminals(e.terminals);
+      break;
     case 'message':
       useChat.getState().upsertMessage(e.message);
       break;
@@ -43,11 +46,13 @@ export function handleEvent(e: AppEvent): void {
 export function connect(): () => void {
   const off = twerk.onEvent(handleEvent);
   void attempt(async () => {
-    const [rooms, agents, logins] = await Promise.all([
+    const [rooms, agents, logins, terminals] = await Promise.all([
       twerk.invoke('rooms.list', {}),
       twerk.invoke('agents.list', {}),
       twerk.invoke('engines.loginStatus', {}),
+      twerk.invoke('terminal.list', {}),
     ]);
+    useAppState.getState().setTerminals(terminals);
     useRooms.getState().setRooms(rooms);
     useAgents.getState().setAgents(agents);
     if (logins.length > 0) useAppState.getState().setLogins(logins);

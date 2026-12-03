@@ -1,6 +1,7 @@
 import type { AgentStatus } from '../shared/agent-events';
 
 export const STATUS_LABEL: Record<AgentStatus, string> = {
+  queued: 'Queued',
   starting: 'Starting',
   thinking: 'Thinking',
   reading: 'Reading',
@@ -13,6 +14,7 @@ export const STATUS_LABEL: Record<AgentStatus, string> = {
 };
 
 export const BUSY_STATUSES: AgentStatus[] = [
+  'queued',
   'thinking',
   'reading',
   'editing',

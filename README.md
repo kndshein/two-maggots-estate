@@ -25,6 +25,11 @@ npm start
 1. Click **+ Room** and pick a git repo (or a workspace folder, optionally with repos attached).
 2. Click **+ Add agent** under the room, name it, optionally pick a model.
 3. Type a message and press **Ctrl+Enter**. Tool calls ask first: click **Allow** or **Deny**. Click **Interrupt** (or press **Esc** twice) to stop a turn, and send a new message at any time to steer.
+4. Run several agents at once. Up to 3 Claude turns run together; more wait as **Queued** and start when one finishes. (Change the cap with the `engines.claude.concurrency` setting.)
+5. In a repo room, each agent works in its own git worktree on its own branch (`twerk/<name>`), shown in the chat header. Worktrees live in the app data folder, under `worktrees`.
+6. Pick how an agent asks before using tools in the chat header: **Ask before every tool** (the default), **Accept file edits**, or **Plan only**.
+7. The **Terminal** tab opens the real `claude` on the same session, in the agent's folder. Chat pauses while it's open; **Close terminal** hands the session back to chat.
+8. **Archive** removes the agent's worktree and keeps its branch. If the worktree has uncommitted changes, it asks first.
 
 App data (one SQLite file) lives in `%APPDATA%\Twerkspace`. Set `TWERK_USER_DATA` to use a different folder.
 
@@ -38,13 +43,18 @@ App data (one SQLite file) lives in `%APPDATA%\Twerkspace`. Set `TWERK_USER_DATA
 | `npm run check:native`               | Loads better-sqlite3 and node-pty inside Electron                        |
 | `npm run typecheck` / `npm run lint` | TypeScript and ESLint + Prettier                                         |
 
-## Phase 1 (this version)
+## Phases so far
 
-Rooms, one-at-a-time Claude agents, chat with streaming text, tool-call cards, permission buttons, interrupt and steering, login status. See [CHANGELOG.md](CHANGELOG.md).
+- Phase 1: rooms, Claude agents, chat with streaming text, tool-call cards, permission buttons, interrupt and steering, login status.
+- Phase 3 (this version): many agents at once with a concurrency cap and queue, a git worktree per agent in repo rooms, the Terminal tab, per-agent permission mode. Agents and chats survive a restart; quitting interrupts and closes every session.
+
+Phase 2 (the pixel office) is set aside for now. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Known issues
 
 - `npm run make` / `package` don't yet ship the native modules or the Agent SDK inside the app bundle (they're external to Vite). `npm start` is the supported way to run until packaging is set up.
 - Assistant replies are shown as plain text (no Markdown rendering yet).
 - No Electron end-to-end (Playwright) test yet.
-- Several agents can run at once already, but concurrency caps, worktrees and the Terminal tab are phase 3.
+- The first time Claude opens a new worktree in the terminal, it asks whether you trust the folder. Answer once per agent.
+- Opening the terminal for an agent that has never chatted starts a fresh Claude session; chat can't pick that one up afterwards.
+- Removing a room leaves any worktree with uncommitted changes on disk (clean ones are removed).

@@ -1,7 +1,8 @@
 import { app, BrowserWindow, shell } from 'electron';
 import path from 'node:path';
 import started from 'electron-squirrel-startup';
-import { EVENT_CHANNEL } from '../shared/channels';
+import { spawn } from 'node-pty';
+import { EVENT_CHANNEL, PTY_CHANNEL_PREFIX } from '../shared/channels';
 import { createApp, type App } from './app';
 import { registerIpc } from './ipc';
 
@@ -49,7 +50,14 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(() => {
-  core = createApp({ dataDir: app.getPath('userData') });
+  core = createApp({
+    dataDir: app.getPath('userData'),
+    spawnPty: (file, args, o) =>
+      spawn(file, args, { name: 'xterm-256color', cwd: o.cwd, cols: o.cols, rows: o.rows, env: o.env }),
+    terminalData: (id, data) => {
+      for (const win of BrowserWindow.getAllWindows()) win.webContents.send(PTY_CHANNEL_PREFIX + id, data);
+    },
+  });
   registerIpc(core);
   core.hub.subscribe((event) => {
     for (const win of BrowserWindow.getAllWindows()) win.webContents.send(EVENT_CHANNEL, event);

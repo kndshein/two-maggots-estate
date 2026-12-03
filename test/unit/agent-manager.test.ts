@@ -51,14 +51,14 @@ describe('AgentManager', () => {
 
   const transcript = (id: string) => repos.messages.list(id).map((m) => m.body);
 
-  it('creates an agent and announces it', () => {
-    const agent = manager.create({ roomId, name: 'Pip' });
+  it('creates an agent and announces it', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
     expect(agent).toMatchObject({ name: 'Pip', engine: 'claude', status: 'idle' });
     expect(events.at(-1)).toMatchObject({ type: 'agents-changed' });
   });
 
   it('starts a session in the room folder and persists the chat', async () => {
-    const agent = manager.create({ roomId, name: 'Pip' });
+    const agent = await manager.create({ roomId, name: 'Pip' });
     await manager.send(agent.id, PROMPTS.hello);
     await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
     expect(engine.started[0]).toMatchObject({ cwd: join(dir, 'repo') });
@@ -77,7 +77,7 @@ describe('AgentManager', () => {
   });
 
   it('routes permission prompts to the UI and only a response approves', async () => {
-    const agent = manager.create({ roomId, name: 'Pip' });
+    const agent = await manager.create({ roomId, name: 'Pip' });
     await manager.send(agent.id, PROMPTS.toolAllow);
     await until(() => events.some((e) => e.type === 'agent-event' && e.event.kind === 'permission_request'));
     const req = events.find((e) => e.type === 'agent-event' && e.event.kind === 'permission_request');
@@ -101,14 +101,14 @@ describe('AgentManager', () => {
 
   it('refuses to start agents when the login check failed', async () => {
     login = { ok: false, detail: 'Logged in with an API key' };
-    const agent = manager.create({ roomId, name: 'Pip' });
+    const agent = await manager.create({ roomId, name: 'Pip' });
     await expect(manager.send(agent.id, 'hi')).rejects.toThrow(/API key/);
     expect(engine.started).toHaveLength(0);
     expect(transcript(agent.id)).toEqual([]);
   });
 
   it('interrupts a running turn', async () => {
-    const agent = manager.create({ roomId, name: 'Pip' });
+    const agent = await manager.create({ roomId, name: 'Pip' });
     await manager.send(agent.id, PROMPTS.long);
     await until(() => events.some((e) => e.type === 'agent-event' && e.event.kind === 'assistant_text'));
     await manager.interrupt(agent.id);
@@ -117,7 +117,7 @@ describe('AgentManager', () => {
   });
 
   it('resumes the stored session after a stop', async () => {
-    const agent = manager.create({ roomId, name: 'Pip' });
+    const agent = await manager.create({ roomId, name: 'Pip' });
     await manager.send(agent.id, PROMPTS.hello);
     await until(() => repos.agents.get(agent.id)?.sessionId != null);
     const sessionId = repos.agents.get(agent.id)?.sessionId;
@@ -129,7 +129,7 @@ describe('AgentManager', () => {
   });
 
   it('cancels open permission prompts when stopped', async () => {
-    const agent = manager.create({ roomId, name: 'Pip' });
+    const agent = await manager.create({ roomId, name: 'Pip' });
     await manager.send(agent.id, PROMPTS.toolDeny);
     await until(() => events.some((e) => e.type === 'agent-event' && e.event.kind === 'permission_request'));
     await manager.stop(agent.id);
@@ -137,7 +137,7 @@ describe('AgentManager', () => {
   });
 
   it('removes a room after stopping its agents', async () => {
-    const agent = manager.create({ roomId, name: 'Pip' });
+    const agent = await manager.create({ roomId, name: 'Pip' });
     await manager.send(agent.id, PROMPTS.hello);
     await manager.removeRoom(roomId);
     expect(repos.rooms.list()).toEqual([]);
@@ -145,9 +145,94 @@ describe('AgentManager', () => {
   });
 
   it('archives an agent', async () => {
-    const agent = manager.create({ roomId, name: 'Pip' });
+    const agent = await manager.create({ roomId, name: 'Pip' });
     await manager.archive(agent.id);
     expect(manager.list()).toEqual([]);
     await expect(manager.send(agent.id, 'hi')).rejects.toThrow(/no longer exists/);
+  });
+
+  it('queues turns past the engine cap and starts them as a slot frees', async () => {
+    const capped = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      concurrency: () => 1,
+    });
+    try {
+      const a = await capped.create({ roomId, name: 'Pip' });
+      const b = await capped.create({ roomId, name: 'Moss' });
+      await capped.send(a.id, PROMPTS.long);
+      await capped.send(b.id, PROMPTS.hello);
+      // Moss waits: its message is in the chat, but nothing has started for it.
+      expect(repos.agents.get(b.id)?.status).toBe('queued');
+      expect(transcript(b.id)).toEqual([{ type: 'user', text: PROMPTS.hello }]);
+      expect(engine.started).toHaveLength(1);
+      // A second message while queued goes with the first.
+      await capped.send(b.id, 'and then?');
+      await capped.interrupt(a.id);
+      await until(() => transcript(b.id).some((m) => m.type === 'turn_end'));
+      expect(engine.started).toHaveLength(2);
+      expect(transcript(b.id)).toContainEqual({
+        type: 'assistant',
+        text: `echo: ${PROMPTS.hello}
+
+and then?`,
+      });
+    } finally {
+      await capped.shutdown();
+    }
+  });
+
+  it('drops a queued message when interrupted', async () => {
+    const capped = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      concurrency: () => 1,
+    });
+    try {
+      const a = await capped.create({ roomId, name: 'Pip' });
+      const b = await capped.create({ roomId, name: 'Moss' });
+      await capped.send(a.id, PROMPTS.long);
+      await capped.send(b.id, PROMPTS.hello);
+      await capped.interrupt(b.id);
+      expect(repos.agents.get(b.id)?.status).toBe('idle');
+      expect(transcript(b.id).at(-1)).toEqual({ type: 'turn_end', result: 'interrupted' });
+      await capped.interrupt(a.id);
+      await until(() => transcript(a.id).some((m) => m.type === 'turn_end'));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(engine.started).toHaveLength(1);
+    } finally {
+      await capped.shutdown();
+    }
+  });
+
+  it('keeps each agent’s permission mode, and switches a live session', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    expect(agent.permissionMode).toBe('default');
+    await manager.setPermissionMode(agent.id, 'plan');
+    expect(repos.agents.get(agent.id)?.permissionMode).toBe('plan');
+    await manager.send(agent.id, PROMPTS.hello);
+    expect(engine.started[0]?.permissionMode).toBe('plan');
+    await manager.setPermissionMode(agent.id, 'acceptEdits');
+    expect(engine.sessions[0]?.modes).toEqual(['acceptEdits']);
+  });
+
+  it('hands the session to the terminal and back', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, PROMPTS.hello);
+    await until(() => transcript(agent.id).some((m) => m.type === 'turn_end'));
+    const { cwd } = await manager.enterTerminal(agent.id);
+    expect(cwd).toBe(join(dir, 'repo'));
+    expect(repos.agents.get(agent.id)?.status).toBe('stopped');
+    await expect(manager.send(agent.id, 'hi')).rejects.toThrow(/open in the terminal/);
+    manager.leaveTerminal(agent.id);
+    await manager.send(agent.id, PROMPTS.hello);
+    expect(engine.started).toHaveLength(2);
+    expect(engine.started[1]?.resumeSessionId).toBe(repos.agents.get(agent.id)?.sessionId);
   });
 });

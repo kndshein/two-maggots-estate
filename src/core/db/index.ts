@@ -2,7 +2,7 @@
 
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
-import type { AgentStatus, EngineId } from '../../shared/agent-events';
+import type { AgentStatus, EngineId, PermissionMode } from '../../shared/agent-events';
 import {
   roleForBody,
   type Agent,
@@ -68,6 +68,9 @@ interface AgentRow {
   role: 'worker' | 'lead';
   session_id: string | null;
   status: AgentStatus;
+  worktree_path: string | null;
+  branch: string | null;
+  permission_mode: PermissionMode;
   created_at: number;
   archived_at: number | null;
 }
@@ -90,6 +93,9 @@ function toAgent(r: AgentRow): Agent {
     role: r.role,
     sessionId: r.session_id,
     status: r.status,
+    worktreePath: r.worktree_path,
+    branch: r.branch,
+    permissionMode: r.permission_mode,
     createdAt: r.created_at,
     archivedAt: r.archived_at,
   };
@@ -200,6 +206,16 @@ export class AgentRepo {
 
   setSessionId(id: string, sessionId: string): void {
     this.db.prepare('UPDATE agents SET session_id = ? WHERE id = ?').run(sessionId, id);
+  }
+
+  setWorktree(id: string, worktreePath: string | null, branch: string | null): void {
+    this.db
+      .prepare('UPDATE agents SET worktree_path = ?, branch = ? WHERE id = ?')
+      .run(worktreePath, branch, id);
+  }
+
+  setPermissionMode(id: string, mode: PermissionMode): void {
+    this.db.prepare('UPDATE agents SET permission_mode = ? WHERE id = ?').run(mode, id);
   }
 
   archive(id: string): void {

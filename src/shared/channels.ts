@@ -2,3 +2,5 @@
 
 export const INVOKE_CHANNEL = 'twerk:invoke';
 export const EVENT_CHANNEL = 'twerk:event';
+/** Terminal output streams on `twerk:pty:<terminal id>`. */
+export const PTY_CHANNEL_PREFIX = 'twerk:pty:';

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 — Phase 3: Many agents and steering
+
+- Several Claude agents at once, with a cap of 3 running turns per engine (setting `engines.claude.concurrency`). Messages past the cap wait as **Queued** and start in order as turns finish; a queued message can be interrupted.
+- Each agent in a repo room gets its own git worktree and branch (`twerk/<name>`), made when the agent is created. Archiving removes the worktree and keeps the branch; it asks first if there are uncommitted changes.
+- **Terminal** tab: the real `claude --resume <session>` in a pseudo-terminal, in the agent's folder, with API keys stripped. Opening it interrupts and closes the chat session so two processes never drive one session; closing it hands the session back to chat.
+- Per-agent permission mode: ask before every tool (default), accept file edits, or plan only. Switching applies to a running session at once and is remembered.
+- **Archive** button in the chat header.
+- New dependency: `@xterm/addon-fit` (no telemetry).
+
 ## 0.1.0 — Phase 1: Skeleton
 
 - Electron Forge + Vite + React + TypeScript (strict) app, ESLint, Prettier, Vitest, CI on Windows and Linux.

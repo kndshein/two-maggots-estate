@@ -26,7 +26,7 @@ describe('database', () => {
   it('applies migrations once', () => {
     migrate(repos.db);
     const applied = repos.db.prepare('SELECT name FROM schema_migrations').all();
-    expect(applied).toEqual([{ name: '001_init.sql' }]);
+    expect(applied).toEqual([{ name: '001_init.sql' }, { name: '002_phase3.sql' }]);
   });
 
   it('stores rooms with their repos', () => {

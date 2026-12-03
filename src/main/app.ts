@@ -2,12 +2,13 @@
 // tests and e2e can build the same graph.
 
 import { join } from 'node:path';
-import { AgentManager } from '../core/agents/agent-manager';
+import { AgentManager, DEFAULT_CONCURRENCY } from '../core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../core/db';
 import { ClaudeEngine } from '../core/engines/claude/engine';
 import type { EngineId, EngineInfo, LoginStatus } from '../core/engines/types';
 import { EventHub } from '../core/events/event-hub';
 import { RoomRegistry } from '../core/rooms/room-registry';
+import { TerminalService, type SpawnPty, type TerminalEvents } from '../core/terminal/terminal-service';
 import type { EngineLogin } from '../shared/ipc';
 
 export interface App {
@@ -15,12 +16,20 @@ export interface App {
   hub: EventHub;
   rooms: RoomRegistry;
   agents: AgentManager;
+  terminals: TerminalService;
   logins(): EngineLogin[];
   refreshLogins(): Promise<EngineLogin[]>;
   close(): Promise<void>;
 }
 
-export function createApp(opts: { dataDir: string; engines?: Partial<Record<EngineId, EngineInfo>> }): App {
+export function createApp(opts: {
+  dataDir: string;
+  engines?: Partial<Record<EngineId, EngineInfo>>;
+  /** Starts a pseudo-terminal (node-pty in the app). Without it, terminals can't open. */
+  spawnPty?: SpawnPty;
+  /** Where terminal output goes (the window). */
+  terminalData?: TerminalEvents['data'];
+}): App {
   const repos = createRepos(openDatabase(join(opts.dataDir, 'twerkspace.sqlite')));
   // Nothing is live after a restart; agents resume their session on the next message.
   repos.agents.resetStatuses();
@@ -36,6 +45,25 @@ export function createApp(opts: { dataDir: string; engines?: Partial<Record<Engi
     hub,
     engines,
     loginStatus: (engine): LoginStatus | undefined => loginState.get(engine),
+    worktreesDir: join(opts.dataDir, 'worktrees'),
+    concurrency: (engine) => {
+      const v = repos.settings.get(`engines.${engine}.concurrency`);
+      return typeof v === 'number' && v >= 1 ? v : DEFAULT_CONCURRENCY;
+    },
+  });
+
+  const terminals: TerminalService = new TerminalService({
+    agents,
+    engines,
+    spawn:
+      opts.spawnPty ??
+      (() => {
+        throw new Error('Terminals aren’t available here.');
+      }),
+    events: {
+      data: (id, data) => opts.terminalData?.(id, data),
+      changed: () => hub.publish({ type: 'terminals-changed', terminals: terminals.list() }),
+    },
   });
 
   const logins = () => [...loginState.values()];
@@ -62,9 +90,11 @@ export function createApp(opts: { dataDir: string; engines?: Partial<Record<Engi
     hub,
     rooms,
     agents,
+    terminals,
     logins,
     refreshLogins,
     async close() {
+      terminals.closeAll();
       await agents.shutdown();
       repos.db.close();
     },

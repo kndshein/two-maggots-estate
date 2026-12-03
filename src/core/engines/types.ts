@@ -7,10 +7,11 @@ import type {
   AgentStatus,
   EngineId,
   PermissionDecision,
+  PermissionMode,
   PermissionRequest,
 } from '../../shared/agent-events';
 
-export type { AgentEvent, AgentStatus, EngineId, PermissionDecision, PermissionRequest };
+export type { AgentEvent, AgentStatus, EngineId, PermissionDecision, PermissionMode, PermissionRequest };
 
 export interface LoginStatus {
   ok: boolean;
@@ -39,6 +40,8 @@ export interface StartOptions {
   cwd: string; // room folder or the agent's worktree
   model?: string;
   resumeSessionId?: string;
+  /** How it asks before using tools. Default: ask every time. */
+  permissionMode?: PermissionMode;
   systemPromptAppend?: string; // e.g. agent name/role
   mcpServers?: Record<string, unknown>; // app-provided tools (lead)
   onPermission: (req: PermissionRequest) => Promise<PermissionDecision>;
@@ -49,6 +52,8 @@ export interface AgentSession {
   events: AsyncIterable<AgentEvent>; // normalised stream, ends when the session ends
   send(text: string): Promise<void>; // works mid-task (steering)
   interrupt(): Promise<void>;
+  /** Changes how it asks before using tools, mid-session. */
+  setPermissionMode(mode: PermissionMode): Promise<void>;
   stop(): Promise<void>; // graceful, then kill after timeout
 }
 

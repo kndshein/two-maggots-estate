@@ -18,6 +18,7 @@ import {
   type EngineInfo,
   type LoginStatus,
   type PermissionDecision,
+  type PermissionMode,
   type StartOptions,
 } from '../types';
 import { resolveClaudeExecutable, runAuthStatus } from './cli';
@@ -27,6 +28,7 @@ import { ClaudeEventMapper } from './mapper';
 /** The part of the SDK's Query object the adapter uses. */
 export interface QueryLike extends AsyncIterable<SDKMessage> {
   interrupt(): Promise<unknown>;
+  setPermissionMode(mode: PermissionMode): Promise<unknown>;
   close(): void;
 }
 
@@ -60,11 +62,16 @@ export class ClaudeEngine implements EngineInfo {
   };
 
   private executable: Promise<string | null> | undefined;
+  /** The resolved CLI path once known, so the terminal runs the same claude as chat. */
+  private resolved: string | null = null;
 
   constructor(private readonly deps: ClaudeEngineDeps = {}) {}
 
   private resolveExecutable(): Promise<string | null> {
-    this.executable ??= (this.deps.resolveExecutable ?? resolveClaudeExecutable)();
+    this.executable ??= (this.deps.resolveExecutable ?? resolveClaudeExecutable)().then((exe) => {
+      this.resolved = exe;
+      return exe;
+    });
     return this.executable;
   }
 
@@ -84,7 +91,7 @@ export class ClaudeEngine implements EngineInfo {
   }
 
   terminalCommand(opts: { cwd: string; sessionId?: string }): { file: string; args: string[] } {
-    return { file: 'claude', args: opts.sessionId ? ['--resume', opts.sessionId] : [] };
+    return { file: this.resolved ?? 'claude', args: opts.sessionId ? ['--resume', opts.sessionId] : [] };
   }
 
   async start(opts: StartOptions): Promise<AgentSession> {
@@ -129,7 +136,7 @@ class ClaudeSession implements AgentSession {
       abortController: this.abort,
       // Never omit this: without it Claude Code may pick 'auto', where a
       // classifier approves tools. Only a click in the UI approves (rule 5).
-      permissionMode: 'default',
+      permissionMode: opts.permissionMode ?? 'default',
       settingSources: cfg.settingSources,
       systemPrompt: { type: 'preset', preset: 'claude_code', append: opts.systemPromptAppend },
       includePartialMessages: true,
@@ -226,6 +233,11 @@ class ClaudeSession implements AgentSession {
     if (this.input.isClosed) return;
     this.mapper.markInterrupting();
     await this.query.interrupt();
+  }
+
+  async setPermissionMode(mode: PermissionMode): Promise<void> {
+    if (this.input.isClosed) return;
+    await this.query.setPermissionMode(mode);
   }
 
   async stop(): Promise<void> {

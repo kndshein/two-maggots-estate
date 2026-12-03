@@ -2,12 +2,14 @@
 // schemas; the renderer only imports types from here (plus channels.ts).
 
 import { z } from 'zod';
-import type { AgentEvent, PermissionDecision } from './agent-events';
+import { PERMISSION_MODES, type AgentEvent, type PermissionDecision } from './agent-events';
 import type { Agent, ChatMessage, Room } from './models';
 
 const id = z.string().min(1).max(100);
 const path = z.string().min(1).max(4096);
 const name = z.string().trim().min(1).max(80);
+const cols = z.number().int().min(2).max(1000);
+const rows = z.number().int().min(2).max(500);
 
 export const schemas = {
   'rooms.list': z.object({}),
@@ -29,7 +31,14 @@ export const schemas = {
   'agents.interrupt': z.object({ id }),
   'agents.stop': z.object({ id }),
   'agents.resume': z.object({ id }),
-  'agents.archive': z.object({ id }),
+  'agents.archive': z.object({ id, discardChanges: z.boolean().optional() }),
+  'agents.uncommitted': z.object({ id }),
+  'agents.setPermissionMode': z.object({ id, mode: z.enum(PERMISSION_MODES) }),
+  'terminal.open': z.object({ agentId: id, cols, rows }),
+  'terminal.write': z.object({ id, data: z.string().max(100_000) }),
+  'terminal.resize': z.object({ id, cols, rows }),
+  'terminal.close': z.object({ id }),
+  'terminal.list': z.object({}),
   'permissions.respond': z.object({
     requestId: id,
     decision: z.discriminatedUnion('behavior', [
@@ -67,6 +76,13 @@ export interface Outputs {
   'agents.stop': void;
   'agents.resume': void;
   'agents.archive': void;
+  'agents.uncommitted': string[];
+  'agents.setPermissionMode': void;
+  'terminal.open': { id: string; backlog: string };
+  'terminal.write': void;
+  'terminal.resize': void;
+  'terminal.close': void;
+  'terminal.list': OpenTerminal[];
   'permissions.respond': void;
   'engines.loginStatus': EngineLogin[];
   'settings.get': unknown;
@@ -87,7 +103,15 @@ export type AppEvent =
     }
   | { type: 'rooms-changed'; rooms: Room[] }
   | { type: 'agents-changed'; agents: Agent[] }
-  | { type: 'login-changed'; logins: EngineLogin[] };
+  | { type: 'login-changed'; logins: EngineLogin[] }
+  /** Which agents have their terminal open. */
+  | { type: 'terminals-changed'; terminals: OpenTerminal[] };
+
+/** A terminal running an agent's session. */
+export interface OpenTerminal {
+  id: string;
+  agentId: string;
+}
 
 /** Result envelope: main never throws across IPC, so messages stay readable. */
 export type IpcResult<T> = { ok: true; value: T } | { ok: false; error: string };
@@ -96,4 +120,6 @@ export type IpcResult<T> = { ok: true; value: T } | { ok: false; error: string }
 export interface TwerkApi {
   invoke<C extends Channel>(channel: C, input: Input<C>): Promise<Outputs[C]>;
   onEvent(listener: (event: AppEvent) => void): () => void;
+  /** Output from one terminal. */
+  onTerminalData(terminalId: string, listener: (data: string) => void): () => void;
 }

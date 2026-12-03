@@ -771,3 +771,90 @@ code {
   box-shadow: 0 6px 20px rgb(0 0 0 / 0.3);
   z-index: 20;
 }
+
+/* Phase 3: tabs, terminal, permission mode */
+
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--paper-dim);
+  background: var(--cream);
+}
+
+.tabs [role='tab'] {
+  border: 0;
+  background: none;
+  padding: 8px 12px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--ink-soft);
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+
+.tabs [role='tab'].on {
+  color: var(--ink);
+  border-bottom-color: var(--honey);
+}
+
+.tabs .tab-action {
+  margin-left: auto;
+}
+
+.terminal {
+  flex: 1;
+  min-height: 0;
+  padding: 8px;
+  background: #1e1611;
+  overflow: hidden;
+}
+
+.handoff {
+  margin: 12px 20px 0;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: var(--paper-dim);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.mode-select {
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 6px;
+  border: 1px solid var(--plank);
+  border-radius: 6px;
+  background: var(--cream);
+  color: var(--ink);
+}
+
+.chat-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+code.branch {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--paper-dim);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.status-queued {
+  color: var(--ink-soft);
+}
+
+/* Hidden panels stay hidden even where a rule sets display. */
+[hidden] {
+  display: none !important;
+}
+
+.main,
+.chat,
+.terminal {
+  min-width: 0;
+}

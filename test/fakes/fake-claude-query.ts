@@ -155,6 +155,13 @@ class FakeQuery implements QueryLike {
     this.out.push(this.result(true, reply));
   }
 
+  /** Permission modes it was switched to, in order. */
+  readonly modes: string[] = [];
+
+  async setPermissionMode(mode: string): Promise<void> {
+    this.modes.push(mode);
+  }
+
   async interrupt(): Promise<void> {
     this.interrupted = true;
   }

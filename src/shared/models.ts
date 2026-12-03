@@ -1,6 +1,6 @@
 // Records as the UI sees them. Produced by src/core/db repositories.
 
-import type { AgentStatus, EngineId } from './agent-events';
+import type { AgentStatus, EngineId, PermissionMode } from './agent-events';
 
 export type RoomKind = 'repo' | 'workspace';
 
@@ -24,6 +24,10 @@ export interface Agent {
   role: 'worker' | 'lead';
   sessionId: string | null;
   status: AgentStatus;
+  /** Its own git worktree and branch, for agents in repo rooms. */
+  worktreePath: string | null;
+  branch: string | null;
+  permissionMode: PermissionMode;
   createdAt: number;
   archivedAt: number | null;
 }

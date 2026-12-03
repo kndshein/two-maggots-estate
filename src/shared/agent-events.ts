@@ -5,6 +5,8 @@
 export type EngineId = 'claude' | 'codex' | 'antigravity';
 
 export type AgentStatus =
+  /** Waiting for a free slot: the engine's concurrency cap is reached. */
+  | 'queued'
   | 'starting'
   | 'thinking'
   | 'reading'
@@ -25,6 +27,13 @@ export type AgentEvent =
   | { kind: 'status'; status: AgentStatus }
   | { kind: 'turn_end'; result: 'success' | 'error' | 'interrupted'; text?: string }
   | { kind: 'error'; message: string };
+
+/**
+ * How an agent asks before using tools. Never 'bypassPermissions': only a
+ * click in the UI approves a tool (hard rule).
+ */
+export const PERMISSION_MODES = ['default', 'acceptEdits', 'plan'] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
 export interface PermissionRequest {
   requestId: string;
