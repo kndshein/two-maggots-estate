@@ -108,6 +108,28 @@ describe('NeedsYouService', () => {
     expect(kinds()).toEqual([]);
   });
 
+  it("keeps a finished reply's Markdown for the panel, and strips it for the notification", async () => {
+    const pip = await agents.create({ roomId, name: 'Pip' });
+    await agents.send(pip.id, '**Done.** Changed:\n- `a.ts`\n- [docs](https://example.com)');
+    await until(() => kinds().includes('done'));
+    const done = needsYou.list().find((i) => i.kind === 'done');
+    expect(done).toMatchObject({ summary: expect.stringContaining('**Done.**') });
+    expect(done?.kind === 'done' && done.summary.includes('\n- `a.ts`')).toBe(true);
+    expect(notices.at(-1)?.body).toBe('echo: Done. Changed: a.ts docs');
+  });
+
+  it('shows error messages as written, not as Markdown', async () => {
+    const pip = await agents.create({ roomId, name: 'Pip' });
+    hub.publish({
+      type: 'agent-event',
+      agentId: pip.id,
+      event: { kind: 'error', message: 'Failed in __tests__\\a_b.ts\n  at line 2' },
+    });
+    const err = needsYou.list().find((i) => i.kind === 'error');
+    expect(err).toMatchObject({ message: 'Failed in __tests__\\a_b.ts\n  at line 2' });
+    expect(notices.at(-1)?.body).toBe('Failed in __tests__\\a_b.ts at line 2');
+  });
+
   it('leaves work handed out by the majordomo to the majordomo', async () => {
     const lead = new LeadService({ agents, repos, rooms: new RoomRegistry(repos.rooms) });
     agents.ensureLead();

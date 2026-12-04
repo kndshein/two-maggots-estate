@@ -34,7 +34,7 @@ npm start
 1. The **Majordomo** at the top of the sidebar is open by default. Give it a goal: it sees your rooms and agents, hands tasks to them (adding an agent, or moving one to the right room, when needed), hears back when each finishes, and reports to you. It can't approve tool calls; agents still ask you.
 2. Click **+ Room** and pick a git repo (or a workspace folder, optionally with repos attached).
 3. Click **+ Add agent** under the room, name it, optionally pick a model.
-4. You can message any agent directly. Type a message and press **Ctrl+Enter**. Tool calls ask first: click **Allow** or **Deny**. Click **Interrupt** (or press **Esc** twice) to stop a turn, and send a new message at any time to steer.
+4. You can message any agent directly. Type a message and press **Enter** (**Shift+Enter** for a new line). Messages can use Markdown. Tool calls ask first: click **Allow** or **Deny**. Click **Interrupt** (or press **Esc** twice) to stop a turn, and send a new message at any time to steer.
 5. Run several agents at once. Up to 3 Claude turns run together; more wait as **Queued** and start when one finishes. (Change the cap with the `engines.claude.concurrency` setting.)
 6. In a repo room, each agent works in its own git worktree on its own branch (`estate/<name>`), shown in the chat header. Worktrees live in the app data folder, under `worktrees`.
 7. Pick how an agent asks before using tools in the chat header: **Ask before every tool** (the default), **Accept file edits**, or **Plan only**.

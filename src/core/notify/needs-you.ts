@@ -13,6 +13,7 @@ import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
 import type { AppEvent } from '../../shared/ipc';
 import type { DoNotDisturb, NeedsYouItem, NeedsYouPayload } from '../../shared/models';
+import { plainText } from './plain-text';
 
 export const DND_SETTING = 'notify.dnd';
 export const DEFAULT_DND: DoNotDisturb = { enabled: false, start: '22:00', end: '08:00' };
@@ -24,9 +25,13 @@ export interface Notice {
   agentId?: string;
 }
 
-const clip = (t: string, n: number) => {
-  const one = t.replace(/\s+/g, ' ').trim();
-  return one.length > n ? `${one.slice(0, n - 1)}…` : one;
+/** Text on one line, cut to `n` characters (error messages: they aren't Markdown). */
+const oneLine = (t: string, n: number) => cut(t.replace(/\s+/g, ' '), n);
+
+/** Shortens stored text, keeping its lines and Markdown (the panel shows it formatted). */
+const cut = (t: string, n: number) => {
+  const s = t.trim();
+  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 };
 
 function minutes(hhmm: string): number {
@@ -178,7 +183,7 @@ export class NeedsYouService {
       false,
     );
     const reply = this.deps.agents.lastReply(agentId);
-    this.add(agentId, { kind: 'done', summary: reply ? clip(reply, 300) : 'Finished.' });
+    this.add(agentId, { kind: 'done', summary: reply ? cut(reply, 1000) : 'Finished.' });
   }
 
   private turnProblem(agentId: string, message: string): void {
@@ -190,7 +195,7 @@ export class NeedsYouService {
       prev.map((i) => i.id),
       false,
     );
-    this.add(agentId, { kind: 'error', message: clip(message, 500) }, !repeat);
+    this.add(agentId, { kind: 'error', message: cut(message, 1000) }, !repeat);
   }
 
   /** A worker on a task from the majordomo: it reports to the majordomo, not to the person. */
@@ -251,11 +256,11 @@ export class NeedsYouService {
           body: `Wants to use ${item.tool}. Allow or deny it in the app.`,
         };
       case 'question':
-        return { title: `${name} has a question`, body: clip(item.question, 200) };
+        return { title: `${name} has a question`, body: plainText(item.question, 200) };
       case 'error':
-        return { title: `${name} hit an error`, body: clip(item.message, 200) };
+        return { title: `${name} hit an error`, body: oneLine(item.message, 200) };
       case 'done':
-        return { title: `${name} finished`, body: clip(item.summary, 200) };
+        return { title: `${name} finished`, body: plainText(item.summary, 200) };
     }
   }
 

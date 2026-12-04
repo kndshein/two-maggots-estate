@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { PermissionMode } from '../../shared/agent-events';
 import type { Agent, ChatMessage, Room } from '../../shared/models';
 import { useAgents } from '../store/agents';
@@ -12,6 +12,8 @@ import { estate } from '../estate';
 import { PermissionPrompt } from './PermissionPrompt';
 import { TerminalView } from './TerminalView';
 import { ToolCard } from './ToolCard';
+import { Markdown } from './Markdown';
+import { sendsMessage } from './composer-keys';
 import { BUSY_STATUSES, STATUS_LABEL } from '../status';
 
 const NO_MESSAGES: ChatMessage[] = [];
@@ -71,7 +73,8 @@ async function moveAgent(agent: Agent, from: Room | undefined, to: Room): Promis
   await attempt(() => estate.invoke('agents.move', { id: agent.id, roomId: to.id, discardChanges }));
 }
 
-function Message({ m }: { m: ChatMessage }) {
+/** Memoised: while a reply streams the chat re-renders often, and old messages don't change. */
+const Message = memo(function Message({ m }: { m: ChatMessage }) {
   const b = m.body;
   const select = useAgents((s) => s.select);
   const linked = useAgents((s) =>
@@ -83,11 +86,15 @@ function Message({ m }: { m: ChatMessage }) {
         return (
           <div className="msg msg-user msg-from">
             <div className="from">{b.from}</div>
-            {b.text}
+            <Markdown text={b.text} />
           </div>
         );
       }
-      return <div className="msg msg-user">{b.text}</div>;
+      return (
+        <div className="msg msg-user">
+          <Markdown text={b.text} />
+        </div>
+      );
     case 'note':
       return (
         <div className="msg-note">
@@ -103,7 +110,11 @@ function Message({ m }: { m: ChatMessage }) {
         </div>
       );
     case 'assistant':
-      return <div className="msg msg-assistant">{b.text}</div>;
+      return (
+        <div className="msg msg-assistant">
+          <Markdown text={b.text} />
+        </div>
+      );
     case 'tool':
       return <ToolCard body={b} />;
     case 'turn_end':
@@ -114,7 +125,7 @@ function Message({ m }: { m: ChatMessage }) {
     case 'error':
       return <div className="msg-note msg-error">{b.message}</div>;
   }
-}
+});
 
 export function ChatView({ agent }: { agent: Agent }) {
   const messages = useChat((s) => s.messages[agent.id] ?? NO_MESSAGES);
@@ -169,8 +180,13 @@ export function ChatView({ agent }: { agent: Agent }) {
     const text = draft.trim();
     if (!text) return;
     setDraft('');
-    const ok = await attempt(() => estate.invoke('agents.send', { id: agent.id, text }));
-    if (ok === undefined) setDraft(text);
+    // agents.send returns nothing, so success is marked explicitly.
+    const sent = await attempt(async () => {
+      await estate.invoke('agents.send', { id: agent.id, text });
+      return true;
+    });
+    // It didn't go: put the text back, unless something new was typed meanwhile.
+    if (!sent) setDraft((d) => d || text);
   };
 
   return (
@@ -317,7 +333,11 @@ export function ChatView({ agent }: { agent: Agent }) {
         {messages.map((m) => (
           <Message key={m.id} m={m} />
         ))}
-        {streaming && <div className="msg msg-assistant msg-streaming">{streaming}</div>}
+        {streaming && (
+          <div className="msg msg-assistant msg-streaming">
+            <Markdown text={streaming} />
+          </div>
+        )}
         {permissions?.map((p) => (
           <PermissionPrompt key={p.requestId} p={p} />
         ))}
@@ -333,12 +353,12 @@ export function ChatView({ agent }: { agent: Agent }) {
           value={draft}
           placeholder={
             busy
-              ? 'Steer it while it works… (Ctrl+Enter to send)'
-              : `Message ${agent.name}… (Ctrl+Enter to send)`
+              ? 'Steer it while it works… (Enter to send, Shift+Enter for a new line)'
+              : `Message ${agent.name}… (Enter to send, Shift+Enter for a new line)`
           }
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+            if (sendsMessage({ key: e.key, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing })) {
               e.preventDefault();
               void send();
             }

@@ -403,7 +403,8 @@ code {
   border-radius: 12px 12px 12px 2px;
 }
 
-.msg-streaming::after {
+.msg-streaming .md > :last-child:not(ul, ol)::after,
+.msg-streaming .md > :is(ul, ol):last-child > li:last-child::after {
   content: '▍';
   color: var(--ink-soft);
   animation: blink 1s steps(2) infinite;
@@ -949,7 +950,6 @@ code.branch {
 }
 .ny-body {
   margin: 4px 0;
-  white-space: pre-wrap;
 }
 .ny-actions {
   display: flex;
@@ -968,7 +968,6 @@ code.branch {
 }
 .question-text {
   margin: 0 0 8px;
-  white-space: pre-wrap;
 }
 .question-options {
   display: flex;
@@ -989,4 +988,105 @@ code.branch {
   gap: 6px;
   font-size: 14px;
   color: var(--ink-soft);
+}
+
+/* Markdown in chat */
+.md {
+  white-space: normal;
+}
+.md > :first-child {
+  margin-top: 0;
+}
+.md > :last-child {
+  margin-bottom: 0;
+}
+.md p,
+.md ul,
+.md ol,
+.md pre,
+.md blockquote,
+.md table {
+  margin: 0 0 0.6em;
+}
+.md ul,
+.md ol {
+  padding-left: 1.4em;
+}
+.md li > p {
+  margin: 0;
+}
+.md h1,
+.md h2,
+.md h3,
+.md h4 {
+  font-size: 1em;
+  margin: 0.8em 0 0.4em;
+}
+.md h1 {
+  font-size: 1.2em;
+}
+.md h2 {
+  font-size: 1.1em;
+}
+.md code {
+  font-family: var(--mono);
+  font-size: 0.92em;
+  background: rgb(0 0 0 / 0.07);
+  padding: 0.1em 0.3em;
+  border-radius: 4px;
+}
+.md pre {
+  background: var(--wood-dark);
+  color: var(--paper);
+  padding: 10px 12px;
+  border-radius: 6px;
+  overflow-x: auto;
+  white-space: pre;
+}
+.md pre code {
+  background: none;
+  padding: 0;
+  color: inherit;
+}
+.md blockquote {
+  border-left: 3px solid var(--paper-dim);
+  padding-left: 10px;
+  color: var(--ink-soft);
+}
+.md table {
+  border-collapse: collapse;
+  display: block;
+  overflow-x: auto;
+}
+.md th,
+.md td {
+  border: 1px solid var(--paper-dim);
+  padding: 4px 8px;
+  text-align: left;
+}
+.md a {
+  color: var(--sky);
+}
+.md hr {
+  border: none;
+  border-top: 1px solid var(--paper-dim);
+}
+/* On the green bubbles of the person's own messages. */
+.msg-user .md code {
+  background: rgb(255 255 255 / 0.18);
+}
+.msg-user .md a,
+.msg-user .md blockquote {
+  color: #fff;
+}
+.msg-user .md blockquote {
+  border-left-color: rgb(255 255 255 / 0.5);
+}
+.md-image {
+  color: var(--ink-soft);
+  font-style: italic;
+}
+
+.ny-error-text {
+  white-space: pre-wrap;
 }

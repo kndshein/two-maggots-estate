@@ -3,6 +3,7 @@
 
 import { useEffect, useState } from 'react';
 import type { DoNotDisturb, NeedsYouItem } from '../../shared/models';
+import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
 import { estate } from '../estate';
 import { useAgents } from '../store/agents';
@@ -22,7 +23,9 @@ export function QuestionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'qu
   };
   return (
     <div className="question" role="group" aria-label="Question">
-      <p className="question-text">{item.question}</p>
+      <div className="question-text">
+        <Markdown text={item.question} />
+      </div>
       {item.options && (
         <div className="question-options">
           {item.options.map((o) => (
@@ -114,8 +117,15 @@ function Item({ item }: { item: NeedsYouItem }) {
         <PermissionPrompt p={{ requestId: item.requestId, tool: item.tool, input: item.input }} />
       )}
       {item.kind === 'question' && <QuestionCard item={item} />}
-      {item.kind === 'error' && <p className="ny-body msg-error">{item.message}</p>}
-      {item.kind === 'done' && <p className="ny-body">{item.summary}</p>}
+      {item.kind === 'error' && (
+        // Error messages come from the app and engines, not Markdown: shown as written.
+        <p className="ny-body ny-error-text msg-error">{item.message}</p>
+      )}
+      {item.kind === 'done' && (
+        <div className="ny-body">
+          <Markdown text={item.summary} />
+        </div>
+      )}
       <div className="ny-actions">
         {agent && (
           <button className="link" onClick={() => select(agent.id)}>

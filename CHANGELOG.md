@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.2 — Markdown in chat
+
+- Chat messages (yours, the agents', and replies as they stream in) are shown as Markdown: GitHub flavour (tables, task lists, strikethrough), with a single line break kept as typed. HTML in a message shows as text and is never rendered. https:// links open in your browser; other links show as plain text, and images show as their description, since the app loads nothing from the network.
+- The Needs-you panel shows finished work and the majordomo's questions as Markdown too, with their line breaks kept. Error messages stay as written, since they aren't Markdown. Windows notifications show the plain words, with the Markdown symbols and any HTML tags removed.
+- **Enter** sends; **Shift+Enter** makes a new line. Enter while an input method is still composing a character only finishes the character.
+- The message box clears once a message is sent. It used to put the text back every time; now it does only if sending fails.
+- New dependencies: `react-markdown`, `remark-gfm`, `remark-breaks` (no telemetry).
+
 ## 0.5.1 — Installable on Windows
 
 - `npm run make` builds a working installer (`TwoMaggotsEstateSetup.exe`, Squirrel, per-user). The packaged app now carries its runtime modules (better-sqlite3, node-pty, the Agent SDK and their dependencies, listed once in `runtime-modules.mjs`), without build-only files, other platforms' binaries, or the SDK's bundled Claude Code (it uses your installed `claude`).
