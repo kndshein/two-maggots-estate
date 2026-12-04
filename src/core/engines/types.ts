@@ -7,16 +7,32 @@ import type {
   AgentEvent,
   AgentStatus,
   EngineId,
+  EngineUsage,
   PermissionDecision,
   PermissionMode,
   PermissionRequest,
+  UsageLimit,
 } from '../../shared/agent-events';
 
-export type { AgentEvent, AgentStatus, EngineId, PermissionDecision, PermissionMode, PermissionRequest };
+export type {
+  AgentEvent,
+  AgentStatus,
+  EngineId,
+  EngineUsage,
+  PermissionDecision,
+  PermissionMode,
+  PermissionRequest,
+  UsageLimit,
+};
 
-export interface LoginStatus {
+/** `detail` says what's wrong when not ok; the plan and limits, when known, are shown alongside. */
+export interface LoginStatus extends EngineUsage {
   ok: boolean;
   detail: string;
+  /** Tells accounts apart (an opaque hash, never the email itself), when the CLI says who's signed in. */
+  account?: string;
+  /** Not ok because no one (or no subscription account) is signed in, rather than a check that failed. */
+  signedOut?: boolean;
 }
 
 export interface EngineInfo {

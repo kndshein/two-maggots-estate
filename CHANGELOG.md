@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0 — Plan first, then Claude works; time per issue
+
+- The Majordomo plans before doing. A new `plan` tool asks a Claude and an Antigravity agent in the room to plan a goal separately; the Majordomo hears back once both are in and compares them for you: what they agree on once, where they differ side by side. Questions go to the agent whose plan they're about (`delegate` with `phase: 'plan'`).
+- Work goes only to Claude agents, and only once you've written to the Majordomo after the agent's latest plan reached it (for plans asked together, the comparison of all of them), for the same issue; or for a short, direct command (`direct: true`). An `ask_papa` answer doesn't count, since it may be about something else. Plan reports lost to a quit or a failed send are sent again on the next start. Antigravity only plans and researches.
+- Tasks can name a Linear issue. Work on it happens on Linear's branch for it: the agent's worktree switches to that branch (from the remote, or the remote's default branch, as /start does), and refuses if there are uncommitted changes or another agent is on it. The agent's unused `estate/` branch is deleted only if it has nothing of its own.
+- Time per issue: Harvest runs one timer at a time, so the app records when each agent actually worked on each issue and, as each task finishes, tells the Majordomo the hours to log, one Harvest entry per issue. Different issues worked on at once each get their full time; overlapping work on one issue counts once, including against time already logged. Tasks running when you quit are logged on the next start; after a crash, when they stopped is unknown, so that time isn't counted.
+- The estate's Claude agents use some of your claude.ai Linear and Harvest tools without asking (in each session's own settings layer, not your settings files): looking things up, creating and updating issues, and logging finished time entries. Everything else still asks, including deleting, comments and anything else that notifies people, money, projects and clients, timers, editing time entries, sharing and merging, and any tool the connectors add later. Your own deny and ask rules still win.
+- Antigravity agents now run with `"toolPermission": "proceed-in-sandbox"` in your `agy` settings: commands that run in `agy`'s sandbox go ahead without asking, and without a sandbox it asks as before. `always-proceed`, and any value the app doesn't know asks first, is still refused.
+- The status bar shows every engine the same way: its plan, then how much of its weekly and 5-hour limits is left (hover for when they reset). Claude reports its limits with each reply and Antigravity its plan with each session, so the last ones known are kept across restarts, and forgotten when you sign out or switch to another account.
+- Fix: tables in chat no longer break words mid-word.
+
 ## 0.6.0 — Antigravity agents
 
 - Agents can now run on Google's **Antigravity CLI** (`agy`) as well as Claude Code. Pick the engine when adding an agent; Antigravity agents carry a label in the sidebar and chat header. The status bar shows each engine's sign-in, and Antigravity's weekly Gemini quota left.

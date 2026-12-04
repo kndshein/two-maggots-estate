@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { LoginStatus } from '../types';
 
 /**
@@ -18,6 +19,7 @@ export function parseAuthStatus(stdout: string): LoginStatus {
   if (s.loggedIn !== true) {
     return {
       ok: false,
+      signedOut: true,
       detail: 'Not logged in. Run `claude` in a terminal and log in with your Claude account.',
     };
   }
@@ -25,9 +27,16 @@ export function parseAuthStatus(stdout: string): LoginStatus {
     const method = typeof s.authMethod === 'string' ? s.authMethod : 'unknown';
     return {
       ok: false,
+      signedOut: true,
       detail: `Logged in with ${method}, not a Claude subscription. Two Maggots Estate won't start agents on API billing. Run \`claude auth login\` and pick your Claude account.`,
     };
   }
-  const plan = typeof s.subscriptionType === 'string' ? ` (${s.subscriptionType})` : '';
-  return { ok: true, detail: `Claude subscription${plan}` };
+  const type = typeof s.subscriptionType === 'string' && s.subscriptionType ? s.subscriptionType : null;
+  const who = [s.orgId, s.email].filter((v) => typeof v === 'string' && v).join('|');
+  return {
+    ok: true,
+    detail: 'Signed in',
+    plan: type ? `${type.charAt(0).toUpperCase()}${type.slice(1)}` : 'Subscription',
+    ...(who ? { account: createHash('sha256').update(who).digest('hex').slice(0, 16) } : {}),
+  };
 }

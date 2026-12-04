@@ -133,7 +133,7 @@ describe('NeedsYouService', () => {
   it('leaves work handed out by the majordomo to the majordomo', async () => {
     const lead = new LeadService({ agents, repos, rooms: new RoomRegistry(repos.rooms) });
     agents.ensureLead();
-    await lead.delegate({ room: 'Garden', task: PROMPTS.hello });
+    await lead.delegate({ room: 'Garden', task: PROMPTS.hello, direct: true });
     const majordomo = agents.lead();
     // The worker's finish goes to the majordomo, whose own finished turn is what the person hears about.
     await until(() => needsYou.list().some((i) => i.agentId === majordomo?.id && i.kind === 'done'));

@@ -32,7 +32,13 @@ npm start
 
 ## Using it
 
-1. The **Majordomo** at the top of the sidebar is open by default. Give it a goal: it sees your rooms and agents, hands tasks to them (adding an agent, or moving one to the right room, when needed), hears back when each finishes, and reports to you. It can't approve tool calls; agents still ask you.
+1. The **Majordomo** at the top of the sidebar is open by default. Give it a goal and it plans first, then works:
+   - **Plan:** a Claude agent and an Antigravity agent in the room each plan the goal on their own (Antigravity only ever plans and researches).
+   - **Compare:** when both are in, the Majordomo shows what they agree on once, and where they differ, each side by name. Ask questions, and it sends each to the agent whose plan it's about.
+   - **Work:** when you choose, only the Claude agent that planned it does the work. The app enforces this: work goes only to Claude agents, and only after you've replied to the Majordomo's comparison of the plans. The exception is a short, direct command, which the Majordomo decides counts as one.
+   - It can't approve tool calls; agents still ask you.
+   - **Linear and Harvest:** name a Linear issue in the goal and the Majordomo looks it up. Work then happens on Linear's branch for it, and when each task finishes, its time is logged to Harvest, one entry per issue. Harvest runs one timer at a time, so agents' time is logged afterwards instead of with timers. Different issues worked on at once each get their full time; two agents on the same issue at once count that time once.
+   - The estate's Claude agents (and the Majordomo) use some Linear and Harvest tools without asking: looking things up, creating and updating issues, and logging finished time entries. Everything else asks, including deleting, comments, money, timers, editing entries and merging, and any tool the connectors add later.
 2. Click **+ Room** and pick a git repo (or a workspace folder, optionally with repos attached).
 3. Click **+ Add agent** under the room, name it, pick its engine (Claude Code or Antigravity, once signed in), and optionally a model. Antigravity models are named like `gemini-4-hydrogen` or `Gemini 4 Hydrogen`; with none, it uses your Antigravity default. Antigravity agents show a label in the sidebar and chat header.
 4. You can message any agent directly. Type a message and press **Enter** (**Shift+Enter** for a new line). Messages can use Markdown. Tool calls ask first: click **Allow** or **Deny**. Click **Interrupt** (or press **Esc** twice) to stop a turn, and send a new message at any time to steer.
@@ -76,7 +82,9 @@ Phase 2 (the pixel office) is set aside for now. Phase 4's optional Claude Code 
 - When an agent finishes a task, the majordomo is told straight away and takes a turn, which uses a little of your plan.
 - A message sent while an agent works can, if it arrives just as the turn ends, run as a turn of its own while a queued agent starts: briefly one more turn than the concurrency cap.
 - Removing a room leaves any worktree with uncommitted changes on disk (clean ones are removed).
-- Antigravity's own rules let it write files in temp folders (and read files) without asking; it asks before other writes, commands, web access and MCP tools. The app refuses to run Antigravity agents if your `agy` settings have `"toolPermission": "always-proceed"` or `"proceed-in-sandbox"`.
+- Antigravity's own rules let it write files in temp folders (and read files) without asking; it asks before other writes, commands, web access and MCP tools. The app refuses to run Antigravity agents if your `agy` settings have `"toolPermission": "always-proceed"`, or a value it doesn't know asks first. With `"proceed-in-sandbox"`, commands that run in `agy`'s sandbox go ahead without asking.
 - The first time `agy` opens a folder in the terminal, it asks whether you trust it. Answering yes adds the folder to `trustedWorkspaces` in your own `agy` settings.
 - The majordomo itself is always Claude: its tools are served in-process, which only the Claude engine can use.
 - With Antigravity, a message sent mid-turn joins the turn under way rather than starting its own.
+- Antigravity asks before every shell command, even read-only ones like `git status`, unless your `agy` settings have `"toolPermission": "proceed-in-sandbox"` and its sandbox is available (on Windows: Windows 11 24H2 with the August 2026 update or later; `agy` ignores the setting without saying so where it isn't). With the sandbox, commands run without asking but can't write files: tried on Windows 11 26H2, even writes inside the project folder were refused. A command that needs more asks to run outside the sandbox.
+- Planners aren't put in the engines' own Plan modes: Claude's ends by asking to start the work, which would skip your choice. They're told to plan only, and anything that changes files still asks you.

@@ -165,10 +165,10 @@ describe('AgentManager', () => {
       const a = await capped.create({ roomId, name: 'Pip' });
       const b = await capped.create({ roomId, name: 'Moss' });
       await capped.send(a.id, PROMPTS.long);
-      await capped.send(b.id, PROMPTS.hello);
+      await capped.send(b.id, 'Water the plants');
       // Moss waits: its message is in the chat, but nothing has started for it.
       expect(repos.agents.get(b.id)?.status).toBe('queued');
-      expect(transcript(b.id)).toEqual([{ type: 'user', text: PROMPTS.hello }]);
+      expect(transcript(b.id)).toEqual([{ type: 'user', text: 'Water the plants' }]);
       expect(engine.started).toHaveLength(1);
       // A second message while queued goes with the first.
       await capped.send(b.id, 'and then?');
@@ -177,9 +177,7 @@ describe('AgentManager', () => {
       expect(engine.started).toHaveLength(2);
       expect(transcript(b.id)).toContainEqual({
         type: 'assistant',
-        text: `echo: ${PROMPTS.hello}
-
-and then?`,
+        text: 'echo: Water the plants\n\nand then?',
       });
     } finally {
       await capped.shutdown();

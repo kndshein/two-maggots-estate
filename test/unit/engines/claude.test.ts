@@ -117,6 +117,34 @@ describe('ClaudeEventMapper', () => {
     const next = mapper.map(m({ type: 'result', ...base, subtype: 'error_max_turns', is_error: true }));
     expect(next.find((e) => e.kind === 'turn_end')).toMatchObject({ result: 'error' });
   });
+
+  it('reports how much of each usage limit is left (as Claude sends it with each reply)', () => {
+    const mapper = new ClaudeEventMapper();
+    const rate = (info: unknown) =>
+      mapper.map(m({ type: 'rate_limit_event', ...base, rate_limit_info: info }));
+    expect(
+      rate({
+        status: 'allowed',
+        unifiedWindows: {
+          five_hour: { utilization: 0.03, resetsAt: 1796416200, status: 'allowed' },
+          seven_day: { utilization: 0.04, resetsAt: 1796958000, status: 'allowed' },
+          seven_day_opus: { utilization: 0.5 },
+        },
+      }),
+    ).toEqual([
+      {
+        kind: 'usage',
+        usage: {
+          limits: [
+            { window: '5-hour', leftPercent: 97, resetsAt: 1796416200000 },
+            { window: 'weekly', leftPercent: 96, resetsAt: 1796958000000 },
+          ],
+        },
+      },
+    ]);
+    // Without the windows (an older CLI), nothing is guessed.
+    expect(rate({ status: 'allowed', rateLimitType: 'five_hour' })).toEqual([]);
+  });
 });
 
 describe('statusForTool', () => {
@@ -157,6 +185,21 @@ describe('ClaudeEngine options', () => {
       expect(opts.cwd).toBe(process.cwd());
       expect(opts.abortController).toBeInstanceOf(AbortController);
       expect(opts.resume).toBeUndefined();
+      // Only listed Linear and Harvest tools run on their own; anything else (or added later) asks.
+      const allow = (opts.settings as { permissions: { allow: string[] } }).permissions.allow;
+      expect(allow).toEqual(
+        expect.arrayContaining(['mcp__claude_ai_Linear__get_issue', 'mcp__claude_ai_Harvest__log_time']),
+      );
+      for (const asks of [
+        'mcp__claude_ai_Linear',
+        'mcp__claude_ai_Harvest',
+        'mcp__claude_ai_Harvest__delete_time_entry',
+        'mcp__claude_ai_Harvest__start_timer',
+        'mcp__claude_ai_Linear__save_comment',
+        'mcp__claude_ai_Linear__merge_diff',
+      ]) {
+        expect(allow).not.toContain(asks);
+      }
       await session.stop();
     } finally {
       delete process.env.ANTHROPIC_API_KEY;
@@ -255,8 +298,19 @@ describe('Claude login check', () => {
       parseAuthStatus(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'max' })),
     ).toEqual({
       ok: true,
-      detail: 'Claude subscription (max)',
+      detail: 'Signed in',
+      plan: 'Max',
     });
+    // Accounts are told apart without keeping who they are.
+    const a = parseAuthStatus(
+      JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', email: 'a@x.test', orgId: 'o1' }),
+    );
+    const b = parseAuthStatus(
+      JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', email: 'b@x.test', orgId: 'o1' }),
+    );
+    expect(a.account).toMatch(/^[0-9a-f]{16}$/);
+    expect(a.account).not.toBe(b.account);
+    expect(JSON.stringify(a)).not.toContain('a@x.test');
   });
 
   it('refuses an API-key login', () => {

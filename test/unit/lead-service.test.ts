@@ -74,6 +74,7 @@ describe('LeadService (the majordomo’s tools)', () => {
     expect(leadStart?.appTools?.map((t) => t.name)).toEqual([
       'list_rooms',
       'list_agents',
+      'plan',
       'delegate',
       'check',
       'collect',
@@ -83,8 +84,8 @@ describe('LeadService (the majordomo’s tools)', () => {
   });
 
   it('creates an agent for a task, and tells the majordomo when it’s done', async () => {
-    const out = await lead.delegate({ room: 'garden', task: 'Water the plants' });
-    expect(out).toContain('Delegated to Pip in Garden');
+    const out = await lead.delegate({ direct: true, room: 'garden', task: 'Water the plants' });
+    expect(out).toContain('Delegated to Pip (Fake engine) in Garden');
     const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
     expect(pip.roomId).toBe(garden.id);
     expect(transcript(pip.id)[0]).toMatchObject({
@@ -118,17 +119,19 @@ describe('LeadService (the majordomo’s tools)', () => {
   it('moves an existing agent to the task’s room', async () => {
     const moss = await agents.create({ roomId: workshop.id, name: 'Moss' });
     // Moss keeps its context in the Workshop unless moving is asked for outright.
-    await expect(lead.delegate({ agent: 'moss', room: 'Garden', task: 'Weed the beds' })).rejects.toThrow(
-      /keeps its context there.*move: true/,
-    );
+    await expect(
+      lead.delegate({ direct: true, agent: 'moss', room: 'Garden', task: 'Weed the beds' }),
+    ).rejects.toThrow(/keeps its context there.*move: true/);
     expect(agents.get(moss.id)?.roomId).toBe(workshop.id);
-    await lead.delegate({ agent: 'moss', room: 'Garden', task: 'Weed the beds', move: true });
+    await lead.delegate({ direct: true, agent: 'moss', room: 'Garden', task: 'Weed the beds', move: true });
     expect(agents.get(moss.id)?.roomId).toBe(garden.id);
   });
 
   it('won’t give a busy agent more work, and cancels on request', async () => {
-    const out = await lead.delegate({ room: 'Workshop', name: 'Wren', task: PROMPTS.long });
-    await expect(lead.delegate({ agent: 'Wren', task: 'Something else' })).rejects.toThrow(/busy/);
+    const out = await lead.delegate({ direct: true, room: 'Workshop', name: 'Wren', task: PROMPTS.long });
+    await expect(lead.delegate({ direct: true, agent: 'Wren', task: 'Something else' })).rejects.toThrow(
+      /busy/,
+    );
     expect(await lead.cancel(delegationId(out))).toMatch(/Cancelled/);
     expect(lead.check(delegationId(out)).status).toBe('cancelled');
     await until(() => !agents.isBusy(agents.list().find((a) => a.name === 'Wren')?.id ?? ''));
@@ -139,6 +142,7 @@ describe('LeadService (the majordomo’s tools)', () => {
   it('stops re-delegating to an agent that keeps not finishing', async () => {
     for (let i = 0; i < 3; i++) {
       const out = await lead.delegate({
+        direct: true,
         room: 'Workshop',
         agent: i ? 'Wren' : undefined,
         name: 'Wren',
@@ -147,7 +151,9 @@ describe('LeadService (the majordomo’s tools)', () => {
       await lead.cancel(delegationId(out));
       await until(() => !agents.isBusy(agents.list().find((a) => a.name === 'Wren')?.id ?? ''));
     }
-    await expect(lead.delegate({ agent: 'Wren', task: 'Try again' })).rejects.toThrow(/ask the person/);
+    await expect(lead.delegate({ direct: true, agent: 'Wren', task: 'Try again' })).rejects.toThrow(
+      /ask the person/,
+    );
   });
 
   it('stops handing out tasks after the per-goal limit, until the person speaks again', async () => {
@@ -160,11 +166,13 @@ describe('LeadService (the majordomo’s tools)', () => {
       });
       repos.delegations.finish(d.id, 'done', 'ok');
     }
-    await expect(lead.delegate({ room: 'Workshop', task: 'One more' })).rejects.toThrow(
+    await expect(lead.delegate({ direct: true, room: 'Workshop', task: 'One more' })).rejects.toThrow(
       /report back to the person/,
     );
     await agents.send(majordomo.id, PROMPTS.hello);
-    await expect(lead.delegate({ room: 'Workshop', task: 'New goal' })).resolves.toContain('Delegated');
+    await expect(lead.delegate({ direct: true, room: 'Workshop', task: 'New goal' })).resolves.toContain(
+      'Delegated',
+    );
   });
 
   it('closes a delegation whose agent is interrupted while still queued', async () => {
@@ -173,7 +181,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       const a = await agents.create({ roomId: workshop.id, name });
       await agents.send(a.id, PROMPTS.long);
     }
-    const out = await lead.delegate({ room: 'Garden', name: 'Wren', task: 'Later' });
+    const out = await lead.delegate({ direct: true, room: 'Garden', name: 'Wren', task: 'Later' });
     const wren = agents.list().find((a) => a.name === 'Wren') as Agent;
     expect(repos.agents.get(wren.id)?.status).toBe('queued');
     await agents.interrupt(wren.id);
@@ -188,7 +196,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       await agents.send(a.id, PROMPTS.long);
       busy.push(a);
     }
-    const out = await lead.delegate({ room: 'Garden', name: 'Wren', task: 'Later' });
+    const out = await lead.delegate({ direct: true, room: 'Garden', name: 'Wren', task: 'Later' });
     loginOk = false; // its session can't start once a slot frees
     await agents.interrupt(busy[0]?.id ?? '');
     await until(() => lead.check(delegationId(out)).status === 'failed');
@@ -242,7 +250,12 @@ describe('LeadService with more than one engine', () => {
   });
 
   it('hands a task to a new agent on the engine asked for, which reports back', async () => {
-    const out = await lead.delegate({ room: 'Garden', task: PROMPTS.hello, engine: 'antigravity' });
+    const out = await lead.delegate({
+      room: 'Garden',
+      task: PROMPTS.hello,
+      engine: 'antigravity',
+      phase: 'plan',
+    });
     const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
     expect(pip.engine).toBe('antigravity');
     await until(() => lead.check(delegationIdOf(out)).status === 'done');

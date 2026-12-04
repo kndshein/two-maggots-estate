@@ -47,6 +47,81 @@ export interface ClaudeEngineDeps {
   stopTimeoutMs?: number;
 }
 
+const HARVEST = 'mcp__claude_ai_Harvest';
+const LINEAR = 'mcp__claude_ai_Linear';
+
+/**
+ * The person's claude.ai Linear and Harvest connectors: these tools run
+ * without asking, so agents can look things up, update issues and log time on
+ * their own. Listed one by one rather than the whole connector, so anything
+ * else (deleting, comments and other things that notify people, money,
+ * projects, clients, timers, editing entries, sharing, merging) and any tool a
+ * connector adds later still asks. The person's own deny and ask rules still
+ * win. These go in each session's own settings layer: the person's settings
+ * files aren't touched.
+ */
+export const CONNECTOR_PERMISSIONS = {
+  allow: [
+    ...[
+      'get_account_settings',
+      'get_expense',
+      'get_invoice',
+      'get_project_budget',
+      'get_running_timer',
+      'get_time_report',
+      'list_clients',
+      'list_expense_categories',
+      'list_expenses',
+      'list_invoices',
+      'list_project_assignments',
+      'list_projects',
+      'list_tasks',
+      'list_time_entries',
+      'list_users',
+      'search_help_center',
+      // A finished entry only: timers would stop the person's own.
+      'log_time',
+    ].map((t) => `${HARVEST}__${t}`),
+    ...[
+      'extract_images',
+      'get_attachment',
+      'get_diff',
+      'get_diff_threads',
+      'get_document',
+      'get_initiative',
+      'get_issue',
+      'get_issue_status',
+      'get_milestone',
+      'get_project',
+      'get_release',
+      'get_release_note',
+      'get_status_updates',
+      'get_team',
+      'get_template',
+      'get_user',
+      'get_workspace',
+      'list_comments',
+      'list_cycles',
+      'list_diffs',
+      'list_documents',
+      'list_initiatives',
+      'list_issue_labels',
+      'list_issue_statuses',
+      'list_issues',
+      'list_milestones',
+      'list_project_labels',
+      'list_projects',
+      'list_teams',
+      'list_templates',
+      'list_users',
+      'search_documentation',
+      'whoami',
+      // Creating and updating issues (status, branch, the monthly upkeep ones).
+      'save_issue',
+    ].map((t) => `${LINEAR}__${t}`),
+  ],
+};
+
 /** The name app tools are served under: the model sees them as `mcp__estate__<tool>`. */
 export const APP_MCP_NAME = 'estate';
 
@@ -176,6 +251,7 @@ class ClaudeSession implements AgentSession {
       settingSources: cfg.settingSources,
       systemPrompt: { type: 'preset', preset: 'claude_code', append: opts.systemPromptAppend },
       includePartialMessages: true,
+      settings: { permissions: CONNECTOR_PERMISSIONS },
       canUseTool: (toolName, input, { signal }) => this.askPermission(toolName, input, signal),
     };
     if (opts.model) options.model = opts.model;

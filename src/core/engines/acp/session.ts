@@ -3,7 +3,14 @@
 
 import { randomUUID } from 'node:crypto';
 import { AsyncQueue } from '../../util/async-queue';
-import type { AgentEvent, AgentSession, PermissionDecision, PermissionMode, StartOptions } from '../types';
+import type {
+  AgentEvent,
+  AgentSession,
+  EngineUsage,
+  PermissionDecision,
+  PermissionMode,
+  StartOptions,
+} from '../types';
 import { AcpConnection, AcpError, methodNotFound, type AcpTransport } from './connection';
 import { AcpEventMapper, statusForKind, toolName, type AcpToolCall } from './mapper';
 
@@ -15,6 +22,8 @@ export interface AcpFlavour {
   sessionMeta(opts: StartOptions): Record<string, unknown> | undefined;
   /** Checks a new or resumed session (say, that it's on a subscription). A string refuses it. */
   refuse?(result: Record<string, unknown>): string | undefined;
+  /** The account's plan (or limits) from a new or resumed session's result, if it says. */
+  usage?(result: Record<string, unknown>): EngineUsage | undefined;
   /** Shown when the CLI says it isn't signed in. */
   signInHint: string;
   handshakeTimeoutMs: number;
@@ -160,6 +169,8 @@ export class AcpSession implements AgentSession {
     }
     const refused = flavour.refuse?.(result ?? {});
     if (refused) throw new Error(refused);
+    const usage = flavour.usage?.(result ?? {});
+    if (usage) this.emit([{ kind: 'usage', usage }]);
 
     // Always set the mode: the CLI's own default could approve tools by itself.
     await this.applyMode(opts.permissionMode ?? 'default');

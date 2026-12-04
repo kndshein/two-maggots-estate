@@ -76,6 +76,15 @@ export function roleForBody(body: MessageBody): MessageRole {
   }
 }
 
+/** The Linear issue a task is for, as the majordomo looked it up. */
+export interface IssueRef {
+  id: string;
+  title: string;
+  url: string;
+  /** Linear's git branch name for the issue. */
+  branch?: string;
+}
+
 /** A task the majordomo handed to a worker. */
 export interface Delegation {
   id: string;
@@ -83,9 +92,20 @@ export interface Delegation {
   workerAgentId: string;
   task: string;
   status: 'running' | 'done' | 'failed' | 'cancelled';
+  /** 'plan': work out how (any engine). 'work': do it (Claude only). */
+  phase: 'plan' | 'work';
+  /** Plans asked of several agents at once share this. */
+  planGroup: string | null;
+  issue: IssueRef | null;
   resultText: string | null;
   createdAt: number;
+  /** When the agent actually started on it (not while queued). */
+  startedAt: number | null;
   finishedAt: number | null;
+  /** Whether its time has been handed to the majordomo to log. */
+  timeReported: boolean;
+  /** When its answer (for a plan group, the comparison) reached the majordomo. */
+  reportedAt: number | null;
 }
 
 /** What a Needs-you item is about. */

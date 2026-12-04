@@ -39,8 +39,16 @@ describe('Antigravity sign-in check', () => {
       'Gemini Models\tWeekly Limit Remaining\t87%\t2026-12-11T05:43:53Z\nGemini Models\tFive Hour Limit Remaining\t100%\t…';
     expect(parseUsage(signedIn)).toEqual({
       ok: true,
-      detail: 'Signed in (Gemini: 87% of the weekly limit left)',
+      detail: 'Signed in',
+      limits: [
+        { window: 'weekly', leftPercent: 87, resetsAt: Date.parse('2026-12-11T05:43:53Z') },
+        { window: '5-hour', leftPercent: 100 },
+      ],
     });
+    // Other model groups' limits aren't Antigravity agents' default.
+    expect(
+      parseUsage('Claude and GPT models\tWeekly Limit Remaining\t10%\t1970-01-01T00:00:00Z').limits,
+    ).toEqual([]);
     expect(
       parseUsage('Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.'),
     ).toMatchObject({
@@ -60,10 +68,10 @@ describe('Antigravity sign-in check', () => {
       return file;
     };
 
-    it.each(['always-proceed', 'proceed-in-sandbox'])('%s', (value) => {
+    it.each(['always-proceed', 'Always-Proceed', 'some-new-mode'])('%s', (value) => {
       expect(unsafeSettings(settings(JSON.stringify({ toolPermission: value })))).toMatch(value);
     });
-    it.each(['request-review', 'strict'])('but not %s', (value) => {
+    it.each(['request-review', 'strict', 'proceed-in-sandbox'])('but not %s', (value) => {
       expect(unsafeSettings(settings(JSON.stringify({ toolPermission: value })))).toBeUndefined();
     });
     it('or a missing or broken file', () => {
@@ -170,6 +178,12 @@ describe('Antigravity sessions (fake agy)', () => {
     expect(log.events).toContainEqual(
       expect.objectContaining({ kind: 'error', message: expect.stringMatching(/"auto" mode/) }),
     );
+  });
+
+  it('reports the Google plan the login is on', async () => {
+    const log = await start();
+    await until(() => log.events.some((e) => e.kind === 'usage'));
+    expect(log.events).toContainEqual({ kind: 'usage', usage: { plan: 'Google AI Pro' } });
   });
 
   it('refuses a login without a Google plan (API key or cloud billing)', async () => {

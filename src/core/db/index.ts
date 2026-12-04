@@ -8,6 +8,7 @@ import {
   type Agent,
   type ChatMessage,
   type Delegation,
+  type IssueRef,
   type NeedsYouItem,
   type NeedsYouKind,
   type NeedsYouPayload,
@@ -323,6 +324,21 @@ interface DelegationRow {
   result_text: string | null;
   created_at: number;
   finished_at: number | null;
+  phase: Delegation['phase'];
+  plan_group: string | null;
+  issue_json: string | null;
+  started_at: number | null;
+  time_reported: number;
+  reported_at: number | null;
+}
+
+function parseIssue(json: string | null): IssueRef | null {
+  if (!json) return null;
+  try {
+    return JSON.parse(json) as IssueRef;
+  } catch {
+    return null;
+  }
 }
 
 function toDelegation(r: DelegationRow): Delegation & { goalId: string } {
@@ -333,22 +349,46 @@ function toDelegation(r: DelegationRow): Delegation & { goalId: string } {
     goalId: r.goal_id,
     task: r.task,
     status: r.status,
+    phase: r.phase,
+    planGroup: r.plan_group,
+    issue: parseIssue(r.issue_json),
     resultText: r.result_text,
     createdAt: r.created_at,
+    startedAt: r.started_at,
     finishedAt: r.finished_at,
+    timeReported: r.time_reported === 1,
+    reportedAt: r.reported_at,
   };
 }
 
 export class DelegationRepo {
   constructor(private readonly db: Db) {}
 
-  create(input: { leadAgentId: string; workerAgentId: string; goalId: string; task: string }): Delegation {
+  create(input: {
+    leadAgentId: string;
+    workerAgentId: string;
+    goalId: string;
+    task: string;
+    phase?: Delegation['phase'];
+    planGroup?: string;
+    issue?: IssueRef;
+  }): Delegation {
     const id = randomUUID();
     this.db
       .prepare(
-        "INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at) VALUES (?, ?, ?, ?, ?, 'running', ?)",
+        "INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at, phase, plan_group, issue_json) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)",
       )
-      .run(id, input.leadAgentId, input.workerAgentId, input.goalId, input.task, Date.now());
+      .run(
+        id,
+        input.leadAgentId,
+        input.workerAgentId,
+        input.goalId,
+        input.task,
+        Date.now(),
+        input.phase ?? 'work',
+        input.planGroup ?? null,
+        input.issue ? JSON.stringify(input.issue) : null,
+      );
     return this.get(id) as Delegation;
   }
 
@@ -380,11 +420,48 @@ export class DelegationRepo {
     return (this.db.prepare(sql).all(...args) as DelegationRow[]).map(toDelegation);
   }
 
-  /** Ends every running delegation (on app start, when nothing can still be running). Returns how many. */
-  finishAllRunning(status: Exclude<Delegation['status'], 'running'>, resultText: string): number {
+  /**
+   * Ends every running delegation. `endKnown: false` (on start, after a crash):
+   * when they really stopped is unknown, so their time isn't logged rather
+   * than counting the time the app was closed. Returns how many.
+   */
+  finishAllRunning(
+    status: Exclude<Delegation['status'], 'running'>,
+    resultText: string,
+    opts: { endKnown: boolean } = { endKnown: true },
+  ): number {
     return this.db
-      .prepare("UPDATE delegations SET status = ?, result_text = ?, finished_at = ? WHERE status = 'running'")
-      .run(status, resultText, Date.now()).changes;
+      .prepare(
+        "UPDATE delegations SET status = @status, result_text = @text, finished_at = @now, time_reported = CASE WHEN @known THEN time_reported ELSE 1 END, started_at = CASE WHEN @known THEN started_at ELSE NULL END WHERE status = 'running'",
+      )
+      .run({ status, text: resultText, now: Date.now(), known: opts.endKnown ? 1 : 0 }).changes;
+  }
+
+  /** The agent's turn on it started (the first time only: a steer doesn't restart it). */
+  markStarted(id: string, at: number): void {
+    this.db.prepare('UPDATE delegations SET started_at = ? WHERE id = ? AND started_at IS NULL').run(at, id);
+  }
+
+  /** Their answers reached the majordomo. */
+  markReported(ids: string[], at: number): void {
+    const stmt = this.db.prepare(
+      'UPDATE delegations SET reported_at = ? WHERE id = ? AND reported_at IS NULL',
+    );
+    for (const id of ids) stmt.run(at, id);
+  }
+
+  markTimeReported(ids: string[], reported = true): void {
+    const stmt = this.db.prepare('UPDATE delegations SET time_reported = ? WHERE id = ?');
+    for (const id of ids) stmt.run(reported ? 1 : 0, id);
+  }
+
+  /** Delegations asked together as one plan. */
+  group(planGroup: string): Array<Delegation & { goalId: string }> {
+    return (
+      this.db
+        .prepare('SELECT * FROM delegations WHERE plan_group = ? ORDER BY created_at, rowid')
+        .all(planGroup) as DelegationRow[]
+    ).map(toDelegation);
   }
 
   finish(id: string, status: Exclude<Delegation['status'], 'running'>, resultText: string | null): void {

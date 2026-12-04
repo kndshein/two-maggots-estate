@@ -15,6 +15,9 @@ import type { AppEvent } from '../../shared/ipc';
 import type { DoNotDisturb, NeedsYouItem, NeedsYouPayload } from '../../shared/models';
 import { plainText } from './plain-text';
 
+/** What a question gets when its turn ends unanswered. */
+const NO_ANSWER = "The person didn't answer before the turn ended.";
+
 export const DND_SETTING = 'notify.dnd';
 export const DEFAULT_DND: DoNotDisturb = { enabled: false, start: '22:00', end: '08:00' };
 
@@ -171,7 +174,7 @@ export class NeedsYouService {
     for (const q of open) {
       const reply = this.answers.get(q.id);
       this.answers.delete(q.id);
-      reply?.("The person didn't answer before the turn ended.");
+      reply?.(NO_ANSWER);
     }
   }
 

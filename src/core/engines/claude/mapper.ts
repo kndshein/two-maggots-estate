@@ -2,12 +2,37 @@
 // the Agent SDK's message shapes.
 
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { statusForTool, type AgentEvent, type AgentStatus } from '../types';
+import { statusForTool, type AgentEvent, type AgentStatus, type UsageLimit } from '../types';
 
 /** Auth sources that mean a subscription login. Anything else is refused (hard rule 1). */
 const SUBSCRIPTION_KEY_SOURCES = new Set(['oauth', 'none']);
 
 const SUMMARY_MAX = 200;
+
+const WINDOWS: Record<string, UsageLimit['window']> = { five_hour: '5-hour', seven_day: 'weekly' };
+
+/**
+ * A subscription's usage limits, which come with every reply. `unifiedWindows`
+ * (each window's share used) isn't in the SDK's types yet, so it's read with care.
+ */
+function usageEvent(info: unknown): AgentEvent[] {
+  const windows = (info as { unifiedWindows?: unknown } | undefined)?.unifiedWindows;
+  if (!windows || typeof windows !== 'object') return [];
+  const limits: UsageLimit[] = [];
+  for (const [key, w] of Object.entries(windows as Record<string, unknown>)) {
+    const window = WINDOWS[key];
+    const used = (w as { utilization?: unknown } | null)?.utilization;
+    if (!window || typeof used !== 'number' || !Number.isFinite(used)) continue;
+    const resetsAt = (w as { resetsAt?: unknown }).resetsAt;
+    limits.push({
+      window,
+      leftPercent: Math.round(Math.min(1, Math.max(0, 1 - used)) * 100),
+      // The SDK gives seconds.
+      ...(typeof resetsAt === 'number' ? { resetsAt: resetsAt * 1000 } : {}),
+    });
+  }
+  return limits.length ? [{ kind: 'usage', usage: { limits } }] : [];
+}
 
 /**
  * Turns SDK messages into AgentEvents. Stateful: it tracks the current status
@@ -44,6 +69,8 @@ export class ClaudeEventMapper {
         return this.mapUser(msg);
       case 'result':
         return this.mapResult(msg);
+      case 'rate_limit_event':
+        return usageEvent(msg.rate_limit_info);
       default:
         return [];
     }

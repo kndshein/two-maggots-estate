@@ -7,6 +7,7 @@ import {
   PERMISSION_MODES,
   type AgentEvent,
   type EngineId,
+  type EngineUsage,
   type PermissionDecision,
 } from './agent-events';
 import type { Agent, ChatMessage, DoNotDisturb, NeedsYouItem, Room } from './models';
@@ -87,11 +88,13 @@ export const schemas = {
 export type Channel = keyof typeof schemas;
 export type Input<C extends Channel> = z.input<(typeof schemas)[C]>;
 
-export interface EngineLogin {
+export interface EngineLogin extends EngineUsage {
   engine: EngineId;
   displayName: string;
   ok: boolean;
   detail: string;
+  /** When the limits were reported (they may be from an earlier run). */
+  limitsAt?: number;
   checkedAt: number;
 }
 

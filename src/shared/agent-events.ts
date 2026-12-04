@@ -29,7 +29,25 @@ export type AgentEvent =
   | { kind: 'permission_request'; requestId: string; tool: string; input: unknown }
   | { kind: 'status'; status: AgentStatus }
   | { kind: 'turn_end'; result: 'success' | 'error' | 'interrupted'; text?: string }
-  | { kind: 'error'; message: string };
+  | { kind: 'error'; message: string }
+  /** The account's plan or usage limits, as the engine reports them mid-session. */
+  | { kind: 'usage'; usage: EngineUsage };
+
+/** How much of one usage limit is left. */
+export interface UsageLimit {
+  window: '5-hour' | 'weekly';
+  /** 0–100. */
+  leftPercent: number;
+  /** Epoch ms, if known. */
+  resetsAt?: number;
+}
+
+/** What an engine tells about the account: shown the same way for every engine. */
+export interface EngineUsage {
+  /** Like "Claude Max" or "Google AI Pro". */
+  plan?: string;
+  limits?: UsageLimit[];
+}
 
 /**
  * How an agent asks before using tools. Never 'bypassPermissions': only a

@@ -15,6 +15,9 @@ import { realFolder, RoomRegistry } from '../core/rooms/room-registry';
 import { TerminalService, type SpawnPty, type TerminalEvents } from '../core/terminal/terminal-service';
 import type { EngineLogin } from '../shared/ipc';
 import { DB_FILE } from './legacy-data';
+import { Logins } from './logins';
+
+const CLOSED_MID_TASK = 'The app was closed before this task finished.';
 
 export interface App {
   repos: Repos;
@@ -46,7 +49,10 @@ export function createApp(opts: {
   // Nothing is live after a restart; agents resume their session on the next message.
   repos.agents.resetStatuses();
   // Tasks the majordomo handed out before a quit can't still be running.
-  repos.delegations.finishAllRunning('cancelled', 'The app was closed before this task finished.');
+  // Only left running by a crash (a normal quit closes them): when they stopped is unknown.
+  repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK, {
+    endKnown: false,
+  });
 
   const hub = new EventHub();
   const rooms = new RoomRegistry(repos.rooms);
@@ -54,14 +60,18 @@ export function createApp(opts: {
     claude: new ClaudeEngine(),
     antigravity: new AntigravityEngine(),
   };
-  const loginState = new Map<EngineId, EngineLogin>();
+  const loginBoard = new Logins({
+    engines,
+    settings: repos.settings,
+    publish: (logins) => hub.publish({ type: 'login-changed', logins }),
+  });
 
   const agents = new AgentManager({
     repos,
     rooms,
     hub,
     engines,
-    loginStatus: (engine): LoginStatus | undefined => loginState.get(engine),
+    loginStatus: (engine): LoginStatus | undefined => loginBoard.get(engine),
     worktreesDir: join(dataDir, 'worktrees'),
     leadDir: join(dataDir, 'majordomo'),
     concurrency: (engine) => {
@@ -90,26 +100,11 @@ export function createApp(opts: {
     },
   });
 
-  const logins = () => [...loginState.values()];
-
-  async function refreshLogins(): Promise<EngineLogin[]> {
-    await Promise.all(
-      Object.values(engines).map(async (engine) => {
-        const status = await engine.checkLogin();
-        loginState.set(engine.id, {
-          engine: engine.id,
-          displayName: engine.displayName,
-          ok: status.ok,
-          detail: status.detail,
-          checkedAt: Date.now(),
-        });
-        // Each as it comes: one slow check (agy usage goes online) doesn't hold up the rest.
-        hub.publish({ type: 'login-changed', logins: logins() });
-      }),
-    );
-    hub.publish({ type: 'login-changed', logins: logins() });
-    return logins();
-  }
+  agents.onUsage((engine, usage) => loginBoard.reported(engine, usage));
+  agents.onTurnEnd((agentId) => {
+    const engine = repos.agents.get(agentId)?.engine;
+    if (engine) loginBoard.turnEnded(engine);
+  });
 
   return {
     repos,
@@ -119,9 +114,11 @@ export function createApp(opts: {
     lead,
     needsYou,
     terminals,
-    logins,
-    refreshLogins,
+    logins: () => loginBoard.list(),
+    refreshLogins: () => loginBoard.refreshAll(),
     async close() {
+      // With their real end time, so the time worked is logged on the next start.
+      repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK);
       terminals.closeAll();
       needsYou.close();
       await agents.shutdown();

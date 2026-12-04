@@ -6,7 +6,14 @@
 // Guardrails: only the majordomo gets these tools (one level deep); nothing
 // here can answer a permission prompt; at most 5 agents per goal and 5 tasks
 // out at once; an agent that fails 3 tasks in a row needs the person.
+//
+// Plan first, then work (the person's way of working): `plan` asks a Claude
+// and an Antigravity agent for a plan each; the majordomo compares them for the
+// person. Work goes only to Claude agents, and only once the person has
+// replied after a plan (or for a short, direct command). Antigravity only plans
+// and researches.
 
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { MAJORDOMO_NAME, type AgentManager, type TurnResult } from '../agents/agent-manager';
 import type { Repos } from '../db';
@@ -14,7 +21,8 @@ import type { AppTool, EngineId } from '../engines/types';
 import { AVAILABLE_ENGINES } from '../../shared/agent-events';
 import type { RoomRegistry } from '../rooms/room-registry';
 import { uncommittedFiles } from '../rooms/worktrees';
-import type { Agent, Delegation, Room } from '../../shared/models';
+import type { Agent, Delegation, IssueRef, Room } from '../../shared/models';
+import { hoursByIssue } from './time';
 
 export const MAX_OUT = 5;
 export const MAX_AGENTS_PER_GOAL = 5;
@@ -42,9 +50,37 @@ const NAMES = [
 ];
 
 const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…` : t);
+
+/** A git branch name that can't be read as an option or escape the refs. */
+const BRANCH = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,200}$/;
+
+const issueInput = z
+  .object({
+    id: z.string().min(1).max(40).describe('Like GRN-42.'),
+    title: z.string().min(1).max(500),
+    url: z.string().url().max(500),
+    branch: z.string().regex(BRANCH).optional().describe("Linear's git branch name for the issue."),
+  })
+  .optional()
+  .describe('The Linear issue this is for, from get_issue. Its time is logged to Harvest per issue.');
+
+const PLAN_NOTE =
+  "Plan only, don't do it yet: don't edit files, run commands that change anything, or create or change anything in Linear, Harvest or GitHub. Reading code, searching and research are fine. Lay out the options, check whether each is viable and what it affects downstream, and recommend one. End with your recommended plan as a numbered list. (From the majordomo: the person chooses before any work starts.)";
+const WORK_NOTE =
+  "(From the majordomo. When you're done, end with a short summary of what you did and anything left open.)";
 const json = (v: unknown) => JSON.stringify(v, null, 2);
 
 export class LeadService {
+  /** Plan groups still being handed out: not reported until all are asked. */
+  private openGroups = new Set<string>();
+  /** Plan groups being reported to the majordomo (or already were): never twice. */
+  private reportedGroups = new Set<string>();
+  /**
+   * Agents being handed a task: switching branches takes a while, and a second
+   * delegate meanwhile mustn't give the same agent another one.
+   */
+  private claimed = new Set<string>();
+
   constructor(
     private readonly deps: {
       agents: AgentManager;
@@ -55,6 +91,10 @@ export class LeadService {
     },
   ) {
     deps.agents.onTurnEnd((agentId, result) => this.turnEnded(agentId, result));
+    deps.agents.onTurnStart((agentId, at) => {
+      const d = deps.repos.delegations.list({ workerAgentId: agentId, status: 'running' })[0];
+      if (d) deps.repos.delegations.markStarted(d.id, at);
+    });
   }
 
   tools(): AppTool[] {
@@ -73,9 +113,20 @@ export class LeadService {
         run: async () => json({ agents: this.listAgents(), engines: this.deps.agents.engines() }),
       },
       {
+        name: 'plan',
+        description:
+          'Asks for plans before any work: a Claude agent and an Antigravity agent in `room` each plan the task separately (idle ones there, or new ones). You get one message when both are in; compare them for the person. Nothing is changed while planning.',
+        input: {
+          task: z.string().min(1).max(20_000).describe('What to plan, with enough context to do it alone.'),
+          room: z.string().max(200).describe('Room id or name.'),
+          issue: issueInput,
+        },
+        run: async (a) => this.plan(a as Parameters<LeadService['plan']>[0]),
+      },
+      {
         name: 'delegate',
         description:
-          'Hands a task to an agent. Give `agent` to use an existing one where it is, or just `room` to create a new agent there (optionally named `name`). Agents keep their context in their room: to move one to a different `room`, you must also pass `move: true`, and it starts fresh there. Returns a delegation id. You get a message when the agent finishes.',
+          "Hands a task to an agent. `phase: 'plan'` asks it to plan (any engine; use it for follow-up questions to the agent that planned). `phase: 'work'` (the default) has it do the work: Claude agents only, and only after the person has replied to a plan from that agent, or with `direct: true` for a short, direct command from the person. Give `agent` to use an existing one where it is, or just `room` to create a new agent there (optionally named `name`). Agents keep their context in their room: to move one to a different `room`, you must also pass `move: true`, and it starts fresh there. Returns a delegation id. You get a message when the agent finishes.",
         input: {
           task: z.string().min(1).max(20_000).describe('What to do, with enough context to do it alone.'),
           room: z.string().max(200).optional().describe('Room id or name.'),
@@ -91,6 +142,12 @@ export class LeadService {
             .boolean()
             .optional()
             .describe('Move `agent` to `room`. Only when nothing in that room fits: it loses its session.'),
+          phase: z.enum(['plan', 'work']).optional().describe("Default 'work'."),
+          issue: issueInput,
+          direct: z
+            .boolean()
+            .optional()
+            .describe('Work without a plan: only for a short, direct command from the person.'),
         },
         run: async (a) => this.delegate(a as Parameters<LeadService['delegate']>[0]),
       },
@@ -171,8 +228,14 @@ export class LeadService {
     name?: string;
     move?: boolean;
     engine?: EngineId;
+    phase?: Delegation['phase'];
+    issue?: IssueRef;
+    direct?: boolean;
+    /** Set by `plan` for the agents it asks together. */
+    planGroup?: string;
   }): Promise<string> {
     const { agents, repos } = this.deps;
+    const phase = args.phase ?? 'work';
     const lead = agents.lead();
     if (!lead) throw new Error('There is no majordomo.');
     if (repos.delegations.list({ status: 'running' }).length >= MAX_OUT) {
@@ -197,6 +260,20 @@ export class LeadService {
       if (!engine.ready) throw new Error(`${engine.name} isn't ready: ${engine.detail}`);
     }
 
+    if (phase === 'work') {
+      // Antigravity plans and researches; only Claude does the work.
+      if (existing ? existing.engine !== 'claude' : args.engine && args.engine !== 'claude') {
+        throw new Error(
+          `Work goes to Claude agents only; ${existing?.name ?? 'Antigravity'} only plans and researches. Hand the work to the Claude agent that planned it.`,
+        );
+      }
+      if (!args.direct && !(existing && this.planChosen(lead.id, existing.id, args.issue))) {
+        throw new Error(
+          'Work starts only once the person has seen a plan and replied: use plan first, report back, then hand the work to the Claude agent that planned it after they answer. For a short, direct command from the person, pass direct: true.',
+        );
+      }
+    }
+
     if (existing && room && existing.roomId !== room.id && !args.move) {
       throw new Error(
         `${existing.name} works in ${this.roomName(existing)} and keeps its context there; moving it to ${room.name} starts it fresh. Use an agent already in ${room.name}, or a new one there (leave out agent). If moving ${existing.name} really is best, call delegate again with move: true.`,
@@ -204,11 +281,10 @@ export class LeadService {
     }
 
     if (existing) {
-      if (agents.isBusy(existing.id)) {
+      if (agents.isBusy(existing.id) || this.claimed.has(existing.id)) {
         throw new Error(`${existing.name} is busy with something else. Pick another agent, or wait.`);
       }
-      const recent = repos.delegations.list({ workerAgentId: existing.id }).slice(0, MAX_FAILURES_IN_A_ROW);
-      if (recent.length === MAX_FAILURES_IN_A_ROW && recent.every((d) => d.status !== 'done')) {
+      if (this.struggling(existing.id)) {
         throw new Error(
           `${existing.name} hasn't finished any of its last ${MAX_FAILURES_IN_A_ROW} tasks. Stop and ask the person how to go on.`,
         );
@@ -229,6 +305,20 @@ export class LeadService {
       );
     }
 
+    if (existing) this.claimed.add(existing.id);
+    try {
+      return await this.handOver(args, { phase, lead, room, existing, goalId });
+    } finally {
+      if (existing) this.claimed.delete(existing.id);
+    }
+  }
+
+  private async handOver(
+    args: Parameters<LeadService['delegate']>[0],
+    ctx: { phase: Delegation['phase']; lead: Agent; room?: Room; existing?: Agent; goalId: string },
+  ): Promise<string> {
+    const { agents, repos } = this.deps;
+    const { phase, lead, room, existing, goalId } = ctx;
     let worker: Agent;
     if (existing) {
       worker = room && existing.roomId !== room.id ? await agents.move(existing.id, room.id) : existing;
@@ -236,8 +326,16 @@ export class LeadService {
       worker = await agents.create({
         roomId: (room as Room).id,
         name: args.name?.trim() || this.freeName(),
-        engine: args.engine,
+        engine: phase === 'work' ? 'claude' : args.engine,
       });
+    }
+    // Work on an issue happens on Linear's branch for it.
+    let branchNote = '';
+    if (phase === 'work' && args.issue?.branch && worker.branch !== args.issue.branch) {
+      worker = await agents.useBranch(worker.id, args.issue.branch);
+      if (worker.branch === args.issue.branch) {
+        branchNote = `\n\nYour worktree is now on the branch "${worker.branch}", Linear's branch for ${args.issue.id}.`;
+      }
     }
 
     const d = repos.delegations.create({
@@ -245,24 +343,144 @@ export class LeadService {
       workerAgentId: worker.id,
       goalId,
       task: args.task,
+      phase,
+      planGroup: args.planGroup,
+      issue: args.issue,
     });
     try {
       await agents.send(
         worker.id,
-        `${args.task}\n\n(From the majordomo. When you're done, end with a short summary of what you did and anything left open.)`,
-        { from: MAJORDOMO_NAME },
+        `${args.task}${branchNote}\n\n${phase === 'plan' ? PLAN_NOTE : WORK_NOTE}`,
+        {
+          from: MAJORDOMO_NAME,
+        },
       );
     } catch (err) {
+      // It never got going: no time to log, and the majordomo hears from this throw.
       repos.delegations.finish(d.id, 'failed', (err as Error).message);
+      repos.delegations.markTimeReported([d.id]);
+      repos.delegations.markReported([d.id], Date.now());
       throw err;
     }
     const roomName = this.roomName(worker);
-    agents.note(lead.id, `Handed to ${worker.name} in ${roomName}: ${clip(args.task, 200)}`, worker.id);
+    agents.note(
+      lead.id,
+      `${phase === 'plan' ? 'Asked for a plan from' : 'Handed to'} ${worker.name} in ${roomName}: ${clip(args.task, 200)}`,
+      worker.id,
+    );
     return [
-      `Delegated to ${worker.name} in ${roomName}${worker.branch ? ` (branch ${worker.branch})` : ''}.`,
+      `${phase === 'plan' ? 'Asked for a plan from' : 'Delegated to'} ${worker.name} (${this.engineName(worker.engine)}) in ${roomName}${worker.branch ? ` (branch ${worker.branch})` : ''}.`,
       `Delegation id: ${d.id}`,
       "You'll get a message here when it's done.",
     ].join('\n');
+  }
+
+  /**
+   * Asks a Claude and an Antigravity agent in the room to plan the task, each
+   * on its own. Prefers idle agents already there (one that planned this issue
+   * before first), else new ones.
+   */
+  async plan(args: { task: string; room: string; issue?: IssueRef }): Promise<string> {
+    const room = this.findRoom(args.room);
+    const planGroup = randomUUID();
+    const out: string[] = [];
+    let asked = 0;
+    // Until every agent is asked, a fast (or failed) first plan mustn't look like the whole group.
+    this.openGroups.add(planGroup);
+    try {
+      await this.askAll(args, room, planGroup, out, () => asked++);
+    } finally {
+      this.openGroups.delete(planGroup);
+    }
+    // Nothing asked: this throw is the whole answer, without a "plans are in" too.
+    if (!asked) throw new Error(out.join('\n'));
+    const group = this.deps.repos.delegations.group(planGroup);
+    if (group.length && group.every((g) => g.status !== 'running')) this.report(group.at(-1)!.id);
+    out.push(asked > 1 ? "You'll get one message when all the plans are in." : '');
+    return out.filter(Boolean).join('\n\n');
+  }
+
+  private async askAll(
+    args: { task: string; issue?: IssueRef },
+    room: Room,
+    planGroup: string,
+    out: string[],
+    asked: () => void,
+  ): Promise<void> {
+    for (const engine of AVAILABLE_ENGINES) {
+      const ready = this.deps.agents.engines().find((e) => e.id === engine);
+      if (!ready?.ready) {
+        out.push(
+          `${ready?.name ?? engine} isn't ready (${ready?.detail ?? 'not set up'}), so it isn't planning.`,
+        );
+        continue;
+      }
+      const agent = this.idleIn(room, engine, args.issue);
+      try {
+        out.push(
+          await this.delegate({
+            task: args.task,
+            ...(agent ? { agent: agent.id } : { room: room.id, engine }),
+            phase: 'plan',
+            issue: args.issue,
+            planGroup,
+          }),
+        );
+        asked();
+      } catch (err) {
+        out.push(`${ready.name} couldn't be asked: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  /** It hasn't finished any of its last few tasks: the person should look before it gets more. */
+  private struggling(agentId: string): boolean {
+    const recent = this.deps.repos.delegations
+      .list({ workerAgentId: agentId })
+      .slice(0, MAX_FAILURES_IN_A_ROW);
+    return recent.length === MAX_FAILURES_IN_A_ROW && recent.every((d) => d.status !== 'done');
+  }
+
+  /** An idle agent of that engine in the room: one that worked on the issue before, if any. */
+  private idleIn(room: Room, engine: EngineId, issue?: IssueRef): Agent | undefined {
+    const idle = this.workers().filter(
+      (a) =>
+        a.roomId === room.id &&
+        a.engine === engine &&
+        !this.deps.agents.isBusy(a.id) &&
+        !this.claimed.has(a.id) &&
+        !this.deps.agents.isInTerminal(a.id) &&
+        !this.struggling(a.id),
+    );
+    if (issue) {
+      const known = idle.find((a) =>
+        this.deps.repos.delegations.list({ workerAgentId: a.id }).some((d) => d.issue?.id === issue.id),
+      );
+      if (known) return known;
+    }
+    return idle[0];
+  }
+
+  /**
+   * The person has written to the majordomo since its reply about this agent's
+   * latest plan (for a plan group, the comparison of all of them) ended, so
+   * they could have read it: a message typed while it was still writing
+   * doesn't count. Only a message they typed counts: an ask_papa answer may be
+   * about something else (like which Harvest project). A plan for a different
+   * issue doesn't count.
+   */
+  private planChosen(leadId: string, workerId: string, issue?: IssueRef): boolean {
+    const { repos } = this.deps;
+    const planned = repos.delegations.list({ workerAgentId: workerId }).find((d) => d.phase === 'plan');
+    if (planned?.status !== 'done') return false;
+    if (issue && planned.issue && planned.issue.id !== issue.id) return false;
+    const group = planned.planGroup ? repos.delegations.group(planned.planGroup) : [planned];
+    if (group.some((g) => g.reportedAt === null)) return false;
+    const reached = Math.max(...group.map((g) => g.reportedAt ?? Infinity));
+    const msgs = repos.messages.list(leadId);
+    const replied = msgs.find((m) => m.body.type === 'turn_end' && m.createdAt >= reached);
+    if (!replied) return false;
+    return msgs.some((m) => m.body.type === 'user' && !m.body.from && m.createdAt > replied.createdAt);
   }
 
   check(delegationId: string) {
@@ -297,6 +515,9 @@ export class LeadService {
     const d = this.requireDelegation(delegationId);
     if (d.status !== 'running') return `That delegation already ended (${d.status}).`;
     this.deps.repos.delegations.finish(d.id, 'cancelled', null);
+    // Its time still counts, and a plan group may have been waiting on it. Before
+    // the interrupt is awaited, so another plan ending meanwhile can't report too.
+    this.report(d.id, { quiet: !d.planGroup });
     const worker = this.deps.agents.get(d.workerAgentId);
     if (worker) await this.deps.agents.interrupt(worker.id);
     return `Cancelled. ${worker?.name ?? 'The agent'} was interrupted.`;
@@ -309,28 +530,141 @@ export class LeadService {
     if (!worker || worker.role === 'lead') return;
     const d = repos.delegations.list({ workerAgentId: agentId, status: 'running' })[0];
     if (!d) return;
-    const reply = agents.lastReply(agentId);
     const status = result === 'success' ? 'done' : result === 'error' ? 'failed' : 'cancelled';
-    repos.delegations.finish(d.id, status, reply);
+    repos.delegations.finish(d.id, status, agents.lastReply(agentId));
+    this.report(d.id);
+  }
 
+  /**
+   * Tells the majordomo a delegation ended: its answer, or for a plan group,
+   * every plan once the last is in; plus the time to log per issue. `quiet`
+   * (a task the majordomo cancelled itself) sends only the time, if any.
+   */
+  private report(delegationId: string, opts: { quiet?: boolean } = {}): void {
+    const { agents, repos } = this.deps;
+    const d = repos.delegations.get(delegationId);
+    if (!d) return;
     const lead = agents.get(d.leadAgentId);
     if (!lead) return;
-    const what =
-      status === 'done'
-        ? 'finished'
-        : status === 'failed'
-          ? 'stopped with an error on'
-          : 'was interrupted on';
-    const text = [
-      `${worker.name} ${what} the task (delegation ${d.id}).`,
-      reply ? clip(reply, 3000) : '(No reply.)',
-    ].join('\n\n');
-    agents.send(lead.id, text, { from: worker.name }).catch((err: Error) => {
-      agents.note(
-        lead.id,
-        `${worker.name} ${what} its task, but the majordomo couldn't be told: ${err.message}`,
-        worker.id,
+    const worker = agents.get(d.workerAgentId);
+    const from = worker?.name ?? 'An agent';
+    const what = (s: Delegation['status']) =>
+      s === 'done' ? 'finished' : s === 'failed' ? 'stopped with an error on' : 'was interrupted on';
+
+    let parts: string[] = [];
+    let ended: Delegation[];
+    if (d.planGroup) {
+      if (this.openGroups.has(d.planGroup) || this.reportedGroups.has(d.planGroup)) return;
+      ended = repos.delegations.group(d.planGroup);
+      if (ended.some((g) => g.status === 'running')) {
+        const how = d.status === 'done' ? 'is in' : `ended (${d.status})`;
+        agents.note(lead.id, `${from}'s plan ${how}; waiting for the others.`, d.workerAgentId);
+        return;
+      }
+      this.reportedGroups.add(d.planGroup);
+      parts = [
+        `The plans are in for: ${clip(d.task, 300)}`,
+        ...ended.map((g) => {
+          const who = agents.get(g.workerAgentId);
+          const name = who ? `${this.engineName(who.engine)}: ${who.name}` : 'An archived agent';
+          const body =
+            g.status === 'done' ? (g.resultText ?? '(No reply.)') : `(It ${what(g.status)} the plan.)`;
+          return `## ${name} (delegation ${g.id})\n\n${clip(body, 6000)}`;
+        }),
+        'Compare them for the person now, as your instructions say, then wait for their decision.',
+      ];
+    } else {
+      ended = [d];
+      if (!opts.quiet) {
+        parts = [
+          `${from} ${what(d.status)} the ${d.phase === 'plan' ? 'plan' : 'task'} (delegation ${d.id}).`,
+          d.resultText ? clip(d.resultText, 3000) : '(No reply.)',
+        ];
+      }
+    }
+
+    // Time already reported for the same issues: overlapping work counts once.
+    const issues = new Set(ended.map((e) => e.issue?.id).filter(Boolean));
+    const reported = repos.delegations.list().filter((r) => r.timeReported && issues.has(r.issue?.id));
+    const time = hoursByIssue(ended, reported);
+    const marked = time.flatMap((t) => t.delegationIds);
+    repos.delegations.markTimeReported(marked, true);
+    const toLog = time.filter((t) => t.hours > 0);
+    if (toLog.length) {
+      parts.push(
+        [
+          'Log this time to Harvest now, one entry per issue, as your instructions say:',
+          ...toLog.map((t) => `- ${t.issue.id} "${t.issue.title}" (${t.issue.url}): ${t.hours} h`),
+        ].join('\n'),
       );
+    }
+    const ids = ended.map((e) => e.id);
+    if (!parts.length) {
+      repos.delegations.markReported(ids, Date.now());
+      return;
+    }
+    agents
+      .send(lead.id, parts.join('\n\n'), { from })
+      .then(() => repos.delegations.markReported(ids, Date.now()))
+      .catch((err: Error) => {
+        // Not told, so not logged: leave the time for the next report.
+        repos.delegations.markTimeReported(marked, false);
+        if (d.planGroup) this.reportedGroups.delete(d.planGroup);
+        agents.note(
+          lead.id,
+          `${from} ${what(d.status)} its task, but the majordomo couldn't be told: ${err.message}`,
+          d.workerAgentId,
+        );
+      });
+  }
+
+  /** Time on issues not yet handed to the majordomo (tasks the app was closed during). */
+  reportOwedTime(): void {
+    const { agents, repos } = this.deps;
+    const lead = agents.lead();
+    if (!lead) return;
+    // Plans whose report never reached the majordomo (the app quit, or sending
+    // failed): send them again, so the person can still choose. That brings
+    // their time along too.
+    const lostPlans = repos.delegations
+      .list()
+      .filter((d) => d.phase === 'plan' && d.status !== 'running' && d.reportedAt === null);
+    const seen = new Set<string>();
+    for (const d of lostPlans) {
+      const key = d.planGroup ?? d.id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const group = d.planGroup ? repos.delegations.group(d.planGroup) : [d];
+      if (group.every((g) => g.status !== 'running')) this.report(d.id);
+    }
+    const all = repos.delegations.list();
+    const busyGroups = new Set(all.filter((d) => d.status === 'running').map((d) => d.planGroup));
+    const owed = all.filter(
+      (d) =>
+        d.status !== 'running' &&
+        !d.timeReported &&
+        d.issue &&
+        d.startedAt !== null &&
+        !(d.planGroup && busyGroups.has(d.planGroup)),
+    );
+    const time = hoursByIssue(owed, all);
+    const marked = time.flatMap((t) => t.delegationIds);
+    if (!marked.length) return;
+    repos.delegations.markTimeReported(marked, true);
+    const toLog = time.filter((t) => t.hours > 0);
+    if (!toLog.length) return;
+    const text = [
+      'The app was closed while agents worked on these issues. Log their time to Harvest now, one entry per issue, as your instructions say (the date is when the work was done):',
+      ...toLog.map((t) => {
+        const day = new Date(
+          Math.max(...owed.filter((d) => t.delegationIds.includes(d.id)).map((d) => d.startedAt ?? 0)),
+        );
+        const date = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`;
+        return `- ${t.issue.id} "${t.issue.title}" (${t.issue.url}): ${t.hours} h on ${date}`;
+      }),
+    ].join('\n');
+    agents.send(lead.id, text, { from: 'Two Maggots Estate' }).catch(() => {
+      repos.delegations.markTimeReported(marked, false);
     });
   }
 

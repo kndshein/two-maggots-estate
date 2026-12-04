@@ -1,4 +1,5 @@
-// Prompts the fakes understand. The contract suite uses the same prompts for
+// Prompts the fakes understand (at the start of a message: delegated tasks
+// get a note added). The contract suite uses the same prompts for
 // every engine, so a live engine gets wording a real model will follow.
 
 /** Tool prompts start with this, so the fakes can spot them. */

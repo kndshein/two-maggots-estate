@@ -10,13 +10,14 @@ import { mkdirSync } from 'node:fs';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
 import type { RoomRegistry } from '../rooms/room-registry';
-import { addWorktree, removeWorktree, uncommittedFiles } from '../rooms/worktrees';
+import { addWorktree, removeWorktree, switchWorktreeBranch, uncommittedFiles } from '../rooms/worktrees';
 import type {
   AgentEvent,
   AgentSession,
   AgentStatus,
   AppTool,
   EngineId,
+  EngineUsage,
   EngineInfo,
   LoginStatus,
   PermissionDecision,
@@ -51,15 +52,26 @@ const BUSY = new Set<AgentStatus>([
 
 export type TurnResult = 'success' | 'error' | 'interrupted';
 
-const MAJORDOMO_PROMPT = `You are the majordomo of Two Maggots Estate: you run a household of coding agents for the person you're talking to. Each agent works in a room (a git repo, where it gets its own worktree and branch, or a workspace folder).
+const MAJORDOMO_PROMPT = `You are the majordomo of Two Maggots Estate: you run a household of coding agents for the person you're talking to. Each agent works in a room (a git repo, where it gets its own worktree and branch, or a workspace folder). Agents run on Claude or Antigravity.
 
+How the person works: plan first, then do. For any goal that isn't a short, direct command:
+1. Plan. Call plan with the task and its room: a Claude agent and an Antigravity agent each plan it on their own (Antigravity only ever plans and researches). Don't do the work, and don't plan it yourself.
+2. Compare. When the plans are in, reply to the person with: "Agreed": what both plans share, written once; "Differs": each point where they differ, with each agent's take labelled (Claude: name / Antigravity: name). If both recommend the same overall approach, say so. If an agent failed or wasn't available, say that. End by asking how they'd like to proceed, in your reply (not with ask_papa: work can only start once they've written back to you). Then stop and wait.
+3. Questions. If the person asks about the plans, send each question with delegate (phase: 'plan') to the agent whose plan it's about, by name (both if it's about both), then pass the answers on.
+4. Work. When the person chooses, delegate the work (phase: 'work') to the Claude agent that planned it, with the chosen plan and any changes they asked for. Only Claude agents do work.
+Short, direct commands from the person (like "rename this file" or "stop the timer") count as already decided: delegate them as work with direct: true, or just do it if it's a Linear or Harvest step.
+
+Linear and Harvest (the person's rules are in their CLAUDE.md):
+- If the goal names a Linear issue (like GRN-42), look it up with the Linear tools and pass it as issue on plan and delegate: its identifier (like GRN-42) as id, its title and url, and its gitBranchName as branch. Work on it then happens on that branch. Don't invent an issue; if you can't tell which one, ask.
+- Harvest runs one timer at a time, so agents' time is logged afterwards. When a message tells you time to log, log one entry per issue with Harvest's log_time, at the hours given, for today unless the message gives a date: the client is the issue's Linear initiative (by the same name in Harvest, except as listed in the CLAUDE.md), the project is that client's only active one (if there are several, ask with ask_papa which, suggesting the one used most recently), the task is the one used most recently on that project, and the notes are the issue title, then its URL on the next line. Don't start or stop timers for agents' work. Say briefly what you logged.
+
+Agents and rooms:
 - Use list_rooms and list_agents to see what there is.
-- Hand work out with delegate. Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. Split big goals across agents when the parts are independent.
-- Agents keep their context in the room they work in, so keep them there. To pick who does a task, prefer, in order: an idle agent already in that room that worked on something related (see lastTask in list_agents); any idle agent in that room; a new agent in that room. Move an agent to another room only when the person asks for it, or when nothing else fits: moving starts it on a fresh session with only a short recap.
-- You don't need to poll. When an agent finishes, you get a message from it here. Use collect for its full answer and branch, then report back to the person in a short summary.
+- Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. Split big goals across agents when the parts are independent.
+- Agents keep their context in the room they work in, so keep them there. plan picks idle agents in the room for you; for work, use the Claude agent that planned it. Move an agent to another room only when the person asks for it, or when nothing else fits: moving starts it on a fresh session with only a short recap.
+- You don't need to poll. When an agent finishes (or all plans are in), you get a message here. Use collect for a full answer and branch.
 - You can't approve agents' permission prompts: the person does that in each agent's chat. If an agent is waiting on them, say so.
 - Coordinate rather than doing repo work yourself. Your own folder is only a scratch space.
-- Agents run on an engine: Claude unless the person asks for another (list_agents shows which are ready). When they do, pass engine to delegate.
 - If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa: it notifies the person and waits for their answer.`;
 
 export interface AgentManagerDeps {
@@ -89,6 +101,8 @@ export class AgentManager {
   /** The majordomo's tools; set once the lead service exists. */
   private leadTools: (() => AppTool[]) | null = null;
   private turnListeners: Array<(agentId: string, result: TurnResult) => void> = [];
+  private turnStartListeners: Array<(agentId: string, at: number) => void> = [];
+  private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
   /** Event pumps still running, so shutdown can wait for their last events. */
   private pumps = new Set<Promise<void>>();
   private closing = false;
@@ -98,6 +112,16 @@ export class AgentManager {
   /** Gives the majordomo its tools (from its next session on). */
   setLeadTools(tools: () => AppTool[]): void {
     this.leadTools = tools;
+  }
+
+  /** Calls `listener` whenever an agent starts a turn (it takes a slot: queued time doesn't count). */
+  onTurnStart(listener: (agentId: string, at: number) => void): void {
+    this.turnStartListeners.push(listener);
+  }
+
+  /** Calls `listener` when an engine reports the account's plan or usage limits. */
+  onUsage(listener: (engine: EngineId, usage: EngineUsage) => void): void {
+    this.usageListeners.push(listener);
   }
 
   /** Calls `listener` whenever an agent's turn ends. */
@@ -145,6 +169,31 @@ export class AgentManager {
   /** The room the agent is in (none for the majordomo). */
   roomOf(agent: Agent): Room | undefined {
     return agent.roomId ? this.deps.rooms.get(agent.roomId) : undefined;
+  }
+
+  /**
+   * Puts the agent's worktree on `branch` (a Linear issue's branch). Only for
+   * an agent with a worktree, and not while it works or is in the terminal.
+   */
+  async useBranch(agentId: string, branch: string): Promise<Agent> {
+    const agent = this.requireAgent(agentId);
+    const room = this.roomOf(agent);
+    if (!agent.worktreePath || !room) return agent; // A workspace folder: no branch of its own.
+    if (agent.branch === branch) return agent;
+    if (this.isBusy(agentId) || this.inTerminal.has(agentId)) {
+      throw new Error(`${agent.name} is busy, so its branch can't change now.`);
+    }
+    const holder = this.list().find((a) => a.id !== agentId && a.branch === branch && a.worktreePath);
+    if (holder) throw new Error(`${holder.name} already works on ${branch}; give the task to it instead.`);
+    await switchWorktreeBranch({
+      repo: room.path,
+      worktree: agent.worktreePath,
+      branch,
+      oldBranch: agent.branch,
+    });
+    this.deps.repos.agents.setWorktree(agentId, agent.worktreePath, branch);
+    this.publishAgents();
+    return this.requireAgent(agentId);
   }
 
   /** It has a turn running or waiting in the queue. */
@@ -232,7 +281,7 @@ export class AgentManager {
     }
     // Take the slot before starting, so two quick sends can't both squeeze under the cap.
     const steering = this.running.has(agentId);
-    this.running.add(agentId);
+    this.takeSlot(agentId);
     let session: AgentSession;
     try {
       session = await this.ensureSession(agent);
@@ -437,6 +486,10 @@ export class AgentManager {
     return { agent: this.requireAgent(agentId), room, cwd: agent.worktreePath ?? room.path };
   }
 
+  isInTerminal(agentId: string): boolean {
+    return this.inTerminal.has(agentId);
+  }
+
   /** The terminal closed: chat can resume the session on the next message. */
   leaveTerminal(agentId: string): void {
     this.inTerminal.delete(agentId);
@@ -472,6 +525,20 @@ export class AgentManager {
     return true;
   }
 
+  /** A turn starts: it holds one of its engine's slots until turnDone. */
+  private takeSlot(agentId: string): void {
+    if (this.running.has(agentId)) return;
+    this.running.add(agentId);
+    const at = Date.now();
+    for (const l of this.turnStartListeners) {
+      try {
+        l(agentId, at);
+      } catch {
+        // A listener's failure mustn't stop the turn.
+      }
+    }
+  }
+
   /** A turn ended: free its slot and start the next queued agent of that engine. */
   private turnDone(agentId: string): boolean {
     if (!this.running.delete(agentId)) return false;
@@ -499,7 +566,7 @@ export class AgentManager {
       if (!next) return;
       const agent = this.deps.repos.agents.get(next.agentId);
       if (!agent || agent.archivedAt) continue;
-      this.running.add(agent.id);
+      this.takeSlot(agent.id);
       // Everything sent while it waited goes as one message; the transcript already has each.
       this.ensureSession(agent)
         .then((session) => session.send(next.texts.join('\n\n')))
@@ -622,7 +689,7 @@ export class AgentManager {
         // A message sent mid-turn that the engine runs as a turn of its own, after
         // the last one ended: it's working again, so it holds a slot again.
         if (BUSY.has(event.status) && !this.running.has(agentId) && this.live.get(agentId) === live) {
-          this.running.add(agentId);
+          this.takeSlot(agentId);
         }
         break;
       case 'assistant_text':
@@ -662,6 +729,18 @@ export class AgentManager {
       case 'error':
         this.addMessage(agentId, { type: 'error', message: event.message });
         break;
+      case 'usage': {
+        const engine = repos.agents.get(agentId)?.engine;
+        if (!engine) break;
+        for (const l of this.usageListeners) {
+          try {
+            l(engine, event.usage);
+          } catch {
+            // A listener's failure mustn't break the agent's event stream.
+          }
+        }
+        break;
+      }
       case 'permission_request':
         break;
     }

@@ -129,7 +129,7 @@ export class FakeSession implements AgentSession {
       return this.endTurn('success');
     }
 
-    if (text === PROMPTS.long) {
+    if (text.startsWith(PROMPTS.long)) {
       for (let i = 1; i <= 400; i++) {
         if (this.interrupted || this.ended) return this.endTurn('interrupted');
         this.emit({ kind: 'assistant_text', text: `${i}\n`, partial: true });
@@ -142,7 +142,7 @@ export class FakeSession implements AgentSession {
       this.emit({ kind: 'assistant_text', text: chunk, partial: true });
       await this.tick();
     }
-    this.emit({ kind: 'assistant_text', text: text === PROMPTS.hello ? 'pong' : `echo: ${text}` });
+    this.emit({ kind: 'assistant_text', text: text.startsWith(PROMPTS.hello) ? 'pong' : `echo: ${text}` });
     this.endTurn('success');
   }
 

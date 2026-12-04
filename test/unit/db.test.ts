@@ -32,6 +32,8 @@ describe('database', () => {
       { name: '002_phase3.sql' },
       { name: '003_majordomo.sql' },
       { name: '004_needs_you.sql' },
+      { name: '005_plans_and_time.sql' },
+      { name: '006_delegation_reported.sql' },
     ]);
   });
 

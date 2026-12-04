@@ -229,7 +229,7 @@ export class FakeAcpConnection {
       chunk(allowed ? 'Done.' : 'Not allowed.');
       return finish('end_turn');
     }
-    if (text === PROMPTS.long) {
+    if (text.startsWith(PROMPTS.long)) {
       for (let n = 1; n <= 400; n++) {
         if (run.cancelled) return finish('cancelled');
         if (run.superseded) return;
@@ -238,7 +238,7 @@ export class FakeAcpConnection {
       }
       return finish('end_turn');
     }
-    if (text === PROMPTS.hello) {
+    if (text.startsWith(PROMPTS.hello)) {
       chunk('po');
       chunk('ng');
     } else {

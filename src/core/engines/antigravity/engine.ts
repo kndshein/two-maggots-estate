@@ -36,6 +36,10 @@ const TERMINAL_MODE: Record<PermissionMode, string> = {
 
 const SIGN_IN = 'Run `agy` in a terminal and sign in with your Google account.';
 
+/** The plan agy reports for the login, like `{ name: 'Google AI Pro' }`. */
+const tierOf = (result: Record<string, unknown>): unknown =>
+  (result._meta as { antigravity?: { tier?: unknown } } | undefined)?.antigravity?.tier;
+
 export const ANTIGRAVITY_FLAVOUR: Omit<AcpFlavour, 'handshakeTimeoutMs'> = {
   displayName: 'Antigravity',
   // Never 'auto': there a classifier approves actions.
@@ -46,9 +50,13 @@ export const ANTIGRAVITY_FLAVOUR: Omit<AcpFlavour, 'handshakeTimeoutMs'> = {
       : undefined,
   refuse: (result) => {
     // A Google account login reports its plan ("tier"). An API-key or cloud login doesn't.
-    const tier = (result._meta as { antigravity?: { tier?: unknown } } | undefined)?.antigravity?.tier;
+    const tier = tierOf(result);
     if (tier && typeof tier === 'object') return undefined;
     return `Antigravity didn't report a Google plan for this login, so it may be billing an API key or cloud project. Two Maggots Estate only runs agents on your subscription. ${SIGN_IN}`;
+  },
+  usage: (result) => {
+    const name = (tierOf(result) as { name?: unknown } | undefined)?.name;
+    return typeof name === 'string' && name ? { plan: name } : undefined;
   },
   signInHint: SIGN_IN,
 };
