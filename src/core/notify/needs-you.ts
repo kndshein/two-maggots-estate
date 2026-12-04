@@ -144,14 +144,29 @@ export class NeedsYouService {
       case 'error':
         this.turnProblem(agentId, event.message);
         break;
+      case 'status':
+        // The session ended (stopped, crashed): so did any question it was waiting on.
+        if (event.status === 'stopped' || event.status === 'error') this.dropQuestions(agentId);
+        break;
       case 'turn_end':
         // A question can't outlive the turn that asked it.
-        for (const q of this.openFor(agentId, 'question')) this.answers.delete(q.id);
-        this.resolve(this.openFor(agentId, 'question').map((i) => i.id));
+        this.dropQuestions(agentId);
         if (event.result === 'error')
           this.turnProblem(agentId, event.text ?? 'The turn ended with an error.');
         else if (event.result === 'success') this.finished(agentId);
         break;
+    }
+  }
+
+  /** Closes the agent's open questions, telling whoever waits that no answer came. */
+  private dropQuestions(agentId: string): void {
+    const open = this.openFor(agentId, 'question');
+    if (open.length === 0) return;
+    this.resolve(open.map((i) => i.id));
+    for (const q of open) {
+      const reply = this.answers.get(q.id);
+      this.answers.delete(q.id);
+      reply?.("The person didn't answer before the turn ended.");
     }
   }
 

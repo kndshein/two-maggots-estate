@@ -44,6 +44,8 @@ export function createApp(opts: {
   const repos = createRepos(openDatabase(join(dataDir, DB_FILE)));
   // Nothing is live after a restart; agents resume their session on the next message.
   repos.agents.resetStatuses();
+  // Tasks the majordomo handed out before a quit can't still be running.
+  repos.delegations.finishAllRunning('cancelled', 'The app was closed before this task finished.');
 
   const hub = new EventHub();
   const rooms = new RoomRegistry(repos.rooms);

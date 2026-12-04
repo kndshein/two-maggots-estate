@@ -7,10 +7,21 @@ import { VitePlugin } from '@electron-forge/plugin-vite';
 import { AutoUnpackNativesPlugin } from '@electron-forge/plugin-auto-unpack-natives';
 import { FusesPlugin } from '@electron-forge/plugin-fuses';
 import { FuseV1Options, FuseVersion } from '@electron/fuses';
+import { RUNTIME_MODULES } from './runtime-modules.mjs';
+import { copyRuntimeModules } from './scripts/copy-runtime-modules.mjs';
+import { EXE_NAME, SQUIRREL_NAME } from './src/main/app-id';
 
 const config: ForgeConfig = {
   packagerConfig: {
-    asar: true,
+    executableName: EXE_NAME,
+    // node-pty runs helpers (OpenConsole.exe, a worker script) that can't load from inside the archive.
+    asar: { unpack: '**/node_modules/node-pty/**' },
+  },
+  hooks: {
+    // The Vite plugin packages only the bundle; bring the runtime modules along.
+    packageAfterCopy: async (_config, buildPath, _electronVersion, platform, arch) => {
+      copyRuntimeModules({ root: process.cwd(), buildPath, modules: RUNTIME_MODULES, platform, arch });
+    },
   },
   // better-sqlite3 (13+) and node-pty (1.1+) ship N-API prebuilds that load in
   // Electron as-is, so nothing needs compiling. An empty list tells
@@ -20,7 +31,12 @@ const config: ForgeConfig = {
   rebuildConfig: {
     onlyModules: [],
   },
-  makers: [new MakerSquirrel({}), new MakerZIP({}, ['darwin']), new MakerRpm({}), new MakerDeb({})],
+  makers: [
+    new MakerSquirrel({ name: SQUIRREL_NAME, setupExe: 'TwoMaggotsEstateSetup.exe', noMsi: true }),
+    new MakerZIP({}, ['darwin']),
+    new MakerRpm({}),
+    new MakerDeb({}),
+  ],
   plugins: [
     new AutoUnpackNativesPlugin({}),
     new VitePlugin({

@@ -97,6 +97,15 @@ describe('TerminalService', () => {
     expect(changes).toBe(1);
   });
 
+  it('opens one terminal when asked twice at once', async () => {
+    const [a, b] = await Promise.all([
+      terminals.openFor(agentId, { cols: 80, rows: 24 }),
+      terminals.openFor(agentId, { cols: 80, rows: 24 }),
+    ]);
+    expect(a.id).toBe(b.id);
+    expect(spawned).toHaveLength(1);
+  });
+
   it('pauses chat while open, keeps recent output, and hands back on close', async () => {
     const { id } = await terminals.openFor(agentId, { cols: 80, rows: 24 });
     await expect(agents.send(agentId, 'hi')).rejects.toThrow(/terminal/);

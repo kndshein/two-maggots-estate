@@ -380,6 +380,13 @@ export class DelegationRepo {
     return (this.db.prepare(sql).all(...args) as DelegationRow[]).map(toDelegation);
   }
 
+  /** Ends every running delegation (on app start, when nothing can still be running). Returns how many. */
+  finishAllRunning(status: Exclude<Delegation['status'], 'running'>, resultText: string): number {
+    return this.db
+      .prepare("UPDATE delegations SET status = ?, result_text = ?, finished_at = ? WHERE status = 'running'")
+      .run(status, resultText, Date.now()).changes;
+  }
+
   finish(id: string, status: Exclude<Delegation['status'], 'running'>, resultText: string | null): void {
     this.db
       .prepare(

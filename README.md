@@ -20,6 +20,15 @@ npm run check:native   # confirms the native modules load inside Electron
 npm start
 ```
 
+### Installing it
+
+`npm run make` builds a Windows installer at `out/make/squirrel.windows/x64/TwoMaggotsEstateSetup.exe`. Run it to install for your user only (no admin): it goes to `%LOCALAPPDATA%\two_maggots_estate`, adds Start Menu and desktop shortcuts, and starts the app. Uninstall it from Windows' Apps settings.
+
+- Clicking a notification only brings the app back when it's installed: Windows needs the Start Menu shortcut to know what to start. Under `npm start`, a click opens a bare Electron window instead.
+- The installed app uses your installed `claude`. It doesn't bundle its own copy (that would add 400 MB).
+- The installer isn't code-signed, so Windows SmartScreen warns the first time: choose **More info**, then **Run anyway**. It also still has Electron's default icon.
+- Only one copy runs per data folder. Starting it again brings the open window forward, and shows Needs you if anything is waiting.
+
 ## Using it
 
 1. The **Majordomo** at the top of the sidebar is open by default. Give it a goal: it sees your rooms and agents, hands tasks to them (adding an agent, or moving one to the right room, when needed), hears back when each finishes, and reports to you. It can't approve tool calls; agents still ask you.
@@ -44,6 +53,7 @@ App data (one SQLite file) lives in `%APPDATA%\Two Maggots Estate`. Set `ESTATE_
 | `npm test`                           | Unit tests, including the adapter contract suite against fakes           |
 | `npm run test:live`                  | Contract suite against the real `claude` CLI. Uses a little of your plan |
 | `npm run check:native`               | Loads better-sqlite3 and node-pty inside Electron                        |
+| `npm run make`                       | Builds the Windows installer (see Installing it)                         |
 | `npm run typecheck` / `npm run lint` | TypeScript and ESLint + Prettier                                         |
 
 ## Phases so far
@@ -58,10 +68,10 @@ Phase 2 (the pixel office) is set aside for now. Phase 4's optional Claude Code 
 
 ## Known issues
 
-- `npm run make` / `package` don't yet ship the native modules or the Agent SDK inside the app bundle (they're external to Vite). `npm start` is the supported way to run until packaging is set up.
 - Assistant replies are shown as plain text (no Markdown rendering yet).
 - No Electron end-to-end (Playwright) test yet.
 - The first time Claude opens a new worktree in the terminal, it asks whether you trust the folder. Answer once per agent.
 - Opening the terminal for an agent that has never chatted starts a fresh Claude session; chat can't pick that one up afterwards.
 - When an agent finishes a task, the majordomo is told straight away and takes a turn, which uses a little of your plan.
+- A message sent while an agent works can, if it arrives just as the turn ends, run as a turn of its own while a queued agent starts: briefly one more turn than the concurrency cap.
 - Removing a room leaves any worktree with uncommitted changes on disk (clean ones are removed).

@@ -27,6 +27,7 @@ describe('LeadService (the majordomo’s tools)', () => {
   let lead: LeadService;
   let majordomo: Agent;
   let workshop: Room;
+  let loginOk: boolean;
   let garden: Room;
 
   beforeEach(() => {
@@ -35,6 +36,7 @@ describe('LeadService (the majordomo’s tools)', () => {
     mkdirSync(join(dir, 'garden'));
     repos = createRepos(openDatabase(':memory:'));
     engine = new FakeEngine();
+    loginOk = true;
     const rooms = new RoomRegistry(repos.rooms);
     workshop = rooms.createWorkspaceRoom({ path: join(dir, 'workshop'), name: 'Workshop' });
     garden = rooms.createWorkspaceRoom({ path: join(dir, 'garden'), name: 'Garden' });
@@ -43,7 +45,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       rooms,
       hub: new EventHub(),
       engines: { claude: engine },
-      loginStatus: () => ({ ok: true, detail: 'ok' }),
+      loginStatus: () => ({ ok: loginOk, detail: loginOk ? 'ok' : 'logged out' }),
       leadDir: join(dir, 'majordomo'),
     });
     lead = new LeadService({ agents, repos, rooms });
@@ -161,6 +163,34 @@ describe('LeadService (the majordomo’s tools)', () => {
     );
     await agents.send(majordomo.id, PROMPTS.hello);
     await expect(lead.delegate({ room: 'Workshop', task: 'New goal' })).resolves.toContain('Delegated');
+  });
+
+  it('closes a delegation whose agent is interrupted while still queued', async () => {
+    // Fill the cap (3) with work the person started, so the delegated agent waits.
+    for (const name of ['Ash', 'Elm', 'Oak']) {
+      const a = await agents.create({ roomId: workshop.id, name });
+      await agents.send(a.id, PROMPTS.long);
+    }
+    const out = await lead.delegate({ room: 'Garden', name: 'Wren', task: 'Later' });
+    const wren = agents.list().find((a) => a.name === 'Wren') as Agent;
+    expect(repos.agents.get(wren.id)?.status).toBe('queued');
+    await agents.interrupt(wren.id);
+    expect(lead.check(delegationId(out)).status).toBe('cancelled');
+    for (const a of agents.list()) await agents.interrupt(a.id);
+  });
+
+  it('closes a delegation whose queued agent then fails to start', async () => {
+    const busy: Agent[] = [];
+    for (const name of ['Ash', 'Elm', 'Oak']) {
+      const a = await agents.create({ roomId: workshop.id, name });
+      await agents.send(a.id, PROMPTS.long);
+      busy.push(a);
+    }
+    const out = await lead.delegate({ room: 'Garden', name: 'Wren', task: 'Later' });
+    loginOk = false; // its session can't start once a slot frees
+    await agents.interrupt(busy[0]?.id ?? '');
+    await until(() => lead.check(delegationId(out)).status === 'failed');
+    for (const a of busy) await agents.interrupt(a.id);
   });
 
   it('needs a room or an agent, and names that exist', async () => {

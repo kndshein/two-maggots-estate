@@ -138,7 +138,9 @@ export type AppEvent =
   /** The open Needs-you items changed. */
   | { type: 'needs-you-changed'; items: NeedsYouItem[] }
   /** Show this agent (a notification was clicked). */
-  | { type: 'open-agent'; agentId: string };
+  | { type: 'open-agent'; agentId: string }
+  /** Show the Needs-you panel (the app was launched again, e.g. from a notification). */
+  | { type: 'show-needs-you' };
 
 /** A terminal running an agent's session. */
 export interface OpenTerminal {

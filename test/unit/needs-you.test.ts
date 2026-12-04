@@ -146,6 +146,15 @@ describe('NeedsYouService', () => {
     expect(() => needsYou.answer(q?.id ?? '', 'again')).toThrow(/no longer open/);
   });
 
+  it('tells a waiting question that no answer came when the turn ends', async () => {
+    const lead = agents.ensureLead();
+    await agents.send(lead.id, PROMPTS.long);
+    const answer = needsYou.ask(lead.id, 'Carry on?');
+    await agents.interrupt(lead.id);
+    await expect(answer).resolves.toMatch(/didn't answer/);
+    expect(needsYou.list().filter((i) => i.kind === 'question')).toEqual([]);
+  });
+
   it('drops prompts and questions left over from before a restart', () => {
     const pip = repos.agents.create({ roomId, name: 'Pip', engine: 'claude' });
     repos.needsYou.add(pip.id, { kind: 'question', question: 'Still there?' });

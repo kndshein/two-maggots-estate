@@ -60,6 +60,12 @@ describe('database', () => {
     upgraded.db.close();
   });
 
+  it('ends delegations left running by a quit', () => {
+    const d = repos.delegations.create({ leadAgentId: 'l', workerAgentId: 'w', goalId: 'g', task: 'Do it' });
+    expect(repos.delegations.finishAllRunning('cancelled', 'closed')).toBe(1);
+    expect(repos.delegations.get(d.id)).toMatchObject({ status: 'cancelled', resultText: 'closed' });
+  });
+
   it('logs delegations and finishes each once', () => {
     const d = repos.delegations.create({ leadAgentId: 'l', workerAgentId: 'w', goalId: 'g', task: 'Do it' });
     expect(repos.delegations.list({ status: 'running' })).toHaveLength(1);

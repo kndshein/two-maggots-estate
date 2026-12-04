@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.1 — Installable on Windows
+
+- `npm run make` builds a working installer (`TwoMaggotsEstateSetup.exe`, Squirrel, per-user). The packaged app now carries its runtime modules (better-sqlite3, node-pty, the Agent SDK and their dependencies, listed once in `runtime-modules.mjs`), without build-only files, other platforms' binaries, or the SDK's bundled Claude Code (it uses your installed `claude`).
+- Notifications are tied to the installed app's Start Menu shortcut, so clicking one starts it. Only one copy runs per data folder: a second launch brings the open window forward, and shows Needs you if anything is waiting.
+- Fixes from a review:
+  - Tasks the majordomo handed out no longer stay "running" forever. That happened when the app quit mid-task (they're closed on the next start) and when a queued agent was interrupted or stopped. Five such leftovers would have blocked new delegations.
+  - Two quick clicks on Terminal no longer start two terminals on one session.
+  - A message sent mid-turn that the engine runs as a turn of its own now holds a concurrency slot, and the agent counts as busy.
+  - Archive refuses while the agent is working, so a file written while it stops can't be lost unasked.
+  - Removing a room refuses while one of its agents has a terminal open.
+  - The archive and move confirmations say that files git ignores (like `.env`) are deleted with the worktree.
+  - A delegated agent that waited in the queue and then failed to start now closes its task, and the majordomo hears.
+  - When a turn or session ends while the majordomo waits on `ask_papa`, the question closes and the tool gets "no answer" instead of hanging.
+  - If handing a session to the terminal fails, chat keeps it instead of the agent staying stuck "in the terminal".
+  - Archive and move re-check that the agent didn't start working while they checked its worktree.
+  - A notification for an agent that has since been archived is ignored.
+- The Terminal tab now runs on node-pty's own ConPTY (`useConptyDll`) and ends its process tree with `taskkill`. node-pty's default kill forks a helper, which the packaged app forbids, so closing a terminal left `claude` running and the worktree locked.
+
 ## 0.5.0 — Phase 4: Notifications
 
 - **Needs you**: one list of everything waiting on you (permission prompts, the majordomo's questions, errors, finished turns), stored in a new `needs_you` table. Open it from the sidebar; Allow/Deny there works the same as in chat.

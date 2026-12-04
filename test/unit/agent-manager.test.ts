@@ -293,4 +293,61 @@ and then?`,
     expect(started?.systemPromptAppend).toContain('"Garden"');
     expect(started?.systemPromptAppend).toContain('You: pong');
   });
+
+  it('won’t archive an agent mid-turn', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, PROMPTS.long);
+    await expect(manager.archive(agent.id)).rejects.toThrow(/is working/);
+    await manager.interrupt(agent.id);
+  });
+
+  it('won’t remove a room while one of its agents is in the terminal', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.enterTerminal(agent.id);
+    await expect(manager.removeRoom(roomId)).rejects.toThrow(/terminal first/);
+    manager.leaveTerminal(agent.id);
+    await manager.removeRoom(roomId);
+  });
+
+  it('counts a steering message that runs as its own turn toward the cap', async () => {
+    const capped = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      concurrency: () => 1,
+    });
+    try {
+      const a = await capped.create({ roomId, name: 'Pip' });
+      const b = await capped.create({ roomId, name: 'Moss' });
+      await capped.send(a.id, PROMPTS.hello);
+      // Sent mid-turn; the fake engine runs it as a second turn after the first ends.
+      await capped.send(a.id, PROMPTS.long);
+      await until(() => transcript(a.id).some((m) => m.type === 'turn_end'));
+      await until(() => repos.agents.get(a.id)?.status === 'thinking');
+      expect(capped.isBusy(a.id)).toBe(true);
+      await capped.send(b.id, PROMPTS.hello);
+      expect(repos.agents.get(b.id)?.status).toBe('queued');
+      await capped.interrupt(a.id);
+      await until(() => transcript(b.id).some((m) => m.type === 'turn_end'));
+    } finally {
+      await capped.shutdown();
+    }
+  });
+
+  it('gives the session back to chat if handing it to the terminal fails', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, PROMPTS.hello);
+    await until(() => transcript(agent.id).some((m) => m.type === 'turn_end'));
+    const session = engine.sessions[0];
+    if (!session) throw new Error('no session');
+    const realStop = session.stop.bind(session);
+    session.stop = async () => {
+      throw new Error('stop failed');
+    };
+    await expect(manager.enterTerminal(agent.id)).rejects.toThrow(/stop failed/);
+    await expect(manager.send(agent.id, PROMPTS.hello)).resolves.toBeUndefined();
+    session.stop = realStop;
+  });
 });

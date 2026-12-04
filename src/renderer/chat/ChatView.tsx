@@ -22,6 +22,9 @@ const MODE_LABEL: Record<PermissionMode, string> = {
   plan: 'Plan only (no changes)',
 };
 
+/** Git doesn't list ignored files as changes, but removing the worktree deletes them too. */
+const IGNORED_NOTE = '\n\nFiles git ignores in its worktree (like .env or node_modules) are deleted too.';
+
 /** Archives the agent, asking first if its worktree has uncommitted changes. */
 async function archiveAgent(agent: Agent): Promise<void> {
   const files = await attempt(() => estate.invoke('agents.uncommitted', { id: agent.id }));
@@ -30,13 +33,13 @@ async function archiveAgent(agent: Agent): Promise<void> {
   if (files.length > 0) {
     const list = files.slice(0, 8).join('\n') + (files.length > 8 ? `\n…and ${files.length - 8} more` : '');
     const ok = window.confirm(
-      `${agent.name}'s worktree has uncommitted changes:\n\n${list}\n\nArchive anyway? The worktree and these changes are deleted. Its branch ${agent.branch ?? ''} and any commits on it are kept.`,
+      `${agent.name}'s worktree has uncommitted changes:\n\n${list}\n\nArchive anyway? The worktree and these changes are deleted. Its branch ${agent.branch ?? ''} and any commits on it are kept.${IGNORED_NOTE}`,
     );
     if (!ok) return;
     discardChanges = true;
   } else if (
     !window.confirm(
-      `Archive ${agent.name}? Its chat is kept${agent.branch ? ` and its branch ${agent.branch} stays` : ''}.`,
+      `Archive ${agent.name}? Its chat is kept${agent.branch ? ` and its branch ${agent.branch} stays` : ''}.${agent.worktreePath ? IGNORED_NOTE : ''}`,
     )
   ) {
     return;
@@ -54,11 +57,15 @@ async function moveAgent(agent: Agent, from: Room | undefined, to: Room): Promis
   if (files.length > 0) {
     const list = files.slice(0, 8).join('\n') + (files.length > 8 ? `\n…and ${files.length - 8} more` : '');
     const ok = window.confirm(
-      `${agent.name}'s worktree has uncommitted changes:\n\n${list}\n\nMove it to ${to.name} anyway? These changes are deleted.${branch} ${fresh}`,
+      `${agent.name}'s worktree has uncommitted changes:\n\n${list}\n\nMove it to ${to.name} anyway? These changes are deleted.${branch} ${fresh}${IGNORED_NOTE}`,
     );
     if (!ok) return;
     discardChanges = true;
-  } else if (!window.confirm(`Move ${agent.name} to ${to.name}? ${fresh}${branch}`)) {
+  } else if (
+    !window.confirm(
+      `Move ${agent.name} to ${to.name}? ${fresh}${branch}${agent.worktreePath ? IGNORED_NOTE : ''}`,
+    )
+  ) {
     return;
   }
   await attempt(() => estate.invoke('agents.move', { id: agent.id, roomId: to.id, discardChanges }));
@@ -236,7 +243,12 @@ export function ChatView({ agent }: { agent: Agent }) {
             </button>
           )}
           {!isLead && (
-            <button className="btn" onClick={() => void archiveAgent(agent)} disabled={Boolean(terminal)}>
+            <button
+              className="btn"
+              onClick={() => void archiveAgent(agent)}
+              disabled={Boolean(terminal) || busy}
+              title={busy ? 'Wait for it to finish, or interrupt it, to archive it' : undefined}
+            >
               Archive
             </button>
           )}

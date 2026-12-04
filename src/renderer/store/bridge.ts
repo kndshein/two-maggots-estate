@@ -25,8 +25,12 @@ export function handleEvent(e: AppEvent): void {
     case 'needs-you-changed':
       useNeedsYou.getState().setItems(e.items);
       break;
+    case 'show-needs-you':
+      useNeedsYou.getState().setOpen(true);
+      break;
     case 'open-agent':
-      useAgents.getState().select(e.agentId);
+      // A notification can point at an agent that has since been archived: ignore it.
+      if (useAgents.getState().agents.some((a) => a.id === e.agentId)) useAgents.getState().select(e.agentId);
       break;
     case 'message':
       useChat.getState().upsertMessage(e.message);

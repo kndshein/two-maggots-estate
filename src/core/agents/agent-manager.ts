@@ -40,6 +40,15 @@ export const DEFAULT_CONCURRENCY = 3;
 
 export const MAJORDOMO_NAME = 'Majordomo';
 
+/** Statuses of an agent in the middle of a turn. */
+const BUSY = new Set<AgentStatus>([
+  'thinking',
+  'reading',
+  'editing',
+  'running_command',
+  'waiting_permission',
+]);
+
 export type TurnResult = 'success' | 'error' | 'interrupted';
 
 const MAJORDOMO_PROMPT = `You are the majordomo of Two Maggots Estate: you run a household of coding agents for the person you're talking to. Each agent works in a room (a git repo, where it gets its own worktree and branch, or a workspace folder).
@@ -228,6 +237,8 @@ export class AgentManager {
     if (this.dequeue(agentId)) {
       this.addMessage(agentId, { type: 'turn_end', result: 'interrupted' });
       this.setStatus(agentId, 'idle');
+      // Its turn never ran, but it's over: anything waiting on it (a delegation) must hear so.
+      this.emitTurnEnd(agentId, 'interrupted');
       return;
     }
     const live = this.live.get(agentId);
@@ -236,7 +247,10 @@ export class AgentManager {
   }
 
   async stop(agentId: string): Promise<void> {
-    if (this.dequeue(agentId)) this.setStatus(agentId, 'idle');
+    if (this.dequeue(agentId)) {
+      this.setStatus(agentId, 'idle');
+      this.emitTurnEnd(agentId, 'interrupted');
+    }
     const live = this.live.get(agentId);
     if (!live) return;
     this.cancelPermissions(agentId);
@@ -266,6 +280,12 @@ export class AgentManager {
     const agent = this.requireAgent(agentId);
     if (agent.role === 'lead') throw new Error('The majordomo stays: it can’t be archived.');
     if (this.inTerminal.has(agentId)) throw new Error(`Close ${agent.name}'s terminal first.`);
+    // Checking for changes while it still works could miss a file it writes as it stops.
+    if (this.isBusy(agentId)) {
+      throw new Error(
+        `${agent.name} is working. Wait for it to finish, or interrupt it, before archiving it.`,
+      );
+    }
     if (agent.worktreePath && !opts.discardChanges) {
       const files = await uncommittedFiles(agent.worktreePath);
       if (files.length > 0) {
@@ -274,6 +294,9 @@ export class AgentManager {
         );
       }
     }
+    // It may have been given work (by the majordomo) while that check ran.
+    if (this.isBusy(agentId))
+      throw new Error(`${agent.name} just started working. Try again when it's done.`);
     await this.stop(agentId);
     const room = this.roomOf(agent);
     if (agent.worktreePath && room) await removeWorktree(room.path, agent.worktreePath);
@@ -317,6 +340,11 @@ export class AgentManager {
             agentName: agent.name,
           })
         : null;
+    // It may have been given work (by the majordomo) while those checks ran.
+    if (this.isBusy(agentId)) {
+      if (worktree) await removeWorktree(to.path, worktree.path).catch(() => undefined);
+      throw new Error(`${agent.name} just started working. Try again when it's done.`);
+    }
     await this.stop(agentId);
     const from = this.roomOf(agent);
     if (agent.worktreePath && from)
@@ -342,6 +370,8 @@ export class AgentManager {
   async removeRoom(roomId: string): Promise<void> {
     const room = this.deps.rooms.get(roomId);
     const agents = this.deps.repos.agents.list({ includeArchived: true }).filter((a) => a.roomId === roomId);
+    const inTerminal = agents.find((a) => this.inTerminal.has(a.id));
+    if (inTerminal) throw new Error(`Close ${inTerminal.name}'s terminal first.`);
     await Promise.all(agents.map((a) => this.stop(a.id)));
     for (const a of agents) {
       if (!a.worktreePath || !room) continue;
@@ -378,7 +408,13 @@ export class AgentManager {
       throw new Error(`${agent.name} has a message waiting in the queue. Interrupt it first.`);
     }
     this.inTerminal.add(agentId);
-    await this.stop(agentId);
+    try {
+      await this.stop(agentId);
+    } catch (err) {
+      // Not handed over after all: chat keeps it.
+      this.inTerminal.delete(agentId);
+      throw err;
+    }
     return { agent: this.requireAgent(agentId), room, cwd: agent.worktreePath ?? room.path };
   }
 
@@ -450,8 +486,15 @@ export class AgentManager {
         .then((session) => session.send(next.texts.join('\n\n')))
         .catch((err: Error) => {
           this.addMessage(agent.id, { type: 'error', message: err.message });
+          this.deps.hub.publish({
+            type: 'agent-event',
+            agentId: agent.id,
+            event: { kind: 'error', message: err.message },
+          });
           this.setStatus(agent.id, 'error');
+          // The session may have freed the slot already; either way this turn is over.
           this.turnDone(agent.id);
+          this.emitTurnEnd(agent.id, 'error');
         });
     }
   }
@@ -551,6 +594,11 @@ export class AgentManager {
         break;
       case 'status':
         repos.agents.setStatus(agentId, event.status);
+        // A message sent mid-turn that the engine runs as a turn of its own, after
+        // the last one ended: it's working again, so it holds a slot again.
+        if (BUSY.has(event.status) && !this.running.has(agentId) && this.live.get(agentId) === live) {
+          this.running.add(agentId);
+        }
         break;
       case 'assistant_text':
         if (!event.partial) this.addMessage(agentId, { type: 'assistant', text: event.text });

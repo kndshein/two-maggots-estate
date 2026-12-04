@@ -52,6 +52,8 @@ export function ptyCommand(
 
 export class TerminalService {
   private open = new Map<string, OpenTerminal>();
+  /** Terminals being opened, by agent. */
+  private opening = new Map<string, Promise<{ id: string; backlog: string }>>();
 
   constructor(
     private readonly deps: {
@@ -69,7 +71,18 @@ export class TerminalService {
   ): Promise<{ id: string; backlog: string }> {
     const existing = [...this.open.values()].find((t) => t.agentId === agentId);
     if (existing) return { id: existing.id, backlog: existing.backlog };
+    // Opening takes a while (the chat session stops first): a second request meanwhile gets the same terminal.
+    const pending = this.opening.get(agentId);
+    if (pending) return pending;
+    const opening = this.start(agentId, size).finally(() => this.opening.delete(agentId));
+    this.opening.set(agentId, opening);
+    return opening;
+  }
 
+  private async start(
+    agentId: string,
+    size: { cols: number; rows: number },
+  ): Promise<{ id: string; backlog: string }> {
     const { agent, cwd } = await this.deps.agents.enterTerminal(agentId);
     const engine = this.deps.engines[agent.engine];
     if (!engine) {
