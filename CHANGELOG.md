@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.0 — Antigravity agents
+
+- Agents can now run on Google's **Antigravity CLI** (`agy`) as well as Claude Code. Pick the engine when adding an agent; Antigravity agents carry a label in the sidebar and chat header. The status bar shows each engine's sign-in, and Antigravity's weekly Gemini quota left.
+- The app talks to `agy acp` (the Agent Client Protocol: JSON-RPC over stdin and stdout), with no new dependency. Chat, streaming replies, tool cards, Allow/Deny, interrupt, steering, resume and the Terminal tab all work as they do for Claude.
+- Safety:
+  - Every Antigravity session is set to the app's permission mode (Ask before every tool, Accept file edits, or Plan only), never `auto`, where a classifier approves actions. If `agy` won't switch, or switches itself to another mode later, the session stops.
+  - Permission prompts are answered "allow once" or "deny once", never "always" (which would change your `agy` settings).
+  - It won't start Antigravity agents while your `agy` settings run actions without asking (`toolPermission` set to `always-proceed` or `proceed-in-sandbox`), or on a login that reports no Google plan (an API key or cloud project).
+  - Chat agents start with `--disable-telemetry`. The terminal's `agy` starts in the agent's mode and model, not your own defaults.
+- The majordomo can hand a task to a new agent on a chosen engine (`delegate` takes `engine`), and `list_agents` shows each agent's engine and which engines are ready. The majordomo itself stays on Claude.
+- The adapter contract suite runs against a fake Antigravity in CI, and against the real `agy` with `npm run test:live` (it passed: sign-in, reply, allow, deny, interrupt, send again, stop, resume).
+
 ## 0.5.2 — Markdown in chat
 
 - Chat messages (yours, the agents', and replies as they stream in) are shown as Markdown: GitHub flavour (tables, task lists, strikethrough), with a single line break kept as typed. HTML in a message shows as text and is never rendered. https:// links open in your browser; other links show as plain text, and images show as their description, since the app loads nothing from the network.

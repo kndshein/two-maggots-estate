@@ -1,4 +1,10 @@
-import type { AgentStatus } from '../shared/agent-events';
+import type { AgentStatus, EngineId } from '../shared/agent-events';
+
+export const ENGINE_LABEL: Record<EngineId, string> = {
+  claude: 'Claude',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+};
 
 export const STATUS_LABEL: Record<AgentStatus, string> = {
   queued: 'Queued',
@@ -15,6 +21,7 @@ export const STATUS_LABEL: Record<AgentStatus, string> = {
 
 export const BUSY_STATUSES: AgentStatus[] = [
   'queued',
+  'starting',
   'thinking',
   'reading',
   'editing',

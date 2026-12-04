@@ -21,6 +21,7 @@ import {
   type PermissionDecision,
   type PermissionMode,
   type StartOptions,
+  type TerminalOptions,
 } from '../types';
 import { resolveClaudeExecutable, runAuthStatus } from './cli';
 import { parseAuthStatus } from './login';
@@ -119,7 +120,7 @@ export class ClaudeEngine implements EngineInfo {
     }
   }
 
-  terminalCommand(opts: { cwd: string; sessionId?: string }): { file: string; args: string[] } {
+  terminalCommand(opts: TerminalOptions): { file: string; args: string[] } {
     return { file: this.resolved ?? 'claude', args: opts.sessionId ? ['--resume', opts.sessionId] : [] };
   }
 

@@ -8,6 +8,7 @@ import { EventHub } from '../../src/core/events/event-hub';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import { ptyCommand, TerminalService, type PtyLike } from '../../src/core/terminal/terminal-service';
 import { FakeEngine } from '../fakes/fake-engine';
+import { PROMPTS } from '../fakes/scripts';
 
 class FakePty implements PtyLike {
   written: string[] = [];
@@ -43,6 +44,7 @@ describe('TerminalService', () => {
   let spawned: Array<{ file: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; pty: FakePty }>;
   let changes: number;
   let agentId: string;
+  let engine: FakeEngine;
 
   beforeEach(async () => {
     // Full path: rooms store folders that way (no Windows short names).
@@ -51,7 +53,8 @@ describe('TerminalService', () => {
     repos = createRepos(openDatabase(':memory:'));
     const rooms = new RoomRegistry(repos.rooms);
     const roomId = rooms.createRepoRoom({ path: join(dir, 'repo'), name: 'Workshop' }).id;
-    const engines = { claude: new FakeEngine() };
+    engine = new FakeEngine();
+    const engines = { claude: engine };
     agents = new AgentManager({
       repos,
       rooms,
@@ -122,6 +125,15 @@ describe('TerminalService', () => {
     expect(spawned[0]!.pty.killed).toBe(true);
     expect(terminals.list()).toEqual([]);
     await agents.send(agentId, 'hi');
+  });
+
+  it('refuses an engine’s terminal that is blocked, without stopping the agent’s turn', async () => {
+    Object.assign(engine, { terminalBlocked: () => 'Your settings run actions without asking.' });
+    await agents.send(agentId, PROMPTS.long);
+    await expect(terminals.openFor(agentId, { cols: 80, rows: 24 })).rejects.toThrow(/without asking/);
+    expect(spawned).toHaveLength(0);
+    expect(repos.agents.get(agentId)?.status).not.toBe('stopped');
+    await expect(agents.send(agentId, 'still here')).resolves.toBeUndefined();
   });
 
   it('hands back when the TUI exits by itself', async () => {

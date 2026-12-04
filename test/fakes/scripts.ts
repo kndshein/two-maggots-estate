@@ -2,7 +2,8 @@
 // every engine, so a live engine gets wording a real model will follow.
 
 /** Tool prompts start with this, so the fakes can spot them. */
-export const TOOL_PREFIX = 'Use your Bash tool to run exactly this command, once, and nothing else:';
+export const TOOL_PREFIX =
+  'Use your tool for running shell commands to run exactly this command, once, and nothing else:';
 
 export const PROMPTS = {
   hello: 'Reply with exactly the word: pong',

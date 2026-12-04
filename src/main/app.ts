@@ -5,6 +5,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { AgentManager, DEFAULT_CONCURRENCY } from '../core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../core/db';
+import { AntigravityEngine } from '../core/engines/antigravity/engine';
 import { ClaudeEngine } from '../core/engines/claude/engine';
 import type { EngineId, EngineInfo, LoginStatus } from '../core/engines/types';
 import { EventHub } from '../core/events/event-hub';
@@ -49,7 +50,10 @@ export function createApp(opts: {
 
   const hub = new EventHub();
   const rooms = new RoomRegistry(repos.rooms);
-  const engines: Partial<Record<EngineId, EngineInfo>> = opts.engines ?? { claude: new ClaudeEngine() };
+  const engines: Partial<Record<EngineId, EngineInfo>> = opts.engines ?? {
+    claude: new ClaudeEngine(),
+    antigravity: new AntigravityEngine(),
+  };
   const loginState = new Map<EngineId, EngineLogin>();
 
   const agents = new AgentManager({
@@ -93,12 +97,14 @@ export function createApp(opts: {
       Object.values(engines).map(async (engine) => {
         const status = await engine.checkLogin();
         loginState.set(engine.id, {
-          engine: engine.id as 'claude',
+          engine: engine.id,
           displayName: engine.displayName,
           ok: status.ok,
           detail: status.detail,
           checkedAt: Date.now(),
         });
+        // Each as it comes: one slow check (agy usage goes online) doesn't hold up the rest.
+        hub.publish({ type: 'login-changed', logins: logins() });
       }),
     );
     hub.publish({ type: 'login-changed', logins: logins() });

@@ -32,8 +32,18 @@ export interface EngineInfo {
     mcpTools: boolean; // can be the lead / receive app MCP tools
   };
   /** Command + args to open the real TUI in a PTY, resuming a session if given. */
-  terminalCommand(opts: { cwd: string; sessionId?: string }): { file: string; args: string[] };
+  terminalCommand(opts: TerminalOptions): { file: string; args: string[] };
+  /** Why the terminal can't open now, if it can't. Checked before chat hands its session over. */
+  terminalBlocked?(): string | undefined;
   start(opts: StartOptions): Promise<AgentSession>;
+}
+
+export interface TerminalOptions {
+  cwd: string;
+  sessionId?: string;
+  /** The agent's model and permission mode, for engines whose TUI would otherwise use the person's own defaults. */
+  model?: string;
+  permissionMode?: PermissionMode;
 }
 
 export interface StartOptions {
@@ -44,6 +54,8 @@ export interface StartOptions {
   /** How it asks before using tools. Default: ask every time. */
   permissionMode?: PermissionMode;
   systemPromptAppend?: string; // e.g. agent name/role
+  /** When resuming: added to the system prompt if the engine has to start a fresh session instead. */
+  recapIfFresh?: string;
   /** App-provided tools (the majordomo's). Engines with `mcpTools` expose them to the model, allowed without asking. */
   appTools?: AppTool[];
   onPermission: (req: PermissionRequest) => Promise<PermissionDecision>;

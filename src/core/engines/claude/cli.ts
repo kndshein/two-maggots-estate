@@ -1,30 +1,13 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { buildAgentEnv } from '../../env';
+import { findExecutable } from '../executable';
 
 const run = promisify(execFile);
 
-/**
- * Finds the person's installed `claude` so the app and the terminal run the
- * same version. Returns null if it isn't on PATH.
- */
-export async function resolveClaudeExecutable(): Promise<string | null> {
-  const isWin = process.platform === 'win32';
-  try {
-    const { stdout } = await run(isWin ? 'where' : 'which', ['claude'], {
-      env: buildAgentEnv(),
-      windowsHide: true,
-    });
-    const candidates = stdout
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (!isWin) return candidates[0] ?? null;
-    // Prefer a real executable: the SDK spawns it directly, without a shell.
-    return candidates.find((c) => c.toLowerCase().endsWith('.exe')) ?? null;
-  } catch {
-    return null;
-  }
+/** The person's installed `claude`, or null if it isn't on PATH. */
+export function resolveClaudeExecutable(): Promise<string | null> {
+  return findExecutable('claude');
 }
 
 /** Runs `claude auth status --json` with the stripped env and returns stdout. */

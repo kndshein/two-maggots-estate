@@ -59,6 +59,7 @@ const MAJORDOMO_PROMPT = `You are the majordomo of Two Maggots Estate: you run a
 - You don't need to poll. When an agent finishes, you get a message from it here. Use collect for its full answer and branch, then report back to the person in a short summary.
 - You can't approve agents' permission prompts: the person does that in each agent's chat. If an agent is waiting on them, say so.
 - Coordinate rather than doing repo work yourself. Your own folder is only a scratch space.
+- Agents run on an engine: Claude unless the person asks for another (list_agents shows which are ready). When they do, pass engine to delegate.
 - If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa: it notifies the person and waits for their answer.`;
 
 export interface AgentManagerDeps {
@@ -105,6 +106,19 @@ export class AgentManager {
   }
 
   /** The majordomo, if there is one. */
+  /** The engines agents can run on, and whether each is signed in. */
+  engines(): Array<{ id: EngineId; name: string; ready: boolean; detail: string }> {
+    return Object.values(this.deps.engines).map((e) => {
+      const login = this.deps.loginStatus(e.id);
+      return {
+        id: e.id,
+        name: e.displayName,
+        ready: login?.ok === true,
+        detail: login?.detail ?? 'Not checked yet.',
+      };
+    });
+  }
+
   lead(): Agent | undefined {
     return this.list().find((a) => a.role === 'lead');
   }
@@ -168,6 +182,8 @@ export class AgentManager {
   async create(input: { roomId: string; name: string; model?: string; engine?: EngineId }): Promise<Agent> {
     const room = this.deps.rooms.get(input.roomId);
     if (!room) throw new Error('That room no longer exists.');
+    const engine = input.engine ?? 'claude';
+    if (!this.deps.engines[engine]) throw new Error(`${engine} isn't available.`);
     const worktree =
       room.kind === 'repo' && this.deps.worktreesDir
         ? await addWorktree({
@@ -180,7 +196,7 @@ export class AgentManager {
     const agent = this.deps.repos.agents.create({
       roomId: input.roomId,
       name: input.name,
-      engine: input.engine ?? 'claude',
+      engine,
       model: input.model || null,
     });
     if (worktree) this.deps.repos.agents.setWorktree(agent.id, worktree.path, worktree.branch);
@@ -244,6 +260,9 @@ export class AgentManager {
     const live = this.live.get(agentId);
     if (!live) return;
     await (await live.session).interrupt();
+    // An interrupt answers open permission prompts; don't leave their cards up
+    // until a message sent meanwhile finishes.
+    this.cancelPermissions(agentId);
   }
 
   async stop(agentId: string): Promise<void> {
@@ -540,7 +559,11 @@ export class AgentManager {
       prompt = `You are "${agent.name}", one of several agents working in Two Maggots Estate, in the room "${room.name}"${where}. Tasks may come from the person or from the majordomo, which coordinates the agents.`;
     }
     if (!agent.sessionId) prompt += this.recap(agent.id);
+    // If resuming fails, an engine that falls back to a fresh session adds this.
+    const recapIfFresh = agent.sessionId ? this.recap(agent.id) || undefined : undefined;
 
+    // Some engines take a while to connect before their session hands out events.
+    this.setStatus(agent.id, 'starting');
     const live: LiveAgent = {
       tools: new Map(),
       session: engine.start({
@@ -550,6 +573,7 @@ export class AgentManager {
         resumeSessionId: agent.sessionId ?? undefined,
         permissionMode: agent.permissionMode,
         systemPromptAppend: prompt,
+        recapIfFresh,
         appTools,
         onPermission: (req) =>
           new Promise<PermissionDecision>((resolve) => {
@@ -566,6 +590,7 @@ export class AgentManager {
       },
       () => {
         this.live.delete(agent.id);
+        if (this.deps.repos.agents.get(agent.id)?.status === 'starting') this.setStatus(agent.id, 'idle');
         this.turnDone(agent.id);
       },
     );

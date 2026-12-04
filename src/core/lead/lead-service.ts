@@ -10,7 +10,8 @@
 import { z } from 'zod';
 import { MAJORDOMO_NAME, type AgentManager, type TurnResult } from '../agents/agent-manager';
 import type { Repos } from '../db';
-import type { AppTool } from '../engines/types';
+import type { AppTool, EngineId } from '../engines/types';
+import { AVAILABLE_ENGINES } from '../../shared/agent-events';
 import type { RoomRegistry } from '../rooms/room-registry';
 import { uncommittedFiles } from '../rooms/worktrees';
 import type { Agent, Delegation, Room } from '../../shared/models';
@@ -67,9 +68,9 @@ export class LeadService {
       {
         name: 'list_agents',
         description:
-          'Lists the agents (not you) with their room, status, git branch, the task they are on (currentTask) and the last task you gave them (lastTask).',
+          'Lists the agents (not you) with their room, engine, status, git branch, the task they are on (currentTask) and the last task you gave them (lastTask). Also lists the engines agents can run on and whether each is ready.',
         input: {},
-        run: async () => json(this.listAgents()),
+        run: async () => json({ agents: this.listAgents(), engines: this.deps.agents.engines() }),
       },
       {
         name: 'delegate',
@@ -80,6 +81,12 @@ export class LeadService {
           room: z.string().max(200).optional().describe('Room id or name.'),
           agent: z.string().max(200).optional().describe('Agent id or name.'),
           name: z.string().max(80).optional().describe('Name for a new agent.'),
+          engine: z
+            .enum(AVAILABLE_ENGINES)
+            .optional()
+            .describe(
+              'Engine for a new agent. Default claude. Pick another only when the person asks for it.',
+            ),
           move: z
             .boolean()
             .optional()
@@ -137,6 +144,10 @@ export class LeadService {
     }));
   }
 
+  private engineName(id: EngineId): string {
+    return this.deps.agents.engines().find((e) => e.id === id)?.name ?? id;
+  }
+
   listAgents() {
     return this.workers().map((a) => {
       const last = this.deps.repos.delegations.list({ workerAgentId: a.id })[0];
@@ -144,6 +155,7 @@ export class LeadService {
         id: a.id,
         name: a.name,
         room: this.roomName(a),
+        engine: a.engine,
         status: a.status,
         branch: a.branch,
         currentTask: last?.status === 'running' ? last.task : null,
@@ -158,6 +170,7 @@ export class LeadService {
     agent?: string;
     name?: string;
     move?: boolean;
+    engine?: EngineId;
   }): Promise<string> {
     const { agents, repos } = this.deps;
     const lead = agents.lead();
@@ -171,6 +184,17 @@ export class LeadService {
     const existing = args.agent ? this.findWorker(args.agent) : undefined;
     if (!existing && !room) {
       throw new Error('Say which room the task is for (room), or which agent should do it (agent).');
+    }
+
+    if (existing && args.engine && existing.engine !== args.engine) {
+      throw new Error(
+        `${existing.name} runs on ${this.engineName(existing.engine)}, not ${this.engineName(args.engine)}. Leave out agent to have a new ${this.engineName(args.engine)} agent do it.`,
+      );
+    }
+    if (!existing && args.engine) {
+      const engine = this.deps.agents.engines().find((e) => e.id === args.engine);
+      if (!engine) throw new Error(`${args.engine} isn't available.`);
+      if (!engine.ready) throw new Error(`${engine.name} isn't ready: ${engine.detail}`);
     }
 
     if (existing && room && existing.roomId !== room.id && !args.move) {
@@ -209,7 +233,11 @@ export class LeadService {
     if (existing) {
       worker = room && existing.roomId !== room.id ? await agents.move(existing.id, room.id) : existing;
     } else {
-      worker = await agents.create({ roomId: (room as Room).id, name: args.name?.trim() || this.freeName() });
+      worker = await agents.create({
+        roomId: (room as Room).id,
+        name: args.name?.trim() || this.freeName(),
+        engine: args.engine,
+      });
     }
 
     const d = repos.delegations.create({

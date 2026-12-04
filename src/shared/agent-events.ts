@@ -4,6 +4,9 @@
 
 export type EngineId = 'claude' | 'codex' | 'antigravity';
 
+/** Engines the app can run today. */
+export const AVAILABLE_ENGINES = ['claude', 'antigravity'] as const;
+
 export type AgentStatus =
   /** Waiting for a free slot: the engine's concurrency cap is reached. */
   | 'queued'

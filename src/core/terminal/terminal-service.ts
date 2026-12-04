@@ -83,13 +83,28 @@ export class TerminalService {
     agentId: string,
     size: { cols: number; rows: number },
   ): Promise<{ id: string; backlog: string }> {
+    // Before chat stops the session for the terminal, so a refusal doesn't cut a turn short.
+    const engineId = this.deps.agents.list().find((a) => a.id === agentId)?.engine;
+    const blocked = engineId ? this.deps.engines[engineId]?.terminalBlocked?.() : undefined;
+    if (blocked) throw new Error(blocked);
     const { agent, cwd } = await this.deps.agents.enterTerminal(agentId);
     const engine = this.deps.engines[agent.engine];
     if (!engine) {
       this.deps.agents.leaveTerminal(agentId);
       throw new Error(`${agent.engine} isn't available yet.`);
     }
-    const cmd = engine.terminalCommand({ cwd, sessionId: agent.sessionId ?? undefined });
+    let cmd: { file: string; args: string[] };
+    try {
+      cmd = engine.terminalCommand({
+        cwd,
+        sessionId: agent.sessionId ?? undefined,
+        model: agent.model ?? undefined,
+        permissionMode: agent.permissionMode,
+      });
+    } catch (err) {
+      this.deps.agents.leaveTerminal(agentId);
+      throw err;
+    }
     const { file, args } = ptyCommand(cmd.file, cmd.args);
     let pty: PtyLike;
     try {

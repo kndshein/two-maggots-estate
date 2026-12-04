@@ -14,7 +14,7 @@ import { TerminalView } from './TerminalView';
 import { ToolCard } from './ToolCard';
 import { Markdown } from './Markdown';
 import { sendsMessage } from './composer-keys';
-import { BUSY_STATUSES, STATUS_LABEL } from '../status';
+import { BUSY_STATUSES, ENGINE_LABEL, STATUS_LABEL } from '../status';
 
 const NO_MESSAGES: ChatMessage[] = [];
 
@@ -196,6 +196,12 @@ export function ChatView({ agent }: { agent: Agent }) {
           <h2>{agent.name}</h2>
           <div className="chat-sub">
             {isLead ? 'Hands your goals to the agents and reports back' : (room?.name ?? 'Unknown room')}
+            {agent.engine !== 'claude' && (
+              <>
+                {' · '}
+                <span className="engine-tag">{ENGINE_LABEL[agent.engine]}</span>
+              </>
+            )}
             {agent.branch && (
               <>
                 {' · '}

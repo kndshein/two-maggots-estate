@@ -18,8 +18,11 @@ function clip(s: string, max = 80): string {
 
 /** The thing a tool call acts on, for the collapsed one-line card. */
 export function toolTarget(tool: string, input: unknown): string {
-  const file = str(input, 'file_path') ?? str(input, 'notebook_path');
+  // Claude's names, then Antigravity's (Path, CommandLine).
+  const file = str(input, 'file_path') ?? str(input, 'notebook_path') ?? str(input, 'Path');
   if (file) return shortPath(file);
+  const command = str(input, 'CommandLine');
+  if (command) return clip(command);
   switch (tool) {
     case 'Bash':
       return clip(str(input, 'command') ?? '');
@@ -53,8 +56,8 @@ export function editDiff(tool: string, input: unknown): { old: string; new: stri
     if (!Array.isArray(edits)) return null;
     return edits.map((e) => ({ old: str(e, 'old_string') ?? '', new: str(e, 'new_string') ?? '' }));
   }
-  if (tool === 'Write') {
-    const c = str(input, 'content');
+  if (tool === 'Write' || tool === 'write_file') {
+    const c = str(input, 'content') ?? str(input, 'Content');
     return c !== undefined ? [{ old: '', new: c }] : null;
   }
   return null;

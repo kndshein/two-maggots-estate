@@ -4,7 +4,7 @@
 import { BrowserWindow, dialog, ipcMain } from 'electron';
 import { INVOKE_CHANNEL } from '../shared/channels';
 import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/ipc';
-import type { PermissionMode } from '../shared/agent-events';
+import type { EngineId, PermissionMode } from '../shared/agent-events';
 import type { DoNotDisturb } from '../shared/models';
 import { setBadge } from './notifier';
 import type { App } from './app';
@@ -37,7 +37,8 @@ function handlers(app: App): Handlers {
       publishRooms();
     },
     'agents.list': () => agents.list(),
-    'agents.create': (input: { roomId: string; name: string; model?: string }) => agents.create(input),
+    'agents.create': (input: { roomId: string; name: string; model?: string; engine?: EngineId }) =>
+      agents.create(input),
     'agents.messages': (input: { id: string }) => agents.messages(input.id),
     'agents.send': (input: { id: string; text: string }) => agents.send(input.id, input.text),
     'agents.interrupt': (input: { id: string }) => agents.interrupt(input.id),

@@ -1,11 +1,13 @@
 // Shared adapter contract suite (BUILD_SPEC 4.3). Every engine must pass it
 // before it ships. Runs against fakes in CI; set ESTATE_LIVE=1 to also run it
-// against the real Claude CLI on this machine's subscription login.
+// against the real CLIs (Claude, Antigravity) on this machine's subscription
+// logins; ESTATE_LIVE_ENGINES=claude or =antigravity picks one.
 
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { AntigravityEngine } from '../../../src/core/engines/antigravity/engine';
 import { ClaudeEngine } from '../../../src/core/engines/claude/engine';
 import type {
   AgentEvent,
@@ -14,11 +16,13 @@ import type {
   PermissionDecision,
   PermissionRequest,
 } from '../../../src/core/engines/types';
+import { fakeAcpAgent } from '../../fakes/fake-acp-agent';
 import { fakeClaudeQuery } from '../../fakes/fake-claude-query';
 import { FakeEngine } from '../../fakes/fake-engine';
 import { PROMPTS } from '../../fakes/scripts';
 
 const LIVE = process.env.ESTATE_LIVE === '1';
+const LIVE_ENGINES = (process.env.ESTATE_LIVE_ENGINES ?? 'claude,antigravity').split(',');
 const WAIT_MS = LIVE ? 150_000 : 3_000;
 
 interface Harness {
@@ -26,6 +30,8 @@ interface Harness {
   make(): EngineInfo;
   /** Live runs only: the CLI must report a subscription login. */
   live?: boolean;
+  /** Model for live runs: the cheapest that can do the job. */
+  model?: string;
 }
 
 const harnesses: Harness[] = [
@@ -34,8 +40,20 @@ const harnesses: Harness[] = [
     name: 'Claude (fake transport)',
     make: () => new ClaudeEngine({ query: fakeClaudeQuery(), stopTimeoutMs: 500 }),
   },
+  {
+    name: 'Antigravity (fake transport)',
+    make: () => new AntigravityEngine({ transport: fakeAcpAgent(), unsafeSettings: () => undefined }),
+  },
 ];
-if (LIVE) {
+if (LIVE && LIVE_ENGINES.includes('antigravity')) {
+  harnesses.push({
+    name: 'Antigravity (live CLI)',
+    live: true,
+    make: () => new AntigravityEngine(),
+    model: 'gemini-4-hydrogen',
+  });
+}
+if (LIVE && LIVE_ENGINES.includes('claude')) {
   harnesses.push({
     name: 'Claude (live CLI)',
     live: true,
@@ -172,7 +190,12 @@ for (const h of harnesses) {
     }
 
     it('starts a session', async () => {
-      session = await engine.start({ agentId: 'contract-agent', cwd, onPermission: approver.onPermission });
+      session = await engine.start({
+        agentId: 'contract-agent',
+        cwd,
+        model: h.model,
+        onPermission: approver.onPermission,
+      });
       log = new EventLog(session);
       await log.waitFor(0, 'status');
     });
@@ -244,6 +267,7 @@ for (const h of harnesses) {
         agentId: 'contract-agent',
         cwd,
         resumeSessionId: firstSessionId,
+        model: h.model,
         onPermission: approver.onPermission,
       });
       log = new EventLog(session);

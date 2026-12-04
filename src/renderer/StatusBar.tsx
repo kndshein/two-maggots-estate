@@ -16,7 +16,7 @@ export function StatusBar() {
 
   return (
     <footer className="statusbar">
-      {logins.length === 0 && <span className="login">Checking Claude login…</span>}
+      {logins.length === 0 && <span className="login">Checking logins…</span>}
       {logins.map((l) => (
         <span key={l.engine} className={`login ${l.ok ? 'login-ok' : 'login-bad'}`} title={l.detail}>
           <span className="dot" aria-hidden />

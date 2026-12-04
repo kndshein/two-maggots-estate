@@ -8,6 +8,8 @@ import { EventHub } from '../../src/core/events/event-hub';
 import { LeadService } from '../../src/core/lead/lead-service';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { Agent, MessageBody, Room } from '../../src/shared/models';
+import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
+import { fakeAcpAgent } from '../fakes/fake-acp-agent';
 import { FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
@@ -199,3 +201,91 @@ describe('LeadService (the majordomo’s tools)', () => {
     await expect(lead.delegate({ agent: 'Nobody', task: 'x' })).rejects.toThrow(/No agent called/);
   });
 });
+
+describe('LeadService with more than one engine', () => {
+  let dir: string;
+  let repos: Repos;
+  let agents: AgentManager;
+  let lead: LeadService;
+  let agyReady: boolean;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'estate-lead-engines-'));
+    mkdirSync(join(dir, 'garden'));
+    repos = createRepos(openDatabase(':memory:'));
+    agyReady = true;
+    const rooms = new RoomRegistry(repos.rooms);
+    rooms.createWorkspaceRoom({ path: join(dir, 'garden'), name: 'Garden' });
+    agents = new AgentManager({
+      repos,
+      rooms,
+      hub: new EventHub(),
+      engines: {
+        claude: new FakeEngine(),
+        antigravity: new AntigravityEngine({ transport: fakeAcpAgent(), unsafeSettings: () => undefined }),
+      },
+      loginStatus: (engine) =>
+        engine === 'antigravity' && !agyReady
+          ? { ok: false, detail: 'Not signed in.' }
+          : { ok: true, detail: 'ok' },
+      leadDir: join(dir, 'majordomo'),
+    });
+    lead = new LeadService({ agents, repos, rooms });
+    agents.setLeadTools(() => lead.tools());
+    agents.ensureLead();
+  });
+
+  afterEach(async () => {
+    await agents.shutdown();
+    repos.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('hands a task to a new agent on the engine asked for, which reports back', async () => {
+    const out = await lead.delegate({ room: 'Garden', task: PROMPTS.hello, engine: 'antigravity' });
+    const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
+    expect(pip.engine).toBe('antigravity');
+    await until(() => lead.check(delegationIdOf(out)).status === 'done');
+    expect(lead.listAgents()).toEqual([expect.objectContaining({ name: 'Pip', engine: 'antigravity' })]);
+    const listed = JSON.parse(await runTool(lead, 'list_agents')) as {
+      engines: Array<{ id: string; ready: boolean }>;
+    };
+    expect(listed.engines.map((e) => [e.id, e.ready])).toEqual([
+      ['claude', true],
+      ['antigravity', true],
+    ]);
+  });
+
+  it("won't use an agent on a different engine, or one that isn't signed in", async () => {
+    const garden = repos.rooms.list()[0]!;
+    await agents.create({ roomId: garden.id, name: 'Moss' });
+    await expect(lead.delegate({ agent: 'Moss', task: 'x', engine: 'antigravity' })).rejects.toThrow(
+      /Moss runs on Fake engine, not Antigravity/,
+    );
+    agyReady = false;
+    await expect(lead.delegate({ room: 'Garden', task: 'x', engine: 'antigravity' })).rejects.toThrow(
+      /Antigravity isn't ready: Not signed in/,
+    );
+    expect(
+      agents
+        .list()
+        .filter((a) => a.role !== 'lead')
+        .map((a) => a.name),
+    ).toEqual(['Moss']);
+  });
+
+  it('refuses an engine the app has no adapter for', async () => {
+    const garden = repos.rooms.list()[0]!;
+    await expect(agents.create({ roomId: garden.id, name: 'Rex', engine: 'codex' })).rejects.toThrow(
+      /codex isn't available/,
+    );
+  });
+});
+
+const delegationIdOf = (out: string) => /Delegation id: (\S+)/.exec(out)?.[1] as string;
+
+async function runTool(lead: LeadService, name: string): Promise<string> {
+  const tool = lead.tools().find((t) => t.name === name);
+  if (!tool) throw new Error(`no tool ${name}`);
+  return tool.run({});
+}

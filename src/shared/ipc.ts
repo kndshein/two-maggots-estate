@@ -2,7 +2,13 @@
 // schemas; the renderer only imports types from here (plus channels.ts).
 
 import { z } from 'zod';
-import { PERMISSION_MODES, type AgentEvent, type PermissionDecision } from './agent-events';
+import {
+  AVAILABLE_ENGINES,
+  PERMISSION_MODES,
+  type AgentEvent,
+  type EngineId,
+  type PermissionDecision,
+} from './agent-events';
 import type { Agent, ChatMessage, DoNotDisturb, NeedsYouItem, Room } from './models';
 
 const id = z.string().min(1).max(100);
@@ -25,7 +31,12 @@ export const schemas = {
   'rooms.update': z.object({ id, name: name.optional(), repos: z.array(path).max(50).optional() }),
   'rooms.remove': z.object({ id }),
   'agents.list': z.object({}),
-  'agents.create': z.object({ roomId: id, name, model: z.string().trim().max(100).optional() }),
+  'agents.create': z.object({
+    roomId: id,
+    name,
+    model: z.string().trim().max(100).optional(),
+    engine: z.enum(AVAILABLE_ENGINES).optional(),
+  }),
   'agents.messages': z.object({ id }),
   'agents.send': z.object({ id, text: z.string().min(1).max(200_000) }),
   'agents.interrupt': z.object({ id }),
@@ -77,7 +88,7 @@ export type Channel = keyof typeof schemas;
 export type Input<C extends Channel> = z.input<(typeof schemas)[C]>;
 
 export interface EngineLogin {
-  engine: 'claude';
+  engine: EngineId;
   displayName: string;
   ok: boolean;
   detail: string;

@@ -278,6 +278,24 @@ code {
   color: var(--paper-dim);
 }
 
+.engine-select {
+  font: inherit;
+  color: var(--ink);
+  background: var(--cream);
+  border: 1px solid var(--paper-dim);
+  border-radius: 6px;
+  padding: 6px 7px;
+}
+
+.engine-tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: rgb(120 170 220 / 0.25);
+  color: inherit;
+  flex: none;
+}
+
 /* Status colours */
 
 .dot {

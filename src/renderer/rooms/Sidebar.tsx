@@ -1,9 +1,10 @@
 import { useState } from 'react';
+import type { EngineId } from '../../shared/agent-events';
 import type { Room } from '../../shared/models';
 import { useShallow } from 'zustand/react/shallow';
-import { STATUS_LABEL } from '../status';
+import { ENGINE_LABEL, STATUS_LABEL } from '../status';
 import { useAgents } from '../store/agents';
-import { attempt } from '../store/app';
+import { attempt, useAppState } from '../store/app';
 import { useChat } from '../store/chat';
 import { isBlocking, useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
@@ -13,6 +14,8 @@ import { AddRoomDialog } from './AddRoomDialog';
 function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
   const [name, setName] = useState('');
   const [model, setModel] = useState('');
+  const [engine, setEngine] = useState<EngineId>('claude');
+  const logins = useAppState((s) => s.logins);
   const select = useAgents((s) => s.select);
 
   const create = async () => {
@@ -21,6 +24,7 @@ function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
         roomId: room.id,
         name: name.trim(),
         model: model.trim() || undefined,
+        engine: engine as 'claude' | 'antigravity',
       }),
     );
     if (agent) {
@@ -44,10 +48,27 @@ function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
         placeholder="Agent name"
         maxLength={80}
       />
+      {logins.length > 1 && (
+        <select
+          className="engine-select"
+          value={engine}
+          onChange={(e) => setEngine(e.target.value as EngineId)}
+          aria-label="Engine"
+        >
+          {logins.map((l) => (
+            <option key={l.engine} value={l.engine} disabled={!l.ok} title={l.detail}>
+              {l.displayName}
+              {l.ok ? '' : ' (not ready)'}
+            </option>
+          ))}
+        </select>
+      )}
       <input
         value={model}
         onChange={(e) => setModel(e.target.value)}
-        placeholder="Model (optional)"
+        placeholder={
+          engine === 'antigravity' ? 'Model (optional, like gemini-4-hydrogen)' : 'Model (optional)'
+        }
         maxLength={100}
       />
       <div className="new-agent-actions">
@@ -103,6 +124,7 @@ function RoomItem({ room }: { room: Room }) {
               >
                 <span className={`dot status-${needsYou ? 'waiting_permission' : a.status}`} aria-hidden />
                 <span className="agent-name">{a.name}</span>
+                {a.engine !== 'claude' && <span className="engine-tag">{ENGINE_LABEL[a.engine]}</span>}
                 <span className="agent-status">{needsYou ? 'Needs you' : STATUS_LABEL[a.status]}</span>
               </button>
             </li>
