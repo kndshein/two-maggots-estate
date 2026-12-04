@@ -1,6 +1,6 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { describe, expect, it } from 'vitest';
-import { ClaudeEngine } from '../../../src/core/engines/claude/engine';
+import { ClaudeEngine, connectorPermissions } from '../../../src/core/engines/claude/engine';
 import { parseAuthStatus } from '../../../src/core/engines/claude/login';
 import { ClaudeEventMapper } from '../../../src/core/engines/claude/mapper';
 import type { AgentEvent } from '../../../src/core/engines/types';
@@ -188,9 +188,11 @@ describe('ClaudeEngine options', () => {
       // Only listed Linear and Harvest tools run on their own; anything else (or added later) asks.
       const allow = (opts.settings as { permissions: { allow: string[] } }).permissions.allow;
       expect(allow).toEqual(
-        expect.arrayContaining(['mcp__claude_ai_Linear__get_issue', 'mcp__claude_ai_Harvest__log_time']),
+        expect.arrayContaining(['mcp__claude_ai_Linear__get_issue', 'mcp__claude_ai_Harvest__list_projects']),
       );
       for (const asks of [
+        // Only the majordomo logs time.
+        'mcp__claude_ai_Harvest__log_time',
         'mcp__claude_ai_Linear',
         'mcp__claude_ai_Harvest',
         'mcp__claude_ai_Harvest__delete_time_entry',
@@ -204,6 +206,11 @@ describe('ClaudeEngine options', () => {
     } finally {
       delete process.env.ANTHROPIC_API_KEY;
     }
+  });
+
+  it('lets only the majordomo log time without asking', () => {
+    expect(connectorPermissions(true).allow).toContain('mcp__claude_ai_Harvest__log_time');
+    expect(connectorPermissions(false).allow).not.toContain('mcp__claude_ai_Harvest__log_time');
   });
 
   it('serves app tools from an in-process MCP server, allowing only those', async () => {

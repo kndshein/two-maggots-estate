@@ -52,11 +52,11 @@ const LINEAR = 'mcp__claude_ai_Linear';
 
 /**
  * The person's claude.ai Linear and Harvest connectors: these tools run
- * without asking, so agents can look things up, update issues and log time on
- * their own. Listed one by one rather than the whole connector, so anything
- * else (deleting, comments and other things that notify people, money,
- * projects, clients, timers, editing entries, sharing, merging) and any tool a
- * connector adds later still asks. The person's own deny and ask rules still
+ * without asking, so agents can look things up and update issues on their own
+ * (and the majordomo log time: see connectorPermissions). Listed one by one
+ * rather than the whole connector, so anything else (deleting, comments and
+ * other things that notify people, money, projects, clients, timers, editing
+ * entries, sharing, merging) and any tool a connector adds later still asks. The person's own deny and ask rules still
  * win. These go in each session's own settings layer: the person's settings
  * files aren't touched.
  */
@@ -79,8 +79,6 @@ export const CONNECTOR_PERMISSIONS = {
       'list_time_entries',
       'list_users',
       'search_help_center',
-      // A finished entry only: timers would stop the person's own.
-      'log_time',
     ].map((t) => `${HARVEST}__${t}`),
     ...[
       'extract_images',
@@ -121,6 +119,14 @@ export const CONNECTOR_PERMISSIONS = {
     ].map((t) => `${LINEAR}__${t}`),
   ],
 };
+
+/** Only the majordomo logs time; other agents ask first, so nothing is logged twice. */
+const LOG_TIME = `${HARVEST}__log_time`;
+
+/** The connector rules for a session: `logsTime` adds Harvest's log_time (a finished entry, never a timer). */
+export function connectorPermissions(logsTime: boolean): { allow: string[] } {
+  return { allow: logsTime ? [...CONNECTOR_PERMISSIONS.allow, LOG_TIME] : CONNECTOR_PERMISSIONS.allow };
+}
 
 /** The name app tools are served under: the model sees them as `mcp__estate__<tool>`. */
 export const APP_MCP_NAME = 'estate';
@@ -251,7 +257,7 @@ class ClaudeSession implements AgentSession {
       settingSources: cfg.settingSources,
       systemPrompt: { type: 'preset', preset: 'claude_code', append: opts.systemPromptAppend },
       includePartialMessages: true,
-      settings: { permissions: CONNECTOR_PERMISSIONS },
+      settings: { permissions: connectorPermissions(Boolean(opts.logsTime)) },
       canUseTool: (toolName, input, { signal }) => this.askPermission(toolName, input, signal),
     };
     if (opts.model) options.model = opts.model;

@@ -10,7 +10,15 @@ import {
   type EngineUsage,
   type PermissionDecision,
 } from './agent-events';
-import type { Agent, ChatMessage, DoNotDisturb, NeedsYouItem, Room } from './models';
+import {
+  ADJUST_STEPS,
+  type Agent,
+  type ChatMessage,
+  type DoNotDisturb,
+  type IssueTime,
+  type NeedsYouItem,
+  type Room,
+} from './models';
 
 const id = z.string().min(1).max(100);
 const path = z.string().min(1).max(4096);
@@ -58,6 +66,8 @@ export const schemas = {
   }),
   /** Which agent's chat the person has open, and whether the window has focus. */
   'ui.viewing': z.object({ agentId: id.nullable(), focused: z.boolean() }),
+  /** The person used the window (sent at most every so often while they do). */
+  'ui.activity': z.object({}),
   /** The taskbar badge: an image the renderer drew, or none. */
   'ui.setBadge': z.object({
     count: z.number().int().min(0),
@@ -80,6 +90,13 @@ export const schemas = {
     ]),
   }),
   'engines.loginStatus': z.object({ refresh: z.boolean().optional() }),
+  'time.list': z.object({}),
+  /** Minutes added (or taken off) by hand: the 5, 10 and 15 minute buttons. */
+  'time.adjust': z.object({
+    issueId: id,
+    minutes: z.number().refine((m) => ADJUST_STEPS.includes(Math.abs(m)), 'Adjust by 5, 10 or 15 minutes.'),
+  }),
+  'time.done': z.object({ issueId: id }),
   'settings.get': z.object({ key: z.string().min(1).max(200) }),
   'settings.set': z.object({ key: z.string().min(1).max(200), value: z.unknown() }),
   'system.pickFolder': z.object({ title: z.string().max(200).optional() }),
@@ -120,6 +137,7 @@ export interface Outputs {
   'notify.getDnd': DoNotDisturb;
   'notify.setDnd': void;
   'ui.viewing': void;
+  'ui.activity': void;
   'ui.setBadge': void;
   'terminal.open': { id: string; backlog: string };
   'terminal.write': void;
@@ -128,6 +146,9 @@ export interface Outputs {
   'terminal.list': OpenTerminal[];
   'permissions.respond': void;
   'engines.loginStatus': EngineLogin[];
+  'time.list': IssueTime[];
+  'time.adjust': void;
+  'time.done': void;
   'settings.get': unknown;
   'settings.set': void;
   'system.pickFolder': string | null;
@@ -147,6 +168,8 @@ export type AppEvent =
   | { type: 'rooms-changed'; rooms: Room[] }
   | { type: 'agents-changed'; agents: Agent[] }
   | { type: 'login-changed'; logins: EngineLogin[] }
+  /** Time kept per open issue changed. */
+  | { type: 'time-changed'; issues: IssueTime[] }
   /** Which agents have their terminal open. */
   | { type: 'terminals-changed'; terminals: OpenTerminal[] }
   /** The open Needs-you items changed. */

@@ -85,6 +85,38 @@ export interface IssueRef {
   branch?: string;
 }
 
+/** The time buttons' steps, in minutes, either way. */
+export const ADJUST_STEPS = [5, 10, 15];
+
+/** Time on one Harvest day. */
+export interface DayTime {
+  date: string; // YYYY-MM-DD, local
+  hours: number;
+}
+
+/** An issue's time not yet logged, for the status bar. */
+export interface IssueTime {
+  issue: IssueRef;
+  /** Kept by the app from activity, as of `asOf`. */
+  trackedMs: number;
+  /** Added (or, below zero, taken off) by hand. */
+  adjustMs: number;
+  asOf: number;
+  /** An agent is working on it: the time keeps growing until the next update. */
+  growing: boolean;
+  /** It waits on the person (the majordomo reported on it). */
+  waiting: boolean;
+}
+
+/** An issue's time from when it was done, for the majordomo to log. */
+export interface IssueEntry {
+  id: string;
+  issueId: string;
+  completedAt: number;
+  days: DayTime[];
+  sentAt: number | null;
+}
+
 /** A task the majordomo handed to a worker. */
 export interface Delegation {
   id: string;
@@ -99,11 +131,7 @@ export interface Delegation {
   issue: IssueRef | null;
   resultText: string | null;
   createdAt: number;
-  /** When the agent actually started on it (not while queued). */
-  startedAt: number | null;
   finishedAt: number | null;
-  /** Whether its time has been handed to the majordomo to log. */
-  timeReported: boolean;
   /** When its answer (for a plan group, the comparison) reached the majordomo. */
   reportedAt: number | null;
 }

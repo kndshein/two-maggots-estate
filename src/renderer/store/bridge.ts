@@ -19,6 +19,9 @@ export function handleEvent(e: AppEvent): void {
     case 'login-changed':
       useAppState.getState().setLogins(e.logins);
       break;
+    case 'time-changed':
+      useAppState.getState().setIssueTimes(e.issues);
+      break;
     case 'terminals-changed':
       useAppState.getState().setTerminals(e.terminals);
       break;
@@ -57,13 +60,15 @@ export function handleEvent(e: AppEvent): void {
 export function connect(): () => void {
   const off = estate.onEvent(handleEvent);
   void attempt(async () => {
-    const [rooms, agents, logins, terminals, needsYou] = await Promise.all([
+    const [rooms, agents, logins, terminals, needsYou, issueTimes] = await Promise.all([
       estate.invoke('rooms.list', {}),
       estate.invoke('agents.list', {}),
       estate.invoke('engines.loginStatus', {}),
       estate.invoke('terminal.list', {}),
       estate.invoke('needsYou.list', {}),
+      estate.invoke('time.list', {}),
     ]);
+    useAppState.getState().setIssueTimes(issueTimes);
     useNeedsYou.getState().setItems(needsYou);
     useAppState.getState().setTerminals(terminals);
     useRooms.getState().setRooms(rooms);

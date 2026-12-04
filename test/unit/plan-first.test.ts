@@ -7,9 +7,8 @@ import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
 import { EventHub } from '../../src/core/events/event-hub';
 import { LeadService } from '../../src/core/lead/lead-service';
-import { hoursByIssue } from '../../src/core/lead/time';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
-import type { Agent, Delegation, IssueRef, MessageBody } from '../../src/shared/models';
+import type { Agent, IssueRef, MessageBody } from '../../src/shared/models';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
 import { FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
@@ -27,59 +26,6 @@ const ISSUE: IssueRef = {
   title: 'Build header',
   url: 'https://linear.app/x/issue/GRN-42/build-header',
 };
-
-describe('hoursByIssue', () => {
-  const d = (over: Partial<Delegation>): Delegation => ({
-    id: Math.random().toString(36),
-    leadAgentId: 'l',
-    workerAgentId: 'w',
-    task: 't',
-    status: 'done',
-    phase: 'work',
-    planGroup: null,
-    issue: ISSUE,
-    resultText: null,
-    createdAt: 0,
-    startedAt: 0,
-    finishedAt: 0,
-    timeReported: false,
-    reportedAt: 0,
-    ...over,
-  });
-  const H = 3_600_000;
-
-  it('counts overlapping work on one issue once, and different issues in full', () => {
-    const other: IssueRef = { ...ISSUE, id: 'GRN-43', title: 'Footer' };
-    const out = hoursByIssue([
-      d({ startedAt: 0, finishedAt: H }),
-      d({ startedAt: 0.5 * H, finishedAt: 1.5 * H }), // overlaps the first: same issue
-      d({ issue: other, startedAt: 0, finishedAt: H }), // same hour, another issue
-    ]);
-    expect(out.map((t) => [t.issue.id, t.hours])).toEqual([
-      ['GRN-42', 1.5],
-      ['GRN-43', 1],
-    ]);
-  });
-
-  it('leaves out time on the same issue that was already reported', () => {
-    const before = d({ startedAt: 0, finishedAt: H, timeReported: true });
-    const now = d({ startedAt: 0.5 * H, finishedAt: 2 * H });
-    expect(hoursByIssue([now], [before])[0]?.hours).toBe(1);
-    // Wholly inside reported time: nothing more to log.
-    expect(hoursByIssue([d({ startedAt: 0.2 * H, finishedAt: 0.8 * H })], [before])[0]?.hours).toBe(0);
-  });
-
-  it('skips tasks without an issue, never started, or already reported; never logs under 0.01 h', () => {
-    expect(
-      hoursByIssue([
-        d({ issue: null, startedAt: 0, finishedAt: 3 * H }),
-        d({ startedAt: null, finishedAt: H }),
-        d({ timeReported: true, startedAt: 0, finishedAt: H }),
-      ]),
-    ).toEqual([]);
-    expect(hoursByIssue([d({ startedAt: 0, finishedAt: 1000 })])[0]?.hours).toBe(0.01);
-  });
-});
 
 describe('plan first, then Claude works', () => {
   let dir: string;
@@ -157,11 +103,6 @@ describe('plan first, then Claude works', () => {
     expect(report?.text).toMatch(/The plans are in for: Add a footer/);
     expect(report?.text).toMatch(/## Fake engine: Pip/);
     expect(report?.text).toMatch(/## Antigravity: Moss/);
-    expect(report?.text).toMatch(
-      /Log this time to Harvest[\s\S]*GRN-42 "Build header" \(https:\/\/linear\.app\/.*\): \d+(\.\d+)? h/,
-    );
-    // Reported once: nothing left to log.
-    expect(hoursByIssue(repos.delegations.list())).toEqual([]);
   });
 
   it('plans with Claude alone when Antigravity isn’t ready, and says so', async () => {
@@ -251,6 +192,9 @@ describe('plan first, then Claude works', () => {
     // Pip's plan is in, Moss's isn't, and the person writes.
     await new Promise((r) => setTimeout(r, 5));
     await personSays('How is it going?');
+    // Its reply to that ends before the plans reach it.
+    await until(() => repos.messages.list(majordomo.id).some((m) => m.body.type === 'turn_end'));
+    await new Promise((r) => setTimeout(r, 5));
     await expect(lead.delegate({ agent: pip.id, task: 'Build it' })).rejects.toThrow(
       /seen a plan and replied/,
     );
@@ -328,7 +272,7 @@ describe('plan first, then Claude works', () => {
     await expect(lead.delegate({ agent: pip.id, task: 'Build it' })).rejects.toThrow(
       /seen a plan and replied/,
     );
-    lead.reportOwedTime();
+    lead.resendLostPlans();
     await until(() =>
       fromWorkers().some((b) => /The plans are in for: Plan the footer[\s\S]*sticky footer/.test(b.text)),
     );
@@ -346,48 +290,5 @@ describe('plan first, then Claude works', () => {
     await until(() => fromWorkers().length >= 1, 8000);
     await new Promise((r) => setTimeout(r, 100));
     expect(fromWorkers().filter((b) => /The plans are in/.test(b.text))).toHaveLength(1);
-  });
-
-  it('logs time owed from tasks the app was closed during', async () => {
-    const out = await lead.delegate({ room: 'Garden', task: PROMPTS.long, issue: ISSUE, direct: true });
-    const id = /Delegation id: (\S+)/.exec(out)?.[1] as string;
-    await until(() => repos.delegations.get(id)?.startedAt !== null);
-    await new Promise((r) => setTimeout(r, 20));
-    // What a normal quit does, then the next start.
-    repos.delegations.finishAllRunning('cancelled', 'The app was closed.');
-    lead.reportOwedTime();
-    await until(() => fromWorkers().some((b) => /The app was closed while agents worked/.test(b.text)));
-    expect(fromWorkers().at(-1)?.text).toMatch(/GRN-42 "Build header" .*: [\d.]+ h on \d{4}-\d{2}-\d{2}/);
-    lead.reportOwedTime(); // Nothing left: no second message.
-    await new Promise((r) => setTimeout(r, 30));
-    expect(fromWorkers().filter((b) => /The app was closed while/.test(b.text))).toHaveLength(1);
-  });
-
-  it('after a crash, time with no known end isn’t logged', () => {
-    const d0 = repos.delegations.create({
-      leadAgentId: majordomo.id,
-      workerAgentId: majordomo.id,
-      goalId: 'g',
-      task: 't',
-      issue: ISSUE,
-    });
-    repos.delegations.markStarted(d0.id, Date.now() - 3_600_000);
-    repos.delegations.finishAllRunning('cancelled', 'Crashed.', { endKnown: false });
-    // No made-up span either: it mustn't hide real time on the same issue.
-    expect(repos.delegations.get(d0.id)).toMatchObject({
-      timeReported: true,
-      startedAt: null,
-      status: 'cancelled',
-    });
-  });
-
-  it('times a task from when it started, and still reports the time of one the majordomo cancels', async () => {
-    const out = await lead.delegate({ room: 'Garden', task: PROMPTS.long, issue: ISSUE, direct: true });
-    const id = /Delegation id: (\S+)/.exec(out)?.[1] as string;
-    await until(() => repos.delegations.get(id)?.startedAt !== null);
-    await new Promise((r) => setTimeout(r, 20)); // A task that lasted no time logs nothing.
-    await lead.cancel(id);
-    await until(() => fromWorkers().some((b) => /Log this time to Harvest/.test(b.text)));
-    expect(repos.delegations.get(id)).toMatchObject({ status: 'cancelled', timeReported: true });
   });
 });

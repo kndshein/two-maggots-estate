@@ -34,6 +34,7 @@ describe('database', () => {
       { name: '004_needs_you.sql' },
       { name: '005_plans_and_time.sql' },
       { name: '006_delegation_reported.sql' },
+      { name: '007_issue_time.sql' },
     ]);
   });
 

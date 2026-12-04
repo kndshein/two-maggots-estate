@@ -680,6 +680,83 @@ code {
   background: #fff;
 }
 
+/* Time per issue */
+
+.time-strip {
+  position: relative;
+  margin-left: auto;
+  display: flex;
+  gap: 12px;
+}
+
+.statusbar .time-chip {
+  text-decoration: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.statusbar .time-growing::before {
+  content: '● ';
+  color: var(--leaf);
+}
+
+.time-panel {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  box-sizing: border-box;
+  width: 340px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--cream);
+  color: var(--ink);
+  box-shadow: 0 6px 24px rgb(20 12 6 / 0.35);
+  display: grid;
+  gap: 8px;
+  z-index: 10;
+}
+
+.time-panel p {
+  margin: 0;
+}
+
+.time-panel-head {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  font-weight: 600;
+}
+
+.time-panel-head a {
+  color: var(--sky);
+}
+
+.time-panel-head .icon {
+  margin-left: auto;
+  color: var(--ink-soft);
+}
+
+.time-total {
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.time-panel .muted {
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+
+.time-adjust {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 4px;
+}
+
+.time-adjust .btn {
+  min-width: 0;
+  padding: 3px 0;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Dialog */
 
 .dialog-backdrop {

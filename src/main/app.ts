@@ -11,6 +11,7 @@ import type { EngineId, EngineInfo, LoginStatus } from '../core/engines/types';
 import { EventHub } from '../core/events/event-hub';
 import { LeadService } from '../core/lead/lead-service';
 import { NeedsYouService, type Notice } from '../core/notify/needs-you';
+import { TimeKeeper } from '../core/time/time-keeper';
 import { realFolder, RoomRegistry } from '../core/rooms/room-registry';
 import { TerminalService, type SpawnPty, type TerminalEvents } from '../core/terminal/terminal-service';
 import type { EngineLogin } from '../shared/ipc';
@@ -26,6 +27,7 @@ export interface App {
   agents: AgentManager;
   lead: LeadService;
   needsYou: NeedsYouService;
+  time: TimeKeeper;
   terminals: TerminalService;
   logins(): EngineLogin[];
   refreshLogins(): Promise<EngineLogin[]>;
@@ -49,10 +51,8 @@ export function createApp(opts: {
   // Nothing is live after a restart; agents resume their session on the next message.
   repos.agents.resetStatuses();
   // Tasks the majordomo handed out before a quit can't still be running.
-  // Only left running by a crash (a normal quit closes them): when they stopped is unknown.
-  repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK, {
-    endKnown: false,
-  });
+  // Only left running by a crash: a normal quit closes them.
+  repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK);
 
   const hub = new EventHub();
   const rooms = new RoomRegistry(repos.rooms);
@@ -82,7 +82,8 @@ export function createApp(opts: {
 
   // The majordomo is always there, and it alone gets the app's tools.
   const needsYou = new NeedsYouService({ repos, hub, agents, notify: (n) => opts.notify?.(n) });
-  const lead = new LeadService({ agents, repos, rooms, ask: (id, q, o) => needsYou.ask(id, q, o) });
+  const time = new TimeKeeper({ repos, agents, hub });
+  const lead = new LeadService({ agents, repos, rooms, time, ask: (id, q, o) => needsYou.ask(id, q, o) });
   agents.setLeadTools(() => lead.tools());
   agents.ensureLead();
 
@@ -113,12 +114,15 @@ export function createApp(opts: {
     agents,
     lead,
     needsYou,
+    time,
     terminals,
     logins: () => loginBoard.list(),
     refreshLogins: () => loginBoard.refreshAll(),
     async close() {
       // With their real end time, so the time worked is logged on the next start.
       repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK);
+      // Before the sessions stop: agents at work count up to now.
+      time.close();
       terminals.closeAll();
       needsYou.close();
       await agents.shutdown();

@@ -7,7 +7,9 @@ import {
   roleForBody,
   type Agent,
   type ChatMessage,
+  type DayTime,
   type Delegation,
+  type IssueEntry,
   type IssueRef,
   type NeedsYouItem,
   type NeedsYouKind,
@@ -327,8 +329,6 @@ interface DelegationRow {
   phase: Delegation['phase'];
   plan_group: string | null;
   issue_json: string | null;
-  started_at: number | null;
-  time_reported: number;
   reported_at: number | null;
 }
 
@@ -354,9 +354,7 @@ function toDelegation(r: DelegationRow): Delegation & { goalId: string } {
     issue: parseIssue(r.issue_json),
     resultText: r.result_text,
     createdAt: r.created_at,
-    startedAt: r.started_at,
     finishedAt: r.finished_at,
-    timeReported: r.time_reported === 1,
     reportedAt: r.reported_at,
   };
 }
@@ -420,26 +418,11 @@ export class DelegationRepo {
     return (this.db.prepare(sql).all(...args) as DelegationRow[]).map(toDelegation);
   }
 
-  /**
-   * Ends every running delegation. `endKnown: false` (on start, after a crash):
-   * when they really stopped is unknown, so their time isn't logged rather
-   * than counting the time the app was closed. Returns how many.
-   */
-  finishAllRunning(
-    status: Exclude<Delegation['status'], 'running'>,
-    resultText: string,
-    opts: { endKnown: boolean } = { endKnown: true },
-  ): number {
+  /** Ends every running delegation. Returns how many. */
+  finishAllRunning(status: Exclude<Delegation['status'], 'running'>, resultText: string): number {
     return this.db
-      .prepare(
-        "UPDATE delegations SET status = @status, result_text = @text, finished_at = @now, time_reported = CASE WHEN @known THEN time_reported ELSE 1 END, started_at = CASE WHEN @known THEN started_at ELSE NULL END WHERE status = 'running'",
-      )
-      .run({ status, text: resultText, now: Date.now(), known: opts.endKnown ? 1 : 0 }).changes;
-  }
-
-  /** The agent's turn on it started (the first time only: a steer doesn't restart it). */
-  markStarted(id: string, at: number): void {
-    this.db.prepare('UPDATE delegations SET started_at = ? WHERE id = ? AND started_at IS NULL').run(at, id);
+      .prepare("UPDATE delegations SET status = ?, result_text = ?, finished_at = ? WHERE status = 'running'")
+      .run(status, resultText, Date.now()).changes;
   }
 
   /** Their answers reached the majordomo. */
@@ -448,11 +431,6 @@ export class DelegationRepo {
       'UPDATE delegations SET reported_at = ? WHERE id = ? AND reported_at IS NULL',
     );
     for (const id of ids) stmt.run(at, id);
-  }
-
-  markTimeReported(ids: string[], reported = true): void {
-    const stmt = this.db.prepare('UPDATE delegations SET time_reported = ? WHERE id = ?');
-    for (const id of ids) stmt.run(reported ? 1 : 0, id);
   }
 
   /** Delegations asked together as one plan. */
@@ -530,10 +508,144 @@ export class NeedsYouRepo {
   }
 }
 
+/** Activity this close after the last bit is stored as one span: fewer rows, the same time. */
+const JOIN_MS = 60_000;
+
+interface IssueRow {
+  id: string;
+  title: string;
+  url: string;
+  waiting_since: number | null;
+}
+
+interface EntryRow {
+  id: string;
+  issue_id: string;
+  completed_at: number;
+  days_json: string;
+  sent_at: number | null;
+}
+
+const toIssue = (r: IssueRow) => ({ id: r.id, title: r.title, url: r.url, waitingSince: r.waiting_since });
+
+const toEntry = (r: EntryRow): IssueEntry => ({
+  id: r.id,
+  issueId: r.issue_id,
+  completedAt: r.completed_at,
+  days: JSON.parse(r.days_json) as DayTime[],
+  sentAt: r.sent_at,
+});
+
+/** Time per Linear issue. Rows with no entry are the time not yet logged. */
+export class IssueTimeRepo {
+  constructor(private readonly db: Db) {}
+
+  /** The title can change in Linear after the issue is first seen. */
+  upsertIssue(issue: IssueRef): void {
+    this.db
+      .prepare(
+        'INSERT INTO issues (id, title, url) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, url = excluded.url',
+      )
+      .run(issue.id, issue.title, issue.url);
+  }
+
+  issue(id: string): (IssueRef & { waitingSince: number | null }) | undefined {
+    const r = this.db.prepare('SELECT * FROM issues WHERE id = ?').get(id) as IssueRow | undefined;
+    return r && toIssue(r);
+  }
+
+  /** Issues with time not yet logged, or waiting on the person. */
+  openIssues(): Array<IssueRef & { waitingSince: number | null }> {
+    return (
+      this.db
+        .prepare(
+          'SELECT * FROM issues WHERE waiting_since IS NOT NULL OR EXISTS (SELECT 1 FROM issue_time t WHERE t.issue_id = issues.id AND t.entry_id IS NULL) ORDER BY id',
+        )
+        .all() as IssueRow[]
+    ).map(toIssue);
+  }
+
+  setWaiting(id: string, since: number | null): void {
+    this.db.prepare('UPDATE issues SET waiting_since = ? WHERE id = ?').run(since, id);
+  }
+
+  addActivity(issueId: string, start: number, end: number): void {
+    const last = this.db
+      .prepare(
+        "SELECT id, start_at, end_at FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND entry_id IS NULL ORDER BY id DESC LIMIT 1",
+      )
+      .get(issueId) as { id: number; start_at: number; end_at: number } | undefined;
+    if (last && start >= last.start_at && start - last.end_at <= JOIN_MS) {
+      if (end > last.end_at)
+        this.db.prepare('UPDATE issue_time SET end_at = ? WHERE id = ?').run(end, last.id);
+      return;
+    }
+    this.db
+      .prepare("INSERT INTO issue_time (issue_id, kind, start_at, end_at) VALUES (?, 'activity', ?, ?)")
+      .run(issueId, start, Math.max(start, end));
+  }
+
+  addManual(issueId: string, at: number, ms: number): void {
+    this.db
+      .prepare(
+        "INSERT INTO issue_time (issue_id, kind, start_at, end_at, adjust_ms) VALUES (?, 'manual', ?, ?, ?)",
+      )
+      .run(issueId, at, at, Math.round(ms));
+  }
+
+  /** The issue's time not yet logged: activity spans and the net manual adjustment. */
+  open(issueId: string): { spans: Array<[number, number]>; adjustMs: number } {
+    const rows = this.db
+      .prepare(
+        'SELECT kind, start_at, end_at, adjust_ms FROM issue_time WHERE issue_id = ? AND entry_id IS NULL',
+      )
+      .all(issueId) as Array<{ kind: string; start_at: number; end_at: number; adjust_ms: number }>;
+    return {
+      spans: rows.filter((r) => r.kind === 'activity').map((r) => [r.start_at, r.end_at]),
+      adjustMs: rows.reduce((t, r) => t + (r.kind === 'manual' ? r.adjust_ms : 0), 0),
+    };
+  }
+
+  /** The issue is done: its open time becomes an entry. */
+  complete(issueId: string, at: number, days: DayTime[]): IssueEntry {
+    const id = randomUUID();
+    this.db.transaction(() => {
+      this.db
+        .prepare('INSERT INTO issue_entries (id, issue_id, completed_at, days_json) VALUES (?, ?, ?, ?)')
+        .run(id, issueId, at, JSON.stringify(days));
+      this.db
+        .prepare('UPDATE issue_time SET entry_id = ? WHERE issue_id = ? AND entry_id IS NULL')
+        .run(id, issueId);
+    })();
+    return toEntry(this.db.prepare('SELECT * FROM issue_entries WHERE id = ?').get(id) as EntryRow);
+  }
+
+  /** Entries the majordomo hasn't been handed yet, oldest first. */
+  unsent(): IssueEntry[] {
+    return (
+      this.db
+        .prepare('SELECT * FROM issue_entries WHERE sent_at IS NULL ORDER BY completed_at, rowid')
+        .all() as EntryRow[]
+    ).map(toEntry);
+  }
+
+  lastCompletedAt(issueId: string): number | null {
+    const r = this.db
+      .prepare('SELECT MAX(completed_at) AS at FROM issue_entries WHERE issue_id = ?')
+      .get(issueId) as { at: number | null };
+    return r.at;
+  }
+
+  markSent(id: string, at: number): void {
+    this.db.prepare('UPDATE issue_entries SET sent_at = ? WHERE id = ? AND sent_at IS NULL').run(at, id);
+  }
+}
+
 export interface Repos {
   db: Db;
   needsYou: NeedsYouRepo;
   delegations: DelegationRepo;
+  issueTime: IssueTimeRepo;
   rooms: RoomRepo;
   agents: AgentRepo;
   messages: MessageRepo;
@@ -544,6 +656,7 @@ export function createRepos(db: Db): Repos {
   return {
     db,
     delegations: new DelegationRepo(db),
+    issueTime: new IssueTimeRepo(db),
     needsYou: new NeedsYouRepo(db),
     rooms: new RoomRepo(db),
     agents: new AgentRepo(db),

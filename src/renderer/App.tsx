@@ -28,6 +28,27 @@ function badgeImage(count: number): string | null {
   return c.toDataURL('image/png');
 }
 
+/** How often, at most, main hears the person is using the window: plenty for a ten-minute idle rule. */
+const ACTIVITY_EVERY_MS = 30_000;
+
+/** Tells main the person is using the window (for the time kept per issue). */
+function useActivity() {
+  useEffect(() => {
+    let last = 0;
+    const on = () => {
+      const now = Date.now();
+      if (now - last < ACTIVITY_EVERY_MS || !document.hasFocus()) return;
+      last = now;
+      void estate.invoke('ui.activity', {}).catch(() => undefined);
+    };
+    const events = ['keydown', 'pointerdown', 'pointermove', 'wheel'] as const;
+    for (const e of events) window.addEventListener(e, on, { passive: true });
+    return () => {
+      for (const e of events) window.removeEventListener(e, on);
+    };
+  }, []);
+}
+
 /** Tells main what the person is looking at, and keeps the taskbar badge current. */
 function useNeedsYouSync() {
   const selectedId = useAgents((s) => s.selectedId);
@@ -100,6 +121,7 @@ function Main() {
 export function App() {
   useEffect(() => connect(), []);
   useNeedsYouSync();
+  useActivity();
 
   return (
     <div className="app">

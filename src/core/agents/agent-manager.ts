@@ -63,7 +63,8 @@ Short, direct commands from the person (like "rename this file" or "stop the tim
 
 Linear and Harvest (the person's rules are in their CLAUDE.md):
 - If the goal names a Linear issue (like GRN-42), look it up with the Linear tools and pass it as issue on plan and delegate: its identifier (like GRN-42) as id, its title and url, and its gitBranchName as branch. Work on it then happens on that branch. Don't invent an issue; if you can't tell which one, ask.
-- Harvest runs one timer at a time, so agents' time is logged afterwards. When a message tells you time to log, log one entry per issue with Harvest's log_time, at the hours given, for today unless the message gives a date: the client is the issue's Linear initiative (by the same name in Harvest, except as listed in the CLAUDE.md), the project is that client's only active one (if there are several, ask with ask_papa which, suggesting the one used most recently), the task is the one used most recently on that project, and the notes are the issue title, then its URL on the next line. Don't start or stop timers for agents' work. Say briefly what you logged.
+- The app keeps the time per issue, from the agents' work and the person's. Whenever the person's message is about an issue (a decision on its plans, a question, a change), call about_issue with it first, unless you call plan or delegate with that issue anyway. When an issue is done (you set it to Done in Linear, or the person says it's done), call issue_done; it returns the time to log.
+- Harvest runs one timer at a time, so time is logged afterwards. When issue_done or a message from the app gives you time to log, log one entry per line with Harvest's log_time, at the hours and on the date given: the client is the issue's Linear initiative (by the same name in Harvest, except as listed in the CLAUDE.md), the project is that client's only active one (if there are several, ask with ask_papa which, suggesting the one used most recently), the task is the one used most recently on that project, and the notes are the issue title, then its URL on the next line. Don't start or stop timers for agents' work. Say briefly what you logged.
 
 Agents and rooms:
 - Use list_rooms and list_agents to see what there is.
@@ -101,7 +102,6 @@ export class AgentManager {
   /** The majordomo's tools; set once the lead service exists. */
   private leadTools: (() => AppTool[]) | null = null;
   private turnListeners: Array<(agentId: string, result: TurnResult) => void> = [];
-  private turnStartListeners: Array<(agentId: string, at: number) => void> = [];
   private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
   /** Event pumps still running, so shutdown can wait for their last events. */
   private pumps = new Set<Promise<void>>();
@@ -112,11 +112,6 @@ export class AgentManager {
   /** Gives the majordomo its tools (from its next session on). */
   setLeadTools(tools: () => AppTool[]): void {
     this.leadTools = tools;
-  }
-
-  /** Calls `listener` whenever an agent starts a turn (it takes a slot: queued time doesn't count). */
-  onTurnStart(listener: (agentId: string, at: number) => void): void {
-    this.turnStartListeners.push(listener);
   }
 
   /** Calls `listener` when an engine reports the account's plan or usage limits. */
@@ -529,14 +524,6 @@ export class AgentManager {
   private takeSlot(agentId: string): void {
     if (this.running.has(agentId)) return;
     this.running.add(agentId);
-    const at = Date.now();
-    for (const l of this.turnStartListeners) {
-      try {
-        l(agentId, at);
-      } catch {
-        // A listener's failure mustn't stop the turn.
-      }
-    }
   }
 
   /** A turn ended: free its slot and start the next queued agent of that engine. */
@@ -642,6 +629,7 @@ export class AgentManager {
         systemPromptAppend: prompt,
         recapIfFresh,
         appTools,
+        logsTime: agent.role === 'lead',
         onPermission: (req) =>
           new Promise<PermissionDecision>((resolve) => {
             this.pending.set(req.requestId, { agentId: req.agentId, resolve });
@@ -674,6 +662,9 @@ export class AgentManager {
       this.cancelPermissions(agentId);
       // The session ended mid-turn (it crashed, or was stopped): that turn is over too.
       if (this.turnDone(agentId)) this.emitTurnEnd(agentId, 'error');
+      // Nor is it still working, whatever its last status said (the time kept per issue goes by it).
+      const status = this.deps.repos.agents.get(agentId)?.status;
+      if (status && BUSY.has(status)) this.setStatus(agentId, this.closing ? 'stopped' : 'error');
     }
   }
 

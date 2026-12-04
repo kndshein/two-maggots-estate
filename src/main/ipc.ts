@@ -56,8 +56,11 @@ function handlers(app: App): Handlers {
     'needsYou.answer': (input: { id: string; answer: string }) => app.needsYou.answer(input.id, input.answer),
     'notify.getDnd': () => app.needsYou.getDnd(),
     'notify.setDnd': (input: DoNotDisturb) => app.needsYou.setDnd(input),
-    'ui.viewing': (input: { agentId: string | null; focused: boolean }) =>
-      app.needsYou.setViewing(input.agentId, input.focused),
+    'ui.viewing': (input: { agentId: string | null; focused: boolean }) => {
+      app.needsYou.setViewing(input.agentId, input.focused);
+      app.time.setViewing(input.agentId, input.focused);
+    },
+    'ui.activity': () => app.time.personActive(),
     'ui.setBadge': (input: { count: number; image: string | null }) => setBadge(input.count, input.image),
     'terminal.open': (input: { agentId: string; cols: number; rows: number }) =>
       app.terminals.openFor(input.agentId, { cols: input.cols, rows: input.rows }),
@@ -72,6 +75,12 @@ function handlers(app: App): Handlers {
     }) => agents.respondPermission(input.requestId, input.decision),
     'engines.loginStatus': (input: { refresh?: boolean }) =>
       input.refresh ? app.refreshLogins() : app.logins(),
+    'time.list': () => app.time.list(),
+    'time.adjust': (input: { issueId: string; minutes: number }) =>
+      app.time.adjust(input.issueId, input.minutes),
+    'time.done': async (input: { issueId: string }) => {
+      await app.time.done(input.issueId, 'person');
+    },
     'settings.get': (input: { key: string }) => repos.settings.get(input.key),
     'settings.set': (input: { key: string; value: unknown }) => repos.settings.set(input.key, input.value),
     'system.pickFolder': async (input: { title?: string }) => {

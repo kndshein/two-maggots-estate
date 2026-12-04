@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
 import { loginSummary, loginTooltip, nextReset } from './usage-format';
+import { TimeStrip } from './TimeStrip';
 
 export function StatusBar() {
   const logins = useAppState((s) => s.logins);
@@ -41,6 +42,7 @@ export function StatusBar() {
       <button className="link" onClick={() => void refresh()} disabled={checking}>
         {checking ? 'Checking…' : 'Recheck'}
       </button>
+      <TimeStrip />
     </footer>
   );
 }

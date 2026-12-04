@@ -87,12 +87,15 @@ function run(): void {
     core.hub.subscribe((event) => {
       for (const win of BrowserWindow.getAllWindows()) win.webContents.send(EVENT_CHANNEL, event);
     });
-    // Once logins are known the majordomo can start: hand it time owed from before the last quit.
+    // Once logins are known the majordomo can start: hand it what didn't reach it before the last quit.
     void core
       .refreshLogins()
       .catch((err) => console.error('[estate] login check failed', err))
-      .then(() => core?.lead.reportOwedTime())
-      .catch((err) => console.error('[estate] could not hand over owed time', err));
+      .then(() => {
+        core?.lead.resendLostPlans();
+        core?.time.resendUnsent();
+      })
+      .catch((err) => console.error('[estate] could not resend to the majordomo', err));
 
     createWindow();
     app.on('activate', () => {

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0 — The app keeps the time per issue
+
+- The app keeps the time per Linear issue, instead of timing each task. It counts an agent working on the issue (not while it waits on a permission prompt), and you while the window is in front with the issue's chat open: an agent's on it, or the Majordomo's while the issue waits on you, from when the Majordomo hears back about it until your next message about it. Your messages about the issue count too; the Majordomo says which issue each is about (a new `about_issue` tool, or `plan` and `delegate` with the issue).
+- A gap with no activity counts only if you or an agent were active again within 10 minutes; otherwise the time stops at the last activity.
+- Each open issue's time shows in the status bar. Click it to add or take off 5, 10 or 15 minutes by hand, or to mark it Done.
+- Time is logged when the issue is done: from the Done button (the Majordomo then sets it to Done in Linear), or when the Majordomo marks it done (a new `issue_done` tool). It logs one Harvest entry per day worked. Work after that is rework, kept and logged as an entry of its own. Entries the Majordomo didn't get before a quit are handed over on the next start.
+- Only the Majordomo logs time without asking: other agents' `log_time` asks first, so nothing is logged twice.
+- Database migration 007 adds the issue time tables and drops the old per-task time columns from delegations.
+
 ## 0.7.0 — Plan first, then Claude works; time per issue
 
 - The Majordomo plans before doing. A new `plan` tool asks a Claude and an Antigravity agent in the room to plan a goal separately; the Majordomo hears back once both are in and compares them for you: what they agree on once, where they differ side by side. Questions go to the agent whose plan they're about (`delegate` with `phase: 'plan'`).

@@ -22,7 +22,7 @@ import { AVAILABLE_ENGINES } from '../../shared/agent-events';
 import type { RoomRegistry } from '../rooms/room-registry';
 import { uncommittedFiles } from '../rooms/worktrees';
 import type { Agent, Delegation, IssueRef, Room } from '../../shared/models';
-import { hoursByIssue } from './time';
+import type { TimeKeeper } from '../time/time-keeper';
 
 export const MAX_OUT = 5;
 export const MAX_AGENTS_PER_GOAL = 5;
@@ -62,7 +62,7 @@ const issueInput = z
     branch: z.string().regex(BRANCH).optional().describe("Linear's git branch name for the issue."),
   })
   .optional()
-  .describe('The Linear issue this is for, from get_issue. Its time is logged to Harvest per issue.');
+  .describe('The Linear issue this is for, from get_issue. The app keeps its time.');
 
 const PLAN_NOTE =
   "Plan only, don't do it yet: don't edit files, run commands that change anything, or create or change anything in Linear, Harvest or GitHub. Reading code, searching and research are fine. Lay out the options, check whether each is viable and what it affects downstream, and recommend one. End with your recommended plan as a numbered list. (From the majordomo: the person chooses before any work starts.)";
@@ -88,13 +88,11 @@ export class LeadService {
       rooms: RoomRegistry;
       /** Asks the person (Needs-you item + notification); resolves with the answer. */
       ask?: (agentId: string, question: string, options?: string[]) => Promise<string>;
+      /** Keeps the time per issue. */
+      time?: TimeKeeper;
     },
   ) {
     deps.agents.onTurnEnd((agentId, result) => this.turnEnded(agentId, result));
-    deps.agents.onTurnStart((agentId, at) => {
-      const d = deps.repos.delegations.list({ workerAgentId: agentId, status: 'running' })[0];
-      if (d) deps.repos.delegations.markStarted(d.id, at);
-    });
   }
 
   tools(): AppTool[] {
@@ -169,6 +167,24 @@ export class LeadService {
         description: 'Interrupts the agent working on a delegation and marks it cancelled.',
         input: { delegationId: z.string().min(1).max(100) },
         run: async (a) => this.cancel(String(a.delegationId)),
+      },
+      {
+        name: 'about_issue',
+        description:
+          "Says the person's latest message is about this Linear issue (look it up with get_issue first), so the time they spend on it counts. Call it for every message of theirs about an issue, before anything else: plan and delegate with issue do it too. Don't call it for messages about something else.",
+        input: { issue: issueInput.unwrap() },
+        run: async (a) => {
+          const time = this.requireTime();
+          time.about(a.issue as IssueRef);
+          return `Noted: the person's message is about ${(a.issue as IssueRef).id}.`;
+        },
+      },
+      {
+        name: 'issue_done',
+        description:
+          "The Linear issue is done: when you've set it to Done in Linear, or the person says it's done. The app closes its time and returns what to log to Harvest. Work on it after this (rework) is kept and logged separately.",
+        input: { issueId: z.string().min(1).max(40).describe('Like GRN-42.') },
+        run: async (a) => this.requireTime().done(String(a.issueId), 'majordomo'),
       },
       {
         name: 'ask_papa',
@@ -305,6 +321,8 @@ export class LeadService {
       );
     }
 
+    // Handing out a task for an issue answers the person's message about it.
+    if (args.issue) this.deps.time?.about(args.issue);
     if (existing) this.claimed.add(existing.id);
     try {
       return await this.handOver(args, { phase, lead, room, existing, goalId });
@@ -356,9 +374,8 @@ export class LeadService {
         },
       );
     } catch (err) {
-      // It never got going: no time to log, and the majordomo hears from this throw.
+      // It never got going: the majordomo hears from this throw.
       repos.delegations.finish(d.id, 'failed', (err as Error).message);
-      repos.delegations.markTimeReported([d.id]);
       repos.delegations.markReported([d.id], Date.now());
       throw err;
     }
@@ -515,8 +532,8 @@ export class LeadService {
     const d = this.requireDelegation(delegationId);
     if (d.status !== 'running') return `That delegation already ended (${d.status}).`;
     this.deps.repos.delegations.finish(d.id, 'cancelled', null);
-    // Its time still counts, and a plan group may have been waiting on it. Before
-    // the interrupt is awaited, so another plan ending meanwhile can't report too.
+    // A plan group may have been waiting on it. Before the interrupt is awaited,
+    // so another plan ending meanwhile can't report too.
     this.report(d.id, { quiet: !d.planGroup });
     const worker = this.deps.agents.get(d.workerAgentId);
     if (worker) await this.deps.agents.interrupt(worker.id);
@@ -537,8 +554,8 @@ export class LeadService {
 
   /**
    * Tells the majordomo a delegation ended: its answer, or for a plan group,
-   * every plan once the last is in; plus the time to log per issue. `quiet`
-   * (a task the majordomo cancelled itself) sends only the time, if any.
+   * every plan once the last is in. `quiet` (a task the majordomo cancelled
+   * itself) sends nothing.
    */
   private report(delegationId: string, opts: { quiet?: boolean } = {}): void {
     const { agents, repos } = this.deps;
@@ -583,21 +600,8 @@ export class LeadService {
       }
     }
 
-    // Time already reported for the same issues: overlapping work counts once.
-    const issues = new Set(ended.map((e) => e.issue?.id).filter(Boolean));
-    const reported = repos.delegations.list().filter((r) => r.timeReported && issues.has(r.issue?.id));
-    const time = hoursByIssue(ended, reported);
-    const marked = time.flatMap((t) => t.delegationIds);
-    repos.delegations.markTimeReported(marked, true);
-    const toLog = time.filter((t) => t.hours > 0);
-    if (toLog.length) {
-      parts.push(
-        [
-          'Log this time to Harvest now, one entry per issue, as your instructions say:',
-          ...toLog.map((t) => `- ${t.issue.id} "${t.issue.title}" (${t.issue.url}): ${t.hours} h`),
-        ].join('\n'),
-      );
-    }
+    // The person reads about these issues next: that counts as work on them.
+    if (parts.length) for (const e of ended) if (e.issue) this.deps.time?.waitsOnPerson(e.issue);
     const ids = ended.map((e) => e.id);
     if (!parts.length) {
       repos.delegations.markReported(ids, Date.now());
@@ -607,8 +611,6 @@ export class LeadService {
       .send(lead.id, parts.join('\n\n'), { from })
       .then(() => repos.delegations.markReported(ids, Date.now()))
       .catch((err: Error) => {
-        // Not told, so not logged: leave the time for the next report.
-        repos.delegations.markTimeReported(marked, false);
         if (d.planGroup) this.reportedGroups.delete(d.planGroup);
         agents.note(
           lead.id,
@@ -618,14 +620,13 @@ export class LeadService {
       });
   }
 
-  /** Time on issues not yet handed to the majordomo (tasks the app was closed during). */
-  reportOwedTime(): void {
+  /**
+   * Plans whose report never reached the majordomo (the app quit, or sending
+   * failed): sends them again, so the person can still choose.
+   */
+  resendLostPlans(): void {
     const { agents, repos } = this.deps;
-    const lead = agents.lead();
-    if (!lead) return;
-    // Plans whose report never reached the majordomo (the app quit, or sending
-    // failed): send them again, so the person can still choose. That brings
-    // their time along too.
+    if (!agents.lead()) return;
     const lostPlans = repos.delegations
       .list()
       .filter((d) => d.phase === 'plan' && d.status !== 'running' && d.reportedAt === null);
@@ -637,35 +638,6 @@ export class LeadService {
       const group = d.planGroup ? repos.delegations.group(d.planGroup) : [d];
       if (group.every((g) => g.status !== 'running')) this.report(d.id);
     }
-    const all = repos.delegations.list();
-    const busyGroups = new Set(all.filter((d) => d.status === 'running').map((d) => d.planGroup));
-    const owed = all.filter(
-      (d) =>
-        d.status !== 'running' &&
-        !d.timeReported &&
-        d.issue &&
-        d.startedAt !== null &&
-        !(d.planGroup && busyGroups.has(d.planGroup)),
-    );
-    const time = hoursByIssue(owed, all);
-    const marked = time.flatMap((t) => t.delegationIds);
-    if (!marked.length) return;
-    repos.delegations.markTimeReported(marked, true);
-    const toLog = time.filter((t) => t.hours > 0);
-    if (!toLog.length) return;
-    const text = [
-      'The app was closed while agents worked on these issues. Log their time to Harvest now, one entry per issue, as your instructions say (the date is when the work was done):',
-      ...toLog.map((t) => {
-        const day = new Date(
-          Math.max(...owed.filter((d) => t.delegationIds.includes(d.id)).map((d) => d.startedAt ?? 0)),
-        );
-        const date = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`;
-        return `- ${t.issue.id} "${t.issue.title}" (${t.issue.url}): ${t.hours} h on ${date}`;
-      }),
-    ].join('\n');
-    agents.send(lead.id, text, { from: 'Two Maggots Estate' }).catch(() => {
-      repos.delegations.markTimeReported(marked, false);
-    });
   }
 
   /** The person's latest message to the majordomo: delegations made after it share a goal. */
@@ -711,6 +683,11 @@ export class LeadService {
     const free = NAMES.find((n) => !taken.has(n.toLowerCase()));
     if (free) return free;
     for (let i = 2; ; i++) if (!taken.has(`helper ${i}`)) return `Helper ${i}`;
+  }
+
+  private requireTime(): TimeKeeper {
+    if (!this.deps.time) throw new Error("The app isn't keeping time here.");
+    return this.deps.time;
   }
 
   private requireDelegation(id: string): Delegation {

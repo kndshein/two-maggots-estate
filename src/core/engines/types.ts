@@ -72,6 +72,8 @@ export interface StartOptions {
   systemPromptAppend?: string; // e.g. agent name/role
   /** When resuming: added to the system prompt if the engine has to start a fresh session instead. */
   recapIfFresh?: string;
+  /** It logs time to Harvest (the majordomo): other agents asking first means time isn't logged twice. */
+  logsTime?: boolean;
   /** App-provided tools (the majordomo's). Engines with `mcpTools` expose them to the model, allowed without asking. */
   appTools?: AppTool[];
   onPermission: (req: PermissionRequest) => Promise<PermissionDecision>;
