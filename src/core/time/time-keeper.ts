@@ -206,7 +206,9 @@ export class TimeKeeper {
     }
     const lead = agents.lead();
     if (!lead) throw new Error('There is no majordomo to log it.');
-    await this.send(lead.id, entry, text);
+    // Not awaited: it waits while the majordomo is mid-reply, and the button shouldn't.
+    // If it never gets there, it's sent again on the next start.
+    void this.send(lead.id, entry, text).catch(() => undefined);
     return text;
   }
 

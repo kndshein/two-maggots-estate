@@ -213,6 +213,7 @@ describe('plan first, then Claude works', () => {
     await expect(lead.delegate({ agent: pip.id, task: 'Build it' })).rejects.toThrow(
       /seen a plan and replied/,
     );
+    repos.messages.add(majordomo.id, { type: 'user', text: 'The plans are in.', from: 'Moss' });
     repos.delegations.markReported([mine.id, theirs.id], Date.now());
     // It reached the majordomo, and the person writes while it's still comparing them.
     await new Promise((r) => setTimeout(r, 5));
@@ -287,6 +288,8 @@ describe('plan first, then Claude works', () => {
       fromWorkers().some((b) => /The plans are in for: Plan the footer[\s\S]*sticky footer/.test(b.text)),
     );
     await until(() => repos.delegations.get(plan.id)?.reportedAt !== null);
+    await new Promise((r) => setTimeout(r, 5));
+    await majordomoReplied();
     await new Promise((r) => setTimeout(r, 5));
     await personSays('Go with it.');
     await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);

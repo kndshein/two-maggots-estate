@@ -500,10 +500,16 @@ export class LeadService {
     const group = planned.planGroup ? repos.delegations.group(planned.planGroup) : [planned];
     if (group.some((g) => g.reportedAt === null)) return false;
     const reached = Math.max(...group.map((g) => g.reportedAt ?? Infinity));
+    // In transcript order, not by time: a report can arrive in the same
+    // millisecond the reply before it ends. It always starts a reply of its own
+    // (the app holds it back until the majordomo is free).
     const msgs = repos.messages.list(leadId);
-    const replied = msgs.find((m) => m.body.type === 'turn_end' && m.createdAt >= reached);
-    if (!replied) return false;
-    return msgs.some((m) => m.body.type === 'user' && !m.body.from && m.createdAt > replied.createdAt);
+    const report = msgs.findLastIndex(
+      (m) => m.body.type === 'user' && Boolean(m.body.from) && m.createdAt <= reached,
+    );
+    const replied = msgs.findIndex((m, i) => i > report && m.body.type === 'turn_end');
+    if (report < 0 || replied < 0) return false;
+    return msgs.slice(replied + 1).some((m) => m.body.type === 'user' && !m.body.from);
   }
 
   check(delegationId: string) {
@@ -606,18 +612,25 @@ export class LeadService {
       }
     }
 
-    // The person reads about these issues next: that counts as work on them.
-    if (parts.length) for (const e of ended) if (e.issue) this.deps.time?.waitsOnPerson(e.issue);
     const ids = ended.map((e) => e.id);
     if (!parts.length) {
       repos.delegations.markReported(ids, Date.now());
       return;
     }
     agents
-      .send(lead.id, parts.join('\n\n'), { from })
+      .send(lead.id, parts.join('\n\n'), {
+        from,
+        // When it's delivered (not when it's queued): the person reads about these
+        // issues next, and the majordomo's reply to it is about them.
+        onDeliver: () => {
+          for (const e of ended) if (e.issue) this.deps.time?.waitsOnPerson(e.issue);
+        },
+      })
       .then(() => repos.delegations.markReported(ids, Date.now()))
       .catch((err: Error) => {
         if (d.planGroup) this.reportedGroups.delete(d.planGroup);
+        // Closing: it's sent again on the next start, so there's nothing to say now.
+        if (agents.isClosing()) return;
         agents.note(
           lead.id,
           `${from} ${what(d.status)} its task, but the majordomo couldn't be told: ${err.message}`,

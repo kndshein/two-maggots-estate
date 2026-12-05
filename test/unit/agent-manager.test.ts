@@ -264,6 +264,78 @@ describe('AgentManager', () => {
     }
   });
 
+  it("holds the app's messages to the majordomo until its reply ends, then each starts its own", async () => {
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    const turnEnds = () => repos.messages.list(lead.id).filter((m) => m.body.type === 'turn_end').length;
+    await m.send(lead.id, PROMPTS.long);
+    await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+    let delivered = false;
+    const report = m.send(lead.id, 'Pip finished.', { from: 'Pip' }).then(() => (delivered = true));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(delivered).toBe(false);
+    expect(repos.messages.list(lead.id).some((m) => m.body.type === 'user' && m.body.from)).toBe(false);
+    // The person's own message still steers it straight away.
+    await m.send(lead.id, 'Also this.');
+    expect(repos.messages.list(lead.id).filter((m) => m.body.type === 'user')).toHaveLength(2);
+
+    await m.interrupt(lead.id);
+    await report;
+    await until(() => turnEnds() >= 3);
+    const order = repos.messages
+      .list(lead.id)
+      .filter((m) => m.body.type === 'turn_end' || (m.body.type === 'user' && m.body.from))
+      .map((m) => m.body.type);
+    // The report came after a reply ended, and got a reply of its own.
+    expect(order.indexOf('user')).toBeGreaterThan(0);
+    expect(order.slice(order.indexOf('user'))).toContain('turn_end');
+    await m.shutdown();
+  });
+
+  it("doesn't strand held messages when the majordomo's session can't start", async () => {
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => ({ ok: false, detail: 'Not logged in.' }),
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    // The first takes the turn and fails to start; the second waits behind it.
+    const first = m.send(lead.id, 'Plans are in.', { from: 'Pip' }).catch((err: Error) => err);
+    const second = m
+      .send(lead.id, 'Log this time.', { from: 'Two Maggots Estate' })
+      .catch((err: Error) => err);
+    expect(await first).toBeInstanceOf(Error);
+    expect(await second).toBeInstanceOf(Error);
+    await m.shutdown();
+  });
+
+  it("drops the majordomo's held messages when the app closes", async () => {
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    await m.send(lead.id, PROMPTS.long);
+    await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+    const report = m.send(lead.id, 'Pip finished.', { from: 'Pip' }).catch((err: Error) => err);
+    await m.shutdown();
+    expect(await report).toMatchObject({ message: expect.stringMatching(/closing/) });
+  });
+
   it('moves an agent to another room, with a fresh session and a recap', async () => {
     mkdirSync(join(dir, 'garden'));
     const garden = new RoomRegistry(repos.rooms).createWorkspaceRoom({

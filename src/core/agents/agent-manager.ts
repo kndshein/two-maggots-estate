@@ -76,6 +76,13 @@ Agents and rooms:
 - Coordinate rather than doing repo work yourself. Your own folder is only a scratch space.
 - If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa: it notifies the person and waits for their answer.`;
 
+export interface SendOptions {
+  /** Who sent it when it isn't the person (the majordomo, a worker reporting, the app). */
+  from?: string;
+  /** Called once it's in the agent's transcript and on its way: for the majordomo, maybe after a wait. */
+  onDeliver?: () => void;
+}
+
 export interface AgentManagerDeps {
   repos: Repos;
   rooms: RoomRegistry;
@@ -98,6 +105,19 @@ export class AgentManager {
   private running = new Set<string>();
   /** Agents waiting for a free slot, oldest first, with what they were sent. */
   private queue: Array<{ agentId: string; texts: string[] }> = [];
+  /**
+   * Messages to the majordomo from the app or its agents (reports, the Done
+   * button) that came while it was mid-reply, oldest first. The engine decides
+   * whether a message sent mid-reply joins that reply or starts the next one,
+   * and the app can't tell which; held back, each starts a reply of its own, so
+   * what that reply is about (its issue, the plans it compares) is known.
+   */
+  private held: Array<{
+    text: string;
+    opts: SendOptions;
+    resolve: () => void;
+    reject: (err: Error) => void;
+  }> = [];
   /** Agents whose session is open in the terminal: chat can't drive it meanwhile. */
   private inTerminal = new Set<string>();
   /** The majordomo's tools; set once the lead service exists. */
@@ -253,8 +273,21 @@ export class AgentManager {
    * Sends a message. Mid-turn it steers; otherwise it starts a turn, or waits
    * in the queue while the engine is at its cap.
    */
-  async send(agentId: string, text: string, opts: { from?: string } = {}): Promise<void> {
+  async send(agentId: string, text: string, opts: SendOptions = {}): Promise<void> {
     const agent = this.requireAgent(agentId);
+    if (agent.role === 'lead' && opts.from && (this.running.has(agentId) || this.held.length)) {
+      return new Promise((resolve, reject) => this.held.push({ text, opts, resolve, reject }));
+    }
+    return this.deliver(agent, text, opts);
+  }
+
+  /** The app is shutting down: messages that fail now are sent again on the next start. */
+  isClosing(): boolean {
+    return this.closing;
+  }
+
+  private async deliver(agent: Agent, text: string, opts: SendOptions): Promise<void> {
+    const agentId = agent.id;
     const userMsg: MessageBody = opts.from ? { type: 'user', text, from: opts.from } : { type: 'user', text };
     if (this.inTerminal.has(agentId)) {
       throw new Error(`${agent.name} is open in the terminal. Close the terminal to chat here again.`);
@@ -286,6 +319,7 @@ export class AgentManager {
       throw err;
     }
     this.addMessage(agentId, userMsg);
+    opts.onDeliver?.();
     await session.send(text);
   }
 
@@ -496,8 +530,32 @@ export class AgentManager {
   async shutdown(): Promise<void> {
     this.closing = true;
     this.queue = [];
+    for (const h of this.held.splice(0)) h.reject(new Error('Two Maggots Estate is closing.'));
     await Promise.all([...this.live.keys()].map((id) => this.stop(id).catch(() => undefined)));
     await Promise.allSettled([...this.pumps]);
+  }
+
+  /** The majordomo's reply ended: the next held message starts its own. */
+  private releaseHeld(agentId: string): void {
+    if (this.running.has(agentId) || this.deps.repos.agents.get(agentId)?.role !== 'lead') return;
+    const next = this.held.shift();
+    if (!next) return;
+    if (this.closing) {
+      next.reject(new Error('Two Maggots Estate is closing.'));
+      return this.releaseHeld(agentId);
+    }
+    let agent: Agent;
+    try {
+      agent = this.requireAgent(agentId);
+    } catch (err) {
+      next.reject(err as Error);
+      return;
+    }
+    this.deliver(agent, next.text, next.opts).then(next.resolve, (err: Error) => {
+      next.reject(err);
+      // Its failure mustn't strand the ones after it.
+      this.releaseHeld(agentId);
+    });
   }
 
   private cap(engine: EngineId): number {
@@ -532,6 +590,8 @@ export class AgentManager {
     if (!this.running.delete(agentId)) return false;
     const engine = this.deps.repos.agents.get(agentId)?.engine;
     if (engine) this.drain(engine);
+    // Every way a turn ends (or fails to start) comes through here, so nothing held is stranded.
+    this.releaseHeld(agentId);
     return true;
   }
 
@@ -661,7 +721,9 @@ export class AgentManager {
     } finally {
       if (this.live.get(agentId) === live) this.live.delete(agentId);
       this.cancelPermissions(agentId);
-      // The session ended mid-turn (it crashed, or was stopped): that turn is over too.
+      // The session ended mid-turn (it crashed, or was stopped): that turn is over too,
+      // in the transcript as well (a plan's comparison counts as replied only once its turn ends).
+      if (this.running.has(agentId)) this.addMessage(agentId, { type: 'turn_end', result: 'error' });
       if (this.turnDone(agentId)) this.emitTurnEnd(agentId, 'error');
       // Nor is it still working, whatever its last status said (the time kept per issue goes by it).
       const status = this.deps.repos.agents.get(agentId)?.status;

@@ -10,6 +10,7 @@ import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { AgentStatus } from '../../src/shared/agent-events';
 import type { Agent, IssueRef, MessageBody } from '../../src/shared/models';
 import { FakeEngine } from '../fakes/fake-engine';
+import { PROMPTS } from '../fakes/scripts';
 
 const MIN = 60_000;
 const ISSUE: IssueRef = { id: 'GRN-42', title: 'Build header', url: 'https://linear.app/x/issue/GRN-42' };
@@ -223,7 +224,7 @@ describe('time kept per issue', () => {
     expect(toMajordomo()[0]?.text).toMatch(
       /marked GRN-42 "Build header" done[\s\S]*completed status in Linear[\s\S]*0\.5 h on 2026-12-03/,
     );
-    expect(repos.issueTime.unsent()).toEqual([]);
+    await until(() => repos.issueTime.unsent().length === 0);
   });
 
   it("an agent still at work when it's done: its time so far goes in, the rest is rework", async () => {
@@ -301,6 +302,46 @@ describe('time kept per issue', () => {
     tick(30 * MIN);
     await reply('What time is it?');
     expect([marks(ISSUE.id), marks(OTHER.id)]).toEqual([x, y]);
+  });
+
+  it('a report that comes mid-reply counts toward its own reply, not the one under way', async () => {
+    const marks = () => repos.issueTime.open(ISSUE.id).spans.length;
+    await agents.send(majordomo.id, PROMPTS.long);
+    await until(() => repos.agents.get(majordomo.id)?.status === 'thinking');
+    // Pip finishes ME-42 while the majordomo is busy with something else.
+    time.waitsOnPerson(ISSUE);
+    const report = agents.send(majordomo.id, 'Pip finished GRN-42.', { from: 'Pip' });
+    tick(20 * MIN);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(marks()).toBe(0);
+    await agents.interrupt(majordomo.id);
+    await report;
+    await until(() => marks() > 0);
+    // Only its own reply, which started after the other one ended.
+    expect(repos.issueTime.open(ISSUE.id).spans.every(([s]) => s >= now)).toBe(true);
+  });
+
+  it('two reports that wait together each count toward their own reply', async () => {
+    await agents.send(majordomo.id, PROMPTS.long);
+    await until(() => repos.agents.get(majordomo.id)?.status === 'thinking');
+    const start = now;
+    const first = agents.send(majordomo.id, 'Pip finished GRN-42.', {
+      from: 'Pip',
+      onDeliver: () => time.waitsOnPerson(ISSUE),
+    });
+    const second = agents.send(majordomo.id, 'Moss finished GRN-43.', {
+      from: 'Moss',
+      onDeliver: () => {
+        tick(30 * MIN); // The first one's reply took a while.
+        time.waitsOnPerson(OTHER);
+      },
+    });
+    await agents.interrupt(majordomo.id);
+    await Promise.all([first, second]);
+    await until(() => repos.issueTime.open(OTHER.id).spans.length > 0);
+    // GRN-43 counts only from its own reply, not the first report's.
+    expect(repos.issueTime.open(OTHER.id).spans.every(([s]) => s >= start + 30 * MIN)).toBe(true);
+    expect(repos.issueTime.open(ISSUE.id).spans.some(([s]) => s < start + 30 * MIN)).toBe(true);
   });
 
   it('keeps entries the majordomo never got, and hands them over on the next start', async () => {
