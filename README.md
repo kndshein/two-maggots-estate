@@ -39,7 +39,7 @@ npm start
    - It can't approve tool calls; agents still ask you.
    - **Linear:** name a Linear issue in the goal and the Majordomo looks it up. Work then happens on Linear's branch for it.
    - **Time per issue:** the app keeps it, and it shows in the status bar (● while an agent is working on it). What counts:
-     - an agent working on the issue (not while it waits on a permission prompt);
+     - an agent working on the issue (not while it waits on a permission prompt), and the Majordomo's replies about it (to its report on the issue, or to your message about it), not its other replies;
      - you, while the window is in front and the issue's chat is open: an agent's on it, or the Majordomo's while the issue waits on you (from when the Majordomo hears back about it until your next message about it);
      - your messages about the issue.
      - A gap with no activity counts only if someone was active again within 10 minutes; otherwise the time stops at the last activity. Different issues worked on at once each get their full time; overlapping work on one issue counts once.

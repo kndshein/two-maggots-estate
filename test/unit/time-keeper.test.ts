@@ -282,6 +282,27 @@ describe('time kept per issue', () => {
     expect(time.list()).toEqual([]);
   });
 
+  it("counts the majordomo's replies only for the issues they're about", async () => {
+    const replies = () => repos.messages.list(majordomo.id).filter((m) => m.body.type === 'turn_end').length;
+    const reply = async (text: string) => {
+      const before = replies();
+      await agents.send(majordomo.id, text);
+      await until(() => replies() > before);
+    };
+    const marks = (id: string) => repos.issueTime.open(id).spans.length;
+    time.waitsOnPerson(ISSUE);
+    time.waitsOnPerson(OTHER);
+    // Its reply to the reports: about both.
+    await reply('Plans are in.');
+    const [x, y] = [marks(ISSUE.id), marks(OTHER.id)];
+    expect(x).toBeGreaterThan(0);
+    expect(y).toBeGreaterThan(0);
+    // Both still wait on the person, but this reply is about neither.
+    tick(30 * MIN);
+    await reply('What time is it?');
+    expect([marks(ISSUE.id), marks(OTHER.id)]).toEqual([x, y]);
+  });
+
   it('keeps entries the majordomo never got, and hands them over on the next start', async () => {
     task(pip, ISSUE);
     status(pip, 'thinking');

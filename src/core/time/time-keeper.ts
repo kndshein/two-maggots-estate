@@ -1,6 +1,8 @@
 // Keeps the time per Linear issue, for Harvest (the person's rules):
 // - An agent counts while it works on the issue (not while it waits on a
-//   permission prompt, is queued or idle).
+//   permission prompt, is queued or idle). The majordomo's replies count only
+//   for the issues they're about: its report on the issue, or a message it
+//   says is about it (about_issue, plan, delegate, issue_done).
 // - The person counts while active in the app with the issue's chat open: an
 //   agent's on the issue, or the majordomo's while the issue waits on them
 //   (from when the majordomo is told about it to their next message about it).
@@ -29,6 +31,11 @@ export class TimeKeeper {
   private viewing: { agentId: string | null; focused: boolean } = { agentId: null, focused: false };
   /** Agents working right now: on which issues, each since when. */
   private working = new Map<string, Map<string, number>>();
+  /** The issues the majordomo's current reply is about, through any pauses for permission. */
+  private leadTurn = new Set<string>();
+  /** Issues it's been sent a report on: its next reply is about them. */
+  private leadNext = new Set<string>();
+  private leadInTurn = false;
   private unsubscribe: () => void;
   private saver: ReturnType<typeof setInterval>;
 
@@ -48,6 +55,11 @@ export class TimeKeeper {
         const agent = deps.agents.get(e.message.agentId);
         if (agent && agent.role !== 'lead') this.activity(this.issueOf(agent.id), this.now());
       }
+    });
+    deps.agents.onTurnEnd((agentId) => {
+      if (deps.agents.get(agentId)?.role !== 'lead') return;
+      this.leadInTurn = false;
+      this.leadTurn.clear();
     });
     this.saver = setInterval(() => this.save(), SAVE_EVERY_MS);
     this.saver.unref?.();
@@ -123,7 +135,8 @@ export class TimeKeeper {
     if (wrote === undefined || done === null || wrote > done) {
       this.activity(issue.id, wrote ?? this.now(), { publish: false });
     }
-    // The majordomo's turn on it counts from here.
+    // The majordomo's reply is about it from here.
+    this.leadTurn.add(issue.id);
     const leadWork = lead && this.working.get(lead.id);
     if (leadWork && !leadWork.has(issue.id)) leadWork.set(issue.id, this.now());
     this.publish();
@@ -133,6 +146,7 @@ export class TimeKeeper {
   waitsOnPerson(issue: IssueRef): void {
     this.deps.repos.issueTime.upsertIssue(issue);
     this.deps.repos.issueTime.setWaiting(issue.id, this.now());
+    this.leadNext.add(issue.id);
     this.publish();
   }
 
@@ -168,6 +182,9 @@ export class TimeKeeper {
       w.delete(issueId);
       if (agents.get(agentId)?.role !== 'lead') still.push(agentId);
     }
+    // The majordomo logging it isn't working on it any more.
+    this.leadTurn.delete(issueId);
+    this.leadNext.delete(issueId);
     const open = repos.issueTime.open(issueId);
     // Already done (say, the Done button, then the majordomo setting it Done in Linear): not a second entry.
     if (!open.spans.length && !open.adjustMs) {
@@ -223,9 +240,13 @@ export class TimeKeeper {
       if (was) return;
       const agent = this.deps.agents.get(agentId);
       if (!agent) return;
-      // The majordomo works on the issues waiting on the person; any it's told
-      // about mid-turn (about_issue) join.
-      const issues = agent.role === 'lead' ? this.waitingIssues() : [this.issueOf(agentId)];
+      if (agent.role === 'lead' && !this.leadInTurn) {
+        // A new reply: about the reports it's been sent since its last one.
+        this.leadInTurn = true;
+        this.leadTurn = new Set(this.leadNext);
+        this.leadNext.clear();
+      }
+      const issues = agent.role === 'lead' ? [...this.leadTurn] : [this.issueOf(agentId)];
       const on = new Map(issues.filter((i): i is string => Boolean(i)).map((i) => [i, now]));
       this.working.set(agentId, on);
       // Opens a done issue again (rework), and shows it ticking.
