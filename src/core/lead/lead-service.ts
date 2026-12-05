@@ -182,7 +182,7 @@ export class LeadService {
       {
         name: 'issue_done',
         description:
-          "The Linear issue is done: when you've set it to Done in Linear, or the person says it's done. The app closes its time and returns what to log to Harvest. Work on it after this (rework) is kept and logged separately.",
+          "The Linear issue is done: when you've set it to its team's completed status, or the person says it's done. The app closes its time and returns what to log to Harvest. Work on it after this (rework) is kept and logged separately.",
         input: { issueId: z.string().min(1).max(40).describe('Like GRN-42.') },
         run: async (a) => this.requireTime().done(String(a.issueId), 'majordomo'),
       },
@@ -388,8 +388,14 @@ export class LeadService {
     return [
       `${phase === 'plan' ? 'Asked for a plan from' : 'Delegated to'} ${worker.name} (${this.engineName(worker.engine)}) in ${roomName}${worker.branch ? ` (branch ${worker.branch})` : ''}.`,
       `Delegation id: ${d.id}`,
+      // Linear is only reachable through the majordomo's connector, so the app can only remind it.
+      phase === 'work' && args.issue
+        ? `If ${args.issue.id} hasn't started in Linear yet, set it to its team's in-progress status now.`
+        : '',
       "You'll get a message here when it's done.",
-    ].join('\n');
+    ]
+      .filter(Boolean)
+      .join('\n');
   }
 
   /**

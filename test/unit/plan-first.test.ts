@@ -153,6 +153,16 @@ describe('plan first, then Claude works', () => {
     );
   });
 
+  it('reminds the majordomo to move an issue to in progress when its work is handed out, not its plan', async () => {
+    const plan = await lead.delegate({ room: 'Garden', task: 'Plan it', phase: 'plan', issue: ISSUE });
+    expect(plan).not.toMatch(/in-progress/);
+    await until(() => repos.delegations.list().every((d) => d.status !== 'running'));
+    const work = await lead.delegate({ room: 'Garden', task: PROMPTS.hello, issue: ISSUE, direct: true });
+    expect(work).toMatch(
+      /If GRN-42 hasn't started in Linear yet, set it to its team's in-progress status now\./,
+    );
+  });
+
   it('lets a short, direct command through, to Claude only', async () => {
     await expect(lead.delegate({ room: 'Garden', task: PROMPTS.hello, direct: true })).resolves.toMatch(
       /Delegated to Pip/,

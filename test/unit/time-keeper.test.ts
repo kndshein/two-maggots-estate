@@ -213,7 +213,7 @@ describe('time kept per issue', () => {
     expect(await time.done(ISSUE.id, 'majordomo')).toMatch(/0\.5 h on 2026-12-04/);
   });
 
-  it("from the person's Done button, tells the majordomo to mark it Done in Linear and log it", async () => {
+  it("from the person's Done button, tells the majordomo to close it in Linear and log it", async () => {
     task(pip, ISSUE);
     status(pip, 'thinking');
     tick(30 * MIN);
@@ -221,7 +221,7 @@ describe('time kept per issue', () => {
     await time.done(ISSUE.id, 'person');
     await until(() => toMajordomo().length === 1);
     expect(toMajordomo()[0]?.text).toMatch(
-      /marked GRN-42 "Build header" done[\s\S]*Done in Linear[\s\S]*0\.5 h on 2026-12-03/,
+      /marked GRN-42 "Build header" done[\s\S]*completed status in Linear[\s\S]*0\.5 h on 2026-12-03/,
     );
     expect(repos.issueTime.unsent()).toEqual([]);
   });

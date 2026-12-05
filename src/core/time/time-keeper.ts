@@ -186,7 +186,7 @@ export class TimeKeeper {
     this.leadTurn.delete(issueId);
     this.leadNext.delete(issueId);
     const open = repos.issueTime.open(issueId);
-    // Already done (say, the Done button, then the majordomo setting it Done in Linear): not a second entry.
+    // Already done (say, the Done button, then the majordomo closing it in Linear): not a second entry.
     if (!open.spans.length && !open.adjustMs) {
       return `${issueId} has no time open (it was already logged when it was done), so there's nothing to log.`;
     }
@@ -310,7 +310,7 @@ function lastPersonMessageAt(repos: Repos, leadId: string): number | undefined {
 function logText(issue: IssueRef, entry: IssueEntry, by: DoneBy): string {
   const head =
     by === 'person'
-      ? `The person marked ${issue.id} "${issue.title}" done in the app, which has closed its time: don't call issue_done for it. Set it to Done in Linear if it isn't already.`
+      ? `The person marked ${issue.id} "${issue.title}" done in the app, which has closed its time: don't call issue_done for it. Set it to its team's completed status in Linear if it isn't already.`
       : `${issue.id} is done.`;
   if (!entry.days.length) return `${head} No time was kept for it, so there's nothing to log.`;
   return [

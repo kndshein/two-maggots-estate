@@ -6,6 +6,7 @@
 - A gap with no activity counts only if you or an agent were active again within 10 minutes; otherwise the time stops at the last activity.
 - Each open issue's time shows in the status bar. Click it to add or take off 5, 10 or 15 minutes by hand, or to mark it Done.
 - Time is logged when the issue is done: from the Done button (the Majordomo then sets it to Done in Linear), or when the Majordomo marks it done (a new `issue_done` tool). It logs one Harvest entry per day worked. Work after that is rework, kept and logged as an entry of its own. Entries the Majordomo didn't get before a quit are handed over on the next start.
+- The Majordomo moves an issue to In Progress when it hands out the work (the app reminds it), and closes it with the team's own completed status, whatever that team calls it.
 - Only the Majordomo logs time without asking: other agents' `log_time` asks first, so nothing is logged twice.
 - Database migration 007 adds the issue time tables and drops the old per-task time columns from delegations.
 

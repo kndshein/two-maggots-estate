@@ -103,7 +103,7 @@ function TimePanel({ time, now, onClose }: { time: IssueTime; now: number; onClo
         Done: log to Harvest
       </button>
       <p className="muted">
-        The majordomo sets the issue to Done in Linear and logs this time, one Harvest entry per day worked.
+        The majordomo marks the issue done in Linear and logs this time, one Harvest entry per day worked.
         Work on it after that is logged separately.
       </p>
     </div>

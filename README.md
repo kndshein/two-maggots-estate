@@ -37,7 +37,7 @@ npm start
    - **Compare:** when both are in, the Majordomo shows what they agree on once, and where they differ, each side by name. Ask questions, and it sends each to the agent whose plan it's about.
    - **Work:** when you choose, only the Claude agent that planned it does the work. The app enforces this: work goes only to Claude agents, and only after you've replied to the Majordomo's comparison of the plans. The exception is a short, direct command, which the Majordomo decides counts as one.
    - It can't approve tool calls; agents still ask you.
-   - **Linear:** name a Linear issue in the goal and the Majordomo looks it up. Work then happens on Linear's branch for it.
+   - **Linear:** name a Linear issue in the goal and the Majordomo looks it up. Work then happens on Linear's branch for it, and the Majordomo moves the issue to In Progress when the work starts. Status names differ between teams (done may be "Completed"), so it uses each team's own.
    - **Time per issue:** the app keeps it, and it shows in the status bar (● while an agent is working on it). What counts:
      - an agent working on the issue (not while it waits on a permission prompt), and the Majordomo's replies about it (to its report on the issue, or to your message about it), not its other replies;
      - you, while the window is in front and the issue's chat is open: an agent's on it, or the Majordomo's while the issue waits on you (from when the Majordomo hears back about it until your next message about it);
