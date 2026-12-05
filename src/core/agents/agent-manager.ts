@@ -6,6 +6,7 @@
 // room, gets the app's tools, and doesn't count toward the cap. Workers can be
 // moved between rooms.
 
+import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
@@ -23,7 +24,7 @@ import type {
   PermissionDecision,
   PermissionMode,
 } from '../engines/types';
-import type { Agent, ChatMessage, MessageBody, Room } from '../../shared/models';
+import type { Agent, ChatMessage, MessageBody, QueuedMessage, Room } from '../../shared/models';
 
 interface PendingPermission {
   agentId: string;
@@ -79,6 +80,10 @@ Agents and rooms:
 export interface SendOptions {
   /** Who sent it when it isn't the person (the majordomo, a worker reporting, the app). */
   from?: string;
+  /** To the majordomo mid-reply: straight in, steering it, instead of queued. */
+  now?: boolean;
+  /** When the person wrote it, if it waited in the majordomo's queue. */
+  queuedAt?: number;
   /** Called once it's in the agent's transcript and on its way: for the majordomo, maybe after a wait. */
   onDeliver?: () => void;
 }
@@ -106,15 +111,18 @@ export class AgentManager {
   /** Agents waiting for a free slot, oldest first, with what they were sent. */
   private queue: Array<{ agentId: string; texts: string[] }> = [];
   /**
-   * Messages to the majordomo from the app or its agents (reports, the Done
-   * button) that came while it was mid-reply, oldest first. The engine decides
-   * whether a message sent mid-reply joins that reply or starts the next one,
-   * and the app can't tell which; held back, each starts a reply of its own, so
-   * what that reply is about (its issue, the plans it compares) is known.
+   * The majordomo's queue: messages that came while it was mid-reply, oldest
+   * first, the person's and the app's alike. The engine decides whether a
+   * message sent mid-reply joins that reply or starts the next one, and the app
+   * can't tell which; queued, each starts a reply of its own, so what that reply
+   * is about (its issue, the plans it compares) is known. The person can still
+   * send one straight in (`now`) to steer.
    */
   private held: Array<{
+    id: string;
     text: string;
     opts: SendOptions;
+    queuedAt: number;
     resolve: () => void;
     reject: (err: Error) => void;
   }> = [];
@@ -270,15 +278,54 @@ export class AgentManager {
   }
 
   /**
-   * Sends a message. Mid-turn it steers; otherwise it starts a turn, or waits
-   * in the queue while the engine is at its cap.
+   * Sends a message. Mid-turn it steers (the majordomo queues it instead,
+   * unless `now`); otherwise it starts a turn, or waits in the queue while the
+   * engine is at its cap. A queued message from the person resolves once
+   * queued; one from the app or an agent once delivered.
    */
   async send(agentId: string, text: string, opts: SendOptions = {}): Promise<void> {
     const agent = this.requireAgent(agentId);
-    if (agent.role === 'lead' && opts.from && (this.running.has(agentId) || this.held.length)) {
-      return new Promise((resolve, reject) => this.held.push({ text, opts, resolve, reject }));
+    if (agent.role === 'lead' && !opts.now && (this.running.has(agentId) || this.held.length)) {
+      const done = new Promise<void>((resolve, reject) =>
+        this.held.push({ id: randomUUID(), text, opts, queuedAt: Date.now(), resolve, reject }),
+      );
+      this.publishQueue(agentId);
+      if (!opts.from) {
+        // The person's own message: it's queued, which is all they wait for.
+        done.catch(() => undefined);
+        return;
+      }
+      return done;
     }
     return this.deliver(agent, text, opts);
+  }
+
+  /** What's waiting in the majordomo's queue, oldest first. */
+  queued(agentId: string): QueuedMessage[] {
+    if (this.deps.repos.agents.get(agentId)?.role !== 'lead') return [];
+    return this.held.map((h) => ({
+      id: h.id,
+      text: h.text,
+      from: h.opts.from ?? null,
+      queuedAt: h.queuedAt,
+    }));
+  }
+
+  /** Takes one of the person's queued messages back (to edit it, say). Returns its text. */
+  unqueue(agentId: string, id: string): string {
+    if (this.deps.repos.agents.get(agentId)?.role !== 'lead')
+      throw new Error('Only the majordomo has a queue.');
+    const i = this.held.findIndex((h) => h.id === id);
+    const h = this.held[i];
+    if (!h || h.opts.from) throw new Error('That message has already gone, or isn’t yours to take back.');
+    this.held.splice(i, 1);
+    h.resolve();
+    this.publishQueue(agentId);
+    return h.text;
+  }
+
+  private publishQueue(agentId: string): void {
+    this.deps.hub.publish({ type: 'queue-changed', agentId, queued: this.queued(agentId) });
   }
 
   /** The app is shutting down: messages that fail now are sent again on the next start. */
@@ -288,7 +335,12 @@ export class AgentManager {
 
   private async deliver(agent: Agent, text: string, opts: SendOptions): Promise<void> {
     const agentId = agent.id;
-    const userMsg: MessageBody = opts.from ? { type: 'user', text, from: opts.from } : { type: 'user', text };
+    const userMsg: MessageBody = {
+      type: 'user',
+      text,
+      ...(opts.from ? { from: opts.from } : {}),
+      ...(opts.queuedAt ? { queuedAt: opts.queuedAt } : {}),
+    };
     if (this.inTerminal.has(agentId)) {
       throw new Error(`${agent.name} is open in the terminal. Close the terminal to chat here again.`);
     }
@@ -530,7 +582,13 @@ export class AgentManager {
   async shutdown(): Promise<void> {
     this.closing = true;
     this.queue = [];
-    for (const h of this.held.splice(0)) h.reject(new Error('Two Maggots Estate is closing.'));
+    const lead = this.lead();
+    for (const h of this.held.splice(0)) {
+      // The person's words aren't lost: they stay in the chat, marked unsent.
+      if (!h.opts.from && lead)
+        this.note(lead.id, `Not sent (the app closed while it was queued): ${h.text}`);
+      h.reject(new Error('Two Maggots Estate is closing.'));
+    }
     await Promise.all([...this.live.keys()].map((id) => this.stop(id).catch(() => undefined)));
     await Promise.allSettled([...this.pumps]);
   }
@@ -540,6 +598,7 @@ export class AgentManager {
     if (this.running.has(agentId) || this.deps.repos.agents.get(agentId)?.role !== 'lead') return;
     const next = this.held.shift();
     if (!next) return;
+    this.publishQueue(agentId);
     if (this.closing) {
       next.reject(new Error('Two Maggots Estate is closing.'));
       return this.releaseHeld(agentId);
@@ -551,7 +610,12 @@ export class AgentManager {
       next.reject(err as Error);
       return;
     }
-    this.deliver(agent, next.text, next.opts).then(next.resolve, (err: Error) => {
+    // The person's queued message carries when they wrote it: a plan only counts as
+    // chosen by a message written after its comparison was shown.
+    const opts = next.opts.from ? next.opts : { ...next.opts, queuedAt: next.queuedAt };
+    this.deliver(agent, next.text, opts).then(next.resolve, (err: Error) => {
+      if (!next.opts.from)
+        this.note(agentId, `Couldn't send your queued message (${err.message}): ${next.text}`);
       next.reject(err);
       // Its failure mustn't strand the ones after it.
       this.releaseHeld(agentId);

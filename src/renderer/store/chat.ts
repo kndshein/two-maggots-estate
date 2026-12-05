@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { ChatMessage } from '../../shared/models';
+import type { ChatMessage, QueuedMessage } from '../../shared/models';
 
 export interface PendingPermission {
   requestId: string;
@@ -15,6 +15,8 @@ interface ChatState {
   /** Open permission prompts per agent. */
   permissions: Record<string, PendingPermission[]>;
   loaded: Record<string, boolean>;
+  /** The majordomo's queue (messages waiting for it to finish its reply). */
+  queued: Record<string, QueuedMessage[]>;
 
   setTranscript(agentId: string, messages: ChatMessage[]): void;
   upsertMessage(message: ChatMessage): void;
@@ -22,6 +24,7 @@ interface ChatState {
   clearStreaming(agentId: string): void;
   addPermission(agentId: string, p: PendingPermission): void;
   removePermission(agentId: string, requestId: string): void;
+  setQueued(agentId: string, queued: QueuedMessage[]): void;
 }
 
 export const useChat = create<ChatState>((set) => ({
@@ -29,6 +32,8 @@ export const useChat = create<ChatState>((set) => ({
   streaming: {},
   permissions: {},
   loaded: {},
+  queued: {},
+  setQueued: (agentId, queued) => set((s) => ({ queued: { ...s.queued, [agentId]: queued } })),
 
   setTranscript: (agentId, messages) =>
     set((s) => {

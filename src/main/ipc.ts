@@ -40,7 +40,12 @@ function handlers(app: App): Handlers {
     'agents.create': (input: { roomId: string; name: string; model?: string; engine?: EngineId }) =>
       agents.create(input),
     'agents.messages': (input: { id: string }) => agents.messages(input.id),
-    'agents.send': (input: { id: string; text: string }) => agents.send(input.id, input.text),
+    'agents.send': (input: { id: string; text: string; now?: boolean }) =>
+      agents.send(input.id, input.text, { now: input.now }),
+    'agents.queued': (input: { id: string }) => agents.queued(input.id),
+    'agents.issue': (input: { id: string }) =>
+      repos.delegations.list({ workerAgentId: input.id })[0]?.issue ?? null,
+    'agents.unqueue': (input: { id: string; queuedId: string }) => agents.unqueue(input.id, input.queuedId),
     'agents.interrupt': (input: { id: string }) => agents.interrupt(input.id),
     'agents.stop': (input: { id: string }) => agents.stop(input.id),
     'agents.resume': (input: { id: string }) => agents.resume(input.id),
@@ -76,6 +81,7 @@ function handlers(app: App): Handlers {
     'engines.loginStatus': (input: { refresh?: boolean }) =>
       input.refresh ? app.refreshLogins() : app.logins(),
     'time.list': () => app.time.list(),
+    'time.history': () => app.time.history(),
     'time.adjust': (input: { issueId: string; minutes: number }) =>
       app.time.adjust(input.issueId, input.minutes),
     'time.done': async (input: { issueId: string }) => {

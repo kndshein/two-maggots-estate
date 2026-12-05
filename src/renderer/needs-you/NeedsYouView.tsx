@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react';
 import type { DoNotDisturb, NeedsYouItem } from '../../shared/models';
 import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
+import { archiveAgent } from '../chat/agent-actions';
 import { estate } from '../estate';
 import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
@@ -96,7 +97,51 @@ const KIND_LABEL: Record<NeedsYouItem['kind'], string> = {
   question: 'Has a question',
   error: 'Hit an error',
   done: 'Finished',
+  plans: 'Plans ready',
+  tidy: 'Issue done',
 };
+
+/** An issue is done: archive the agents that worked on it, or keep them. */
+function TidyCard({ item }: { item: Extract<NeedsYouItem, { kind: 'tidy' }> }) {
+  const all = useAgents((s) => s.agents);
+  const agents = all.filter((a) => item.agentIds.includes(a.id));
+  const [busy, setBusy] = useState(false);
+  const dismiss = () => attempt(() => estate.invoke('needsYou.dismiss', { id: item.id }));
+  const archiveAll = async () => {
+    setBusy(true);
+    // One by one: an agent with uncommitted changes still asks on its own. Any not
+    // archived (declined, or working again) keep the offer open.
+    let all = true;
+    for (const a of agents) all = (await archiveAgent(a, { confirmed: true })) && all;
+    setBusy(false);
+    if (all) await dismiss();
+  };
+  if (agents.length === 0) {
+    return <p className="ny-body">Its agents are already archived.</p>;
+  }
+  return (
+    <div className="ny-body">
+      <p>
+        <a href={item.issue.url} target="_blank" rel="noreferrer">
+          {item.issue.id}
+        </a>{' '}
+        {item.issue.title} is done. Archive the {agents.length === 1 ? 'agent' : 'agents'} that worked on it (
+        {agents.map((a) => a.name).join(', ')})?{' '}
+        {agents.length === 1
+          ? 'Its worktree is removed; its branch, commits and chat are kept.'
+          : 'Their worktrees are removed; their branches, commits and chats are kept.'}
+      </p>
+      <div className="ny-actions">
+        <button className="btn small" disabled={busy} onClick={() => void archiveAll()}>
+          Archive {agents.length === 1 ? 'it' : 'them'}
+        </button>
+        <button className="btn small" disabled={busy} onClick={() => void dismiss()}>
+          Keep {agents.length === 1 ? 'it' : 'them'}
+        </button>
+      </div>
+    </div>
+  );
+}
 
 function Item({ item }: { item: NeedsYouItem }) {
   const agent = useAgents((s) => s.agents.find((a) => a.id === item.agentId));
@@ -126,13 +171,20 @@ function Item({ item }: { item: NeedsYouItem }) {
           <Markdown text={item.summary} />
         </div>
       )}
+      {item.kind === 'tidy' && <TidyCard item={item} />}
+      {item.kind === 'plans' && (
+        <p className="ny-body">
+          The plans for <em>{item.task}</em> are compared in the majordomo&apos;s chat. Reply there to choose
+          one, or to ask about them.
+        </p>
+      )}
       <div className="ny-actions">
         {agent && (
           <button className="link" onClick={() => select(agent.id)}>
             Open {name}
           </button>
         )}
-        {(item.kind === 'done' || item.kind === 'error') && (
+        {(item.kind === 'done' || item.kind === 'error' || item.kind === 'plans' || item.kind === 'tidy') && (
           <button
             className="link"
             onClick={() => void attempt(() => estate.invoke('needsYou.dismiss', { id: item.id }))}
@@ -152,7 +204,9 @@ export function NeedsYouView() {
       <header className="chat-header">
         <div>
           <h2>Needs you</h2>
-          <div className="chat-sub">Prompts, questions, errors and finished work, oldest first</div>
+          <div className="chat-sub">
+            Prompts, questions, plans to choose from, errors, finished work and done issues, oldest first
+          </div>
         </div>
         <DoNotDisturbSettings />
       </header>

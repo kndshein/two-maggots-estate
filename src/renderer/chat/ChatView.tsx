@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import type { PermissionMode } from '../../shared/agent-events';
-import type { Agent, ChatMessage, Room } from '../../shared/models';
+import type { Agent, ChatMessage, IssueRef, QueuedMessage, Room } from '../../shared/models';
+import { formatMs, IssueLink, issueMs, useTimeNow } from '../TimeStrip';
 import { useAgents } from '../store/agents';
 import { QuestionCard } from '../needs-you/NeedsYouView';
 import { useNeedsYou } from '../store/needs-you';
@@ -13,10 +14,13 @@ import { PermissionPrompt } from './PermissionPrompt';
 import { TerminalView } from './TerminalView';
 import { ToolCard } from './ToolCard';
 import { Markdown } from './Markdown';
-import { sendsMessage } from './composer-keys';
+import { archiveAgent, IGNORED_NOTE } from './agent-actions';
+import { sendKey } from './composer-keys';
+import { useDrafts } from '../store/drafts';
 import { BUSY_STATUSES, ENGINE_LABEL, STATUS_LABEL } from '../status';
 
 const NO_MESSAGES: ChatMessage[] = [];
+const NO_QUEUE: QueuedMessage[] = [];
 
 const MODE_LABEL: Record<PermissionMode, string> = {
   default: 'Ask before every tool',
@@ -25,30 +29,6 @@ const MODE_LABEL: Record<PermissionMode, string> = {
 };
 
 /** Git doesn't list ignored files as changes, but removing the worktree deletes them too. */
-const IGNORED_NOTE = '\n\nFiles git ignores in its worktree (like .env or node_modules) are deleted too.';
-
-/** Archives the agent, asking first if its worktree has uncommitted changes. */
-async function archiveAgent(agent: Agent): Promise<void> {
-  const files = await attempt(() => estate.invoke('agents.uncommitted', { id: agent.id }));
-  if (files === undefined) return;
-  let discardChanges = false;
-  if (files.length > 0) {
-    const list = files.slice(0, 8).join('\n') + (files.length > 8 ? `\n…and ${files.length - 8} more` : '');
-    const ok = window.confirm(
-      `${agent.name}'s worktree has uncommitted changes:\n\n${list}\n\nArchive anyway? The worktree and these changes are deleted. Its branch ${agent.branch ?? ''} and any commits on it are kept.${IGNORED_NOTE}`,
-    );
-    if (!ok) return;
-    discardChanges = true;
-  } else if (
-    !window.confirm(
-      `Archive ${agent.name}? Its chat is kept${agent.branch ? ` and its branch ${agent.branch} stays` : ''}.${agent.worktreePath ? IGNORED_NOTE : ''}`,
-    )
-  ) {
-    return;
-  }
-  await attempt(() => estate.invoke('agents.archive', { id: agent.id, discardChanges }));
-}
-
 /** Moves the agent to another room, asking first (and again if its worktree has uncommitted changes). */
 async function moveAgent(agent: Agent, from: Room | undefined, to: Room): Promise<void> {
   const files = await attempt(() => estate.invoke('agents.uncommitted', { id: agent.id }));
@@ -127,6 +107,24 @@ const Message = memo(function Message({ m }: { m: ChatMessage }) {
   }
 });
 
+/** The Linear issue of the agent's latest task, looked up again as tasks start. */
+function useAgentIssue(agent: Agent): IssueRef | null {
+  const [issue, setIssue] = useState<IssueRef | null>(null);
+  const working = BUSY_STATUSES.includes(agent.status);
+  useEffect(() => {
+    if (agent.role === 'lead') return;
+    let current = true;
+    void estate
+      .invoke('agents.issue', { id: agent.id })
+      .then((i) => current && setIssue(i))
+      .catch(() => undefined);
+    return () => {
+      current = false;
+    };
+  }, [agent.id, agent.role, working]);
+  return issue;
+}
+
 export function ChatView({ agent }: { agent: Agent }) {
   const messages = useChat((s) => s.messages[agent.id] ?? NO_MESSAGES);
   const streaming = useChat((s) => s.streaming[agent.id] ?? '');
@@ -138,7 +136,18 @@ export function ChatView({ agent }: { agent: Agent }) {
   const isLead = agent.role === 'lead';
   const terminal = useAppState((s) => s.terminals.find((t) => t.agentId === agent.id));
   const [tab, setTab] = useState<'chat' | 'terminal'>(terminal ? 'terminal' : 'chat');
-  const [draft, setDraft] = useState('');
+  const draft = useDrafts((s) => s.drafts[agent.id] ?? '');
+  const setDraftText = useDrafts((s) => s.setDraft);
+  const setDraft = (next: string | ((d: string) => string)) =>
+    setDraftText(
+      agent.id,
+      typeof next === 'function' ? next(useDrafts.getState().drafts[agent.id] ?? '') : next,
+    );
+  const queued = useChat((s) => s.queued[agent.id] ?? NO_QUEUE);
+  const issue = useAgentIssue(agent);
+  const issueTimes = useAppState((s) => s.issueTimes);
+  const issueTime = issue ? issueTimes.find((t) => t.issue.id === issue.id) : undefined;
+  const now = useTimeNow(issueTimes);
   const [escArmed, setEscArmed] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -147,7 +156,14 @@ export function ChatView({ agent }: { agent: Agent }) {
   useEffect(() => {
     void loadTranscript(agent.id);
     input.current?.focus();
-  }, [agent.id]);
+    if (isLead) {
+      void attempt(async () => {
+        const queued = await estate.invoke('agents.queued', { id: agent.id });
+        // An update from main that came first is newer than this answer.
+        if (!useChat.getState().queued[agent.id]) useChat.getState().setQueued(agent.id, queued);
+      });
+    }
+  }, [agent.id, isLead]);
 
   // Stick to the bottom as new output arrives.
   useEffect(() => {
@@ -176,13 +192,13 @@ export function ChatView({ agent }: { agent: Agent }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [agent.id, busy, escArmed]);
 
-  const send = async () => {
+  const send = async (now = false) => {
     const text = draft.trim();
     if (!text) return;
     setDraft('');
     // agents.send returns nothing, so success is marked explicitly.
     const sent = await attempt(async () => {
-      await estate.invoke('agents.send', { id: agent.id, text });
+      await estate.invoke('agents.send', { id: agent.id, text, now });
       return true;
     });
     // It didn't go: put the text back, unless something new was typed meanwhile.
@@ -277,6 +293,19 @@ export function ChatView({ agent }: { agent: Agent }) {
         </div>
       </header>
 
+      {issue && (
+        <div className="issue-bar">
+          <span className="issue-bar-label">On</span>
+          <IssueLink issue={issue} />
+          {issueTime && (
+            <span className="issue-bar-time" title="Time kept for this issue, not yet logged">
+              {issueTime.growing ? '● ' : ''}
+              {formatMs(issueMs(issueTime, Math.max(now, issueTime.asOf)))}
+            </span>
+          )}
+        </div>
+      )}
+
       <nav className="tabs" role="tablist" hidden={isLead}>
         <button
           role="tab"
@@ -352,21 +381,64 @@ export function ChatView({ agent }: { agent: Agent }) {
         ))}
       </div>
 
+      {isLead && queued.length > 0 && tab === 'chat' && (
+        <div className="queue" aria-label="Queued for the majordomo">
+          <div className="queue-head">
+            Queued: each goes in when the majordomo finishes its reply. Ctrl+Enter sends now instead.
+          </div>
+          {queued.map((q) => (
+            <div key={q.id} className="queue-item">
+              <span className="queue-from">{q.from ?? 'You'}</span>
+              <span className="queue-text">{q.text}</span>
+              {!q.from && (
+                <button
+                  className="icon"
+                  aria-label="Take it back to edit"
+                  title="Take it back to edit"
+                  onClick={() =>
+                    void attempt(async () => {
+                      const text = await estate.invoke('agents.unqueue', { id: agent.id, queuedId: q.id });
+                      setDraft((d) =>
+                        d
+                          ? `${text}
+${d}`
+                          : text,
+                      );
+                      input.current?.focus();
+                    })
+                  }
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
       <footer className="composer" hidden={tab !== 'chat' || Boolean(terminal)}>
         {escArmed && <div className="esc-hint">Press Esc again to interrupt</div>}
         <textarea
           ref={input}
           value={draft}
           placeholder={
-            busy
-              ? 'Steer it while it works… (Enter to send, Shift+Enter for a new line)'
-              : `Message ${agent.name}… (Enter to send, Shift+Enter for a new line)`
+            busy && isLead
+              ? 'It’s replying: Enter queues your message, Ctrl+Enter sends it now (Shift+Enter for a new line)'
+              : busy
+                ? 'Steer it while it works… (Enter to send, Shift+Enter for a new line)'
+                : `Message ${agent.name}… (Enter to send, Shift+Enter for a new line)`
           }
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
-            if (sendsMessage({ key: e.key, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing })) {
+            const how = sendKey({
+              key: e.key,
+              shiftKey: e.shiftKey,
+              ctrlKey: e.ctrlKey,
+              isComposing: e.nativeEvent.isComposing,
+            });
+            if (how) {
               e.preventDefault();
-              void send();
+              void send(how === 'now');
             }
           }}
           rows={3}

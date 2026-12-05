@@ -7,6 +7,7 @@ import { attempt, useAppState } from './app';
 import { useChat } from './chat';
 import { useNeedsYou } from './needs-you';
 import { useRooms } from './rooms';
+import { useView } from './view';
 
 export function handleEvent(e: AppEvent): void {
   switch (e.type) {
@@ -29,7 +30,7 @@ export function handleEvent(e: AppEvent): void {
       useNeedsYou.getState().setItems(e.items);
       break;
     case 'show-needs-you':
-      useNeedsYou.getState().setOpen(true);
+      useView.getState().show('needs-you');
       break;
     case 'open-agent':
       // A notification can point at an agent that has since been archived: ignore it.
@@ -37,6 +38,9 @@ export function handleEvent(e: AppEvent): void {
       break;
     case 'message':
       useChat.getState().upsertMessage(e.message);
+      break;
+    case 'queue-changed':
+      useChat.getState().setQueued(e.agentId, e.queued);
       break;
     case 'permission-resolved':
       useChat.getState().removePermission(e.agentId, e.requestId);

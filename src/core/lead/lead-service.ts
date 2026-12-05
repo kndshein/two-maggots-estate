@@ -90,6 +90,8 @@ export class LeadService {
       ask?: (agentId: string, question: string, options?: string[]) => Promise<string>;
       /** Keeps the time per issue. */
       time?: TimeKeeper;
+      /** The majordomo's next reply compares plans; the person chooses after it (Needs-you). */
+      plansComing?: (agentId: string, task: string) => void;
     },
   ) {
     deps.agents.onTurnEnd((agentId, result) => this.turnEnded(agentId, result));
@@ -502,14 +504,18 @@ export class LeadService {
     const reached = Math.max(...group.map((g) => g.reportedAt ?? Infinity));
     // In transcript order, not by time: a report can arrive in the same
     // millisecond the reply before it ends. It always starts a reply of its own
-    // (the app holds it back until the majordomo is free).
+    // (it waits in the majordomo's queue until it's free).
     const msgs = repos.messages.list(leadId);
     const report = msgs.findLastIndex(
       (m) => m.body.type === 'user' && Boolean(m.body.from) && m.createdAt <= reached,
     );
     const replied = msgs.findIndex((m, i) => i > report && m.body.type === 'turn_end');
     if (report < 0 || replied < 0) return false;
-    return msgs.slice(replied + 1).some((m) => m.body.type === 'user' && !m.body.from);
+    const shown = msgs[replied]!.createdAt;
+    // Written after it was shown: one queued while it was still writing arrives later, but doesn't count.
+    return msgs
+      .slice(replied + 1)
+      .some((m) => m.body.type === 'user' && !m.body.from && (m.body.queuedAt ?? m.createdAt) >= shown);
   }
 
   check(delegationId: string) {
@@ -624,6 +630,8 @@ export class LeadService {
         // issues next, and the majordomo's reply to it is about them.
         onDeliver: () => {
           for (const e of ended) if (e.issue) this.deps.time?.waitsOnPerson(e.issue);
+          // Reports queue, so the reply this starts is the comparison.
+          if (d.planGroup) this.deps.plansComing?.(lead.id, d.task);
         },
       })
       .then(() => repos.delegations.markReported(ids, Date.now()))

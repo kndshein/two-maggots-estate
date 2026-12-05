@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import type { MessageBody } from '../../shared/models';
-import { editDiff, formatDuration, toolTarget } from './tool-format';
+import { highlightLine, languageOf, tooLong } from './highlight';
+import { editDiff, formatDuration, toolFile, toolTarget } from './tool-format';
 
 type ToolBody = Extract<MessageBody, { type: 'tool' }>;
 
-function DiffView({ parts }: { parts: { old: string; new: string }[] }) {
+export function DiffView({ parts, file }: { parts: { old: string; new: string }[]; file?: string }) {
+  const language = tooLong(parts.flatMap((p) => [p.old, p.new])) ? undefined : languageOf(file);
   return (
     <div className="diff">
       {parts.map((p, i) => (
@@ -12,12 +14,12 @@ function DiffView({ parts }: { parts: { old: string; new: string }[] }) {
           {p.old &&
             p.old.split('\n').map((l, j) => (
               <div key={`o${j}`} className="diff-del">
-                - {l}
+                - {highlightLine(l, language)}
               </div>
             ))}
           {p.new.split('\n').map((l, j) => (
             <div key={`n${j}`} className="diff-add">
-              + {l}
+              + {highlightLine(l, language)}
             </div>
           ))}
         </div>
@@ -45,7 +47,11 @@ export function ToolCard({ body }: { body: ToolBody }) {
       </button>
       {open && (
         <div className="tool-detail">
-          {diff ? <DiffView parts={diff} /> : <pre>{JSON.stringify(body.input, null, 2)}</pre>}
+          {diff ? (
+            <DiffView parts={diff} file={toolFile(body.input)} />
+          ) : (
+            <pre>{JSON.stringify(body.input, null, 2)}</pre>
+          )}
           {body.summary && (
             <>
               <div className="tool-detail-label">Output</div>

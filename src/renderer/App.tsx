@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ChatView } from './chat/ChatView';
+import { CommandPalette } from './CommandPalette';
 import { Sidebar } from './rooms/Sidebar';
 import { StatusBar } from './StatusBar';
 import { useAgents } from './store/agents';
@@ -9,6 +10,8 @@ import { useRooms } from './store/rooms';
 import { estate } from './estate';
 import { NeedsYouView } from './needs-you/NeedsYouView';
 import { useNeedsYou } from './store/needs-you';
+import { useView } from './store/view';
+import { TimeView } from './TimeView';
 
 /** A red disc with the count, for the taskbar overlay. */
 function badgeImage(count: number): string | null {
@@ -52,7 +55,7 @@ function useActivity() {
 /** Tells main what the person is looking at, and keeps the taskbar badge current. */
 function useNeedsYouSync() {
   const selectedId = useAgents((s) => s.selectedId);
-  const panelOpen = useNeedsYou((s) => s.open);
+  const panelOpen = useView((s) => s.panel !== null);
   const count = useNeedsYou((s) => s.items.length);
   const [focused, setFocused] = useState(document.hasFocus());
 
@@ -100,12 +103,13 @@ function Toast() {
 }
 
 function Main() {
-  const panelOpen = useNeedsYou((s) => s.open);
+  const panel = useView((s) => s.panel);
   const agent = useAgents((s) => s.agents.find((a) => a.id === s.selectedId));
   const hasRooms = useRooms((s) => s.rooms.length > 0);
   const hasAgents = useAgents((s) => s.agents.length > 0);
 
-  if (panelOpen) return <NeedsYouView />;
+  if (panel === 'needs-you') return <NeedsYouView />;
+  if (panel === 'time') return <TimeView />;
   if (agent) return <ChatView key={agent.id} agent={agent} />;
   return (
     <section className="main-empty">
@@ -131,6 +135,7 @@ export function App() {
       </main>
       <StatusBar />
       <Toast />
+      <CommandPalette />
     </div>
   );
 }

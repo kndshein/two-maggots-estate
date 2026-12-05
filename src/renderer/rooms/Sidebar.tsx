@@ -10,6 +10,7 @@ import { isBlocking, useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { estate } from '../estate';
 import { AddRoomDialog } from './AddRoomDialog';
+import { useView } from '../store/view';
 
 function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
   const [name, setName] = useState('');
@@ -91,8 +92,9 @@ function RoomItem({ room }: { room: Room }) {
   const select = useAgents((s) => s.select);
   const permissions = useChat((s) => s.permissions);
   const waiting = useNeedsYou((s) => s.items);
-  const panelOpen = useNeedsYou((s) => s.open);
-  const [adding, setAdding] = useState(false);
+  const panelOpen = useView((s) => s.panel !== null);
+  const adding = useView((s) => s.adding?.kind === 'agent' && s.adding.roomId === room.id);
+  const add = useView((s) => s.add);
 
   const remove = () => {
     const what = agents.length
@@ -132,9 +134,9 @@ function RoomItem({ room }: { room: Room }) {
         })}
       </ul>
       {adding ? (
-        <NewAgentForm room={room} onDone={() => setAdding(false)} />
+        <NewAgentForm room={room} onDone={() => add(null)} />
       ) : (
-        <button className="link add-agent" onClick={() => setAdding(true)}>
+        <button className="link add-agent" onClick={() => add({ kind: 'agent', roomId: room.id })}>
           + Add agent
         </button>
       )}
@@ -144,7 +146,7 @@ function RoomItem({ room }: { room: Room }) {
 
 function MajordomoItem() {
   const lead = useAgents((s) => s.agents.find((a) => a.role === 'lead'));
-  const panelOpen = useNeedsYou((s) => s.open);
+  const panelOpen = useView((s) => s.panel !== null);
   const selected = useAgents((s) => Boolean(lead && s.selectedId === lead.id)) && !panelOpen;
   const select = useAgents((s) => s.select);
   const waiting = useNeedsYou((s) =>
@@ -161,32 +163,41 @@ function MajordomoItem() {
   );
 }
 
-function NeedsYouButton() {
+function PanelButtons() {
   const count = useNeedsYou((s) => s.items.length);
-  const open = useNeedsYou((s) => s.open);
-  const setOpen = useNeedsYou((s) => s.setOpen);
+  const panel = useView((s) => s.panel);
+  const show = useView((s) => s.show);
   return (
-    <button className={`agent needs-you-btn ${open ? 'selected' : ''}`} onClick={() => setOpen(true)}>
-      <span className="agent-name">Needs you</span>
-      <span className={`ny-count ${count ? 'on' : ''}`}>{count}</span>
-    </button>
+    <>
+      <button
+        className={`agent needs-you-btn ${panel === 'needs-you' ? 'selected' : ''}`}
+        onClick={() => show('needs-you')}
+      >
+        <span className="agent-name">Needs you</span>
+        <span className={`ny-count ${count ? 'on' : ''}`}>{count}</span>
+      </button>
+      <button className={`agent ${panel === 'time' ? 'selected' : ''}`} onClick={() => show('time')}>
+        <span className="agent-name">Time</span>
+      </button>
+    </>
   );
 }
 
 export function Sidebar() {
   const rooms = useRooms((s) => s.rooms);
-  const [dialog, setDialog] = useState(false);
+  const dialog = useView((s) => s.adding?.kind === 'room');
+  const add = useView((s) => s.add);
 
   return (
     <nav className="sidebar" aria-label="Rooms">
       <div className="sidebar-head">
         <h1>Two Maggots Estate</h1>
-        <button className="btn small" onClick={() => setDialog(true)}>
+        <button className="btn small" onClick={() => add({ kind: 'room' })} title="Add a room (Ctrl+K)">
           + Room
         </button>
       </div>
       <MajordomoItem />
-      <NeedsYouButton />
+      <PanelButtons />
       {rooms.length === 0 ? (
         <p className="hint sidebar-empty">
           Add a room to get started. A room is a repo or a workspace folder.
@@ -198,7 +209,7 @@ export function Sidebar() {
           ))}
         </ul>
       )}
-      {dialog && <AddRoomDialog onClose={() => setDialog(false)} />}
+      {dialog && <AddRoomDialog onClose={() => add(null)} />}
     </nav>
   );
 }

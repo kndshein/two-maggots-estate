@@ -177,6 +177,60 @@ describe('NeedsYouService', () => {
     expect(needsYou.list().filter((i) => i.kind === 'question')).toEqual([]);
   });
 
+  it('raises Plans ready instead of finished for the comparison, until the person writes to the majordomo', async () => {
+    const lead = agents.ensureLead();
+    needsYou.plansComing(lead.id, 'Add a footer');
+    await agents.send(lead.id, 'The plans are in.', { from: 'Moss' });
+    await until(() => kinds().includes('plans'));
+    expect(kinds()).toEqual(['plans']);
+    expect(notices).toEqual([
+      expect.objectContaining({ title: 'Plans are ready', body: 'Choose one for: Add a footer' }),
+    ]);
+    // Looking at the chat isn't choosing.
+    needsYou.setViewing(lead.id, true);
+    expect(kinds()).toEqual(['plans']);
+    await agents.send(lead.id, 'Go with Pip.');
+    await until(() => !kinds().includes('plans'));
+  });
+
+  it("doesn't clear Plans ready for a message written before the plans were shown", async () => {
+    const lead = agents.ensureLead();
+    needsYou.plansComing(lead.id, 'Add a footer');
+    await agents.send(lead.id, 'The plans are in.', { from: 'Moss' });
+    await until(() => kinds().includes('plans'));
+    // A message from the queue, written while the comparison was still being written.
+    const written = needsYou.list()[0]!.createdAt - 1000;
+    repos.messages.add(lead.id, { type: 'user', text: 'Also keep it small.', queuedAt: written });
+    hub.publish({
+      type: 'message',
+      message: {
+        ...repos.messages.list(lead.id).at(-1)!,
+        body: { type: 'user', text: 'x', queuedAt: written },
+      },
+    });
+    expect(kinds()).toEqual(['plans']);
+  });
+
+  it('replaces the tidy-up offer when an issue is done again', async () => {
+    const pip = await agents.create({ roomId, name: 'Pip' });
+    const issue = { id: 'GRN-42', title: 'Build header', url: 'https://linear.app/x/issue/GRN-42' };
+    needsYou.offerTidy(issue, [pip.id]);
+    needsYou.offerTidy(issue, [pip.id]);
+    expect(kinds()).toEqual(['tidy']);
+    needsYou.offerTidy(issue, []);
+    expect(kinds()).toEqual([]);
+  });
+
+  it("offers to archive an issue's agents once it's done, without a notification", async () => {
+    const pip = await agents.create({ roomId, name: 'Pip' });
+    const issue = { id: 'GRN-42', title: 'Build header', url: 'https://linear.app/x/issue/GRN-42' };
+    needsYou.offerTidy(issue, [pip.id]);
+    expect(needsYou.list()).toEqual([expect.objectContaining({ kind: 'tidy', issue, agentIds: [pip.id] })]);
+    expect(notices).toEqual([]);
+    needsYou.dismiss(needsYou.list()[0]!.id);
+    expect(kinds()).toEqual([]);
+  });
+
   it('drops prompts and questions left over from before a restart', () => {
     const pip = repos.agents.create({ roomId, name: 'Pip', engine: 'claude' });
     repos.needsYou.add(pip.id, { kind: 'question', question: 'Still there?' });

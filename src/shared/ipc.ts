@@ -15,8 +15,11 @@ import {
   type Agent,
   type ChatMessage,
   type DoNotDisturb,
+  type IssueRef,
   type IssueTime,
   type NeedsYouItem,
+  type QueuedMessage,
+  type TimeHistory,
   type Room,
 } from './models';
 
@@ -47,7 +50,13 @@ export const schemas = {
     engine: z.enum(AVAILABLE_ENGINES).optional(),
   }),
   'agents.messages': z.object({ id }),
-  'agents.send': z.object({ id, text: z.string().min(1).max(200_000) }),
+  /** `now`: to the majordomo mid-reply, straight in (steering) instead of queued. */
+  'agents.send': z.object({ id, text: z.string().min(1).max(200_000), now: z.boolean().optional() }),
+  'agents.queued': z.object({ id }),
+  /** The Linear issue of the agent's latest task from the majordomo, if it named one. */
+  'agents.issue': z.object({ id }),
+  /** Takes one of the person's queued messages to the majordomo back; returns its text. */
+  'agents.unqueue': z.object({ id, queuedId: id }),
   'agents.interrupt': z.object({ id }),
   'agents.stop': z.object({ id }),
   'agents.resume': z.object({ id }),
@@ -91,6 +100,7 @@ export const schemas = {
   }),
   'engines.loginStatus': z.object({ refresh: z.boolean().optional() }),
   'time.list': z.object({}),
+  'time.history': z.object({}),
   /** Minutes added (or taken off) by hand: the 5, 10 and 15 minute buttons. */
   'time.adjust': z.object({
     issueId: id,
@@ -124,6 +134,9 @@ export interface Outputs {
   'agents.create': Agent;
   'agents.messages': ChatMessage[];
   'agents.send': void;
+  'agents.queued': QueuedMessage[];
+  'agents.issue': IssueRef | null;
+  'agents.unqueue': string;
   'agents.interrupt': void;
   'agents.stop': void;
   'agents.resume': void;
@@ -147,6 +160,7 @@ export interface Outputs {
   'permissions.respond': void;
   'engines.loginStatus': EngineLogin[];
   'time.list': IssueTime[];
+  'time.history': TimeHistory;
   'time.adjust': void;
   'time.done': void;
   'settings.get': unknown;
@@ -167,6 +181,8 @@ export type AppEvent =
     }
   | { type: 'rooms-changed'; rooms: Room[] }
   | { type: 'agents-changed'; agents: Agent[] }
+  /** The majordomo's queue changed. */
+  | { type: 'queue-changed'; agentId: string; queued: QueuedMessage[] }
   | { type: 'login-changed'; logins: EngineLogin[] }
   /** Time kept per open issue changed. */
   | { type: 'time-changed'; issues: IssueTime[] }

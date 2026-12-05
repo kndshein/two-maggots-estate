@@ -16,10 +16,14 @@ function clip(s: string, max = 80): string {
   return one.length > max ? `${one.slice(0, max)}…` : one;
 }
 
+/** The file a tool call works on: Claude's names, then Antigravity's. */
+export function toolFile(input: unknown): string | undefined {
+  return str(input, 'file_path') ?? str(input, 'notebook_path') ?? str(input, 'Path');
+}
+
 /** The thing a tool call acts on, for the collapsed one-line card. */
 export function toolTarget(tool: string, input: unknown): string {
-  // Claude's names, then Antigravity's (Path, CommandLine).
-  const file = str(input, 'file_path') ?? str(input, 'notebook_path') ?? str(input, 'Path');
+  const file = toolFile(input);
   if (file) return shortPath(file);
   const command = str(input, 'CommandLine');
   if (command) return clip(command);

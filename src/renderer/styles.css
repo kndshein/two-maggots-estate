@@ -1188,3 +1188,239 @@ code.branch {
 .ny-error-text {
   white-space: pre-wrap;
 }
+
+/* The majordomo's queue */
+
+.queue {
+  margin: 0 18px;
+  padding: 8px 12px;
+  border: 1px dashed var(--plank);
+  border-radius: var(--radius);
+  background: var(--cream);
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.queue-head {
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+
+.queue-item {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.queue-from {
+  font-weight: 600;
+  flex: none;
+}
+
+.queue-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Time tab */
+
+.time-view {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px 28px;
+  color: var(--ink);
+}
+
+.time-view-head {
+  display: flex;
+  align-items: baseline;
+  gap: 18px;
+}
+
+.time-view h3 {
+  margin: 22px 0 8px;
+  font-size: 14px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-soft);
+}
+
+.time-view .muted {
+  color: var(--ink-soft);
+  font-size: 13px;
+}
+
+.time-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 12px;
+}
+
+.time-card {
+  padding: 12px 14px;
+  border: 1px solid var(--paper-dim);
+  border-radius: var(--radius);
+  background: var(--cream);
+  display: grid;
+  gap: 8px;
+}
+
+.time-card p {
+  margin: 0;
+}
+
+.time-live {
+  color: var(--leaf-dark);
+  font-size: 12px;
+  margin-left: auto;
+}
+
+.time-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.time-table th,
+.time-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--paper-dim);
+}
+
+.time-table .num {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Command palette (Ctrl+K) */
+
+.palette-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgb(20 12 6 / 0.35);
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: 12vh;
+  z-index: 50;
+}
+
+.palette {
+  width: min(560px, 90vw);
+  background: var(--cream);
+  color: var(--ink);
+  border-radius: var(--radius);
+  box-shadow: 0 10px 40px rgb(20 12 6 / 0.4);
+  overflow: hidden;
+}
+
+.palette input {
+  width: 100%;
+  box-sizing: border-box;
+  border: none;
+  border-bottom: 1px solid var(--paper-dim);
+  padding: 12px 14px;
+  font: inherit;
+  font-size: 15px;
+  background: transparent;
+  outline: none;
+}
+
+.palette ul {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+.palette li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 14px;
+  cursor: pointer;
+}
+
+.palette li.on {
+  background: var(--paper-dim);
+}
+
+.palette-hint,
+.palette-empty {
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+
+/* Syntax colours (highlight.js classes), readable on the diff's red and green */
+
+.hljs-keyword,
+.hljs-built_in,
+.hljs-selector-tag {
+  color: #6b2d8a;
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-attr {
+  color: #1f5a8a;
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: #7a6a58;
+  font-style: italic;
+}
+
+.hljs-number,
+.hljs-literal {
+  color: #8a4a14;
+}
+
+.hljs-title,
+.hljs-section,
+.hljs-name {
+  color: #1d5c4a;
+  font-weight: 600;
+}
+
+.hljs-type,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-meta {
+  color: #5a4a8a;
+}
+
+/* The issue an agent is on, under its chat header */
+
+.issue-bar {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 6px 18px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--paper-dim);
+  background: var(--cream);
+}
+
+.issue-bar a {
+  color: var(--sky);
+}
+
+.issue-bar-label {
+  color: var(--ink-soft);
+}
+
+.issue-bar-time {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-soft);
+}
+
+.time-view a,
+.ny-body a {
+  color: var(--sky);
+}
