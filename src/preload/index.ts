@@ -1,10 +1,10 @@
-// The renderer's only door to core. Exposes `window.twerk`; nothing else.
+// The renderer's only door to core. Exposes `window.estate`; nothing else.
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
-import { EVENT_CHANNEL, INVOKE_CHANNEL } from '../shared/channels';
-import type { AppEvent, IpcResult, TwerkApi } from '../shared/ipc';
+import { EVENT_CHANNEL, INVOKE_CHANNEL, PTY_CHANNEL_PREFIX } from '../shared/channels';
+import type { AppEvent, IpcResult, EstateApi } from '../shared/ipc';
 
-const api: TwerkApi = {
+const api: EstateApi = {
   async invoke(channel, input) {
     const res = (await ipcRenderer.invoke(INVOKE_CHANNEL, channel, input)) as IpcResult<never>;
     if (!res.ok) throw new Error(res.error);
@@ -15,6 +15,14 @@ const api: TwerkApi = {
     ipcRenderer.on(EVENT_CHANNEL, wrapped);
     return () => ipcRenderer.removeListener(EVENT_CHANNEL, wrapped);
   },
+  onTerminalData(terminalId, listener) {
+    // Only ids main handed out (UUIDs): no listening on arbitrary channels.
+    if (!/^[0-9a-f-]{36}$/i.test(terminalId)) throw new Error('Not a terminal id');
+    const channel = PTY_CHANNEL_PREFIX + terminalId;
+    const wrapped = (_e: IpcRendererEvent, data: string) => listener(data);
+    ipcRenderer.on(channel, wrapped);
+    return () => ipcRenderer.removeListener(channel, wrapped);
+  },
 };
 
-contextBridge.exposeInMainWorld('twerk', api);
+contextBridge.exposeInMainWorld('estate', api);

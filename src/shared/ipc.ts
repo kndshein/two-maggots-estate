@@ -2,12 +2,29 @@
 // schemas; the renderer only imports types from here (plus channels.ts).
 
 import { z } from 'zod';
-import type { AgentEvent, PermissionDecision } from './agent-events';
-import type { Agent, ChatMessage, Room } from './models';
+import {
+  AVAILABLE_ENGINES,
+  PERMISSION_MODES,
+  type AgentEvent,
+  type EngineId,
+  type EngineUsage,
+  type PermissionDecision,
+} from './agent-events';
+import {
+  ADJUST_STEPS,
+  type Agent,
+  type ChatMessage,
+  type DoNotDisturb,
+  type IssueTime,
+  type NeedsYouItem,
+  type Room,
+} from './models';
 
 const id = z.string().min(1).max(100);
 const path = z.string().min(1).max(4096);
 const name = z.string().trim().min(1).max(80);
+const cols = z.number().int().min(2).max(1000);
+const rows = z.number().int().min(2).max(500);
 
 export const schemas = {
   'rooms.list': z.object({}),
@@ -23,13 +40,48 @@ export const schemas = {
   'rooms.update': z.object({ id, name: name.optional(), repos: z.array(path).max(50).optional() }),
   'rooms.remove': z.object({ id }),
   'agents.list': z.object({}),
-  'agents.create': z.object({ roomId: id, name, model: z.string().trim().max(100).optional() }),
+  'agents.create': z.object({
+    roomId: id,
+    name,
+    model: z.string().trim().max(100).optional(),
+    engine: z.enum(AVAILABLE_ENGINES).optional(),
+  }),
   'agents.messages': z.object({ id }),
   'agents.send': z.object({ id, text: z.string().min(1).max(200_000) }),
   'agents.interrupt': z.object({ id }),
   'agents.stop': z.object({ id }),
   'agents.resume': z.object({ id }),
-  'agents.archive': z.object({ id }),
+  'agents.archive': z.object({ id, discardChanges: z.boolean().optional() }),
+  'agents.uncommitted': z.object({ id }),
+  'agents.move': z.object({ id, roomId: id, discardChanges: z.boolean().optional() }),
+  'agents.setPermissionMode': z.object({ id, mode: z.enum(PERMISSION_MODES) }),
+  'needsYou.list': z.object({}),
+  'needsYou.dismiss': z.object({ id }),
+  'needsYou.answer': z.object({ id, answer: z.string().trim().min(1).max(20_000) }),
+  'notify.getDnd': z.object({}),
+  'notify.setDnd': z.object({
+    enabled: z.boolean(),
+    start: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+    end: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  }),
+  /** Which agent's chat the person has open, and whether the window has focus. */
+  'ui.viewing': z.object({ agentId: id.nullable(), focused: z.boolean() }),
+  /** The person used the window (sent at most every so often while they do). */
+  'ui.activity': z.object({}),
+  /** The taskbar badge: an image the renderer drew, or none. */
+  'ui.setBadge': z.object({
+    count: z.number().int().min(0),
+    image: z
+      .string()
+      .max(100_000)
+      .regex(/^data:image\/png;base64,/)
+      .nullable(),
+  }),
+  'terminal.open': z.object({ agentId: id, cols, rows }),
+  'terminal.write': z.object({ id, data: z.string().max(100_000) }),
+  'terminal.resize': z.object({ id, cols, rows }),
+  'terminal.close': z.object({ id }),
+  'terminal.list': z.object({}),
   'permissions.respond': z.object({
     requestId: id,
     decision: z.discriminatedUnion('behavior', [
@@ -38,6 +90,13 @@ export const schemas = {
     ]),
   }),
   'engines.loginStatus': z.object({ refresh: z.boolean().optional() }),
+  'time.list': z.object({}),
+  /** Minutes added (or taken off) by hand: the 5, 10 and 15 minute buttons. */
+  'time.adjust': z.object({
+    issueId: id,
+    minutes: z.number().refine((m) => ADJUST_STEPS.includes(Math.abs(m)), 'Adjust by 5, 10 or 15 minutes.'),
+  }),
+  'time.done': z.object({ issueId: id }),
   'settings.get': z.object({ key: z.string().min(1).max(200) }),
   'settings.set': z.object({ key: z.string().min(1).max(200), value: z.unknown() }),
   'system.pickFolder': z.object({ title: z.string().max(200).optional() }),
@@ -46,11 +105,13 @@ export const schemas = {
 export type Channel = keyof typeof schemas;
 export type Input<C extends Channel> = z.input<(typeof schemas)[C]>;
 
-export interface EngineLogin {
-  engine: 'claude';
+export interface EngineLogin extends EngineUsage {
+  engine: EngineId;
   displayName: string;
   ok: boolean;
   detail: string;
+  /** When the limits were reported (they may be from an earlier run). */
+  limitsAt?: number;
   checkedAt: number;
 }
 
@@ -67,14 +128,33 @@ export interface Outputs {
   'agents.stop': void;
   'agents.resume': void;
   'agents.archive': void;
+  'agents.uncommitted': string[];
+  'agents.move': Agent;
+  'agents.setPermissionMode': void;
+  'needsYou.list': NeedsYouItem[];
+  'needsYou.dismiss': void;
+  'needsYou.answer': void;
+  'notify.getDnd': DoNotDisturb;
+  'notify.setDnd': void;
+  'ui.viewing': void;
+  'ui.activity': void;
+  'ui.setBadge': void;
+  'terminal.open': { id: string; backlog: string };
+  'terminal.write': void;
+  'terminal.resize': void;
+  'terminal.close': void;
+  'terminal.list': OpenTerminal[];
   'permissions.respond': void;
   'engines.loginStatus': EngineLogin[];
+  'time.list': IssueTime[];
+  'time.adjust': void;
+  'time.done': void;
   'settings.get': unknown;
   'settings.set': void;
   'system.pickFolder': string | null;
 }
 
-/** Events main pushes to the renderer on the `twerk:event` channel. */
+/** Events main pushes to the renderer on the `estate:event` channel. */
 export type AppEvent =
   | { type: 'agent-event'; agentId: string; event: AgentEvent }
   /** A transcript entry was added or changed. Upsert by id. */
@@ -87,13 +167,31 @@ export type AppEvent =
     }
   | { type: 'rooms-changed'; rooms: Room[] }
   | { type: 'agents-changed'; agents: Agent[] }
-  | { type: 'login-changed'; logins: EngineLogin[] };
+  | { type: 'login-changed'; logins: EngineLogin[] }
+  /** Time kept per open issue changed. */
+  | { type: 'time-changed'; issues: IssueTime[] }
+  /** Which agents have their terminal open. */
+  | { type: 'terminals-changed'; terminals: OpenTerminal[] }
+  /** The open Needs-you items changed. */
+  | { type: 'needs-you-changed'; items: NeedsYouItem[] }
+  /** Show this agent (a notification was clicked). */
+  | { type: 'open-agent'; agentId: string }
+  /** Show the Needs-you panel (the app was launched again, e.g. from a notification). */
+  | { type: 'show-needs-you' };
+
+/** A terminal running an agent's session. */
+export interface OpenTerminal {
+  id: string;
+  agentId: string;
+}
 
 /** Result envelope: main never throws across IPC, so messages stay readable. */
 export type IpcResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
-/** The API preload exposes as `window.twerk`. */
-export interface TwerkApi {
+/** The API preload exposes as `window.estate`. */
+export interface EstateApi {
   invoke<C extends Channel>(channel: C, input: Input<C>): Promise<Outputs[C]>;
   onEvent(listener: (event: AppEvent) => void): () => void;
+  /** Output from one terminal. */
+  onTerminalData(terminalId: string, listener: (data: string) => void): () => void;
 }

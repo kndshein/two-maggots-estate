@@ -145,6 +145,6 @@ vite.config.ts.timestamp-*
 # Electron-Forge
 out/
 
-# Twerkspace
+# Two Maggots Estate
 # Licensed asset packs: never commit (licenses forbid redistribution)
 assets/vendor/

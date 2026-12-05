@@ -1,4 +1,4 @@
-# Twerkspace: build spec
+# Two Maggots Estate: build spec
 
 > Hand this whole file to Claude Code at the root of an empty repo. Build **one phase at a time**. At the end of each phase, stop, run the phase's checks, and summarise what works and what doesn't before starting the next phase. Do not start a phase until the person says so.
 
@@ -8,7 +8,7 @@ Plan doc (the "why"): https://claude.ai/artifact/3khLU1gbRKzfyHi792B2Vo
 
 ## 0. What we're building
 
-Twerkspace is a local desktop app for Windows that runs several coding agents at once and makes them fun to watch and easy to steer.
+Two Maggots Estate is a local desktop app for Windows that runs several coding agents at once and makes them fun to watch and easy to steer.
 
 - Agents sit in **rooms** of **one floor**: a cozy farm-sim style **community hall** (original art and layout, see phase 2). A room is a **repo** or a **workspace** (a folder, or a set of repos agents work across).
 - You can **prompt any agent directly** (click it), or give a goal to the **lead agent**, which delegates to the others.
@@ -48,7 +48,7 @@ Pin exact versions in `package.json` once installed. Upgrades are deliberate, ne
 ## 3. Repo layout
 
 ```
-twerkspace/
+two-maggots-estate/
   src/
     main/                 # Electron main process entry, window, tray, IPC wiring
     core/                 # Everything that owns agents. No React here.
@@ -164,7 +164,7 @@ Status is derived in the adapter from tool names: `Read/Glob/Grep/WebFetch/WebSe
 
 ### 4.3 Shared adapter test suite
 
-`test/unit/engines/contract.test.ts` is a parameterised suite run against every engine (with a recorded or fake transport in CI, and a real-CLI smoke mode behind `TWERK_LIVE=1`): start → session id arrives → send prompt → events stream → permission request round-trip (allow and deny) → interrupt mid-turn → send again → stop → resume by session id. An engine ships only when this passes.
+`test/unit/engines/contract.test.ts` is a parameterised suite run against every engine (with a recorded or fake transport in CI, and a real-CLI smoke mode behind `ESTATE_LIVE=1`): start → session id arrives → send prompt → events stream → permission request round-trip (allow and deny) → interrupt mid-turn → send again → stop → resume by session id. An engine ships only when this passes.
 
 ### 4.4 FakeEngine
 
@@ -266,9 +266,9 @@ Use WAL mode. All writes go through `src/core/db` repositories; nothing else run
 
 ## 7. IPC
 
-One typed API exposed by preload as `window.twerk`. Requests are `invoke`/`handle`; streams are a single `twerk:event` channel carrying `{ agentId, event: AgentEvent }` plus app-level events (room changed, login changed, needs-you changed). Define every payload in `src/shared/ipc.ts` and validate inputs in main with zod.
+One typed API exposed by preload as `window.estate`. Requests are `invoke`/`handle`; streams are a single `estate:event` channel carrying `{ agentId, event: AgentEvent }` plus app-level events (room changed, login changed, needs-you changed). Define every payload in `src/shared/ipc.ts` and validate inputs in main with zod.
 
-Minimum surface: `rooms.list/create/update/remove`, `agents.list/create/send/interrupt/stop/resume/archive/setPermissionMode`, `permissions.respond(requestId, decision)`, `terminal.open/write/resize/close` (data streamed on `twerk:pty:<id>`), `engines.loginStatus`, `settings.get/set`.
+Minimum surface: `rooms.list/create/update/remove`, `agents.list/create/send/interrupt/stop/resume/archive/setPermissionMode`, `permissions.respond(requestId, decision)`, `terminal.open/write/resize/close` (data streamed on `estate:pty:<id>`), `engines.loginStatus`, `settings.get/set`.
 
 ## 8. Phases
 
@@ -319,7 +319,7 @@ Gate: with two Claude agents in two rooms of the hall, the person can tell at a 
 
 Build:
 - Multiple concurrent agents; per-engine concurrency cap (default 3 for Claude), extra starts queue.
-- Git worktree per agent in repo rooms: `git worktree add <userData>/worktrees/<roomId>/<agentName> -b twerk/<agentName>`; clean up on archive (ask first if the worktree has uncommitted changes). Workspace rooms run in the workspace folder (no worktree) unless the person picks a repo.
+- Git worktree per agent in repo rooms: `git worktree add <userData>/worktrees/<roomId>/<agentName> -b estate/<agentName>`; clean up on archive (ask first if the worktree has uncommitted changes). Workspace rooms run in the workspace folder (no worktree) unless the person picks a repo.
 - Agent panel with **Chat** and **Terminal** tabs. Terminal uses `node-pty` + xterm, runs `claude --resume <sessionId>`; follow the hand-off rule in section 5.
 - Per-agent permission mode switch (default / accept edits / plan).
 - Persistence: on app start, restore rooms, agents, transcripts; agents come back `idle` and resume their session on the next message.
@@ -330,7 +330,7 @@ Gate: three Claude agents in two rooms survive an app restart, and the person ca
 ### Phase 4: Notifications
 
 Build:
-- Call `app.setAppUserModelId('com.twerkspace.app')` early (required for Windows toasts).
+- Call `app.setAppUserModelId('com.twomaggotsestate.app')` early (required for Windows toasts).
 - Native notifications for: permission request, turn finished, error, lead question (phase 5). Click → focus app and open that agent.
 - Taskbar overlay badge / tray icon count of open Needs-you items.
 - Needs-you list panel backed by `needs_you`; approving a permission from it works the same as in chat.
@@ -341,7 +341,7 @@ Gate: the person leaves the app in the background and only comes back when pinge
 
 ### Phase 5: Lead agent
 
-The lead is an ordinary agent with `role = 'lead'` (Claude by default) plus an app-provided MCP server. For Claude, build it in-process with the SDK's `createSdkMcpServer({ name: 'twerk', tools: [...] })` and `tool(name, description, zodShape, handler)`, passed via `mcpServers`, and allowed via `allowedTools: ['mcp__twerk__*']`.
+The lead is an ordinary agent with `role = 'lead'` (Claude by default) plus an app-provided MCP server. For Claude, build it in-process with the SDK's `createSdkMcpServer({ name: 'estate', tools: [...] })` and `tool(name, description, zodShape, handler)`, passed via `mcpServers`, and allowed via `allowedTools: ['mcp__estate__*']`.
 
 Tools:
 

@@ -1,6 +1,6 @@
 // Records as the UI sees them. Produced by src/core/db repositories.
 
-import type { AgentStatus, EngineId } from './agent-events';
+import type { AgentStatus, EngineId, PermissionMode } from './agent-events';
 
 export type RoomKind = 'repo' | 'workspace';
 
@@ -17,20 +17,26 @@ export interface Room {
 
 export interface Agent {
   id: string;
-  roomId: string;
+  /** Null for the majordomo, which isn't in any room. Workers can be moved between rooms. */
+  roomId: string | null;
   name: string;
   engine: EngineId;
   model: string | null;
   role: 'worker' | 'lead';
   sessionId: string | null;
   status: AgentStatus;
+  /** Its own git worktree and branch, for agents in repo rooms. */
+  worktreePath: string | null;
+  branch: string | null;
+  permissionMode: PermissionMode;
   createdAt: number;
   archivedAt: number | null;
 }
 
 /** One entry in an agent's chat transcript. */
 export type MessageBody =
-  | { type: 'user'; text: string }
+  /** `from`: who sent it when it wasn't the person (the majordomo, or a worker reporting back). */
+  | { type: 'user'; text: string; from?: string }
   | { type: 'assistant'; text: string }
   | {
       type: 'tool';
@@ -43,7 +49,9 @@ export type MessageBody =
       endedAt?: number;
     }
   | { type: 'turn_end'; result: 'success' | 'error' | 'interrupted'; text?: string }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string }
+  /** Something the app did, such as moving the agent or handing it a task. Links to `agentId` if set. */
+  | { type: 'note'; text: string; agentId?: string };
 
 export type MessageRole = 'user' | 'assistant' | 'tool' | 'system';
 
@@ -66,4 +74,88 @@ export function roleForBody(body: MessageBody): MessageRole {
     default:
       return 'system';
   }
+}
+
+/** The Linear issue a task is for, as the majordomo looked it up. */
+export interface IssueRef {
+  id: string;
+  title: string;
+  url: string;
+  /** Linear's git branch name for the issue. */
+  branch?: string;
+}
+
+/** The time buttons' steps, in minutes, either way. */
+export const ADJUST_STEPS = [5, 10, 15];
+
+/** Time on one Harvest day. */
+export interface DayTime {
+  date: string; // YYYY-MM-DD, local
+  hours: number;
+}
+
+/** An issue's time not yet logged, for the status bar. */
+export interface IssueTime {
+  issue: IssueRef;
+  /** Kept by the app from activity, as of `asOf`. */
+  trackedMs: number;
+  /** Added (or, below zero, taken off) by hand. */
+  adjustMs: number;
+  asOf: number;
+  /** An agent is working on it: the time keeps growing until the next update. */
+  growing: boolean;
+  /** It waits on the person (the majordomo reported on it). */
+  waiting: boolean;
+}
+
+/** An issue's time from when it was done, for the majordomo to log. */
+export interface IssueEntry {
+  id: string;
+  issueId: string;
+  completedAt: number;
+  days: DayTime[];
+  sentAt: number | null;
+}
+
+/** A task the majordomo handed to a worker. */
+export interface Delegation {
+  id: string;
+  leadAgentId: string;
+  workerAgentId: string;
+  task: string;
+  status: 'running' | 'done' | 'failed' | 'cancelled';
+  /** 'plan': work out how (any engine). 'work': do it (Claude only). */
+  phase: 'plan' | 'work';
+  /** Plans asked of several agents at once share this. */
+  planGroup: string | null;
+  issue: IssueRef | null;
+  resultText: string | null;
+  createdAt: number;
+  finishedAt: number | null;
+  /** When its answer (for a plan group, the comparison) reached the majordomo. */
+  reportedAt: number | null;
+}
+
+/** What a Needs-you item is about. */
+export type NeedsYouPayload =
+  | { kind: 'permission'; requestId: string; tool: string; input: unknown }
+  | { kind: 'question'; question: string; options?: string[] }
+  | { kind: 'error'; message: string }
+  | { kind: 'done'; summary: string };
+
+export type NeedsYouKind = NeedsYouPayload['kind'];
+
+/** Something waiting on the person. Open until resolved. */
+export type NeedsYouItem = NeedsYouPayload & {
+  id: string;
+  agentId: string;
+  createdAt: number;
+  resolvedAt: number | null;
+};
+
+/** Do-not-disturb hours, local time, as HH:MM. The window may cross midnight. */
+export interface DoNotDisturb {
+  enabled: boolean;
+  start: string;
+  end: string;
 }

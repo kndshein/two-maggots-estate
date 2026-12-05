@@ -1,7 +1,7 @@
 # Architecture
 
 ```
-renderer (React, sandboxed)  ──window.twerk──▶  preload  ──IPC (zod-validated)──▶  main
+renderer (React, sandboxed)  ──window.estate──▶  preload  ──IPC (zod-validated)──▶  main
                                                                                    │
                                                           core: AgentManager ─ RoomRegistry ─ db
                                                                   │
@@ -11,7 +11,7 @@ renderer (React, sandboxed)  ──window.twerk──▶  preload  ──IPC (zo
 ```
 
 - **Renderer** never touches Node. ESLint blocks imports of `node:*`, `electron`, native modules, `core/` and `main/` from `src/renderer`.
-- **IPC**: one invoke channel (`twerk:invoke`) and one event channel (`twerk:event`). Payload schemas live in `src/shared/ipc.ts`.
+- **IPC**: one invoke channel (`estate:invoke`) and one event channel (`estate:event`). Payload schemas live in `src/shared/ipc.ts`.
 - **Engines** implement `EngineInfo` from `src/core/engines/types.ts`. Only the adapter knows its vendor's wire format; everything above sees `AgentEvent`. The office (phase 2) animates from `AgentStatus` only.
 - **AgentManager** starts sessions on demand (resuming the stored session id), persists the transcript, and holds open permission prompts until the UI answers. Nothing else approves.
 - **Every spawned agent** gets its env from `buildAgentEnv()` (`src/core/env.ts`), which strips API keys.

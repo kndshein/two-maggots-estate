@@ -2,19 +2,37 @@
 // here knows a vendor's wire format. Every engine (Claude now, Codex and
 // Antigravity in phase 6) implements EngineInfo.
 
+import type { ZodRawShape } from 'zod';
 import type {
   AgentEvent,
   AgentStatus,
   EngineId,
+  EngineUsage,
   PermissionDecision,
+  PermissionMode,
   PermissionRequest,
+  UsageLimit,
 } from '../../shared/agent-events';
 
-export type { AgentEvent, AgentStatus, EngineId, PermissionDecision, PermissionRequest };
+export type {
+  AgentEvent,
+  AgentStatus,
+  EngineId,
+  EngineUsage,
+  PermissionDecision,
+  PermissionMode,
+  PermissionRequest,
+  UsageLimit,
+};
 
-export interface LoginStatus {
+/** `detail` says what's wrong when not ok; the plan and limits, when known, are shown alongside. */
+export interface LoginStatus extends EngineUsage {
   ok: boolean;
   detail: string;
+  /** Tells accounts apart (an opaque hash, never the email itself), when the CLI says who's signed in. */
+  account?: string;
+  /** Not ok because no one (or no subscription account) is signed in, rather than a check that failed. */
+  signedOut?: boolean;
 }
 
 export interface EngineInfo {
@@ -30,8 +48,18 @@ export interface EngineInfo {
     mcpTools: boolean; // can be the lead / receive app MCP tools
   };
   /** Command + args to open the real TUI in a PTY, resuming a session if given. */
-  terminalCommand(opts: { cwd: string; sessionId?: string }): { file: string; args: string[] };
+  terminalCommand(opts: TerminalOptions): { file: string; args: string[] };
+  /** Why the terminal can't open now, if it can't. Checked before chat hands its session over. */
+  terminalBlocked?(): string | undefined;
   start(opts: StartOptions): Promise<AgentSession>;
+}
+
+export interface TerminalOptions {
+  cwd: string;
+  sessionId?: string;
+  /** The agent's model and permission mode, for engines whose TUI would otherwise use the person's own defaults. */
+  model?: string;
+  permissionMode?: PermissionMode;
 }
 
 export interface StartOptions {
@@ -39,9 +67,25 @@ export interface StartOptions {
   cwd: string; // room folder or the agent's worktree
   model?: string;
   resumeSessionId?: string;
+  /** How it asks before using tools. Default: ask every time. */
+  permissionMode?: PermissionMode;
   systemPromptAppend?: string; // e.g. agent name/role
-  mcpServers?: Record<string, unknown>; // app-provided tools (lead)
+  /** When resuming: added to the system prompt if the engine has to start a fresh session instead. */
+  recapIfFresh?: string;
+  /** It logs time to Harvest (the majordomo): other agents asking first means time isn't logged twice. */
+  logsTime?: boolean;
+  /** App-provided tools (the majordomo's). Engines with `mcpTools` expose them to the model, allowed without asking. */
+  appTools?: AppTool[];
   onPermission: (req: PermissionRequest) => Promise<PermissionDecision>;
+}
+
+/** A tool the app gives an agent, described without any engine's wire format. */
+export interface AppTool {
+  name: string;
+  description: string;
+  input: ZodRawShape;
+  /** Returns text for the model. A thrown error goes back to the model as a failed call. */
+  run(args: Record<string, unknown>): Promise<string>;
 }
 
 export interface AgentSession {
@@ -49,6 +93,8 @@ export interface AgentSession {
   events: AsyncIterable<AgentEvent>; // normalised stream, ends when the session ends
   send(text: string): Promise<void>; // works mid-task (steering)
   interrupt(): Promise<void>;
+  /** Changes how it asks before using tools, mid-session. */
+  setPermissionMode(mode: PermissionMode): Promise<void>;
   stop(): Promise<void>; // graceful, then kill after timeout
 }
 

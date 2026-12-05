@@ -100,7 +100,7 @@ class FakeQuery implements QueryLike {
 
     if (isToolPrompt(text)) {
       const id = `toolu_${randomUUID()}`;
-      const input = { command: 'echo twerk-contract' };
+      const input = { command: 'echo estate-contract' };
       this.out.push(this.assistant([{ type: 'tool_use', id, name: 'Bash', input }]));
       const canUseTool = this.options.canUseTool;
       if (!canUseTool) throw new Error('fake query needs canUseTool');
@@ -120,7 +120,7 @@ class FakeQuery implements QueryLike {
                 type: 'tool_result',
                 tool_use_id: id,
                 content: allowed
-                  ? 'twerk-contract'
+                  ? 'estate-contract'
                   : ((decision as { message?: string } | null)?.message ?? 'denied'),
                 is_error: !allowed,
               },
@@ -128,13 +128,13 @@ class FakeQuery implements QueryLike {
           },
         }),
       );
-      const reply = allowed ? 'It printed twerk-contract.' : 'Permission was denied.';
+      const reply = allowed ? 'It printed estate-contract.' : 'Permission was denied.';
       this.out.push(this.assistant([{ type: 'text', text: reply }]));
       this.out.push(this.result(true, reply));
       return;
     }
 
-    if (text === PROMPTS.long) {
+    if (text.startsWith(PROMPTS.long)) {
       for (let i = 1; i <= 400; i++) {
         if (this.interrupted) {
           this.out.push(this.result(false));
@@ -147,12 +147,19 @@ class FakeQuery implements QueryLike {
       return;
     }
 
-    const reply = text === PROMPTS.hello ? 'pong' : `echo: ${text}`;
+    const reply = text.startsWith(PROMPTS.hello) ? 'pong' : `echo: ${text}`;
     this.out.push(this.delta(reply.slice(0, 2)));
     await this.tick();
     this.out.push(this.delta(reply.slice(2)));
     this.out.push(this.assistant([{ type: 'text', text: reply }]));
     this.out.push(this.result(true, reply));
+  }
+
+  /** Permission modes it was switched to, in order. */
+  readonly modes: string[] = [];
+
+  async setPermissionMode(mode: string): Promise<void> {
+    this.modes.push(mode);
   }
 
   async interrupt(): Promise<void> {

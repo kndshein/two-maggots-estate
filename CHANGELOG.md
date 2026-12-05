@@ -1,5 +1,98 @@
 # Changelog
 
+## 0.8.0 — The app keeps the time per issue
+
+- The app keeps the time per Linear issue, instead of timing each task. It counts an agent working on the issue (not while it waits on a permission prompt), the Majordomo's replies about the issue (not its other replies, even while the issue waits on you), and you while the window is in front with the issue's chat open: an agent's on it, or the Majordomo's while the issue waits on you, from when the Majordomo hears back about it until your next message about it. Your messages about the issue count too; the Majordomo says which issue each is about (a new `about_issue` tool, or `plan` and `delegate` with the issue).
+- A gap with no activity counts only if you or an agent were active again within 10 minutes; otherwise the time stops at the last activity.
+- Each open issue's time shows in the status bar. Click it to add or take off 5, 10 or 15 minutes by hand, or to mark it Done.
+- Time is logged when the issue is done: from the Done button (the Majordomo then sets it to Done in Linear), or when the Majordomo marks it done (a new `issue_done` tool). It logs one Harvest entry per day worked. Work after that is rework, kept and logged as an entry of its own. Entries the Majordomo didn't get before a quit are handed over on the next start.
+- The Majordomo moves an issue to In Progress when it hands out the work (the app reminds it), and closes it with the team's own completed status, whatever that team calls it.
+- Reports and app messages that reach the Majordomo mid-reply now wait until it finishes, then each gets a reply of its own. That way, which reply compared the plans, and which issue a reply counts toward, is always known. Your own messages still go straight in.
+- Only the Majordomo logs time without asking: other agents' `log_time` asks first, so nothing is logged twice.
+- Database migration 007 adds the issue time tables and drops the old per-task time columns from delegations.
+
+## 0.7.0 — Plan first, then Claude works; time per issue
+
+- The Majordomo plans before doing. A new `plan` tool asks a Claude and an Antigravity agent in the room to plan a goal separately; the Majordomo hears back once both are in and compares them for you: what they agree on once, where they differ side by side. Questions go to the agent whose plan they're about (`delegate` with `phase: 'plan'`).
+- Work goes only to Claude agents, and only once you've written to the Majordomo after the agent's latest plan reached it (for plans asked together, the comparison of all of them), for the same issue; or for a short, direct command (`direct: true`). An `ask_papa` answer doesn't count, since it may be about something else. Plan reports lost to a quit or a failed send are sent again on the next start. Antigravity only plans and researches.
+- Tasks can name a Linear issue. Work on it happens on Linear's branch for it: the agent's worktree switches to that branch (from the remote, or the remote's default branch, as /start does), and refuses if there are uncommitted changes or another agent is on it. The agent's unused `estate/` branch is deleted only if it has nothing of its own.
+- Time per issue: Harvest runs one timer at a time, so the app records when each agent actually worked on each issue and, as each task finishes, tells the Majordomo the hours to log, one Harvest entry per issue. Different issues worked on at once each get their full time; overlapping work on one issue counts once, including against time already logged. Tasks running when you quit are logged on the next start; after a crash, when they stopped is unknown, so that time isn't counted.
+- The estate's Claude agents use some of your claude.ai Linear and Harvest tools without asking (in each session's own settings layer, not your settings files): looking things up, creating and updating issues, and logging finished time entries. Everything else still asks, including deleting, comments and anything else that notifies people, money, projects and clients, timers, editing time entries, sharing and merging, and any tool the connectors add later. Your own deny and ask rules still win.
+- Antigravity agents now run with `"toolPermission": "proceed-in-sandbox"` in your `agy` settings: commands that run in `agy`'s sandbox go ahead without asking, and without a sandbox it asks as before. `always-proceed`, and any value the app doesn't know asks first, is still refused.
+- The status bar shows every engine the same way: its plan, then how much of its weekly and 5-hour limits is left (hover for when they reset). Claude reports its limits with each reply and Antigravity its plan with each session, so the last ones known are kept across restarts, and forgotten when you sign out or switch to another account.
+- Fix: tables in chat no longer break words mid-word.
+
+## 0.6.0 — Antigravity agents
+
+- Agents can now run on Google's **Antigravity CLI** (`agy`) as well as Claude Code. Pick the engine when adding an agent; Antigravity agents carry a label in the sidebar and chat header. The status bar shows each engine's sign-in, and Antigravity's weekly Gemini quota left.
+- The app talks to `agy acp` (the Agent Client Protocol: JSON-RPC over stdin and stdout), with no new dependency. Chat, streaming replies, tool cards, Allow/Deny, interrupt, steering, resume and the Terminal tab all work as they do for Claude.
+- Safety:
+  - Every Antigravity session is set to the app's permission mode (Ask before every tool, Accept file edits, or Plan only), never `auto`, where a classifier approves actions. If `agy` won't switch, or switches itself to another mode later, the session stops.
+  - Permission prompts are answered "allow once" or "deny once", never "always" (which would change your `agy` settings).
+  - It won't start Antigravity agents while your `agy` settings run actions without asking (`toolPermission` set to `always-proceed` or `proceed-in-sandbox`), or on a login that reports no Google plan (an API key or cloud project).
+  - Chat agents start with `--disable-telemetry`. The terminal's `agy` starts in the agent's mode and model, not your own defaults.
+- The majordomo can hand a task to a new agent on a chosen engine (`delegate` takes `engine`), and `list_agents` shows each agent's engine and which engines are ready. The majordomo itself stays on Claude.
+- The adapter contract suite runs against a fake Antigravity in CI, and against the real `agy` with `npm run test:live` (it passed: sign-in, reply, allow, deny, interrupt, send again, stop, resume).
+
+## 0.5.2 — Markdown in chat
+
+- Chat messages (yours, the agents', and replies as they stream in) are shown as Markdown: GitHub flavour (tables, task lists, strikethrough), with a single line break kept as typed. HTML in a message shows as text and is never rendered. https:// links open in your browser; other links show as plain text, and images show as their description, since the app loads nothing from the network.
+- The Needs-you panel shows finished work and the majordomo's questions as Markdown too, with their line breaks kept. Error messages stay as written, since they aren't Markdown. Windows notifications show the plain words, with the Markdown symbols and any HTML tags removed.
+- **Enter** sends; **Shift+Enter** makes a new line. Enter while an input method is still composing a character only finishes the character.
+- The message box clears once a message is sent. It used to put the text back every time; now it does only if sending fails.
+- New dependencies: `react-markdown`, `remark-gfm`, `remark-breaks` (no telemetry).
+
+## 0.5.1 — Installable on Windows
+
+- `npm run make` builds a working installer (`TwoMaggotsEstateSetup.exe`, Squirrel, per-user). The packaged app now carries its runtime modules (better-sqlite3, node-pty, the Agent SDK and their dependencies, listed once in `runtime-modules.mjs`), without build-only files, other platforms' binaries, or the SDK's bundled Claude Code (it uses your installed `claude`).
+- Notifications are tied to the installed app's Start Menu shortcut, so clicking one starts it. Only one copy runs per data folder: a second launch brings the open window forward, and shows Needs you if anything is waiting.
+- Fixes from a review:
+  - Tasks the majordomo handed out no longer stay "running" forever. That happened when the app quit mid-task (they're closed on the next start) and when a queued agent was interrupted or stopped. Five such leftovers would have blocked new delegations.
+  - Two quick clicks on Terminal no longer start two terminals on one session.
+  - A message sent mid-turn that the engine runs as a turn of its own now holds a concurrency slot, and the agent counts as busy.
+  - Archive refuses while the agent is working, so a file written while it stops can't be lost unasked.
+  - Removing a room refuses while one of its agents has a terminal open.
+  - The archive and move confirmations say that files git ignores (like `.env`) are deleted with the worktree.
+  - A delegated agent that waited in the queue and then failed to start now closes its task, and the majordomo hears.
+  - When a turn or session ends while the majordomo waits on `ask_papa`, the question closes and the tool gets "no answer" instead of hanging.
+  - If handing a session to the terminal fails, chat keeps it instead of the agent staying stuck "in the terminal".
+  - Archive and move re-check that the agent didn't start working while they checked its worktree.
+  - A notification for an agent that has since been archived is ignored.
+- The Terminal tab now runs on node-pty's own ConPTY (`useConptyDll`) and ends its process tree with `taskkill`. node-pty's default kill forks a helper, which the packaged app forbids, so closing a terminal left `claude` running and the worktree locked.
+
+## 0.5.0 — Phase 4: Notifications
+
+- **Needs you**: one list of everything waiting on you (permission prompts, the majordomo's questions, errors, finished turns), stored in a new `needs_you` table. Open it from the sidebar; Allow/Deny there works the same as in chat.
+- Windows notifications for each new item; clicking one brings the app forward and opens that agent. The taskbar icon shows the open count, and the window flashes when it's in the background.
+- Kept quiet: no "finished" item for the agent you're looking at, opening an agent's chat clears its finished and error items, and work the majordomo handed out reports to the majordomo instead of to you.
+- Do-not-disturb hours (set at the top of the Needs-you panel): notifications wait silently, the badge still counts, and one summary follows when the hours end.
+- The majordomo's `ask_papa` tool: asks you a question (with optional choices), notifies you, and waits for the answer, from the Needs-you panel or its chat.
+- Rooms and the data folder are stored as full real paths. On Windows, short names like `AURARO~1` made Claude Code treat files in the agent's own folder as outside it, so even "Accept file edits" asked about every write.
+
+## 0.4.0 — Majordomo and roaming agents
+
+- Renamed from Twerkspace to **Two Maggots Estate**, everywhere: window title, package (`two-maggots-estate`), app ID, the renderer API (`window.estate`), IPC channels (`estate:*`), agent branches (`estate/<name>`), the majordomo's tools (`mcp__estate__*`), and `ESTATE_USER_DATA`. Data now lives in `%APPDATA%\Two Maggots Estate`; on first start the old `%APPDATA%\Twerkspace` database is copied over (the old folder is left alone). Existing agents keep their old `twerk/<name>` branches and worktrees.
+- Agents stay in their room by default, so they keep their context: the majordomo is told to prefer an agent already in the room (`list_agents` shows each one's `lastTask`), then a new one there, and `delegate` refuses to move an agent unless it passes `move: true`. You can still move any agent yourself.
+- Loop limit: at most 10 tasks per goal; after that the majordomo has to report back and wait for your next message.
+
+- **Majordomo**: a lead agent that always exists, outside any room, open by default. Its tools (an in-process MCP server, `mcp__estate__*`): `list_rooms`, `list_agents`, `delegate` (to an existing agent, moving it if needed, or a new one in a room), `check`, `collect`, `cancel`. Only the majordomo gets them, and none of them can approve a permission prompt.
+- When a delegated task's turn ends, the majordomo gets the agent's reply as a message, so it doesn't poll. Every hand-off is logged in a new `delegations` table and noted in its chat with a link to the agent.
+- Guardrails: at most 5 tasks out at once, 5 agents per goal, and an agent that doesn't finish 3 tasks in a row needs the person. The majordomo doesn't count toward the concurrency cap.
+- Agents can be moved to another room from the chat header. A repo room gives them a new worktree; the old branch is kept. Moving refuses while the agent is working, and asks first if its worktree has uncommitted changes.
+- A session that can't be resumed (after a move) starts with a recap of the end of the agent's chat.
+- Messages from the majordomo or a worker show who sent them.
+- Database migration rebuilds `agents` so `room_id` can be empty; migrations that rebuild a table run with foreign keys off and are checked before they commit.
+- Quitting now waits for every session's last events before closing the database.
+
+## 0.3.0 — Phase 3: Many agents and steering
+
+- Several Claude agents at once, with a cap of 3 running turns per engine (setting `engines.claude.concurrency`). Messages past the cap wait as **Queued** and start in order as turns finish; a queued message can be interrupted.
+- Each agent in a repo room gets its own git worktree and branch (`estate/<name>`), made when the agent is created. Archiving removes the worktree and keeps the branch; it asks first if there are uncommitted changes.
+- **Terminal** tab: the real `claude --resume <session>` in a pseudo-terminal, in the agent's folder, with API keys stripped. Opening it interrupts and closes the chat session so two processes never drive one session; closing it hands the session back to chat.
+- Per-agent permission mode: ask before every tool (default), accept file edits, or plan only. Switching applies to a running session at once and is remembered.
+- **Archive** button in the chat header.
+- New dependency: `@xterm/addon-fit` (no telemetry).
+
 ## 0.1.0 — Phase 1: Skeleton
 
 - Electron Forge + Vite + React + TypeScript (strict) app, ESLint, Prettier, Vitest, CI on Windows and Linux.

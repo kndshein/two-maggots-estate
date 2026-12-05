@@ -1,23 +1,120 @@
-import { useEffect, useRef, useState } from 'react';
-import type { Agent, ChatMessage } from '../../shared/models';
-import { attempt } from '../store/app';
+import { memo, useEffect, useRef, useState } from 'react';
+import type { PermissionMode } from '../../shared/agent-events';
+import type { Agent, ChatMessage, Room } from '../../shared/models';
+import { useAgents } from '../store/agents';
+import { QuestionCard } from '../needs-you/NeedsYouView';
+import { useNeedsYou } from '../store/needs-you';
+import { attempt, useAppState } from '../store/app';
 import { loadTranscript } from '../store/bridge';
 import { useChat } from '../store/chat';
 import { useRooms } from '../store/rooms';
-import { twerk } from '../twerk';
+import { estate } from '../estate';
 import { PermissionPrompt } from './PermissionPrompt';
+import { TerminalView } from './TerminalView';
 import { ToolCard } from './ToolCard';
-import { BUSY_STATUSES, STATUS_LABEL } from '../status';
+import { Markdown } from './Markdown';
+import { sendsMessage } from './composer-keys';
+import { BUSY_STATUSES, ENGINE_LABEL, STATUS_LABEL } from '../status';
 
 const NO_MESSAGES: ChatMessage[] = [];
 
-function Message({ m }: { m: ChatMessage }) {
+const MODE_LABEL: Record<PermissionMode, string> = {
+  default: 'Ask before every tool',
+  acceptEdits: 'Accept file edits',
+  plan: 'Plan only (no changes)',
+};
+
+/** Git doesn't list ignored files as changes, but removing the worktree deletes them too. */
+const IGNORED_NOTE = '\n\nFiles git ignores in its worktree (like .env or node_modules) are deleted too.';
+
+/** Archives the agent, asking first if its worktree has uncommitted changes. */
+async function archiveAgent(agent: Agent): Promise<void> {
+  const files = await attempt(() => estate.invoke('agents.uncommitted', { id: agent.id }));
+  if (files === undefined) return;
+  let discardChanges = false;
+  if (files.length > 0) {
+    const list = files.slice(0, 8).join('\n') + (files.length > 8 ? `\n…and ${files.length - 8} more` : '');
+    const ok = window.confirm(
+      `${agent.name}'s worktree has uncommitted changes:\n\n${list}\n\nArchive anyway? The worktree and these changes are deleted. Its branch ${agent.branch ?? ''} and any commits on it are kept.${IGNORED_NOTE}`,
+    );
+    if (!ok) return;
+    discardChanges = true;
+  } else if (
+    !window.confirm(
+      `Archive ${agent.name}? Its chat is kept${agent.branch ? ` and its branch ${agent.branch} stays` : ''}.${agent.worktreePath ? IGNORED_NOTE : ''}`,
+    )
+  ) {
+    return;
+  }
+  await attempt(() => estate.invoke('agents.archive', { id: agent.id, discardChanges }));
+}
+
+/** Moves the agent to another room, asking first (and again if its worktree has uncommitted changes). */
+async function moveAgent(agent: Agent, from: Room | undefined, to: Room): Promise<void> {
+  const files = await attempt(() => estate.invoke('agents.uncommitted', { id: agent.id }));
+  if (files === undefined) return;
+  const branch = agent.branch ? ` Its branch ${agent.branch} stays in ${from?.name ?? 'the old repo'}.` : '';
+  const fresh = `It starts a fresh session in ${to.name}, with a recap of this chat.`;
+  let discardChanges = false;
+  if (files.length > 0) {
+    const list = files.slice(0, 8).join('\n') + (files.length > 8 ? `\n…and ${files.length - 8} more` : '');
+    const ok = window.confirm(
+      `${agent.name}'s worktree has uncommitted changes:\n\n${list}\n\nMove it to ${to.name} anyway? These changes are deleted.${branch} ${fresh}${IGNORED_NOTE}`,
+    );
+    if (!ok) return;
+    discardChanges = true;
+  } else if (
+    !window.confirm(
+      `Move ${agent.name} to ${to.name}? ${fresh}${branch}${agent.worktreePath ? IGNORED_NOTE : ''}`,
+    )
+  ) {
+    return;
+  }
+  await attempt(() => estate.invoke('agents.move', { id: agent.id, roomId: to.id, discardChanges }));
+}
+
+/** Memoised: while a reply streams the chat re-renders often, and old messages don't change. */
+const Message = memo(function Message({ m }: { m: ChatMessage }) {
   const b = m.body;
+  const select = useAgents((s) => s.select);
+  const linked = useAgents((s) =>
+    b.type === 'note' && b.agentId ? s.agents.find((a) => a.id === b.agentId) : undefined,
+  );
   switch (b.type) {
     case 'user':
-      return <div className="msg msg-user">{b.text}</div>;
+      if (b.from) {
+        return (
+          <div className="msg msg-user msg-from">
+            <div className="from">{b.from}</div>
+            <Markdown text={b.text} />
+          </div>
+        );
+      }
+      return (
+        <div className="msg msg-user">
+          <Markdown text={b.text} />
+        </div>
+      );
+    case 'note':
+      return (
+        <div className="msg-note">
+          {b.text}
+          {linked && (
+            <>
+              {' '}
+              <button className="link" onClick={() => select(linked.id)}>
+                Open {linked.name}
+              </button>
+            </>
+          )}
+        </div>
+      );
     case 'assistant':
-      return <div className="msg msg-assistant">{b.text}</div>;
+      return (
+        <div className="msg msg-assistant">
+          <Markdown text={b.text} />
+        </div>
+      );
     case 'tool':
       return <ToolCard body={b} />;
     case 'turn_end':
@@ -28,13 +125,19 @@ function Message({ m }: { m: ChatMessage }) {
     case 'error':
       return <div className="msg-note msg-error">{b.message}</div>;
   }
-}
+});
 
 export function ChatView({ agent }: { agent: Agent }) {
   const messages = useChat((s) => s.messages[agent.id] ?? NO_MESSAGES);
   const streaming = useChat((s) => s.streaming[agent.id] ?? '');
   const permissions = useChat((s) => s.permissions[agent.id]);
-  const room = useRooms((s) => s.rooms.find((r) => r.id === agent.roomId));
+  const allWaiting = useNeedsYou((s) => s.items);
+  const questions = allWaiting.flatMap((i) => (i.agentId === agent.id && i.kind === 'question' ? [i] : []));
+  const rooms = useRooms((s) => s.rooms);
+  const room = rooms.find((r) => r.id === agent.roomId);
+  const isLead = agent.role === 'lead';
+  const terminal = useAppState((s) => s.terminals.find((t) => t.agentId === agent.id));
+  const [tab, setTab] = useState<'chat' | 'terminal'>(terminal ? 'terminal' : 'chat');
   const [draft, setDraft] = useState('');
   const [escArmed, setEscArmed] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
@@ -50,7 +153,7 @@ export function ChatView({ agent }: { agent: Agent }) {
   useEffect(() => {
     const el = scroller.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, streaming, permissions?.length]);
+  }, [messages.length, streaming, permissions?.length, questions.length]);
 
   // Esc interrupts, after a second press to confirm.
   useEffect(() => {
@@ -64,7 +167,7 @@ export function ChatView({ agent }: { agent: Agent }) {
       if (e.key !== 'Escape' || !busy) return;
       if (escArmed) {
         setEscArmed(false);
-        void attempt(() => twerk.invoke('agents.interrupt', { id: agent.id }));
+        void attempt(() => estate.invoke('agents.interrupt', { id: agent.id }));
       } else {
         setEscArmed(true);
       }
@@ -77,8 +180,13 @@ export function ChatView({ agent }: { agent: Agent }) {
     const text = draft.trim();
     if (!text) return;
     setDraft('');
-    const ok = await attempt(() => twerk.invoke('agents.send', { id: agent.id, text }));
-    if (ok === undefined) setDraft(text);
+    // agents.send returns nothing, so success is marked explicitly.
+    const sent = await attempt(async () => {
+      await estate.invoke('agents.send', { id: agent.id, text });
+      return true;
+    });
+    // It didn't go: put the text back, unless something new was typed meanwhile.
+    if (!sent) setDraft((d) => d || text);
   };
 
   return (
@@ -87,51 +195,176 @@ export function ChatView({ agent }: { agent: Agent }) {
         <div>
           <h2>{agent.name}</h2>
           <div className="chat-sub">
-            {room?.name ?? 'Unknown room'} ·{' '}
-            <span className={`status status-${agent.status}`}>{STATUS_LABEL[agent.status]}</span>
+            {isLead ? 'Hands your goals to the agents and reports back' : (room?.name ?? 'Unknown room')}
+            {agent.engine !== 'claude' && (
+              <>
+                {' · '}
+                <span className="engine-tag">{ENGINE_LABEL[agent.engine]}</span>
+              </>
+            )}
+            {agent.branch && (
+              <>
+                {' · '}
+                <code className="branch" title={agent.worktreePath ?? undefined}>
+                  {agent.branch}
+                </code>
+              </>
+            )}
+            {' · '}
+            <span className={`status status-${agent.status}`}>
+              {terminal ? 'In the terminal' : STATUS_LABEL[agent.status]}
+            </span>
           </div>
         </div>
         <div className="chat-actions">
-          {busy && (
+          {!isLead && (
+            <select
+              className="mode-select"
+              aria-label="Room"
+              title={busy || terminal ? 'Wait for it to finish to move it' : 'Move it to another room'}
+              value={agent.roomId ?? ''}
+              disabled={busy || Boolean(terminal)}
+              onChange={(e) => {
+                const to = rooms.find((r) => r.id === e.target.value);
+                if (to) void moveAgent(agent, room, to);
+              }}
+            >
+              {rooms.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.id === agent.roomId ? `In ${r.name}` : `Move to ${r.name}`}
+                </option>
+              ))}
+            </select>
+          )}
+          <select
+            className="mode-select"
+            aria-label="Permissions"
+            title="How it asks before using tools"
+            value={agent.permissionMode}
+            onChange={(e) =>
+              void attempt(() =>
+                estate.invoke('agents.setPermissionMode', {
+                  id: agent.id,
+                  mode: e.target.value as PermissionMode,
+                }),
+              )
+            }
+          >
+            {(Object.keys(MODE_LABEL) as PermissionMode[]).map((m) => (
+              <option key={m} value={m}>
+                {MODE_LABEL[m]}
+              </option>
+            ))}
+          </select>
+          {busy && !terminal && (
             <button
               className="btn"
-              onClick={() => void attempt(() => twerk.invoke('agents.interrupt', { id: agent.id }))}
+              onClick={() => void attempt(() => estate.invoke('agents.interrupt', { id: agent.id }))}
             >
               Interrupt
+            </button>
+          )}
+          {!isLead && (
+            <button
+              className="btn"
+              onClick={() => void archiveAgent(agent)}
+              disabled={Boolean(terminal) || busy}
+              title={busy ? 'Wait for it to finish, or interrupt it, to archive it' : undefined}
+            >
+              Archive
             </button>
           )}
         </div>
       </header>
 
-      <div className="transcript" ref={scroller}>
+      <nav className="tabs" role="tablist" hidden={isLead}>
+        <button
+          role="tab"
+          aria-selected={tab === 'chat'}
+          className={tab === 'chat' ? 'on' : ''}
+          onClick={() => setTab('chat')}
+        >
+          Chat
+        </button>
+        <button
+          role="tab"
+          aria-selected={tab === 'terminal'}
+          className={tab === 'terminal' ? 'on' : ''}
+          onClick={() => setTab('terminal')}
+        >
+          Terminal{terminal ? ' ●' : ''}
+        </button>
+        {terminal && (
+          <button
+            className="btn small tab-action"
+            onClick={() => {
+              void attempt(() => estate.invoke('terminal.close', { id: terminal.id }));
+              setTab('chat');
+            }}
+          >
+            Close terminal
+          </button>
+        )}
+      </nav>
+
+      {tab === 'terminal' && <TerminalView agent={agent} />}
+      {tab === 'chat' && terminal && (
+        <div className="handoff">
+          {agent.name} is open in the terminal, so chat is paused. Close the terminal to chat here again; the
+          conversation carries on.
+        </div>
+      )}
+
+      <div className="transcript" ref={scroller} hidden={tab !== 'chat'}>
         {messages.length === 0 && !streaming && (
           <div className="empty">
-            <p>Say hello to {agent.name}.</p>
-            <p className="hint">It works in {room?.path ?? 'its room'} and asks before running tools.</p>
+            {isLead ? (
+              <>
+                <p>Give the majordomo a goal.</p>
+                <p className="hint">
+                  It hands the work to your agents, moving or adding them as needed, and reports back. You can
+                  still message any agent directly.
+                </p>
+              </>
+            ) : (
+              <>
+                <p>Say hello to {agent.name}.</p>
+                <p className="hint">
+                  It works in {agent.worktreePath ?? room?.path ?? 'its room'} and asks before running tools.
+                </p>
+              </>
+            )}
           </div>
         )}
         {messages.map((m) => (
           <Message key={m.id} m={m} />
         ))}
-        {streaming && <div className="msg msg-assistant msg-streaming">{streaming}</div>}
+        {streaming && (
+          <div className="msg msg-assistant msg-streaming">
+            <Markdown text={streaming} />
+          </div>
+        )}
         {permissions?.map((p) => (
           <PermissionPrompt key={p.requestId} p={p} />
         ))}
+        {questions.map((q) => (
+          <QuestionCard key={q.id} item={q} />
+        ))}
       </div>
 
-      <footer className="composer">
+      <footer className="composer" hidden={tab !== 'chat' || Boolean(terminal)}>
         {escArmed && <div className="esc-hint">Press Esc again to interrupt</div>}
         <textarea
           ref={input}
           value={draft}
           placeholder={
             busy
-              ? 'Steer it while it works… (Ctrl+Enter to send)'
-              : `Message ${agent.name}… (Ctrl+Enter to send)`
+              ? 'Steer it while it works… (Enter to send, Shift+Enter for a new line)'
+              : `Message ${agent.name}… (Enter to send, Shift+Enter for a new line)`
           }
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+            if (sendsMessage({ key: e.key, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing })) {
               e.preventDefault();
               void send();
             }

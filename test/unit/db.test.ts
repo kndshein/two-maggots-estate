@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import Database from 'better-sqlite3';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -9,7 +10,7 @@ describe('database', () => {
   let repos: Repos;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'twerk-db-'));
+    dir = mkdtempSync(join(tmpdir(), 'estate-db-'));
     repos = createRepos(openDatabase(join(dir, 'test.sqlite')));
   });
 
@@ -26,7 +27,55 @@ describe('database', () => {
   it('applies migrations once', () => {
     migrate(repos.db);
     const applied = repos.db.prepare('SELECT name FROM schema_migrations').all();
-    expect(applied).toEqual([{ name: '001_init.sql' }]);
+    expect(applied).toEqual([
+      { name: '001_init.sql' },
+      { name: '002_phase3.sql' },
+      { name: '003_majordomo.sql' },
+      { name: '004_needs_you.sql' },
+      { name: '005_plans_and_time.sql' },
+      { name: '006_delegation_reported.sql' },
+      { name: '007_issue_time.sql' },
+    ]);
+  });
+
+  it('keeps agents and their chats when room_id becomes optional', () => {
+    const file = join(dir, 'old.sqlite');
+    const old = new Database(file);
+    old.pragma('foreign_keys = ON');
+    old.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)');
+    for (const name of ['001_init.sql', '002_phase3.sql']) {
+      old.exec(readFileSync(join(__dirname, '../../src/core/db/migrations', name), 'utf8'));
+      old.prepare('INSERT INTO schema_migrations VALUES (?, 1)').run(name);
+    }
+    old.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES ('r1', 'R', 'repo', '/r', 1);
+      INSERT INTO agents (id, room_id, name, engine, status, created_at, permission_mode)
+        VALUES ('a1', 'r1', 'Pip', 'claude', 'idle', 1, 'plan');
+      INSERT INTO messages (id, agent_id, role, body_json, created_at)
+        VALUES ('m1', 'a1', 'user', '{"type":"user","text":"hi"}', 1);`);
+    old.close();
+
+    const upgraded = createRepos(openDatabase(file));
+    expect(upgraded.agents.get('a1')).toMatchObject({ roomId: 'r1', name: 'Pip', permissionMode: 'plan' });
+    expect(upgraded.messages.list('a1')).toHaveLength(1);
+    const lead = upgraded.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
+    expect(upgraded.agents.get(lead.id)).toMatchObject({ roomId: null, role: 'lead' });
+    expect(upgraded.db.pragma('foreign_key_check')).toEqual([]);
+    upgraded.db.close();
+  });
+
+  it('ends delegations left running by a quit', () => {
+    const d = repos.delegations.create({ leadAgentId: 'l', workerAgentId: 'w', goalId: 'g', task: 'Do it' });
+    expect(repos.delegations.finishAllRunning('cancelled', 'closed')).toBe(1);
+    expect(repos.delegations.get(d.id)).toMatchObject({ status: 'cancelled', resultText: 'closed' });
+  });
+
+  it('logs delegations and finishes each once', () => {
+    const d = repos.delegations.create({ leadAgentId: 'l', workerAgentId: 'w', goalId: 'g', task: 'Do it' });
+    expect(repos.delegations.list({ status: 'running' })).toHaveLength(1);
+    repos.delegations.finish(d.id, 'done', 'Done.');
+    repos.delegations.finish(d.id, 'failed', 'late');
+    expect(repos.delegations.get(d.id)).toMatchObject({ status: 'done', resultText: 'Done.' });
+    expect(repos.delegations.list({ workerAgentId: 'w', goalId: 'g' })).toHaveLength(1);
   });
 
   it('stores rooms with their repos', () => {

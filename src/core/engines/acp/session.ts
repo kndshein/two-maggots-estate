@@ -1,0 +1,428 @@
+// An agent session over ACP. Vendor-neutral; what differs between CLIs (mode
+// names, extra fields, sign-in wording) comes in as an AcpFlavour.
+
+import { randomUUID } from 'node:crypto';
+import { AsyncQueue } from '../../util/async-queue';
+import type {
+  AgentEvent,
+  AgentSession,
+  EngineUsage,
+  PermissionDecision,
+  PermissionMode,
+  StartOptions,
+} from '../types';
+import { AcpConnection, AcpError, methodNotFound, type AcpTransport } from './connection';
+import { AcpEventMapper, statusForKind, toolName, type AcpToolCall } from './mapper';
+
+export interface AcpFlavour {
+  displayName: string;
+  /** The CLI's session mode for each of the app's permission modes. No other mode is ever allowed. */
+  modes: Record<PermissionMode, string>;
+  /** Extra fields (`_meta`) for session/new and session/resume. */
+  sessionMeta(opts: StartOptions): Record<string, unknown> | undefined;
+  /** Checks a new or resumed session (say, that it's on a subscription). A string refuses it. */
+  refuse?(result: Record<string, unknown>): string | undefined;
+  /** The account's plan (or limits) from a new or resumed session's result, if it says. */
+  usage?(result: Record<string, unknown>): EngineUsage | undefined;
+  /** Shown when the CLI says it isn't signed in. */
+  signInHint: string;
+  handshakeTimeoutMs: number;
+}
+
+const PROTOCOL_VERSION = 1;
+const AUTH_REQUIRED = -32000;
+/** How long stop() lets an interrupted turn wind down. */
+const STOP_GRACE_MS = 3_000;
+
+const STOP_TEXT: Record<string, string> = {
+  max_tokens: 'It hit its output limit.',
+  max_turn_requests: 'It hit its limit of steps for one turn.',
+  refusal: 'It declined to continue.',
+};
+
+interface ConfigOption {
+  id?: unknown;
+  currentValue?: unknown;
+  options?: Array<{ value?: unknown; name?: unknown }>;
+}
+
+function configOption(result: unknown, id: string): ConfigOption | undefined {
+  const list = (result as { configOptions?: unknown } | undefined)?.configOptions;
+  return Array.isArray(list) ? (list as ConfigOption[]).find((o) => o?.id === id) : undefined;
+}
+
+export class AcpSession implements AgentSession {
+  readonly events = new AsyncQueue<AgentEvent>();
+  readonly sessionId: Promise<string>;
+
+  private readonly conn: AcpConnection;
+  private readonly mapper = new AcpEventMapper();
+  private id = '';
+  private resolveId!: (id: string) => void;
+  private rejectId!: (err: Error) => void;
+  /** session/prompt calls not yet answered. A message sent mid-turn joins the turn under way. */
+  private prompts = 0;
+  private stopping = false;
+  private turnError: string | undefined;
+  /** Permission prompts waiting on the person: cancelling a turn answers them. */
+  private waiting = new Set<() => void>();
+  private allowedModes: Set<string>;
+  /** Set once the app has chosen the mode: before that, the CLI's own default may show. */
+  private ready = false;
+  /** Waiting for the turn under way to end. */
+  private idleWaiters: Array<() => void> = [];
+  private announced = false;
+  /** Numbers each session/prompt; an interrupt cancels every prompt up to the latest. */
+  private promptSeq = 0;
+  private cancelledThrough = 0;
+  /** Stopped for safety: its status stays "error". */
+  private fatal = false;
+
+  private constructor(
+    transport: AcpTransport,
+    private readonly opts: StartOptions,
+    private readonly flavour: AcpFlavour,
+  ) {
+    this.allowedModes = new Set(Object.values(flavour.modes));
+    this.sessionId = new Promise<string>((resolve, reject) => {
+      this.resolveId = resolve;
+      this.rejectId = reject;
+    });
+    this.sessionId.catch(() => undefined);
+    this.conn = new AcpConnection(transport, {
+      request: (method, params) => this.onRequest(method, params),
+      notify: (method, params) => this.onNotify(method, params),
+    });
+    void this.conn.closed.then((detail) => this.onClosed(detail));
+  }
+
+  /** Starts the CLI's session: hands back a session ready for messages, or throws why it can't. */
+  static async open(transport: AcpTransport, opts: StartOptions, flavour: AcpFlavour): Promise<AcpSession> {
+    const session = new AcpSession(transport, opts, flavour);
+    try {
+      await session.handshake();
+      return session;
+    } catch (err) {
+      session.stopping = true;
+      await session.conn.close().catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private emit(events: AgentEvent[]): void {
+    for (const ev of events) this.events.push(ev);
+  }
+
+  private async handshake(): Promise<void> {
+    const { flavour, opts } = this;
+    const t = flavour.handshakeTimeoutMs;
+    // The mapper already starts at 'starting', so say it outright: the handshake can take a while.
+    this.events.push({ kind: 'status', status: 'starting' });
+    const init = await this.conn.call<{ protocolVersion?: unknown; agentCapabilities?: unknown }>(
+      'initialize',
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        // The app neither serves files nor runs terminals for the agent: the CLI does its own.
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientInfo: { name: 'two-maggots-estate', title: 'Two Maggots Estate' },
+      },
+      t,
+    );
+    if (init?.protocolVersion !== PROTOCOL_VERSION) {
+      throw new Error(
+        `${flavour.displayName} speaks a different version of the agent protocol. Update the app.`,
+      );
+    }
+    const base = { cwd: opts.cwd, mcpServers: [], _meta: flavour.sessionMeta(opts) };
+
+    let result: Record<string, unknown> | undefined;
+    let fresh = base;
+    if (opts.resumeSessionId) {
+      try {
+        result = await this.conn.call('session/resume', { ...base, sessionId: opts.resumeSessionId }, t);
+        this.id = opts.resumeSessionId;
+      } catch (err) {
+        this.rethrowAuth(err);
+        this.emit([
+          {
+            kind: 'error',
+            message: `Couldn't pick up the earlier ${flavour.displayName} conversation (${(err as Error).message}), so this is a fresh one.`,
+          },
+        ]);
+        // A fresh session needs the recap a resumed one didn't.
+        if (opts.recapIfFresh) {
+          const append = `${opts.systemPromptAppend ?? ''}${opts.recapIfFresh}`;
+          fresh = { ...base, _meta: flavour.sessionMeta({ ...opts, systemPromptAppend: append }) };
+        }
+      }
+    }
+    if (!result) {
+      try {
+        result = await this.conn.call<Record<string, unknown>>('session/new', fresh, t);
+      } catch (err) {
+        this.rethrowAuth(err);
+        throw err;
+      }
+      const id = result?.sessionId;
+      if (typeof id !== 'string' || !id) throw new Error(`${flavour.displayName} didn't give a session id.`);
+      this.id = id;
+    }
+    const refused = flavour.refuse?.(result ?? {});
+    if (refused) throw new Error(refused);
+    const usage = flavour.usage?.(result ?? {});
+    if (usage) this.emit([{ kind: 'usage', usage }]);
+
+    // Always set the mode: the CLI's own default could approve tools by itself.
+    await this.applyMode(opts.permissionMode ?? 'default');
+    if (opts.model) await this.applyModel(opts.model, configOption(result, 'model'));
+
+    this.ready = true;
+    this.resolveId(this.id);
+    this.emit(this.mapper.setStatus('idle'));
+  }
+
+  private rethrowAuth(err: unknown): void {
+    if (err instanceof AcpError && err.code === AUTH_REQUIRED && /auth/i.test(err.message)) {
+      throw new Error(`${this.flavour.displayName} isn't signed in. ${this.flavour.signInHint}`);
+    }
+  }
+
+  private async applyMode(mode: PermissionMode): Promise<void> {
+    const want = this.flavour.modes[mode];
+    const res = await this.conn.call(
+      'session/set_config_option',
+      { sessionId: this.id, configId: 'mode', value: want },
+      this.flavour.handshakeTimeoutMs,
+    );
+    const now = configOption(res, 'mode')?.currentValue;
+    if (now !== want) {
+      throw new Error(
+        `${this.flavour.displayName} didn't switch to the "${want}" mode, so it can't run safely here.`,
+      );
+    }
+  }
+
+  private async applyModel(model: string, option: ConfigOption | undefined): Promise<void> {
+    const choices = option?.options ?? [];
+    const wanted = model.trim().toLowerCase();
+    const match = choices.find(
+      (c) =>
+        (typeof c.value === 'string' && c.value.toLowerCase() === wanted) ||
+        (typeof c.name === 'string' && c.name.toLowerCase() === wanted),
+    );
+    if (!match || typeof match.value !== 'string') {
+      const names = choices.map((c) => c.value).filter((v): v is string => typeof v === 'string');
+      throw new Error(
+        `${this.flavour.displayName} has no model "${model}".${names.length ? ` Models: ${names.join(', ')}.` : ''}`,
+      );
+    }
+    await this.conn.call(
+      'session/set_config_option',
+      { sessionId: this.id, configId: 'model', value: match.value },
+      this.flavour.handshakeTimeoutMs,
+    );
+  }
+
+  private async onRequest(method: string, params: unknown): Promise<unknown> {
+    if (method === 'session/request_permission') return this.askPermission(params);
+    throw methodNotFound(method);
+  }
+
+  private onNotify(method: string, params: unknown): void {
+    if (method !== 'session/update') return;
+    const p = params as { sessionId?: unknown; update?: Record<string, unknown> } | undefined;
+    if (!p?.update || (this.id && p.sessionId !== this.id)) return;
+    this.guardMode(p.update);
+    if (this.fatal) return;
+    // Updates outside a turn (say, a resumed session replaying itself) aren't news.
+    if (this.prompts === 0) return;
+    this.emit(this.mapper.map(p.update));
+  }
+
+  /** If the CLI ever switches itself to a mode the app didn't choose (one that approves tools by itself), stop. */
+  private guardMode(update: Record<string, unknown>): void {
+    let mode: unknown;
+    if (update.sessionUpdate === 'current_mode_update') mode = update.currentModeId ?? update.modeId;
+    else if (update.sessionUpdate === 'config_option_update')
+      mode = configOption(update, 'mode')?.currentValue;
+    if (this.fatal || !this.ready || typeof mode !== 'string' || this.allowedModes.has(mode)) return;
+    this.fatal = true;
+    this.emit([
+      {
+        kind: 'error',
+        message: `${this.flavour.displayName} switched itself to the "${mode}" mode, which approves actions without asking. The session was stopped.`,
+      },
+      ...this.mapper.setStatus('error'),
+    ]);
+    // A safety stop: no winding down, since in that mode it acts without asking.
+    this.stopping = true;
+    void this.conn.kill();
+  }
+
+  private async askPermission(params: unknown): Promise<unknown> {
+    const p = (params ?? {}) as {
+      toolCall?: AcpToolCall;
+      options?: Array<{ optionId?: unknown; kind?: unknown }>;
+    };
+    const call = p.toolCall ?? {};
+    const options = Array.isArray(p.options) ? p.options : [];
+    const optionOf = (...kinds: string[]) =>
+      kinds.map((k) => options.find((o) => o.kind === k)).find((o) => typeof o?.optionId === 'string')
+        ?.optionId;
+    const cancelled = { outcome: { outcome: 'cancelled' } };
+    // Outside a turn there's no one to answer it, and nothing to hold a slot for.
+    if (this.prompts === 0 || this.stopping || this.conn.isClosed) return cancelled;
+
+    // Make sure the chat has a card for the tool it's asking about.
+    if (typeof call.toolCallId === 'string')
+      this.emit(this.mapper.map({ ...call, sessionUpdate: 'tool_call' }));
+    const requestId = randomUUID();
+    const tool = toolName(call);
+    const input = call.rawInput ?? {};
+    const decision = this.opts.onPermission({ requestId, agentId: this.opts.agentId, tool, input });
+    this.emit([
+      { kind: 'permission_request', requestId, tool, input },
+      ...this.mapper.setStatus('waiting_permission'),
+    ]);
+
+    let cancel!: () => void;
+    const cancelledP = new Promise<'cancelled'>((resolve) => (cancel = () => resolve('cancelled')));
+    this.waiting.add(cancel);
+    let result: PermissionDecision | 'cancelled';
+    try {
+      result = await Promise.race([decision, cancelledP]);
+    } catch (err) {
+      result = { behavior: 'deny', message: `Permission check failed: ${(err as Error).message}` };
+    } finally {
+      this.waiting.delete(cancel);
+    }
+    // Answered after the turn (or the session) ended: nothing is waiting on it any more.
+    if (result === 'cancelled' || this.prompts === 0 || this.conn.isClosed || this.stopping) return cancelled;
+    this.emit(this.mapper.setStatus(result.behavior === 'allow' ? statusForKind(call.kind) : 'thinking'));
+    // Only ever a one-time answer: "always" choices would change the person's own settings.
+    const optionId = result.behavior === 'allow' ? optionOf('allow_once') : optionOf('reject_once');
+    if (typeof optionId !== 'string') {
+      if (result.behavior === 'allow') {
+        this.emit([
+          {
+            kind: 'error',
+            message: `${this.flavour.displayName} offered no one-time "allow", so the action was skipped.`,
+          },
+        ]);
+      }
+      return cancelled;
+    }
+    return { outcome: { outcome: 'selected', optionId } };
+  }
+
+  async send(text: string): Promise<void> {
+    if (this.conn.isClosed || this.stopping) throw new Error('This session has ended');
+    if (!this.announced) {
+      // Reported with the first message, as it's then that the conversation exists to come back to.
+      this.announced = true;
+      this.emit([{ kind: 'session', sessionId: this.id }]);
+    }
+    if (this.prompts === 0) {
+      this.turnError = undefined;
+      this.emit(this.mapper.beginTurn());
+    }
+    this.prompts++;
+    const seq = ++this.promptSeq;
+    this.conn
+      .call<{ stopReason?: unknown }>('session/prompt', {
+        sessionId: this.id,
+        prompt: [{ type: 'text', text }],
+      })
+      .then(
+        (res) => this.promptDone(seq, typeof res?.stopReason === 'string' ? res.stopReason : 'end_turn'),
+        (err: Error) => this.promptDone(seq, undefined, err),
+      );
+  }
+
+  /** `seq` is the prompt that came back last: it decides how the turn ended. */
+  private promptDone(seq: number, stopReason: string | undefined, err?: Error): void {
+    this.prompts--;
+    // A prompt the person cancelled failing on the way out isn't the turn's error.
+    if (err && !this.conn.isClosed && seq > this.cancelledThrough) this.turnError = err.message;
+    if (this.prompts > 0) return; // A later message is carrying the turn on.
+    if (this.conn.isClosed) return; // onClosed reports it.
+    // The turn is over: a permission prompt still open can't be acted on.
+    for (const cancel of [...this.waiting]) cancel();
+    const { events, text } = this.mapper.endTurn();
+    const out: AgentEvent[] = [...this.mapper.closeOpenTools(), ...events];
+    // Interrupted only if this prompt was among those cancelled: a message sent
+    // after the interrupt runs as a turn of its own.
+    if (this.fatal) {
+      // Stopped for safety: whoever waits on this turn (a delegation) should hear it failed.
+      out.push({
+        kind: 'turn_end',
+        result: 'error',
+        text: 'Stopped: it switched to a mode that approves actions by itself.',
+      });
+    } else if (stopReason === 'cancelled' || seq <= this.cancelledThrough) {
+      out.push({ kind: 'turn_end', result: 'interrupted' });
+    } else if (this.turnError) {
+      out.push({ kind: 'turn_end', result: 'error', text: this.turnError });
+    } else if (stopReason === 'end_turn') {
+      out.push({ kind: 'turn_end', result: 'success', text });
+    } else {
+      out.push({
+        kind: 'turn_end',
+        result: 'error',
+        text: STOP_TEXT[stopReason ?? ''] ?? `It stopped (${stopReason}).`,
+      });
+    }
+    this.turnError = undefined;
+    this.emit([...out, ...this.mapper.setStatus(this.fatal ? 'error' : 'idle')]);
+    for (const wake of this.idleWaiters.splice(0)) wake();
+  }
+
+  async interrupt(): Promise<void> {
+    if (this.prompts === 0 || this.conn.isClosed) return;
+    this.cancelledThrough = this.promptSeq;
+    this.conn.notify('session/cancel', { sessionId: this.id });
+    // ACP: after cancelling, open permission prompts are answered "cancelled".
+    for (const cancel of [...this.waiting]) cancel();
+  }
+
+  async setPermissionMode(mode: PermissionMode): Promise<void> {
+    if (this.conn.isClosed) return;
+    await this.applyMode(mode);
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopping) {
+      await this.conn.closed;
+      return;
+    }
+    this.stopping = true;
+    if (this.prompts > 0) {
+      // Let the turn end as interrupted, briefly, before the process goes.
+      const ended = new Promise<void>((resolve) => this.idleWaiters.push(resolve));
+      await this.interrupt().catch(() => undefined);
+      await Promise.race([ended, new Promise((r) => setTimeout(r, STOP_GRACE_MS).unref?.())]);
+    }
+    await this.conn.close();
+    await this.conn.closed;
+  }
+
+  private onClosed(detail: string | undefined): void {
+    for (const cancel of [...this.waiting]) cancel();
+    for (const wake of this.idleWaiters.splice(0)) wake();
+    this.rejectId(new Error(`${this.flavour.displayName} ended before it reported a session id`));
+    // Tool calls cut off with the process.
+    this.emit(this.mapper.closeOpenTools());
+    if (!this.stopping) {
+      this.emit([
+        {
+          kind: 'error',
+          message: `${this.flavour.displayName} stopped unexpectedly${detail ? `: ${detail}` : '.'}`,
+        },
+        ...this.mapper.setStatus('error'),
+      ]);
+    }
+    if (this.fatal) this.emit(this.mapper.setStatus('error'));
+    else if (this.mapper.status !== 'error') this.emit(this.mapper.setStatus('stopped'));
+    this.events.close();
+  }
+}

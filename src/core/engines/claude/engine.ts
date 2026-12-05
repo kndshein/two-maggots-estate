@@ -15,10 +15,13 @@ import {
   statusForTool,
   type AgentEvent,
   type AgentSession,
+  type AppTool,
   type EngineInfo,
   type LoginStatus,
   type PermissionDecision,
+  type PermissionMode,
   type StartOptions,
+  type TerminalOptions,
 } from '../types';
 import { resolveClaudeExecutable, runAuthStatus } from './cli';
 import { parseAuthStatus } from './login';
@@ -27,6 +30,7 @@ import { ClaudeEventMapper } from './mapper';
 /** The part of the SDK's Query object the adapter uses. */
 export interface QueryLike extends AsyncIterable<SDKMessage> {
   interrupt(): Promise<unknown>;
+  setPermissionMode(mode: PermissionMode): Promise<unknown>;
   close(): void;
 }
 
@@ -41,6 +45,115 @@ export interface ClaudeEngineDeps {
   settingSources?: SettingSource[];
   /** How long stop() waits for a graceful exit before aborting. */
   stopTimeoutMs?: number;
+}
+
+const HARVEST = 'mcp__claude_ai_Harvest';
+const LINEAR = 'mcp__claude_ai_Linear';
+
+/**
+ * The person's claude.ai Linear and Harvest connectors: these tools run
+ * without asking, so agents can look things up and update issues on their own
+ * (and the majordomo log time: see connectorPermissions). Listed one by one
+ * rather than the whole connector, so anything else (deleting, comments and
+ * other things that notify people, money, projects, clients, timers, editing
+ * entries, sharing, merging) and any tool a connector adds later still asks. The person's own deny and ask rules still
+ * win. These go in each session's own settings layer: the person's settings
+ * files aren't touched.
+ */
+export const CONNECTOR_PERMISSIONS = {
+  allow: [
+    ...[
+      'get_account_settings',
+      'get_expense',
+      'get_invoice',
+      'get_project_budget',
+      'get_running_timer',
+      'get_time_report',
+      'list_clients',
+      'list_expense_categories',
+      'list_expenses',
+      'list_invoices',
+      'list_project_assignments',
+      'list_projects',
+      'list_tasks',
+      'list_time_entries',
+      'list_users',
+      'search_help_center',
+    ].map((t) => `${HARVEST}__${t}`),
+    ...[
+      'extract_images',
+      'get_attachment',
+      'get_diff',
+      'get_diff_threads',
+      'get_document',
+      'get_initiative',
+      'get_issue',
+      'get_issue_status',
+      'get_milestone',
+      'get_project',
+      'get_release',
+      'get_release_note',
+      'get_status_updates',
+      'get_team',
+      'get_template',
+      'get_user',
+      'get_workspace',
+      'list_comments',
+      'list_cycles',
+      'list_diffs',
+      'list_documents',
+      'list_initiatives',
+      'list_issue_labels',
+      'list_issue_statuses',
+      'list_issues',
+      'list_milestones',
+      'list_project_labels',
+      'list_projects',
+      'list_teams',
+      'list_templates',
+      'list_users',
+      'search_documentation',
+      'whoami',
+      // Creating and updating issues (status, branch, the monthly upkeep ones).
+      'save_issue',
+    ].map((t) => `${LINEAR}__${t}`),
+  ],
+};
+
+/** Only the majordomo logs time; other agents ask first, so nothing is logged twice. */
+const LOG_TIME = `${HARVEST}__log_time`;
+
+/** The connector rules for a session: `logsTime` adds Harvest's log_time (a finished entry, never a timer). */
+export function connectorPermissions(logsTime: boolean): { allow: string[] } {
+  return { allow: logsTime ? [...CONNECTOR_PERMISSIONS.allow, LOG_TIME] : CONNECTOR_PERMISSIONS.allow };
+}
+
+/** The name app tools are served under: the model sees them as `mcp__estate__<tool>`. */
+export const APP_MCP_NAME = 'estate';
+
+interface AppMcp {
+  name: string;
+  server: NonNullable<Options['mcpServers']>[string];
+  allowed: string[];
+}
+
+/** Serves the app's tools from an in-process MCP server. */
+async function appMcp(tools: AppTool[]): Promise<AppMcp> {
+  const sdk = await import('@anthropic-ai/claude-agent-sdk');
+  const server = sdk.createSdkMcpServer({
+    name: APP_MCP_NAME,
+    alwaysLoad: true,
+    tools: tools.map((t) =>
+      sdk.tool(t.name, t.description, t.input, async (args) => {
+        try {
+          return { content: [{ type: 'text' as const, text: await t.run(args as Record<string, unknown>) }] };
+        } catch (err) {
+          return { content: [{ type: 'text' as const, text: (err as Error).message }], isError: true };
+        }
+      }),
+    ),
+  });
+  return { name: APP_MCP_NAME, server, allowed: tools.map((t) => `mcp__${APP_MCP_NAME}__${t.name}`) };
 }
 
 async function sdkQuery(): Promise<QueryFn> {
@@ -60,11 +173,16 @@ export class ClaudeEngine implements EngineInfo {
   };
 
   private executable: Promise<string | null> | undefined;
+  /** The resolved CLI path once known, so the terminal runs the same claude as chat. */
+  private resolved: string | null = null;
 
   constructor(private readonly deps: ClaudeEngineDeps = {}) {}
 
   private resolveExecutable(): Promise<string | null> {
-    this.executable ??= (this.deps.resolveExecutable ?? resolveClaudeExecutable)();
+    this.executable ??= (this.deps.resolveExecutable ?? resolveClaudeExecutable)().then((exe) => {
+      this.resolved = exe;
+      return exe;
+    });
     return this.executable;
   }
 
@@ -83,8 +201,8 @@ export class ClaudeEngine implements EngineInfo {
     }
   }
 
-  terminalCommand(opts: { cwd: string; sessionId?: string }): { file: string; args: string[] } {
-    return { file: 'claude', args: opts.sessionId ? ['--resume', opts.sessionId] : [] };
+  terminalCommand(opts: TerminalOptions): { file: string; args: string[] } {
+    return { file: this.resolved ?? 'claude', args: opts.sessionId ? ['--resume', opts.sessionId] : [] };
   }
 
   async start(opts: StartOptions): Promise<AgentSession> {
@@ -94,6 +212,7 @@ export class ClaudeEngine implements EngineInfo {
       executable,
       settingSources: this.deps.settingSources ?? ['user', 'project', 'local'],
       stopTimeoutMs: this.deps.stopTimeoutMs ?? 5_000,
+      mcp: opts.appTools?.length ? await appMcp(opts.appTools) : undefined,
     });
   }
 }
@@ -113,7 +232,12 @@ class ClaudeSession implements AgentSession {
   constructor(
     queryFn: QueryFn,
     private readonly opts: StartOptions,
-    cfg: { executable: string | null; settingSources: SettingSource[]; stopTimeoutMs: number },
+    cfg: {
+      executable: string | null;
+      settingSources: SettingSource[];
+      stopTimeoutMs: number;
+      mcp?: AppMcp;
+    },
   ) {
     this.stopTimeoutMs = cfg.stopTimeoutMs;
     this.sessionId = new Promise<string>((resolve, reject) => {
@@ -129,16 +253,21 @@ class ClaudeSession implements AgentSession {
       abortController: this.abort,
       // Never omit this: without it Claude Code may pick 'auto', where a
       // classifier approves tools. Only a click in the UI approves (rule 5).
-      permissionMode: 'default',
+      permissionMode: opts.permissionMode ?? 'default',
       settingSources: cfg.settingSources,
       systemPrompt: { type: 'preset', preset: 'claude_code', append: opts.systemPromptAppend },
       includePartialMessages: true,
+      settings: { permissions: connectorPermissions(Boolean(opts.logsTime)) },
       canUseTool: (toolName, input, { signal }) => this.askPermission(toolName, input, signal),
     };
     if (opts.model) options.model = opts.model;
     if (opts.resumeSessionId) options.resume = opts.resumeSessionId;
     if (cfg.executable) options.pathToClaudeCodeExecutable = cfg.executable;
-    if (opts.mcpServers) options.mcpServers = opts.mcpServers as Options['mcpServers'];
+    if (cfg.mcp) {
+      options.mcpServers = { [cfg.mcp.name]: cfg.mcp.server };
+      // The app's own tools only read and message other agents; they never approve anything.
+      options.allowedTools = cfg.mcp.allowed;
+    }
 
     this.events.push({ kind: 'status', status: 'starting' });
     this.query = queryFn({ prompt: this.input, options });
@@ -226,6 +355,11 @@ class ClaudeSession implements AgentSession {
     if (this.input.isClosed) return;
     this.mapper.markInterrupting();
     await this.query.interrupt();
+  }
+
+  async setPermissionMode(mode: PermissionMode): Promise<void> {
+    if (this.input.isClosed) return;
+    await this.query.setPermissionMode(mode);
   }
 
   async stop(): Promise<void> {

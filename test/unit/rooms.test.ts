@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -19,7 +19,8 @@ describe('RoomRegistry', () => {
   };
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'twerk-rooms-'));
+    // Full path: rooms store folders that way (no Windows short names).
+    dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'estate-rooms-')));
     repos = createRepos(openDatabase(':memory:'));
     rooms = new RoomRegistry(repos.rooms);
   });
@@ -36,6 +37,12 @@ describe('RoomRegistry', () => {
 
   it('accepts a worktree (.git file)', () => {
     expect(rooms.createRepoRoom({ path: folder('wt', 'file'), name: 'Worktree' }).name).toBe('Worktree');
+  });
+
+  it('stores the full real path, whatever form it was given in', () => {
+    folder('ws');
+    const room = rooms.createWorkspaceRoom({ path: join(dir, 'ws', '..', 'ws') });
+    expect(room.path).toBe(realpathSync.native(join(dir, 'ws')));
   });
 
   it('refuses a repo room without .git', () => {

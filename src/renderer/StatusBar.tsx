@@ -1,31 +1,48 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { attempt, useAppState } from './store/app';
-import { twerk } from './twerk';
+import { estate } from './estate';
+import { loginSummary, loginTooltip, nextReset } from './usage-format';
+import { TimeStrip } from './TimeStrip';
 
 export function StatusBar() {
   const logins = useAppState((s) => s.logins);
   const setLogins = useAppState((s) => s.setLogins);
   const [checking, setChecking] = useState(false);
+  // Main leaves out limits that had already reset when it sent them; this
+  // drops the ones that reset while shown, even if nothing else changes.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const at = nextReset(logins, Date.now());
+    if (at === undefined) return;
+    const wait = Math.min(at - Date.now() + 1000, 2 ** 31 - 1);
+    const timer = setTimeout(() => setNow(Date.now()), wait);
+    return () => clearTimeout(timer);
+  }, [logins, now]);
 
   const refresh = async () => {
     setChecking(true);
-    const res = await attempt(() => twerk.invoke('engines.loginStatus', { refresh: true }));
+    const res = await attempt(() => estate.invoke('engines.loginStatus', { refresh: true }));
     if (res) setLogins(res);
     setChecking(false);
   };
 
   return (
     <footer className="statusbar">
-      {logins.length === 0 && <span className="login">Checking Claude login…</span>}
+      {logins.length === 0 && <span className="login">Checking logins…</span>}
       {logins.map((l) => (
-        <span key={l.engine} className={`login ${l.ok ? 'login-ok' : 'login-bad'}`} title={l.detail}>
+        <span
+          key={l.engine}
+          className={`login ${l.ok ? 'login-ok' : 'login-bad'}`}
+          title={loginTooltip(l, now)}
+        >
           <span className="dot" aria-hidden />
-          {l.displayName}: {l.detail}
+          {l.displayName}: {loginSummary(l, now)}
         </span>
       ))}
       <button className="link" onClick={() => void refresh()} disabled={checking}>
         {checking ? 'Checking…' : 'Recheck'}
       </button>
+      <TimeStrip />
     </footer>
   );
 }

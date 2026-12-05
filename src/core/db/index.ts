@@ -2,11 +2,18 @@
 
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
-import type { AgentStatus, EngineId } from '../../shared/agent-events';
+import type { AgentStatus, EngineId, PermissionMode } from '../../shared/agent-events';
 import {
   roleForBody,
   type Agent,
   type ChatMessage,
+  type DayTime,
+  type Delegation,
+  type IssueEntry,
+  type IssueRef,
+  type NeedsYouItem,
+  type NeedsYouKind,
+  type NeedsYouPayload,
   type MessageBody,
   type Room,
   type RoomKind,
@@ -29,6 +36,9 @@ export function openDatabase(file: string): Db {
   return db;
 }
 
+/** Put this line in a migration that rebuilds a table. */
+const FOREIGN_KEYS_OFF = '-- migrate: foreign keys off';
+
 export function migrate(db: Db): void {
   db.exec(
     'CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)',
@@ -44,10 +54,22 @@ export function migrate(db: Db): void {
     .filter((m) => !applied.has(m.name))
     .sort((a, b) => a.name.localeCompare(b.name));
   for (const m of pending) {
-    db.transaction(() => {
-      db.exec(m.sql);
-      db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(m.name, Date.now());
-    })();
+    // A migration that rebuilds a table needs foreign keys off (SQLite can't
+    // switch them inside a transaction), and is checked before it commits.
+    const rebuild = m.sql.includes(FOREIGN_KEYS_OFF);
+    const fkWas = db.pragma('foreign_keys', { simple: true }) as number;
+    if (rebuild) db.pragma('foreign_keys = OFF');
+    try {
+      db.transaction(() => {
+        db.exec(m.sql);
+        if (rebuild && (db.pragma('foreign_key_check') as unknown[]).length > 0) {
+          throw new Error(`Migration ${m.name} broke a foreign key.`);
+        }
+        db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(m.name, Date.now());
+      })();
+    } finally {
+      if (rebuild) db.pragma(`foreign_keys = ${fkWas ? 'ON' : 'OFF'}`);
+    }
   }
 }
 
@@ -61,13 +83,16 @@ interface RoomRow {
 
 interface AgentRow {
   id: string;
-  room_id: string;
+  room_id: string | null;
   name: string;
   engine: EngineId;
   model: string | null;
   role: 'worker' | 'lead';
   session_id: string | null;
   status: AgentStatus;
+  worktree_path: string | null;
+  branch: string | null;
+  permission_mode: PermissionMode;
   created_at: number;
   archived_at: number | null;
 }
@@ -90,6 +115,9 @@ function toAgent(r: AgentRow): Agent {
     role: r.role,
     sessionId: r.session_id,
     status: r.status,
+    worktreePath: r.worktree_path,
+    branch: r.branch,
+    permissionMode: r.permission_mode,
     createdAt: r.created_at,
     archivedAt: r.archived_at,
   };
@@ -184,14 +212,33 @@ export class AgentRepo {
     return row && toAgent(row);
   }
 
-  create(input: { roomId: string; name: string; engine: EngineId; model?: string | null }): Agent {
+  create(input: {
+    roomId: string | null;
+    name: string;
+    engine: EngineId;
+    model?: string | null;
+    role?: Agent['role'];
+  }): Agent {
     const id = randomUUID();
     this.db
       .prepare(
-        "INSERT INTO agents (id, room_id, name, engine, model, status, created_at) VALUES (?, ?, ?, ?, ?, 'idle', ?)",
+        "INSERT INTO agents (id, room_id, name, engine, model, role, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?)",
       )
-      .run(id, input.roomId, input.name, input.engine, input.model ?? null, Date.now());
+      .run(
+        id,
+        input.roomId,
+        input.name,
+        input.engine,
+        input.model ?? null,
+        input.role ?? 'worker',
+        Date.now(),
+      );
     return this.get(id) as Agent;
+  }
+
+  /** Moves the agent to another room. Its old session belonged to the old folder, so it's dropped. */
+  setRoom(id: string, roomId: string): void {
+    this.db.prepare('UPDATE agents SET room_id = ?, session_id = NULL WHERE id = ?').run(roomId, id);
   }
 
   setStatus(id: string, status: AgentStatus): void {
@@ -200,6 +247,16 @@ export class AgentRepo {
 
   setSessionId(id: string, sessionId: string): void {
     this.db.prepare('UPDATE agents SET session_id = ? WHERE id = ?').run(sessionId, id);
+  }
+
+  setWorktree(id: string, worktreePath: string | null, branch: string | null): void {
+    this.db
+      .prepare('UPDATE agents SET worktree_path = ?, branch = ? WHERE id = ?')
+      .run(worktreePath, branch, id);
+  }
+
+  setPermissionMode(id: string, mode: PermissionMode): void {
+    this.db.prepare('UPDATE agents SET permission_mode = ? WHERE id = ?').run(mode, id);
   }
 
   archive(id: string): void {
@@ -259,8 +316,336 @@ export class SettingsRepo {
   }
 }
 
+interface DelegationRow {
+  id: string;
+  lead_agent_id: string;
+  worker_agent_id: string;
+  goal_id: string;
+  task: string;
+  status: Delegation['status'];
+  result_text: string | null;
+  created_at: number;
+  finished_at: number | null;
+  phase: Delegation['phase'];
+  plan_group: string | null;
+  issue_json: string | null;
+  reported_at: number | null;
+}
+
+function parseIssue(json: string | null): IssueRef | null {
+  if (!json) return null;
+  try {
+    return JSON.parse(json) as IssueRef;
+  } catch {
+    return null;
+  }
+}
+
+function toDelegation(r: DelegationRow): Delegation & { goalId: string } {
+  return {
+    id: r.id,
+    leadAgentId: r.lead_agent_id,
+    workerAgentId: r.worker_agent_id,
+    goalId: r.goal_id,
+    task: r.task,
+    status: r.status,
+    phase: r.phase,
+    planGroup: r.plan_group,
+    issue: parseIssue(r.issue_json),
+    resultText: r.result_text,
+    createdAt: r.created_at,
+    finishedAt: r.finished_at,
+    reportedAt: r.reported_at,
+  };
+}
+
+export class DelegationRepo {
+  constructor(private readonly db: Db) {}
+
+  create(input: {
+    leadAgentId: string;
+    workerAgentId: string;
+    goalId: string;
+    task: string;
+    phase?: Delegation['phase'];
+    planGroup?: string;
+    issue?: IssueRef;
+  }): Delegation {
+    const id = randomUUID();
+    this.db
+      .prepare(
+        "INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at, phase, plan_group, issue_json) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)",
+      )
+      .run(
+        id,
+        input.leadAgentId,
+        input.workerAgentId,
+        input.goalId,
+        input.task,
+        Date.now(),
+        input.phase ?? 'work',
+        input.planGroup ?? null,
+        input.issue ? JSON.stringify(input.issue) : null,
+      );
+    return this.get(id) as Delegation;
+  }
+
+  get(id: string): (Delegation & { goalId: string }) | undefined {
+    const row = this.db.prepare('SELECT * FROM delegations WHERE id = ?').get(id) as
+      DelegationRow | undefined;
+    return row && toDelegation(row);
+  }
+
+  /** Newest first. */
+  list(
+    filter: { workerAgentId?: string; goalId?: string; status?: Delegation['status'] } = {},
+  ): Array<Delegation & { goalId: string }> {
+    const where: string[] = [];
+    const args: string[] = [];
+    if (filter.workerAgentId) {
+      where.push('worker_agent_id = ?');
+      args.push(filter.workerAgentId);
+    }
+    if (filter.goalId) {
+      where.push('goal_id = ?');
+      args.push(filter.goalId);
+    }
+    if (filter.status) {
+      where.push('status = ?');
+      args.push(filter.status);
+    }
+    const sql = `SELECT * FROM delegations${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, rowid DESC`;
+    return (this.db.prepare(sql).all(...args) as DelegationRow[]).map(toDelegation);
+  }
+
+  /** Ends every running delegation. Returns how many. */
+  finishAllRunning(status: Exclude<Delegation['status'], 'running'>, resultText: string): number {
+    return this.db
+      .prepare("UPDATE delegations SET status = ?, result_text = ?, finished_at = ? WHERE status = 'running'")
+      .run(status, resultText, Date.now()).changes;
+  }
+
+  /** Their answers reached the majordomo. */
+  markReported(ids: string[], at: number): void {
+    const stmt = this.db.prepare(
+      'UPDATE delegations SET reported_at = ? WHERE id = ? AND reported_at IS NULL',
+    );
+    for (const id of ids) stmt.run(at, id);
+  }
+
+  /** Delegations asked together as one plan. */
+  group(planGroup: string): Array<Delegation & { goalId: string }> {
+    return (
+      this.db
+        .prepare('SELECT * FROM delegations WHERE plan_group = ? ORDER BY created_at, rowid')
+        .all(planGroup) as DelegationRow[]
+    ).map(toDelegation);
+  }
+
+  finish(id: string, status: Exclude<Delegation['status'], 'running'>, resultText: string | null): void {
+    this.db
+      .prepare(
+        "UPDATE delegations SET status = ?, result_text = ?, finished_at = ? WHERE id = ? AND status = 'running'",
+      )
+      .run(status, resultText, Date.now(), id);
+  }
+}
+
+interface NeedsYouRow {
+  id: string;
+  agent_id: string;
+  kind: NeedsYouKind;
+  payload_json: string;
+  created_at: number;
+  resolved_at: number | null;
+}
+
+function toNeedsYou(r: NeedsYouRow): NeedsYouItem {
+  const payload = JSON.parse(r.payload_json) as Omit<NeedsYouPayload, 'kind'>;
+  return {
+    ...payload,
+    kind: r.kind,
+    id: r.id,
+    agentId: r.agent_id,
+    createdAt: r.created_at,
+    resolvedAt: r.resolved_at,
+  } as NeedsYouItem;
+}
+
+export class NeedsYouRepo {
+  constructor(private readonly db: Db) {}
+
+  add(agentId: string, payload: NeedsYouPayload): NeedsYouItem {
+    const id = randomUUID();
+    const { kind, ...rest } = payload;
+    this.db
+      .prepare('INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(id, agentId, kind, JSON.stringify(rest), Date.now());
+    return this.get(id) as NeedsYouItem;
+  }
+
+  get(id: string): NeedsYouItem | undefined {
+    const row = this.db.prepare('SELECT * FROM needs_you WHERE id = ?').get(id) as NeedsYouRow | undefined;
+    return row && toNeedsYou(row);
+  }
+
+  /** Open items, oldest first. */
+  open(): NeedsYouItem[] {
+    return (
+      this.db
+        .prepare('SELECT * FROM needs_you WHERE resolved_at IS NULL ORDER BY created_at, rowid')
+        .all() as NeedsYouRow[]
+    ).map(toNeedsYou);
+  }
+
+  /** Resolves items; returns how many were open. */
+  resolve(ids: string[]): number {
+    const stmt = this.db.prepare('UPDATE needs_you SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL');
+    let n = 0;
+    const now = Date.now();
+    for (const id of ids) n += stmt.run(now, id).changes;
+    return n;
+  }
+}
+
+/** Activity this close after the last bit is stored as one span: fewer rows, the same time. */
+const JOIN_MS = 60_000;
+
+interface IssueRow {
+  id: string;
+  title: string;
+  url: string;
+  waiting_since: number | null;
+}
+
+interface EntryRow {
+  id: string;
+  issue_id: string;
+  completed_at: number;
+  days_json: string;
+  sent_at: number | null;
+}
+
+const toIssue = (r: IssueRow) => ({ id: r.id, title: r.title, url: r.url, waitingSince: r.waiting_since });
+
+const toEntry = (r: EntryRow): IssueEntry => ({
+  id: r.id,
+  issueId: r.issue_id,
+  completedAt: r.completed_at,
+  days: JSON.parse(r.days_json) as DayTime[],
+  sentAt: r.sent_at,
+});
+
+/** Time per Linear issue. Rows with no entry are the time not yet logged. */
+export class IssueTimeRepo {
+  constructor(private readonly db: Db) {}
+
+  /** The title can change in Linear after the issue is first seen. */
+  upsertIssue(issue: IssueRef): void {
+    this.db
+      .prepare(
+        'INSERT INTO issues (id, title, url) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, url = excluded.url',
+      )
+      .run(issue.id, issue.title, issue.url);
+  }
+
+  issue(id: string): (IssueRef & { waitingSince: number | null }) | undefined {
+    const r = this.db.prepare('SELECT * FROM issues WHERE id = ?').get(id) as IssueRow | undefined;
+    return r && toIssue(r);
+  }
+
+  /** Issues with time not yet logged, or waiting on the person. */
+  openIssues(): Array<IssueRef & { waitingSince: number | null }> {
+    return (
+      this.db
+        .prepare(
+          'SELECT * FROM issues WHERE waiting_since IS NOT NULL OR EXISTS (SELECT 1 FROM issue_time t WHERE t.issue_id = issues.id AND t.entry_id IS NULL) ORDER BY id',
+        )
+        .all() as IssueRow[]
+    ).map(toIssue);
+  }
+
+  setWaiting(id: string, since: number | null): void {
+    this.db.prepare('UPDATE issues SET waiting_since = ? WHERE id = ?').run(since, id);
+  }
+
+  addActivity(issueId: string, start: number, end: number): void {
+    const last = this.db
+      .prepare(
+        "SELECT id, start_at, end_at FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND entry_id IS NULL ORDER BY id DESC LIMIT 1",
+      )
+      .get(issueId) as { id: number; start_at: number; end_at: number } | undefined;
+    if (last && start >= last.start_at && start - last.end_at <= JOIN_MS) {
+      if (end > last.end_at)
+        this.db.prepare('UPDATE issue_time SET end_at = ? WHERE id = ?').run(end, last.id);
+      return;
+    }
+    this.db
+      .prepare("INSERT INTO issue_time (issue_id, kind, start_at, end_at) VALUES (?, 'activity', ?, ?)")
+      .run(issueId, start, Math.max(start, end));
+  }
+
+  addManual(issueId: string, at: number, ms: number): void {
+    this.db
+      .prepare(
+        "INSERT INTO issue_time (issue_id, kind, start_at, end_at, adjust_ms) VALUES (?, 'manual', ?, ?, ?)",
+      )
+      .run(issueId, at, at, Math.round(ms));
+  }
+
+  /** The issue's time not yet logged: activity spans and the net manual adjustment. */
+  open(issueId: string): { spans: Array<[number, number]>; adjustMs: number } {
+    const rows = this.db
+      .prepare(
+        'SELECT kind, start_at, end_at, adjust_ms FROM issue_time WHERE issue_id = ? AND entry_id IS NULL',
+      )
+      .all(issueId) as Array<{ kind: string; start_at: number; end_at: number; adjust_ms: number }>;
+    return {
+      spans: rows.filter((r) => r.kind === 'activity').map((r) => [r.start_at, r.end_at]),
+      adjustMs: rows.reduce((t, r) => t + (r.kind === 'manual' ? r.adjust_ms : 0), 0),
+    };
+  }
+
+  /** The issue is done: its open time becomes an entry. */
+  complete(issueId: string, at: number, days: DayTime[]): IssueEntry {
+    const id = randomUUID();
+    this.db.transaction(() => {
+      this.db
+        .prepare('INSERT INTO issue_entries (id, issue_id, completed_at, days_json) VALUES (?, ?, ?, ?)')
+        .run(id, issueId, at, JSON.stringify(days));
+      this.db
+        .prepare('UPDATE issue_time SET entry_id = ? WHERE issue_id = ? AND entry_id IS NULL')
+        .run(id, issueId);
+    })();
+    return toEntry(this.db.prepare('SELECT * FROM issue_entries WHERE id = ?').get(id) as EntryRow);
+  }
+
+  /** Entries the majordomo hasn't been handed yet, oldest first. */
+  unsent(): IssueEntry[] {
+    return (
+      this.db
+        .prepare('SELECT * FROM issue_entries WHERE sent_at IS NULL ORDER BY completed_at, rowid')
+        .all() as EntryRow[]
+    ).map(toEntry);
+  }
+
+  lastCompletedAt(issueId: string): number | null {
+    const r = this.db
+      .prepare('SELECT MAX(completed_at) AS at FROM issue_entries WHERE issue_id = ?')
+      .get(issueId) as { at: number | null };
+    return r.at;
+  }
+
+  markSent(id: string, at: number): void {
+    this.db.prepare('UPDATE issue_entries SET sent_at = ? WHERE id = ? AND sent_at IS NULL').run(at, id);
+  }
+}
+
 export interface Repos {
   db: Db;
+  needsYou: NeedsYouRepo;
+  delegations: DelegationRepo;
+  issueTime: IssueTimeRepo;
   rooms: RoomRepo;
   agents: AgentRepo;
   messages: MessageRepo;
@@ -270,6 +655,9 @@ export interface Repos {
 export function createRepos(db: Db): Repos {
   return {
     db,
+    delegations: new DelegationRepo(db),
+    issueTime: new IssueTimeRepo(db),
+    needsYou: new NeedsYouRepo(db),
     rooms: new RoomRepo(db),
     agents: new AgentRepo(db),
     messages: new MessageRepo(db),

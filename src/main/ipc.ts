@@ -4,6 +4,9 @@
 import { BrowserWindow, dialog, ipcMain } from 'electron';
 import { INVOKE_CHANNEL } from '../shared/channels';
 import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/ipc';
+import type { EngineId, PermissionMode } from '../shared/agent-events';
+import type { DoNotDisturb } from '../shared/models';
+import { setBadge } from './notifier';
 import type { App } from './app';
 
 type Handlers = { [C in Channel]: (input: never) => Outputs[C] | Promise<Outputs[C]> };
@@ -34,19 +37,50 @@ function handlers(app: App): Handlers {
       publishRooms();
     },
     'agents.list': () => agents.list(),
-    'agents.create': (input: { roomId: string; name: string; model?: string }) => agents.create(input),
+    'agents.create': (input: { roomId: string; name: string; model?: string; engine?: EngineId }) =>
+      agents.create(input),
     'agents.messages': (input: { id: string }) => agents.messages(input.id),
     'agents.send': (input: { id: string; text: string }) => agents.send(input.id, input.text),
     'agents.interrupt': (input: { id: string }) => agents.interrupt(input.id),
     'agents.stop': (input: { id: string }) => agents.stop(input.id),
     'agents.resume': (input: { id: string }) => agents.resume(input.id),
-    'agents.archive': (input: { id: string }) => agents.archive(input.id),
+    'agents.archive': (input: { id: string; discardChanges?: boolean }) =>
+      agents.archive(input.id, { discardChanges: input.discardChanges }),
+    'agents.uncommitted': (input: { id: string }) => agents.uncommitted(input.id),
+    'agents.move': (input: { id: string; roomId: string; discardChanges?: boolean }) =>
+      agents.move(input.id, input.roomId, { discardChanges: input.discardChanges }),
+    'agents.setPermissionMode': (input: { id: string; mode: PermissionMode }) =>
+      agents.setPermissionMode(input.id, input.mode),
+    'needsYou.list': () => app.needsYou.list(),
+    'needsYou.dismiss': (input: { id: string }) => app.needsYou.dismiss(input.id),
+    'needsYou.answer': (input: { id: string; answer: string }) => app.needsYou.answer(input.id, input.answer),
+    'notify.getDnd': () => app.needsYou.getDnd(),
+    'notify.setDnd': (input: DoNotDisturb) => app.needsYou.setDnd(input),
+    'ui.viewing': (input: { agentId: string | null; focused: boolean }) => {
+      app.needsYou.setViewing(input.agentId, input.focused);
+      app.time.setViewing(input.agentId, input.focused);
+    },
+    'ui.activity': () => app.time.personActive(),
+    'ui.setBadge': (input: { count: number; image: string | null }) => setBadge(input.count, input.image),
+    'terminal.open': (input: { agentId: string; cols: number; rows: number }) =>
+      app.terminals.openFor(input.agentId, { cols: input.cols, rows: input.rows }),
+    'terminal.write': (input: { id: string; data: string }) => app.terminals.write(input.id, input.data),
+    'terminal.resize': (input: { id: string; cols: number; rows: number }) =>
+      app.terminals.resize(input.id, input.cols, input.rows),
+    'terminal.close': (input: { id: string }) => app.terminals.close(input.id),
+    'terminal.list': () => app.terminals.list(),
     'permissions.respond': (input: {
       requestId: string;
       decision: { behavior: 'allow' } | { behavior: 'deny'; message: string };
     }) => agents.respondPermission(input.requestId, input.decision),
     'engines.loginStatus': (input: { refresh?: boolean }) =>
       input.refresh ? app.refreshLogins() : app.logins(),
+    'time.list': () => app.time.list(),
+    'time.adjust': (input: { issueId: string; minutes: number }) =>
+      app.time.adjust(input.issueId, input.minutes),
+    'time.done': async (input: { issueId: string }) => {
+      await app.time.done(input.issueId, 'person');
+    },
     'settings.get': (input: { key: string }) => repos.settings.get(input.key),
     'settings.set': (input: { key: string; value: unknown }) => repos.settings.set(input.key, input.value),
     'system.pickFolder': async (input: { title?: string }) => {

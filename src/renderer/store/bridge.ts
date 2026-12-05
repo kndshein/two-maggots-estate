@@ -1,10 +1,11 @@
 // Feeds main's events into the stores. Called once at startup.
 
 import type { AppEvent } from '../../shared/ipc';
-import { twerk } from '../twerk';
+import { estate } from '../estate';
 import { useAgents } from './agents';
 import { attempt, useAppState } from './app';
 import { useChat } from './chat';
+import { useNeedsYou } from './needs-you';
 import { useRooms } from './rooms';
 
 export function handleEvent(e: AppEvent): void {
@@ -17,6 +18,22 @@ export function handleEvent(e: AppEvent): void {
       break;
     case 'login-changed':
       useAppState.getState().setLogins(e.logins);
+      break;
+    case 'time-changed':
+      useAppState.getState().setIssueTimes(e.issues);
+      break;
+    case 'terminals-changed':
+      useAppState.getState().setTerminals(e.terminals);
+      break;
+    case 'needs-you-changed':
+      useNeedsYou.getState().setItems(e.items);
+      break;
+    case 'show-needs-you':
+      useNeedsYou.getState().setOpen(true);
+      break;
+    case 'open-agent':
+      // A notification can point at an agent that has since been archived: ignore it.
+      if (useAgents.getState().agents.some((a) => a.id === e.agentId)) useAgents.getState().select(e.agentId);
       break;
     case 'message':
       useChat.getState().upsertMessage(e.message);
@@ -41,13 +58,19 @@ export function handleEvent(e: AppEvent): void {
 
 /** Subscribes to main's events and loads the initial state. Returns the unsubscribe. */
 export function connect(): () => void {
-  const off = twerk.onEvent(handleEvent);
+  const off = estate.onEvent(handleEvent);
   void attempt(async () => {
-    const [rooms, agents, logins] = await Promise.all([
-      twerk.invoke('rooms.list', {}),
-      twerk.invoke('agents.list', {}),
-      twerk.invoke('engines.loginStatus', {}),
+    const [rooms, agents, logins, terminals, needsYou, issueTimes] = await Promise.all([
+      estate.invoke('rooms.list', {}),
+      estate.invoke('agents.list', {}),
+      estate.invoke('engines.loginStatus', {}),
+      estate.invoke('terminal.list', {}),
+      estate.invoke('needsYou.list', {}),
+      estate.invoke('time.list', {}),
     ]);
+    useAppState.getState().setIssueTimes(issueTimes);
+    useNeedsYou.getState().setItems(needsYou);
+    useAppState.getState().setTerminals(terminals);
     useRooms.getState().setRooms(rooms);
     useAgents.getState().setAgents(agents);
     if (logins.length > 0) useAppState.getState().setLogins(logins);
@@ -57,6 +80,6 @@ export function connect(): () => void {
 
 export async function loadTranscript(agentId: string): Promise<void> {
   if (useChat.getState().loaded[agentId]) return;
-  const messages = await attempt(() => twerk.invoke('agents.messages', { id: agentId }));
+  const messages = await attempt(() => estate.invoke('agents.messages', { id: agentId }));
   if (messages) useChat.getState().setTranscript(agentId, messages);
 }

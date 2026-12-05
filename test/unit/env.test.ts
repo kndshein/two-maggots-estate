@@ -41,8 +41,8 @@ describe('buildAgentEnv (hard rule 1)', () => {
   });
 
   it('strips keys passed as extras too', () => {
-    const env = buildAgentEnv({ PATH: '/bin' }, { ANTHROPIC_API_KEY: 'sneaky', TWERK: '1' });
-    expect(env).toEqual({ PATH: '/bin', TWERK: '1' });
+    const env = buildAgentEnv({ PATH: '/bin' }, { ANTHROPIC_API_KEY: 'sneaky', ESTATE: '1' });
+    expect(env).toEqual({ PATH: '/bin', ESTATE: '1' });
   });
 
   it('defaults to process.env without modifying it', () => {

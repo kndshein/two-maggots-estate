@@ -1,22 +1,31 @@
 import { useState } from 'react';
+import type { EngineId } from '../../shared/agent-events';
 import type { Room } from '../../shared/models';
 import { useShallow } from 'zustand/react/shallow';
-import { STATUS_LABEL } from '../status';
+import { ENGINE_LABEL, STATUS_LABEL } from '../status';
 import { useAgents } from '../store/agents';
-import { attempt } from '../store/app';
+import { attempt, useAppState } from '../store/app';
 import { useChat } from '../store/chat';
+import { isBlocking, useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
-import { twerk } from '../twerk';
+import { estate } from '../estate';
 import { AddRoomDialog } from './AddRoomDialog';
 
 function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
   const [name, setName] = useState('');
   const [model, setModel] = useState('');
+  const [engine, setEngine] = useState<EngineId>('claude');
+  const logins = useAppState((s) => s.logins);
   const select = useAgents((s) => s.select);
 
   const create = async () => {
     const agent = await attempt(() =>
-      twerk.invoke('agents.create', { roomId: room.id, name: name.trim(), model: model.trim() || undefined }),
+      estate.invoke('agents.create', {
+        roomId: room.id,
+        name: name.trim(),
+        model: model.trim() || undefined,
+        engine: engine as 'claude' | 'antigravity',
+      }),
     );
     if (agent) {
       select(agent.id);
@@ -39,10 +48,27 @@ function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
         placeholder="Agent name"
         maxLength={80}
       />
+      {logins.length > 1 && (
+        <select
+          className="engine-select"
+          value={engine}
+          onChange={(e) => setEngine(e.target.value as EngineId)}
+          aria-label="Engine"
+        >
+          {logins.map((l) => (
+            <option key={l.engine} value={l.engine} disabled={!l.ok} title={l.detail}>
+              {l.displayName}
+              {l.ok ? '' : ' (not ready)'}
+            </option>
+          ))}
+        </select>
+      )}
       <input
         value={model}
         onChange={(e) => setModel(e.target.value)}
-        placeholder="Model (optional)"
+        placeholder={
+          engine === 'antigravity' ? 'Model (optional, like gemini-4-hydrogen)' : 'Model (optional)'
+        }
         maxLength={100}
       />
       <div className="new-agent-actions">
@@ -58,17 +84,21 @@ function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
 }
 
 function RoomItem({ room }: { room: Room }) {
-  const agents = useAgents(useShallow((s) => s.agents.filter((a) => a.roomId === room.id)));
+  const agents = useAgents(
+    useShallow((s) => s.agents.filter((a) => a.roomId === room.id && a.role !== 'lead')),
+  );
   const selectedId = useAgents((s) => s.selectedId);
   const select = useAgents((s) => s.select);
   const permissions = useChat((s) => s.permissions);
+  const waiting = useNeedsYou((s) => s.items);
+  const panelOpen = useNeedsYou((s) => s.open);
   const [adding, setAdding] = useState(false);
 
   const remove = () => {
     const what = agents.length
       ? `Remove "${room.name}" and its ${agents.length} agent(s), including their chat history? Files on disk are not touched.`
       : `Remove "${room.name}"? Files on disk are not touched.`;
-    if (window.confirm(what)) void attempt(() => twerk.invoke('rooms.remove', { id: room.id }));
+    if (window.confirm(what)) void attempt(() => estate.invoke('rooms.remove', { id: room.id }));
   };
 
   return (
@@ -84,15 +114,17 @@ function RoomItem({ room }: { room: Room }) {
       </div>
       <ul className="agent-list">
         {agents.map((a) => {
-          const needsYou = (permissions[a.id]?.length ?? 0) > 0;
+          const needsYou =
+            (permissions[a.id]?.length ?? 0) > 0 || waiting.some((i) => i.agentId === a.id && isBlocking(i));
           return (
             <li key={a.id}>
               <button
-                className={`agent ${selectedId === a.id ? 'selected' : ''}`}
+                className={`agent ${selectedId === a.id && !panelOpen ? 'selected' : ''}`}
                 onClick={() => select(a.id)}
               >
                 <span className={`dot status-${needsYou ? 'waiting_permission' : a.status}`} aria-hidden />
                 <span className="agent-name">{a.name}</span>
+                {a.engine !== 'claude' && <span className="engine-tag">{ENGINE_LABEL[a.engine]}</span>}
                 <span className="agent-status">{needsYou ? 'Needs you' : STATUS_LABEL[a.status]}</span>
               </button>
             </li>
@@ -110,6 +142,37 @@ function RoomItem({ room }: { room: Room }) {
   );
 }
 
+function MajordomoItem() {
+  const lead = useAgents((s) => s.agents.find((a) => a.role === 'lead'));
+  const panelOpen = useNeedsYou((s) => s.open);
+  const selected = useAgents((s) => Boolean(lead && s.selectedId === lead.id)) && !panelOpen;
+  const select = useAgents((s) => s.select);
+  const waiting = useNeedsYou((s) =>
+    Boolean(lead && s.items.some((i) => i.agentId === lead.id && isBlocking(i))),
+  );
+  const needsYou = useChat((s) => Boolean(lead && (s.permissions[lead.id]?.length ?? 0) > 0)) || waiting;
+  if (!lead) return null;
+  return (
+    <button className={`agent majordomo ${selected ? 'selected' : ''}`} onClick={() => select(lead.id)}>
+      <span className={`dot status-${needsYou ? 'waiting_permission' : lead.status}`} aria-hidden />
+      <span className="agent-name">{lead.name}</span>
+      <span className="agent-status">{needsYou ? 'Needs you' : STATUS_LABEL[lead.status]}</span>
+    </button>
+  );
+}
+
+function NeedsYouButton() {
+  const count = useNeedsYou((s) => s.items.length);
+  const open = useNeedsYou((s) => s.open);
+  const setOpen = useNeedsYou((s) => s.setOpen);
+  return (
+    <button className={`agent needs-you-btn ${open ? 'selected' : ''}`} onClick={() => setOpen(true)}>
+      <span className="agent-name">Needs you</span>
+      <span className={`ny-count ${count ? 'on' : ''}`}>{count}</span>
+    </button>
+  );
+}
+
 export function Sidebar() {
   const rooms = useRooms((s) => s.rooms);
   const [dialog, setDialog] = useState(false);
@@ -117,11 +180,13 @@ export function Sidebar() {
   return (
     <nav className="sidebar" aria-label="Rooms">
       <div className="sidebar-head">
-        <h1>Twerkspace</h1>
+        <h1>Two Maggots Estate</h1>
         <button className="btn small" onClick={() => setDialog(true)}>
           + Room
         </button>
       </div>
+      <MajordomoItem />
+      <NeedsYouButton />
       {rooms.length === 0 ? (
         <p className="hint sidebar-empty">
           Add a room to get started. A room is a repo or a workspace folder.

@@ -1,8 +1,8 @@
-# Twerkspace
+# Two Maggots Estate
 
 A local Windows desktop app for running several coding agents at once. Agents live in rooms (a repo or a workspace folder); you chat with each one, approve its tool calls, and interrupt or steer it mid-task.
 
-Agents run on **your own subscription login** (Claude Code for now). The app never uses API billing: it strips `ANTHROPIC_API_KEY` and friends from every agent's environment and refuses to start agents if Claude reports an API-key login.
+Agents run on **your own subscription login**: Claude Code or Google's Antigravity CLI. The app never uses API billing: it strips `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and friends from every agent's environment, and refuses to start agents if Claude reports an API-key login or Antigravity reports no Google plan.
 
 Build spec: [BUILD_SPEC.md](BUILD_SPEC.md). Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -12,6 +12,7 @@ You need:
 
 - **Node.js 24** and npm.
 - **Claude Code** installed and logged in with your Claude account: run `claude`, then `/login`. Check with `claude auth status`.
+- Optionally, the **Antigravity CLI** (`agy`), signed in with your Google account: run `agy` once and sign in. Check with `agy usage`. To stop Google using your Antigravity interactions, turn off **Enable Telemetry** in `agy`'s `/config` (it's saved with your Google account). The app also starts its chat agents with `--disable-telemetry`.
 - **No C++ build tools.** `better-sqlite3` (13+) and `node-pty` (1.1+) ship N-API prebuilt binaries that load in Electron as they are. If a future upgrade drops those prebuilds, install the Visual Studio "Desktop development with C++" workload and Python, then remove `onlyModules: []` from `forge.config.mts`.
 
 ```
@@ -20,31 +21,76 @@ npm run check:native   # confirms the native modules load inside Electron
 npm start
 ```
 
+### Installing it
+
+`npm run make` builds a Windows installer at `out/make/squirrel.windows/x64/TwoMaggotsEstateSetup.exe`. Run it to install for your user only (no admin): it goes to `%LOCALAPPDATA%\two_maggots_estate`, adds Start Menu and desktop shortcuts, and starts the app. Uninstall it from Windows' Apps settings.
+
+- Clicking a notification only brings the app back when it's installed: Windows needs the Start Menu shortcut to know what to start. Under `npm start`, a click opens a bare Electron window instead.
+- The installed app uses your installed `claude`. It doesn't bundle its own copy (that would add 400 MB).
+- The installer isn't code-signed, so Windows SmartScreen warns the first time: choose **More info**, then **Run anyway**. It also still has Electron's default icon.
+- Only one copy runs per data folder. Starting it again brings the open window forward, and shows Needs you if anything is waiting.
+
 ## Using it
 
-1. Click **+ Room** and pick a git repo (or a workspace folder, optionally with repos attached).
-2. Click **+ Add agent** under the room, name it, optionally pick a model.
-3. Type a message and press **Ctrl+Enter**. Tool calls ask first: click **Allow** or **Deny**. Click **Interrupt** (or press **Esc** twice) to stop a turn, and send a new message at any time to steer.
+1. The **Majordomo** at the top of the sidebar is open by default. Give it a goal and it plans first, then works:
+   - **Plan:** a Claude agent and an Antigravity agent in the room each plan the goal on their own (Antigravity only ever plans and researches).
+   - **Compare:** when both are in, the Majordomo shows what they agree on once, and where they differ, each side by name. Ask questions, and it sends each to the agent whose plan it's about.
+   - **Work:** when you choose, only the Claude agent that planned it does the work. The app enforces this: work goes only to Claude agents, and only after you've replied to the Majordomo's comparison of the plans. The exception is a short, direct command, which the Majordomo decides counts as one.
+   - It can't approve tool calls; agents still ask you.
+   - **Linear:** name a Linear issue in the goal and the Majordomo looks it up. Work then happens on Linear's branch for it, and the Majordomo moves the issue to In Progress when the work starts. Status names differ between teams (done may be "Completed"), so it uses each team's own.
+   - **Time per issue:** the app keeps it, and it shows in the status bar (● while an agent is working on it). What counts:
+     - an agent working on the issue (not while it waits on a permission prompt), and the Majordomo's replies about it (to its report on the issue, or to your message about it), not its other replies;
+     - you, while the window is in front and the issue's chat is open: an agent's on it, or the Majordomo's while the issue waits on you (from when the Majordomo hears back about it until your next message about it);
+     - your messages about the issue.
+     - A gap with no activity counts only if someone was active again within 10 minutes; otherwise the time stops at the last activity. Different issues worked on at once each get their full time; overlapping work on one issue counts once.
+   - Click an issue's time to add or take off 5, 10 or 15 minutes by hand (for time the app can't see, like a call), or to mark it **Done**. When an issue is done (from that button, or when the Majordomo sets it to Done in Linear or you tell it so), the Majordomo logs its time to Harvest, one entry per day worked. Work on it after that is rework: kept and logged as an entry of its own. Harvest runs one timer at a time, so time is logged afterwards instead of with timers.
+   - The estate's Claude agents (and the Majordomo) use some Linear and Harvest tools without asking: looking things up, and creating and updating issues; the Majordomo also logs finished time entries. Everything else asks, including deleting, comments, money, timers, editing entries and merging, and any tool the connectors add later.
+2. Click **+ Room** and pick a git repo (or a workspace folder, optionally with repos attached).
+3. Click **+ Add agent** under the room, name it, pick its engine (Claude Code or Antigravity, once signed in), and optionally a model. Antigravity models are named like `gemini-4-hydrogen` or `Gemini 4 Hydrogen`; with none, it uses your Antigravity default. Antigravity agents show a label in the sidebar and chat header.
+4. You can message any agent directly. Type a message and press **Enter** (**Shift+Enter** for a new line). Messages can use Markdown. Tool calls ask first: click **Allow** or **Deny**. Click **Interrupt** (or press **Esc** twice) to stop a turn, and send a new message at any time to steer.
+5. Run several agents at once. Up to 3 turns per engine run together; more wait as **Queued** and start when one finishes. (Change the cap with the `engines.claude.concurrency` or `engines.antigravity.concurrency` setting.)
+6. In a repo room, each agent works in its own git worktree on its own branch (`estate/<name>`), shown in the chat header. Worktrees live in the app data folder, under `worktrees`.
+7. Pick how an agent asks before using tools in the chat header: **Ask before every tool** (the default), **Accept file edits**, or **Plan only**.
+8. The **Terminal** tab opens the real `claude` or `agy` on the same session, in the agent's folder. Chat pauses while it's open; **Close terminal** hands the session back to chat. `agy` starts in the agent's permission mode and model, not your own defaults (which may be `auto`).
+9. **Archive** removes the agent's worktree and keeps its branch. If the worktree has uncommitted changes, it asks first.
+10. Agents aren't tied to a room, but they stay put by default so they keep their context: the majordomo only moves one when nothing in the target room fits. Pick another room in the chat header to move one yourself. In a repo it gets a fresh worktree; its old branch is kept. Its next message starts a fresh Claude session with a recap of its chat, because Claude sessions belong to a folder.
+11. **Needs you** in the sidebar lists everything waiting on you, with a Windows notification for each. Set do-not-disturb hours at the top of that panel.
 
-App data (one SQLite file) lives in `%APPDATA%\Twerkspace`. Set `TWERK_USER_DATA` to use a different folder.
+App data (one SQLite file) lives in `%APPDATA%\Two Maggots Estate`. Set `ESTATE_USER_DATA` to use a different folder.
 
 ## Scripts
 
-| Script                               | Does                                                                     |
-| ------------------------------------ | ------------------------------------------------------------------------ |
-| `npm start`                          | Runs the app with hot reload                                             |
-| `npm test`                           | Unit tests, including the adapter contract suite against fakes           |
-| `npm run test:live`                  | Contract suite against the real `claude` CLI. Uses a little of your plan |
-| `npm run check:native`               | Loads better-sqlite3 and node-pty inside Electron                        |
-| `npm run typecheck` / `npm run lint` | TypeScript and ESLint + Prettier                                         |
+| Script                               | Does                                                                                                                        |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| `npm start`                          | Runs the app with hot reload                                                                                                |
+| `npm test`                           | Unit tests, including the adapter contract suite against fakes                                                              |
+| `npm run test:live`                  | Contract suite against the real `claude` and `agy`. Uses a little of your plans (`ESTATE_LIVE_ENGINES=antigravity` for one) |
+| `npm run check:native`               | Loads better-sqlite3 and node-pty inside Electron                                                                           |
+| `npm run make`                       | Builds the Windows installer (see Installing it)                                                                            |
+| `npm run typecheck` / `npm run lint` | TypeScript and ESLint + Prettier                                                                                            |
 
-## Phase 1 (this version)
+## Phases so far
 
-Rooms, one-at-a-time Claude agents, chat with streaming text, tool-call cards, permission buttons, interrupt and steering, login status. See [CHANGELOG.md](CHANGELOG.md).
+- Phase 1: rooms, Claude agents, chat with streaming text, tool-call cards, permission buttons, interrupt and steering, login status.
+- Phase 3: many agents at once with a concurrency cap and queue, a git worktree per agent in repo rooms, the Terminal tab, per-agent permission mode. Agents and chats survive a restart; quitting interrupts and closes every session.
+
+- Phase 4 (this version): the Needs-you list, Windows notifications, taskbar badge, do-not-disturb hours, and the majordomo's `ask_papa`.
+- Phase 5, early: the Majordomo lead agent, and moving agents between rooms.
+- Phase 6, first part: Antigravity agents (over `agy acp`, the Agent Client Protocol), side by side with Claude ones; the majordomo can hand tasks to either. Codex isn't built yet.
+
+Phase 2 (the pixel office) is set aside for now. Phase 4's optional Claude Code hooks (to show sessions started outside the app) aren't built: they'd write to your global `~/.claude/settings.json`. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Known issues
 
-- `npm run make` / `package` don't yet ship the native modules or the Agent SDK inside the app bundle (they're external to Vite). `npm start` is the supported way to run until packaging is set up.
-- Assistant replies are shown as plain text (no Markdown rendering yet).
 - No Electron end-to-end (Playwright) test yet.
-- Several agents can run at once already, but concurrency caps, worktrees and the Terminal tab are phase 3.
+- The first time Claude opens a new worktree in the terminal, it asks whether you trust the folder. Answer once per agent.
+- Opening the terminal for an agent that has never chatted starts a fresh Claude session; chat can't pick that one up afterwards.
+- When an agent finishes a task, the majordomo is told straight away and takes a turn, which uses a little of your plan.
+- A message sent while an agent works can, if it arrives just as the turn ends, run as a turn of its own while a queued agent starts: briefly one more turn than the concurrency cap.
+- Removing a room leaves any worktree with uncommitted changes on disk (clean ones are removed).
+- Antigravity's own rules let it write files in temp folders (and read files) without asking; it asks before other writes, commands, web access and MCP tools. The app refuses to run Antigravity agents if your `agy` settings have `"toolPermission": "always-proceed"`, or a value it doesn't know asks first. With `"proceed-in-sandbox"`, commands that run in `agy`'s sandbox go ahead without asking.
+- The first time `agy` opens a folder in the terminal, it asks whether you trust it. Answering yes adds the folder to `trustedWorkspaces` in your own `agy` settings.
+- The majordomo itself is always Claude: its tools are served in-process, which only the Claude engine can use.
+- With Antigravity, a message sent mid-turn joins the turn under way rather than starting its own.
+- Antigravity asks before every shell command, even read-only ones like `git status`, unless your `agy` settings have `"toolPermission": "proceed-in-sandbox"` and its sandbox is available (on Windows: Windows 11 24H2 with the August 2026 update or later; `agy` ignores the setting without saying so where it isn't). With the sandbox, commands run without asking but can't write files: tried on Windows 11 26H2, even writes inside the project folder were refused. A command that needs more asks to run outside the sandbox.
+- Planners aren't put in the engines' own Plan modes: Claude's ends by asking to start the work, which would skip your choice. They're told to plan only, and anything that changes files still asks you.

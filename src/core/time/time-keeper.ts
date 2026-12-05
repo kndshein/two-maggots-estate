@@ -1,0 +1,322 @@
+// Keeps the time per Linear issue, for Harvest (the person's rules):
+// - An agent counts while it works on the issue (not while it waits on a
+//   permission prompt, is queued or idle). The majordomo's replies count only
+//   for the issues they're about: its report on the issue, or a message it
+//   says is about it (about_issue, plan, delegate, issue_done).
+// - The person counts while active in the app with the issue's chat open: an
+//   agent's on the issue, or the majordomo's while the issue waits on them
+//   (from when the majordomo is told about it to their next message about it).
+//   Their messages about the issue count too.
+// - Gaps of over ten minutes without either don't count (see spans.ts).
+// - When the issue is done, its time goes to the majordomo to log, one Harvest
+//   entry per day. Work after that is rework: a new entry of its own.
+
+import type { Repos } from '../db';
+import type { AgentManager } from '../agents/agent-manager';
+import type { EventHub } from '../events/event-hub';
+import type { AgentStatus } from '../../shared/agent-events';
+import type { IssueEntry, IssueRef, IssueTime } from '../../shared/models';
+import { byDay, totalMs, type Span } from './spans';
+
+/** Statuses in which an agent is working: not starting a session, nor waiting on a permission prompt. */
+const WORKING = new Set<AgentStatus>(['thinking', 'reading', 'editing', 'running_command']);
+
+/** Who logs it: from the person's Done button the majordomo is told; its own call gets the answer back. */
+export type DoneBy = 'person' | 'majordomo';
+
+/** How often agents' work under way is saved, so a crash loses at most this much. */
+export const SAVE_EVERY_MS = 60_000;
+
+export class TimeKeeper {
+  private viewing: { agentId: string | null; focused: boolean } = { agentId: null, focused: false };
+  /** Agents working right now: on which issues, each since when. */
+  private working = new Map<string, Map<string, number>>();
+  /** The issues the majordomo's current reply is about, through any pauses for permission. */
+  private leadTurn = new Set<string>();
+  /** Issues it's been sent a report on: its next reply is about them. */
+  private leadNext = new Set<string>();
+  private leadInTurn = false;
+  private unsubscribe: () => void;
+  private saver: ReturnType<typeof setInterval>;
+
+  constructor(
+    private readonly deps: {
+      repos: Repos;
+      agents: AgentManager;
+      hub: EventHub;
+      now?: () => number;
+    },
+  ) {
+    this.unsubscribe = deps.hub.subscribe((e) => {
+      if (e.type === 'agent-event' && e.event.kind === 'status') this.status(e.agentId, e.event.status);
+      // The person wrote to an agent: about that agent's issue. To the majordomo,
+      // the majordomo says which issue it's about (about_issue).
+      if (e.type === 'message' && e.message.body.type === 'user' && !e.message.body.from) {
+        const agent = deps.agents.get(e.message.agentId);
+        if (agent && agent.role !== 'lead') this.activity(this.issueOf(agent.id), this.now());
+      }
+    });
+    deps.agents.onTurnEnd((agentId) => {
+      if (deps.agents.get(agentId)?.role !== 'lead') return;
+      this.leadInTurn = false;
+      this.leadTurn.clear();
+    });
+    this.saver = setInterval(() => this.save(), SAVE_EVERY_MS);
+    this.saver.unref?.();
+  }
+
+  /** Saves agents' work so far; each picks up from now (the spans join up again). */
+  save(): void {
+    const now = this.now();
+    for (const w of this.working.values()) {
+      for (const [id, since] of w) {
+        this.deps.repos.issueTime.addActivity(id, since, now);
+        w.set(id, now);
+      }
+    }
+  }
+
+  /** Open issues and their time so far, for the status bar. */
+  list(): IssueTime[] {
+    const now = this.now();
+    return this.deps.repos.issueTime.openIssues().map((issue) => {
+      const open = this.deps.repos.issueTime.open(issue.id);
+      const live = this.liveSpans(issue.id, now);
+      return {
+        issue: { id: issue.id, title: issue.title, url: issue.url },
+        trackedMs: totalMs([...open.spans, ...live]),
+        adjustMs: open.adjustMs,
+        asOf: now,
+        growing: live.length > 0,
+        waiting: issue.waitingSince !== null,
+      };
+    });
+  }
+
+  setViewing(agentId: string | null, focused: boolean): void {
+    const changed = agentId !== this.viewing.agentId || focused !== this.viewing.focused;
+    this.viewing = { agentId, focused };
+    // Opening a chat is using the window.
+    if (changed && focused) this.personActive();
+  }
+
+  /** The person used the window (the window sends this at most every so often while they do). */
+  personActive(): void {
+    const { agentId, focused } = this.viewing;
+    if (!focused || !agentId) return;
+    const agent = this.deps.agents.get(agentId);
+    if (!agent) return;
+    const now = this.now();
+    // Only issues still open: looking back at a done issue's chat isn't rework.
+    const open = new Set(this.deps.repos.issueTime.openIssues().map((i) => i.id));
+    const issues = agent.role === 'lead' ? this.waitingIssues() : [this.issueOf(agentId)];
+    let any = false;
+    for (const id of issues) {
+      if (!id || !open.has(id)) continue;
+      this.deps.repos.issueTime.addActivity(id, now, now);
+      any = true;
+    }
+    if (any) this.publish();
+  }
+
+  /**
+   * The person's latest message to the majordomo is about this issue (it says
+   * so with about_issue, or by planning or delegating for it): it counts, and
+   * the issue no longer waits on them.
+   */
+  about(issue: IssueRef): void {
+    const { repos, agents } = this.deps;
+    repos.issueTime.upsertIssue(issue);
+    repos.issueTime.setWaiting(issue.id, null);
+    const lead = agents.lead();
+    const wrote = lead ? lastPersonMessageAt(repos, lead.id) : undefined;
+    // A message from before the issue was last done is about that entry, not new work.
+    const done = repos.issueTime.lastCompletedAt(issue.id);
+    if (wrote === undefined || done === null || wrote > done) {
+      this.activity(issue.id, wrote ?? this.now(), { publish: false });
+    }
+    // The majordomo's reply is about it from here.
+    this.leadTurn.add(issue.id);
+    const leadWork = lead && this.working.get(lead.id);
+    if (leadWork && !leadWork.has(issue.id)) leadWork.set(issue.id, this.now());
+    this.publish();
+  }
+
+  /** The majordomo was told about the issue (plans in, a task done): it waits on the person. */
+  waitsOnPerson(issue: IssueRef): void {
+    this.deps.repos.issueTime.upsertIssue(issue);
+    this.deps.repos.issueTime.setWaiting(issue.id, this.now());
+    this.leadNext.add(issue.id);
+    this.publish();
+  }
+
+  /** Time the app couldn't see (or shouldn't have counted), added or taken off by hand. */
+  adjust(issueId: string, minutes: number): void {
+    const { issueTime } = this.deps.repos;
+    if (!issueTime.issue(issueId)) throw new Error(`No issue ${issueId}.`);
+    const now = this.now();
+    const open = issueTime.open(issueId);
+    const total = totalMs([...open.spans, ...this.liveSpans(issueId, now)]) + open.adjustMs;
+    // Taking off more than there is would hide time added later.
+    const ms = Math.max(minutes * 60_000, -total);
+    if (ms === 0) return;
+    issueTime.addManual(issueId, now, ms);
+    this.publish();
+  }
+
+  /**
+   * The issue is done: its open time becomes an entry, one Harvest entry per
+   * day. Returns what the majordomo should log, or says there's nothing.
+   */
+  async done(issueId: string, by: DoneBy): Promise<string> {
+    const { repos, agents } = this.deps;
+    const issue = repos.issueTime.issue(issueId);
+    if (!issue) throw new Error(`The app has no time for ${issueId}.`);
+    const now = this.now();
+    // Agents still on it: their time so far goes in.
+    const still: string[] = [];
+    for (const [agentId, w] of this.working) {
+      const since = w.get(issueId);
+      if (since === undefined) continue;
+      repos.issueTime.addActivity(issueId, since, now);
+      w.delete(issueId);
+      if (agents.get(agentId)?.role !== 'lead') still.push(agentId);
+    }
+    // The majordomo logging it isn't working on it any more.
+    this.leadTurn.delete(issueId);
+    this.leadNext.delete(issueId);
+    const open = repos.issueTime.open(issueId);
+    // Already done (say, the Done button, then the majordomo closing it in Linear): not a second entry.
+    if (!open.spans.length && !open.adjustMs) {
+      return `${issueId} has no time open (it was already logged when it was done), so there's nothing to log.`;
+    }
+    const days = byDay(open.spans, open.adjustMs, now);
+    const entry = repos.issueTime.complete(issueId, now, days);
+    repos.issueTime.setWaiting(issueId, null);
+    // A worker that keeps going is reworking it. (The majordomo, logging it, isn't.)
+    for (const agentId of still) {
+      this.working.get(agentId)?.set(issueId, now);
+      repos.issueTime.addActivity(issueId, now, now);
+    }
+    this.publish();
+    const text = logText(issue, entry, by);
+    if (by === 'majordomo') {
+      repos.issueTime.markSent(entry.id, now);
+      return text;
+    }
+    const lead = agents.lead();
+    if (!lead) throw new Error('There is no majordomo to log it.');
+    // Not awaited: it waits while the majordomo is mid-reply, and the button shouldn't.
+    // If it never gets there, it's sent again on the next start.
+    void this.send(lead.id, entry, text).catch(() => undefined);
+    return text;
+  }
+
+  /** Entries the majordomo never got (the app quit, or sending failed): hand them over now. */
+  resendUnsent(): void {
+    const lead = this.deps.agents.lead();
+    if (!lead) return;
+    for (const entry of this.deps.repos.issueTime.unsent()) {
+      const issue = this.deps.repos.issueTime.issue(entry.issueId);
+      if (issue) void this.send(lead.id, entry, logText(issue, entry, 'person')).catch(() => undefined);
+    }
+  }
+
+  /** Agents' work so far counts (the app is closing). */
+  close(): void {
+    clearInterval(this.saver);
+    this.save();
+    this.working.clear();
+    this.unsubscribe();
+  }
+
+  private async send(leadId: string, entry: IssueEntry, text: string): Promise<void> {
+    await this.deps.agents.send(leadId, text, { from: 'Two Maggots Estate' });
+    this.deps.repos.issueTime.markSent(entry.id, this.now());
+  }
+
+  private status(agentId: string, status: AgentStatus): void {
+    const now = this.now();
+    const was = this.working.get(agentId);
+    if (WORKING.has(status)) {
+      if (was) return;
+      const agent = this.deps.agents.get(agentId);
+      if (!agent) return;
+      if (agent.role === 'lead' && !this.leadInTurn) {
+        // A new reply: about the reports it's been sent since its last one.
+        this.leadInTurn = true;
+        this.leadTurn = new Set(this.leadNext);
+        this.leadNext.clear();
+      }
+      const issues = agent.role === 'lead' ? [...this.leadTurn] : [this.issueOf(agentId)];
+      const on = new Map(issues.filter((i): i is string => Boolean(i)).map((i) => [i, now]));
+      this.working.set(agentId, on);
+      // Opens a done issue again (rework), and shows it ticking.
+      for (const id of on.keys()) this.deps.repos.issueTime.addActivity(id, now, now);
+      if (on.size) this.publish();
+      return;
+    }
+    if (!was) return;
+    this.working.delete(agentId);
+    for (const [id, since] of was) this.deps.repos.issueTime.addActivity(id, since, now);
+    if (was.size) this.publish();
+  }
+
+  private activity(issueId: string | null, at: number, opts: { publish?: boolean } = {}): void {
+    if (!issueId) return;
+    this.deps.repos.issueTime.addActivity(issueId, at, at);
+    if (opts.publish !== false) this.publish();
+  }
+
+  /** The issue of the agent's latest task from the majordomo, if it named one. */
+  private issueOf(agentId: string): string | null {
+    const d = this.deps.repos.delegations.list({ workerAgentId: agentId })[0];
+    if (!d?.issue) return null;
+    this.deps.repos.issueTime.upsertIssue(d.issue);
+    return d.issue.id;
+  }
+
+  private waitingIssues(): string[] {
+    return this.deps.repos.issueTime
+      .openIssues()
+      .filter((i) => i.waitingSince !== null)
+      .map((i) => i.id);
+  }
+
+  /** Work under way on the issue, up to now. */
+  private liveSpans(issueId: string, now: number): Span[] {
+    return [...this.working.values()].flatMap((w) => {
+      const since = w.get(issueId);
+      return since === undefined ? [] : [[since, now] as Span];
+    });
+  }
+
+  private publish(): void {
+    this.deps.hub.publish({ type: 'time-changed', issues: this.list() });
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
+}
+
+function lastPersonMessageAt(repos: Repos, leadId: string): number | undefined {
+  const msgs = repos.messages.list(leadId);
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m?.body.type === 'user' && !m.body.from) return m.createdAt;
+  }
+  return undefined;
+}
+
+function logText(issue: IssueRef, entry: IssueEntry, by: DoneBy): string {
+  const head =
+    by === 'person'
+      ? `The person marked ${issue.id} "${issue.title}" done in the app, which has closed its time: don't call issue_done for it. Set it to its team's completed status in Linear if it isn't already.`
+      : `${issue.id} is done.`;
+  if (!entry.days.length) return `${head} No time was kept for it, so there's nothing to log.`;
+  return [
+    `${head} Log its time to Harvest now, one entry per line, on the date given, as your instructions say:`,
+    ...entry.days.map((d) => `- ${issue.id} "${issue.title}" (${issue.url}): ${d.hours} h on ${d.date}`),
+  ].join('\n');
+}

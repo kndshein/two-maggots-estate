@@ -1,0 +1,367 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { AgentManager } from '../../src/core/agents/agent-manager';
+import { createRepos, openDatabase, type Repos } from '../../src/core/db';
+import { EventHub } from '../../src/core/events/event-hub';
+import { TimeKeeper } from '../../src/core/time/time-keeper';
+import { RoomRegistry } from '../../src/core/rooms/room-registry';
+import type { AgentStatus } from '../../src/shared/agent-events';
+import type { Agent, IssueRef, MessageBody } from '../../src/shared/models';
+import { FakeEngine } from '../fakes/fake-engine';
+import { PROMPTS } from '../fakes/scripts';
+
+const MIN = 60_000;
+const ISSUE: IssueRef = { id: 'GRN-42', title: 'Build header', url: 'https://linear.app/x/issue/GRN-42' };
+const OTHER: IssueRef = { id: 'GRN-43', title: 'Footer', url: 'https://linear.app/x/issue/GRN-43' };
+
+async function until(pred: () => boolean, ms = 2000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error('condition not met in time');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+describe('time kept per issue', () => {
+  let dir: string;
+  let repos: Repos;
+  let hub: EventHub;
+  let agents: AgentManager;
+  let time: TimeKeeper;
+  let majordomo: Agent;
+  let pip: Agent;
+  let now: number;
+
+  const tick = (ms: number) => (now += ms);
+  const status = (agent: Agent, s: AgentStatus) =>
+    hub.publish({ type: 'agent-event', agentId: agent.id, event: { kind: 'status', status: s } });
+  const minutes = (id = ISSUE.id) => {
+    const t = time.list().find((x) => x.issue.id === id);
+    return t ? (t.trackedMs + t.adjustMs) / MIN : undefined;
+  };
+  const task = (worker: Agent, issue: IssueRef | undefined) =>
+    repos.delegations.create({
+      leadAgentId: majordomo.id,
+      workerAgentId: worker.id,
+      goalId: 'g',
+      task: 't',
+      issue,
+    });
+  const totalOpen = () => {
+    const spans = repos.issueTime.open(ISSUE.id).spans;
+    return spans.reduce((t, [a, b]) => t + b - a, 0) / MIN;
+  };
+  const toMajordomo = () =>
+    repos.messages
+      .list(majordomo.id)
+      .map((m) => m.body)
+      .filter((b): b is Extract<MessageBody, { type: 'user' }> => b.type === 'user' && Boolean(b.from));
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'estate-time-'));
+    mkdirSync(join(dir, 'garden'));
+    repos = createRepos(openDatabase(':memory:'));
+    hub = new EventHub();
+    const rooms = new RoomRegistry(repos.rooms);
+    const garden = rooms.createWorkspaceRoom({ path: join(dir, 'garden'), name: 'Garden' });
+    agents = new AgentManager({
+      repos,
+      rooms,
+      hub,
+      engines: { claude: new FakeEngine() },
+      loginStatus: () => ({ ok: true, detail: 'ok' }),
+      leadDir: join(dir, 'majordomo'),
+    });
+    majordomo = agents.ensureLead();
+    pip = await agents.create({ roomId: garden.id, name: 'Pip' });
+    now = new Date(2026, 11, 3, 10).getTime();
+    time = new TimeKeeper({ repos, agents, hub, now: () => now });
+  });
+
+  afterEach(async () => {
+    time.close();
+    await agents.shutdown();
+    repos.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("counts an agent's work on its issue, but not while it waits on a permission prompt", () => {
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    tick(20 * MIN);
+    expect(time.list()[0]).toMatchObject({ issue: ISSUE, growing: true });
+    expect(minutes()).toBe(20);
+    status(pip, 'waiting_permission');
+    tick(30 * MIN); // Nobody answered for half an hour.
+    status(pip, 'editing');
+    tick(5 * MIN);
+    status(pip, 'idle');
+    expect(minutes()).toBe(25);
+    expect(time.list()[0]?.growing).toBe(false);
+  });
+
+  it('counts a gap only when someone was active again within ten minutes', () => {
+    task(pip, ISSUE);
+    time.about(ISSUE); // As delegating it does.
+    time.setViewing(pip.id, true);
+    tick(8 * MIN);
+    time.personActive(); // 8 minutes later: counts.
+    tick(25 * MIN);
+    time.personActive(); // 25 minutes later: the gap doesn't.
+    tick(MIN);
+    time.personActive();
+    expect(minutes()).toBe(9);
+  });
+
+  it("counts the person only with the issue's chat open and the window in front", () => {
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    status(pip, 'idle'); // Opens the issue.
+    time.setViewing(majordomo.id, true); // Another chat: GRN-42 isn't waiting on them.
+    tick(11 * MIN);
+    time.personActive();
+    time.setViewing(pip.id, false); // Pip's chat, but another window in front.
+    tick(11 * MIN);
+    time.personActive();
+    expect(minutes()).toBe(0);
+    time.setViewing(pip.id, true);
+    tick(5 * MIN);
+    time.personActive();
+    expect(minutes()).toBe(5);
+  });
+
+  it("counts reading in the majordomo's chat while the issue waits on the person, until they write about it", () => {
+    time.waitsOnPerson(ISSUE);
+    time.setViewing(majordomo.id, true);
+    tick(4 * MIN);
+    time.personActive();
+    expect(minutes()).toBe(4);
+    expect(time.list()[0]?.waiting).toBe(true);
+    // Their next message about it counts, and ends the wait.
+    tick(MIN);
+    time.about(ISSUE);
+    expect(time.list()[0]?.waiting).toBe(false);
+    expect(minutes()).toBe(5);
+    tick(3 * MIN);
+    time.personActive(); // Now the majordomo's chat doesn't count for it.
+    expect(minutes()).toBe(5);
+  });
+
+  it("counts the person's messages to an agent for its issue", async () => {
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    status(pip, 'idle');
+    tick(6 * MIN);
+    await agents.send(pip.id, 'One more thing.');
+    expect(minutes()).toBe(6);
+  });
+
+  it('a task without an issue keeps no time; different issues each get their full time', () => {
+    task(pip, undefined);
+    status(pip, 'thinking');
+    tick(10 * MIN);
+    status(pip, 'idle');
+    expect(time.list()).toEqual([]);
+
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    time.waitsOnPerson(OTHER);
+    time.setViewing(majordomo.id, true);
+    tick(10 * MIN);
+    time.personActive();
+    status(pip, 'idle');
+    expect(minutes(ISSUE.id)).toBe(10);
+    expect(minutes(OTHER.id)).toBe(10);
+  });
+
+  it('adds and takes off time by hand, never below nothing', () => {
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    tick(10 * MIN);
+    status(pip, 'idle');
+    time.adjust(ISSUE.id, 15);
+    expect(minutes()).toBe(25);
+    time.adjust(ISSUE.id, -15);
+    time.adjust(ISSUE.id, -15);
+    expect(minutes()).toBe(0);
+    expect(time.list()[0]?.adjustMs).toBe(-10 * MIN);
+  });
+
+  it('when done, hands the majordomo one entry per day; rework later is an entry of its own', async () => {
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    tick(90 * MIN);
+    status(pip, 'idle');
+    const text = await time.done(ISSUE.id, 'majordomo');
+    expect(text).toMatch(
+      /GRN-42 "Build header" \(https:\/\/linear\.app\/x\/issue\/GRN-42\): 1\.5 h on 2026-12-03/,
+    );
+    expect(time.list()).toEqual([]);
+    // Looking back at Pip's chat isn't rework.
+    time.setViewing(pip.id, true);
+    tick(MIN);
+    time.personActive();
+    expect(time.list()).toEqual([]);
+
+    // Rework the next day.
+    tick(24 * 60 * MIN);
+    status(pip, 'thinking');
+    tick(30 * MIN);
+    status(pip, 'idle');
+    expect(minutes()).toBe(30);
+    expect(await time.done(ISSUE.id, 'majordomo')).toMatch(/0\.5 h on 2026-12-04/);
+  });
+
+  it("from the person's Done button, tells the majordomo to close it in Linear and log it", async () => {
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    tick(30 * MIN);
+    status(pip, 'idle');
+    await time.done(ISSUE.id, 'person');
+    await until(() => toMajordomo().length === 1);
+    expect(toMajordomo()[0]?.text).toMatch(
+      /marked GRN-42 "Build header" done[\s\S]*completed status in Linear[\s\S]*0\.5 h on 2026-12-03/,
+    );
+    await until(() => repos.issueTime.unsent().length === 0);
+  });
+
+  it("an agent still at work when it's done: its time so far goes in, the rest is rework", async () => {
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    tick(20 * MIN);
+    expect(await time.done(ISSUE.id, 'majordomo')).toMatch(/0\.33 h/);
+    tick(10 * MIN);
+    status(pip, 'idle');
+    expect(minutes()).toBe(10);
+  });
+
+  it("the majordomo logging it mid-turn isn't rework", async () => {
+    time.waitsOnPerson(ISSUE);
+    status(majordomo, 'thinking');
+    tick(2 * MIN);
+    await time.done(ISSUE.id, 'majordomo');
+    tick(2 * MIN);
+    status(majordomo, 'idle');
+    expect(time.list()).toEqual([]);
+  });
+
+  it('saves work under way every so often, so a crash loses little', () => {
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    tick(30 * MIN);
+    time.save();
+    tick(30 * MIN);
+    time.save();
+    // What a crash leaves in the database: the hour so far, as one stretch.
+    expect(totalOpen()).toBe(60);
+    expect(minutes()).toBe(60);
+  });
+
+  it('done twice (the Done button, then the majordomo) logs once', async () => {
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    tick(30 * MIN);
+    status(pip, 'idle');
+    await time.done(ISSUE.id, 'person');
+    expect(await time.done(ISSUE.id, 'majordomo')).toMatch(/nothing to log/);
+    expect(repos.db.prepare('SELECT COUNT(*) AS n FROM issue_entries').get()).toEqual({ n: 1 });
+  });
+
+  it("the person's message from before the issue was done doesn't reopen it", async () => {
+    now = Date.now(); // Messages carry the real clock.
+    time.about(ISSUE);
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    status(pip, 'idle');
+    await agents.send(majordomo.id, 'GRN-42 is done.').catch(() => undefined);
+    tick(MIN);
+    await time.done(ISSUE.id, 'majordomo');
+    tick(MIN);
+    time.about(ISSUE); // The majordomo, still on that message.
+    expect(time.list()).toEqual([]);
+  });
+
+  it("counts the majordomo's replies only for the issues they're about", async () => {
+    const replies = () => repos.messages.list(majordomo.id).filter((m) => m.body.type === 'turn_end').length;
+    const reply = async (text: string) => {
+      const before = replies();
+      await agents.send(majordomo.id, text);
+      await until(() => replies() > before);
+    };
+    const marks = (id: string) => repos.issueTime.open(id).spans.length;
+    time.waitsOnPerson(ISSUE);
+    time.waitsOnPerson(OTHER);
+    // Its reply to the reports: about both.
+    await reply('Plans are in.');
+    const [x, y] = [marks(ISSUE.id), marks(OTHER.id)];
+    expect(x).toBeGreaterThan(0);
+    expect(y).toBeGreaterThan(0);
+    // Both still wait on the person, but this reply is about neither.
+    tick(30 * MIN);
+    await reply('What time is it?');
+    expect([marks(ISSUE.id), marks(OTHER.id)]).toEqual([x, y]);
+  });
+
+  it('a report that comes mid-reply counts toward its own reply, not the one under way', async () => {
+    const marks = () => repos.issueTime.open(ISSUE.id).spans.length;
+    await agents.send(majordomo.id, PROMPTS.long);
+    await until(() => repos.agents.get(majordomo.id)?.status === 'thinking');
+    // Pip finishes ME-42 while the majordomo is busy with something else.
+    time.waitsOnPerson(ISSUE);
+    const report = agents.send(majordomo.id, 'Pip finished GRN-42.', { from: 'Pip' });
+    tick(20 * MIN);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(marks()).toBe(0);
+    await agents.interrupt(majordomo.id);
+    await report;
+    await until(() => marks() > 0);
+    // Only its own reply, which started after the other one ended.
+    expect(repos.issueTime.open(ISSUE.id).spans.every(([s]) => s >= now)).toBe(true);
+  });
+
+  it('two reports that wait together each count toward their own reply', async () => {
+    await agents.send(majordomo.id, PROMPTS.long);
+    await until(() => repos.agents.get(majordomo.id)?.status === 'thinking');
+    const start = now;
+    const first = agents.send(majordomo.id, 'Pip finished GRN-42.', {
+      from: 'Pip',
+      onDeliver: () => time.waitsOnPerson(ISSUE),
+    });
+    const second = agents.send(majordomo.id, 'Moss finished GRN-43.', {
+      from: 'Moss',
+      onDeliver: () => {
+        tick(30 * MIN); // The first one's reply took a while.
+        time.waitsOnPerson(OTHER);
+      },
+    });
+    await agents.interrupt(majordomo.id);
+    await Promise.all([first, second]);
+    await until(() => repos.issueTime.open(OTHER.id).spans.length > 0);
+    // GRN-43 counts only from its own reply, not the first report's.
+    expect(repos.issueTime.open(OTHER.id).spans.every(([s]) => s >= start + 30 * MIN)).toBe(true);
+    expect(repos.issueTime.open(ISSUE.id).spans.some(([s]) => s < start + 30 * MIN)).toBe(true);
+  });
+
+  it('keeps entries the majordomo never got, and hands them over on the next start', async () => {
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    tick(30 * MIN);
+    status(pip, 'idle');
+    const open = repos.issueTime.open(ISSUE.id);
+    repos.issueTime.complete(ISSUE.id, now, [{ date: '2026-12-03', hours: open.spans.length ? 0.5 : 0 }]);
+    expect(repos.issueTime.unsent()).toHaveLength(1);
+    time.resendUnsent();
+    await until(() => repos.issueTime.unsent().length === 0);
+    expect(toMajordomo()[0]?.text).toMatch(/0\.5 h on 2026-12-03/);
+  });
+
+  it("an agent's work so far counts when the app closes", () => {
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    tick(12 * MIN);
+    time.close();
+    expect(repos.issueTime.open(ISSUE.id).spans).toEqual([[now - 12 * MIN, now]]);
+  });
+});

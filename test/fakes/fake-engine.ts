@@ -9,6 +9,7 @@ import type {
   AgentStatus,
   EngineInfo,
   LoginStatus,
+  PermissionMode,
   StartOptions,
 } from '../../src/core/engines/types';
 import { isToolPrompt, PROMPTS } from './scripts';
@@ -30,6 +31,8 @@ export class FakeEngine implements EngineInfo {
     mcpTools: false,
   };
   readonly started: StartOptions[] = [];
+  /** Every session it started, in order. */
+  readonly sessions: FakeSession[] = [];
 
   constructor(private readonly opts: FakeEngineOptions = {}) {}
 
@@ -43,11 +46,13 @@ export class FakeEngine implements EngineInfo {
 
   async start(opts: StartOptions): Promise<AgentSession> {
     this.started.push(opts);
-    return new FakeSession(opts, this.opts.tickMs ?? 1);
+    const session = new FakeSession(opts, this.opts.tickMs ?? 1);
+    this.sessions.push(session);
+    return session;
   }
 }
 
-class FakeSession implements AgentSession {
+export class FakeSession implements AgentSession {
   readonly events = new AsyncQueue<AgentEvent>();
   readonly sessionId: Promise<string>;
   private id: string;
@@ -103,7 +108,7 @@ class FakeSession implements AgentSession {
 
     if (isToolPrompt(text)) {
       const toolUseId = `tool-${randomUUID()}`;
-      const input = { command: 'echo twerk-contract' };
+      const input = { command: 'echo estate-contract' };
       this.emit({ kind: 'tool_start', toolUseId, tool: 'Bash', input });
       const requestId = randomUUID();
       const decision = this.opts.onPermission({ requestId, agentId: this.opts.agentId, tool: 'Bash', input });
@@ -113,9 +118,9 @@ class FakeSession implements AgentSession {
       if (d.behavior === 'allow') {
         this.setStatus('running_command');
         await this.tick();
-        this.emit({ kind: 'tool_end', toolUseId, ok: true, summary: 'twerk-contract' });
+        this.emit({ kind: 'tool_end', toolUseId, ok: true, summary: 'estate-contract' });
         this.setStatus('thinking');
-        this.emit({ kind: 'assistant_text', text: 'It printed twerk-contract.' });
+        this.emit({ kind: 'assistant_text', text: 'It printed estate-contract.' });
       } else {
         this.emit({ kind: 'tool_end', toolUseId, ok: false, summary: d.message });
         this.setStatus('thinking');
@@ -124,7 +129,7 @@ class FakeSession implements AgentSession {
       return this.endTurn('success');
     }
 
-    if (text === PROMPTS.long) {
+    if (text.startsWith(PROMPTS.long)) {
       for (let i = 1; i <= 400; i++) {
         if (this.interrupted || this.ended) return this.endTurn('interrupted');
         this.emit({ kind: 'assistant_text', text: `${i}\n`, partial: true });
@@ -137,7 +142,7 @@ class FakeSession implements AgentSession {
       this.emit({ kind: 'assistant_text', text: chunk, partial: true });
       await this.tick();
     }
-    this.emit({ kind: 'assistant_text', text: text === PROMPTS.hello ? 'pong' : `echo: ${text}` });
+    this.emit({ kind: 'assistant_text', text: text.startsWith(PROMPTS.hello) ? 'pong' : `echo: ${text}` });
     this.endTurn('success');
   }
 
@@ -148,6 +153,13 @@ class FakeSession implements AgentSession {
 
   async interrupt(): Promise<void> {
     this.interrupted = true;
+  }
+
+  /** The modes it was switched to, in order. */
+  readonly modes: PermissionMode[] = [];
+
+  async setPermissionMode(mode: PermissionMode): Promise<void> {
+    this.modes.push(mode);
   }
 
   async stop(): Promise<void> {
