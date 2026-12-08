@@ -216,7 +216,7 @@ describe('AgentManager', () => {
       await capped.send(a.id, PROMPTS.long);
       await capped.send(b.id, 'Start ME-2', {
         from: 'Majordomo',
-        newIssue: { previous: 'ME-1', next: 'ME-2' },
+        newIssue: 'ME-2',
       });
       // Its old session ended as the task came, though the task waits.
       expect(repos.agents.get(b.id)?.sessionId).toBeNull();
@@ -226,12 +226,28 @@ describe('AgentManager', () => {
       const fresh = engine.started.at(-1)!;
       expect(fresh.agentId).toBe(b.id);
       expect(fresh.resumeSessionId).toBeUndefined();
-      expect(fresh.systemPromptAppend).toContain('You worked on ME-1 in an earlier session.');
+      expect(fresh.systemPromptAppend).toContain('This task is for ME-2, another issue');
       expect(fresh.systemPromptAppend).toContain('You: pong');
       expect(fresh.systemPromptAppend).not.toContain('Start ME-2');
     } finally {
       await capped.shutdown();
     }
+  });
+
+  it('recaps for the issue a fresh session really starts on, after a hand-off that failed', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, PROMPTS.hello);
+    await until(() => transcript(agent.id).some((m) => m.type === 'turn_end'));
+    login = { ok: false, detail: 'logged out' };
+    await expect(
+      manager.send(agent.id, 'Start ME-2', { from: 'Majordomo', newIssue: 'ME-2' }),
+    ).rejects.toThrow();
+    login = { ok: true, detail: 'ok' };
+    await manager.send(agent.id, 'Back to ME-1', { from: 'Majordomo', newIssue: 'ME-1' });
+    const fresh = engine.started.at(-1)!;
+    expect(fresh.resumeSessionId).toBeUndefined();
+    expect(fresh.systemPromptAppend).toContain('This task is for ME-1');
+    expect(fresh.systemPromptAppend).not.toContain('ME-2');
   });
 
   it('starts queued turns at once when the cap goes up, and stops nothing when it goes down', async () => {

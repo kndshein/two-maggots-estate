@@ -141,7 +141,7 @@ describe('LeadService (the majordomo’s tools)', () => {
     expect(engine.started).toHaveLength(starts + 1);
     expect(fresh.resumeSessionId).toBeUndefined();
     expect(fresh.systemPromptAppend).toContain(
-      'You worked on ME-1 in an earlier session. This task is for ME-2, so it starts a fresh session.',
+      "This task is for ME-2, another issue than your earlier session's, so it starts a fresh session.",
     );
     expect(fresh.systemPromptAppend).toContain('You: pong');
     // The recap is what came before: the new task is its first message, not part of the recap.

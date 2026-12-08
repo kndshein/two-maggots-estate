@@ -108,11 +108,11 @@ export interface SendOptions {
   /** Called once it's in the agent's transcript and on its way: for the majordomo, maybe after a wait. */
   onDeliver?: () => void;
   /**
-   * Work on another Linear issue than the agent's session was for (ids): it
+   * Work on another Linear issue (its id) than the agent's session was for: it
    * starts on a fresh session with a recap, so the old issue's context isn't
    * carried (and re-read on every call) through the new one.
    */
-  newIssue?: { previous: string; next: string };
+  newIssue?: string;
 }
 
 export interface AgentManagerDeps {
@@ -144,6 +144,8 @@ export class AgentManager {
   private queue: Array<{ agentId: string; texts: string[] }> = [];
   /** Recaps for fresh sessions not started yet, taken when the old session ended. */
   private recaps = new Map<string, string>();
+  /** Sessions being ended for a new issue: anything sent meanwhile waits for the fresh one. */
+  private resets = new Map<string, Promise<void>>();
   /**
    * The majordomo's queue: messages that came while it was mid-reply, oldest
    * first, the person's and the app's alike. The engine decides whether a
@@ -466,8 +468,19 @@ export class AgentManager {
 
   private async deliver(agent: Agent, text: string, opts: SendOptions): Promise<void> {
     const agentId = agent.id;
+    const resetting = this.resets.get(agentId);
+    if (resetting) {
+      await resetting;
+      agent = this.requireAgent(agentId);
+    }
     if (opts.newIssue && agent.role !== 'lead' && !this.isBusy(agentId)) {
-      await this.endSessionForIssue(agent, opts.newIssue);
+      const reset = this.endSessionForIssue(agent, opts.newIssue);
+      this.resets.set(agentId, reset);
+      try {
+        await reset;
+      } finally {
+        if (this.resets.get(agentId) === reset) this.resets.delete(agentId);
+      }
       agent = this.requireAgent(agentId);
     }
     const userMsg: MessageBody = {
@@ -522,25 +535,31 @@ export class AgentManager {
    * fresh one, with a recap of the chat so far, taken now: a task that waits for
    * a slot is in the chat by the time the session starts.
    */
-  private async endSessionForIssue(agent: Agent, issue: { previous: string; next: string }): Promise<void> {
-    const live = this.live.get(agent.id);
-    if (!agent.sessionId && !live) return;
+  private async endSessionForIssue(agent: Agent, issue: string): Promise<void> {
     const recap = this.recap(
       agent.id,
-      `You worked on ${issue.previous} in an earlier session. This task is for ${issue.next}, so it starts a fresh session. This is how the earlier one ended:`,
+      `This task is for ${issue}, another issue than your earlier session's, so it starts a fresh session. This is how the earlier one ended:`,
     );
+    const live = this.live.get(agent.id);
     if (live) {
-      await this.stop(agent.id).catch(() => undefined);
+      const stopped = await this.stop(agent.id).then(
+        () => true,
+        () => false,
+      );
+      // A session that won't stop gets the task, rather than a second session beside it.
+      if (!stopped) return;
       // Its end (status, turn bookkeeping) must be over before the new session's turn begins.
       await live.pumping;
     }
-    this.deps.repos.agents.setSessionId(agent.id, null);
+    if (agent.sessionId) this.deps.repos.agents.setSessionId(agent.id, null);
+    // Replaces one left by a hand-off that never started, which named another issue.
     if (recap) this.recaps.set(agent.id, recap);
     else this.recaps.delete(agent.id);
   }
 
   /** Starts (or resumes) the agent's session without sending anything. */
   async resume(agentId: string): Promise<void> {
+    await this.resets.get(agentId);
     await this.ensureSession(this.requireAgent(agentId));
   }
 

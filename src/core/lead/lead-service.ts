@@ -911,9 +911,7 @@ export class LeadService {
     // Its session is taken to be for the issue it was last handed work on; another issue starts afresh.
     const sessionIssue = repos.delegations.list({ workerAgentId: worker.id }).find((x) => x.issue)?.issue;
     const newIssue =
-      args.issue && sessionIssue && sessionIssue.id !== args.issue.id
-        ? { previous: sessionIssue.id, next: args.issue.id }
-        : undefined;
+      args.issue && sessionIssue && sessionIssue.id !== args.issue.id ? args.issue.id : undefined;
     // Queued work leaves the queue as its delegation is written: a quit between can't leave both.
     const d = repos.db.transaction(() => {
       if (ctx.queued) repos.workQueue.remove(ctx.queued.id);
