@@ -68,8 +68,9 @@ export function parseUsage(output: string): LoginStatus {
 const SAFE_TOOL_PERMISSION = new Set(['request-review', 'strict', 'proceed-in-sandbox']);
 
 /**
- * The person's own agy settings could approve actions by themselves, and the
- * app can't override that per session. Returns why it can't run, if so.
+ * The person's own agy settings could approve every action unchecked (say,
+ * `always-proceed`), and the app can't override that per session. That's
+ * not auto mode, where each action is still checked. Returns why it can't run, if so.
  * Reads only `toolPermission` from settings.json, never any credentials.
  */
 export function unsafeSettings(
@@ -83,5 +84,5 @@ export function unsafeSettings(
   }
   if (value === undefined || (typeof value === 'string' && SAFE_TOOL_PERMISSION.has(value))) return undefined;
   const shown = JSON.stringify(value);
-  return `Your Antigravity settings have "toolPermission": ${shown.slice(0, 100)}, which may run actions without asking. Two Maggots Estate only runs agents that ask you first. Change it with /config in \`agy\` (or remove it from ${file}).`;
+  return `Your Antigravity settings have "toolPermission": ${shown.slice(0, 100)}, which may approve every action unchecked. Two Maggots Estate only runs agents whose actions are checked, by you or by auto mode. Change it with /config in \`agy\` (or remove it from ${file}).`;
 }

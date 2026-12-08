@@ -6,6 +6,7 @@ import type { AcpTransport } from '../acp/connection';
 import { processTransport } from '../acp/process-transport';
 import { AcpSession, type AcpFlavour } from '../acp/session';
 import { findExecutable } from '../executable';
+import { DEFAULT_PERMISSION_MODE } from '../types';
 import type {
   AgentSession,
   EngineInfo,
@@ -29,6 +30,7 @@ export interface AntigravityEngineDeps {
 
 /** agy's `agentMode` setting for each of the app's permission modes. */
 const TERMINAL_MODE: Record<PermissionMode, string> = {
+  auto: 'auto',
   default: '',
   acceptEdits: 'accept-edits',
   plan: 'plan',
@@ -42,8 +44,7 @@ const tierOf = (result: Record<string, unknown>): unknown =>
 
 export const ANTIGRAVITY_FLAVOUR: Omit<AcpFlavour, 'handshakeTimeoutMs'> = {
   displayName: 'Antigravity',
-  // Never 'auto': there a classifier approves actions.
-  modes: { default: 'default', acceptEdits: 'accept-edits', plan: 'plan' },
+  modes: { auto: 'auto', default: 'default', acceptEdits: 'accept-edits', plan: 'plan' },
   sessionMeta: (opts: StartOptions) =>
     opts.systemPromptAppend
       ? { antigravity: { systemPrompt: { append: opts.systemPromptAppend } } }
@@ -113,12 +114,11 @@ export class AntigravityEngine implements EngineInfo {
   terminalCommand(opts: TerminalOptions): { file: string; args: string[] } {
     const blocked = this.terminalBlocked();
     if (blocked) throw new Error(blocked);
-    // The TUI starts in the person's own default mode, which may be 'auto' (a
-    // classifier approves actions): start it in the agent's mode instead. ""
-    // is agy's standard, ask-first mode, which --mode has no value for.
+    // The TUI starts in the person's own default mode: start it in the agent's
+    // mode instead. "" is agy's standard, ask-first mode, which --mode has no value for.
     const args = [
       '--settings',
-      JSON.stringify({ agentMode: TERMINAL_MODE[opts.permissionMode ?? 'default'] }),
+      JSON.stringify({ agentMode: TERMINAL_MODE[opts.permissionMode ?? DEFAULT_PERMISSION_MODE] }),
     ];
     if (opts.model) args.push('--model', opts.model);
     if (opts.sessionId) args.push('--conversation', opts.sessionId);

@@ -3,8 +3,10 @@
 // their answers. Every hand-off is logged in `delegations`, and when a worker's
 // turn ends the majordomo gets a message, so it never has to poll.
 //
-// Guardrails: only the majordomo gets these tools (one level deep); nothing
-// here can answer a permission prompt; at most 5 agents per goal and 5 tasks
+// Guardrails: only the majordomo gets these tools (one level deep); it may
+// answer a worker's tool prompt for the person, but never approve a plan (an
+// agent asking to leave plan mode, a planner's tools, or work after a plan the
+// person hasn't replied to); at most 5 agents per goal and 5 tasks
 // out at once per engine; an agent that fails 3 tasks in a row needs the person.
 //
 // Plan first, then work (the person's way of working): `plan` asks a Claude
@@ -15,7 +17,12 @@
 
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { MAJORDOMO_NAME, type AgentManager, type TurnResult } from '../agents/agent-manager';
+import {
+  MAJORDOMO_NAME,
+  type AgentManager,
+  type OpenPermission,
+  type TurnResult,
+} from '../agents/agent-manager';
 import type { Repos } from '../db';
 import type { AppTool, EngineId } from '../engines/types';
 import { AVAILABLE_ENGINES } from '../../shared/agent-events';
@@ -96,6 +103,7 @@ export class LeadService {
     },
   ) {
     deps.agents.onTurnEnd((agentId, result) => this.turnEnded(agentId, result));
+    deps.agents.onPermissionPrompt((p) => this.promptOpened(p));
   }
 
   tools(): AppTool[] {
@@ -109,7 +117,7 @@ export class LeadService {
       {
         name: 'list_agents',
         description:
-          'Lists the agents (not you) with their room, engine, status, git branch, the task they are on (currentTask) and the last task you gave them (lastTask). Also lists the engines agents can run on and whether each is ready.',
+          'Lists the agents (not you) with their room, engine, status, git branch, the task they are on (currentTask), the last task you gave them (lastTask) and any tool permission prompts waiting on an answer (permissionPrompts). Also lists the engines agents can run on and whether each is ready.',
         input: {},
         run: async () => json({ agents: this.listAgents(), engines: this.deps.agents.engines() }),
       },
@@ -154,7 +162,8 @@ export class LeadService {
       },
       {
         name: 'check',
-        description: "A delegation's status and the agent's latest reply.",
+        description:
+          "A delegation's status, the agent's latest reply, and any tool permission prompts it waits on.",
         input: { delegationId: z.string().min(1).max(100) },
         run: async (a) => json(this.check(String(a.delegationId))),
       },
@@ -205,7 +214,65 @@ export class LeadService {
           return `The person answered: ${answer}`;
         },
       },
+      {
+        name: 'answer_permission',
+        description:
+          "Answers a tool permission prompt for the person, on work you handed out to an agent in auto mode (list_agents and check show open prompts, with the auto-mode classifier's reason; onlyThePerson says why one isn't yours to answer). Allow only what is clearly part of the task the person gave; deny, or leave it to the person, when it's risky, irreversible or outside it. It refuses plans (an agent asking to go ahead with its plan, or a planner's tools), the person's own ask rules, Linear and Harvest actions, and agents set to ask the person. The agent's chat notes that you answered.",
+        input: {
+          requestId: z.string().min(1).max(100).describe('From the prompt in list_agents or check.'),
+          allow: z.boolean(),
+          reason: z.string().max(500).optional().describe('Why, for the agent and the person.'),
+        },
+        run: async (a) => {
+          const requestId = String(a.requestId);
+          const open = this.deps.agents.openPermissions().find((p) => p.requestId === requestId);
+          const notYours = open && this.notYours(open);
+          // Denying a planner's tool keeps it planning; anything else not yours is the person's call.
+          if (
+            notYours &&
+            !(a.allow === false && this.planning(open.agentId) && !this.deps.agents.onlyThePerson(open))
+          ) {
+            throw new Error(`${notYours}: leave it to them.`);
+          }
+          const p = this.deps.agents.answerPermissionForPerson(
+            requestId,
+            Boolean(a.allow),
+            a.reason as string | undefined,
+          );
+          return `${a.allow ? 'Allowed' : 'Denied'} ${p.agentName}'s ${p.tool}.`;
+        },
+      },
     ];
+  }
+
+  /** An agent's open permission prompts, for the majordomo to see or answer. */
+  private openPrompts(agentId: string) {
+    return this.deps.agents.openPermissions(agentId).map((p) => ({
+      requestId: p.requestId,
+      tool: p.tool,
+      ...(p.title ? { title: p.title } : {}),
+      ...(p.reason ? { reason: p.reason } : {}),
+      input: clip(JSON.stringify(p.input) ?? '', 1500),
+      ...((n) => (n ? { onlyThePerson: n } : {}))(this.notYours(p)),
+    }));
+  }
+
+  /**
+   * Why the majordomo may not answer this prompt, if so: the person's own
+   * (AgentManager.onlyThePerson), a planner's (approving its tools could start
+   * work before the person chose), or not on work the majordomo handed out.
+   */
+  private notYours(p: OpenPermission): string | undefined {
+    const only = this.deps.agents.onlyThePerson(p);
+    if (only) return only;
+    if (this.planning(p.agentId)) {
+      return `${p.agentName} is only planning, and the person hasn't chosen a plan yet, so only they answer its prompts`;
+    }
+    const work = this.deps.repos.delegations
+      .list({ workerAgentId: p.agentId, status: 'running' })
+      .some((d) => d.phase === 'work');
+    if (!work) return `${p.agentName} isn't on a task you handed out, so only the person answers its prompts`;
+    return undefined;
   }
 
   listRooms() {
@@ -236,6 +303,7 @@ export class LeadService {
         branch: a.branch,
         currentTask: last?.status === 'running' ? last.task : null,
         lastTask: last ? clip(last.task, 300) : null,
+        permissionPrompts: this.openPrompts(a.id),
       };
     });
   }
@@ -542,6 +610,7 @@ export class LeadService {
       agent: worker?.name ?? '(archived)',
       agentStatus: worker?.status ?? null,
       latestReply: latest ? clip(latest, 2000) : null,
+      permissionPrompts: worker ? this.openPrompts(worker.id) : [],
     };
   }
 
@@ -570,6 +639,34 @@ export class LeadService {
     const worker = this.deps.agents.get(d.workerAgentId);
     if (worker) await this.deps.agents.interrupt(worker.id);
     return `Cancelled. ${worker?.name ?? 'The agent'} was interrupted.`;
+  }
+
+  /** The agent is on a plan you handed it: approving its tools could start work before the person chose. */
+  private planning(agentId: string): boolean {
+    return this.deps.repos.delegations
+      .list({ workerAgentId: agentId, status: 'running' })
+      .some((d) => d.phase === 'plan');
+  }
+
+  /**
+   * A worker on a task you handed out waits on a tool prompt the majordomo
+   * may answer: tell it. Others wait for the person (see notYours).
+   */
+  private promptOpened(p: OpenPermission): void {
+    const { agents, repos } = this.deps;
+    if (this.notYours(p)) return;
+    const d = repos.delegations.list({ workerAgentId: p.agentId, status: 'running' })[0];
+    const lead = d && agents.get(d.leadAgentId);
+    if (!d || !lead) return;
+    const text = [
+      `${p.agentName} is waiting on a tool permission prompt in delegation ${d.id}: ${p.title ?? p.tool}.`,
+      p.reason ? `Why auto mode asks: ${p.reason}` : '',
+      `Request id: ${p.requestId}. Input: ${clip(JSON.stringify(p.input) ?? '', 1500)}`,
+      'Answer it with answer_permission if it clearly belongs to the task the person gave; otherwise leave it to the person and say so.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    agents.send(lead.id, text, { from: p.agentName }).catch(() => undefined);
   }
 
   /** A worker's turn ended: close its delegation and tell the majordomo. */

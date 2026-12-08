@@ -18,7 +18,27 @@ export interface FakeEngineOptions {
   login?: LoginStatus;
   /** Delay between scripted events, in ms. */
   tickMs?: number;
+  /** Modes a live session refuses to switch to. */
+  refuseModes?: PermissionMode[];
+  /** Every send fails, as a session that has ended would. */
+  failSends?: boolean;
 }
+
+/** Prompts only this fake understands. */
+export const FAKE_PROMPTS = {
+  /** Asks permission to leave plan mode (to go ahead with its plan). */
+  planApproval: 'FAKE: ask to go ahead with the plan',
+  /** Auto mode's classifier blocks a Bash call. */
+  blocked: 'FAKE: try a blocked command',
+  /** Says it runs in another mode than the one set. */
+  fallback: 'FAKE: fall back to asking',
+  /** Asks permission for a Linear action, which only the person may answer. */
+  connector: 'FAKE: delete a Linear comment',
+  /** The person approved its plan: it leaves plan mode for the ask-first one. */
+  leavePlan: 'FAKE: leave plan mode',
+  /** Asks permission, then stops waiting on it (as Claude does when it cancels the call). */
+  cancelledPrompt: 'FAKE: ask, then give up',
+} as const;
 
 export class FakeEngine implements EngineInfo {
   readonly id = 'claude' as const;
@@ -46,7 +66,12 @@ export class FakeEngine implements EngineInfo {
 
   async start(opts: StartOptions): Promise<AgentSession> {
     this.started.push(opts);
-    const session = new FakeSession(opts, this.opts.tickMs ?? 1);
+    const session = new FakeSession(
+      opts,
+      this.opts.tickMs ?? 1,
+      this.opts.refuseModes ?? [],
+      this.opts.failSends,
+    );
     this.sessions.push(session);
     return session;
   }
@@ -65,6 +90,8 @@ export class FakeSession implements AgentSession {
   constructor(
     private readonly opts: StartOptions,
     private readonly tickMs: number,
+    private readonly refuseModes: PermissionMode[] = [],
+    private readonly failSends = false,
   ) {
     this.id = opts.resumeSessionId ?? `fake-${randomUUID()}`;
     this.sessionId = new Promise((resolve) => {
@@ -91,7 +118,7 @@ export class FakeSession implements AgentSession {
   }
 
   async send(text: string): Promise<void> {
-    if (this.ended) throw new Error('This session has ended');
+    if (this.ended || this.failSends) throw new Error('This session has ended');
     // Turns run one after another, like a real engine's input queue.
     this.turn = this.turn.then(() => this.runTurn(text));
   }
@@ -106,13 +133,80 @@ export class FakeSession implements AgentSession {
     }
     this.setStatus('thinking');
 
+    if (text.startsWith(FAKE_PROMPTS.planApproval)) {
+      const requestId = randomUUID();
+      const request = { requestId, tool: 'ExitPlanMode', input: { plan: 'Do it' }, plan: true };
+      const decision = this.opts.onPermission({ ...request, agentId: this.opts.agentId });
+      this.emit({ kind: 'permission_request', ...request });
+      this.setStatus('waiting_permission');
+      const d = await decision;
+      this.emit({
+        kind: 'assistant_text',
+        text: d.behavior === 'allow' ? 'Going ahead.' : 'Staying in plan mode.',
+      });
+      return this.endTurn('success');
+    }
+    if (text.startsWith(FAKE_PROMPTS.blocked)) {
+      const toolUseId = `tool-${randomUUID()}`;
+      this.emit({ kind: 'tool_start', toolUseId, tool: 'Bash', input: { command: 'git push --force' } });
+      this.emit({
+        kind: 'tool_end',
+        toolUseId,
+        ok: false,
+        summary: 'Permission denied',
+        blocked: 'Force-push',
+      });
+      return this.endTurn('success');
+    }
+    if (text.startsWith(FAKE_PROMPTS.connector)) {
+      const requestId = randomUUID();
+      const request = {
+        requestId,
+        tool: 'mcp__claude_ai_Linear__delete_comment',
+        input: { id: 'c1' },
+        personOnly: 'Linear and Harvest actions outside the short list ask you',
+      };
+      const decision = this.opts.onPermission({ ...request, agentId: this.opts.agentId });
+      this.emit({ kind: 'permission_request', ...request });
+      this.setStatus('waiting_permission');
+      await decision;
+      return this.endTurn('success');
+    }
+    if (text.startsWith(FAKE_PROMPTS.leavePlan)) {
+      this.emit({ kind: 'mode', mode: 'default' });
+      return this.endTurn('success');
+    }
+    if (text.startsWith(FAKE_PROMPTS.cancelledPrompt)) {
+      const requestId = randomUUID();
+      const request = { requestId, tool: 'Bash', input: { command: 'sleep 1' } };
+      void this.opts.onPermission({ ...request, agentId: this.opts.agentId });
+      this.emit({ kind: 'permission_request', ...request });
+      await this.tick();
+      this.emit({ kind: 'permission_cancelled', requestId });
+      return this.endTurn('success');
+    }
+    if (text.startsWith(FAKE_PROMPTS.fallback)) {
+      this.emit({
+        kind: 'notice',
+        text: 'Claude Code is running in the "default" mode, not the "auto" mode.',
+      });
+      return this.endTurn('success');
+    }
+
     if (isToolPrompt(text)) {
       const toolUseId = `tool-${randomUUID()}`;
       const input = { command: 'echo estate-contract' };
       this.emit({ kind: 'tool_start', toolUseId, tool: 'Bash', input });
       const requestId = randomUUID();
-      const decision = this.opts.onPermission({ requestId, agentId: this.opts.agentId, tool: 'Bash', input });
-      this.emit({ kind: 'permission_request', requestId, tool: 'Bash', input });
+      const reason = 'Creates a folder outside the task';
+      const decision = this.opts.onPermission({
+        requestId,
+        agentId: this.opts.agentId,
+        tool: 'Bash',
+        input,
+        reason,
+      });
+      this.emit({ kind: 'permission_request', requestId, tool: 'Bash', input, reason });
       this.setStatus('waiting_permission');
       const d = await decision;
       if (d.behavior === 'allow') {
@@ -159,6 +253,7 @@ export class FakeSession implements AgentSession {
   readonly modes: PermissionMode[] = [];
 
   async setPermissionMode(mode: PermissionMode): Promise<void> {
+    if (this.refuseModes.includes(mode)) throw new Error(`The engine refused the "${mode}" mode.`);
     this.modes.push(mode);
   }
 

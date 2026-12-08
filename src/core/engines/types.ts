@@ -14,6 +14,8 @@ import type {
   UsageLimit,
 } from '../../shared/agent-events';
 
+export { DEFAULT_PERMISSION_MODE, PERMISSION_MODES } from '../../shared/agent-events';
+
 export type {
   AgentEvent,
   AgentStatus,
@@ -67,7 +69,7 @@ export interface StartOptions {
   cwd: string; // room folder or the agent's worktree
   model?: string;
   resumeSessionId?: string;
-  /** How it asks before using tools. Default: ask every time. */
+  /** How it asks before using tools. Default: DEFAULT_PERMISSION_MODE (auto). */
   permissionMode?: PermissionMode;
   systemPromptAppend?: string; // e.g. agent name/role
   /** When resuming: added to the system prompt if the engine has to start a fresh session instead. */

@@ -2,12 +2,23 @@
 // the Agent SDK's message shapes.
 
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { statusForTool, type AgentEvent, type AgentStatus, type UsageLimit } from '../types';
+import {
+  DEFAULT_PERMISSION_MODE,
+  PERMISSION_MODES,
+  statusForTool,
+  type AgentEvent,
+  type AgentStatus,
+  type PermissionMode,
+  type UsageLimit,
+} from '../types';
 
 /** Auth sources that mean a subscription login. Anything else is refused (hard rule 1). */
 const SUBSCRIPTION_KEY_SOURCES = new Set(['oauth', 'none']);
 
 const SUMMARY_MAX = 200;
+
+/** Modes that approve every tool unchecked: a session that ends up in one is stopped. */
+const UNSAFE_MODES = new Set(['bypassPermissions']);
 
 const WINDOWS: Record<string, UsageLimit['window']> = { five_hour: '5-hour', seven_day: 'weekly' };
 
@@ -44,6 +55,16 @@ export class ClaudeEventMapper {
   sessionId: string | undefined;
   /** Set when the SDK reports an API-key login. The engine must stop the session. */
   apiKeyDetected = false;
+  /** Set when Claude reports a mode that approves everything. The engine must stop the session. */
+  unsafeMode = false;
+  /** The permission mode the app asked for. */
+  wantMode: PermissionMode = DEFAULT_PERMISSION_MODE;
+  /** The mode Claude last said it runs in, so a fallback is told once, not every turn. */
+  private reportedMode: string | undefined;
+  /** The person approved leaving plan mode: the next mode Claude reports is the one wanted. */
+  private modeChangeApproved = false;
+  /** Auto mode's reasons for calls it blocked, until their results arrive. */
+  private blocked = new Map<string, string>();
   /**
    * The app asked for a stop. Only used when Claude's result doesn't say why the
    * turn ended (older CLIs): a stop that arrives just after a turn finished would
@@ -65,7 +86,16 @@ export class ClaudeEventMapper {
   map(msg: SDKMessage): AgentEvent[] {
     switch (msg.type) {
       case 'system':
-        return msg.subtype === 'init' ? this.mapInit(msg) : [];
+        if (msg.subtype === 'init') return [...this.mapInit(msg), ...this.checkMode(msg.permissionMode)];
+        if (msg.subtype === 'status') return this.checkMode(msg.permissionMode);
+        if (msg.subtype === 'permission_denied') {
+          // Only the classifier's refusals: a deny rule or the mode isn't auto mode's doing.
+          // A subagent's denial stays inside its Task card, like the rest of its messages.
+          if (msg.decision_reason_type === 'classifier' && !msg.agent_id)
+            this.blocked.set(msg.tool_use_id, msg.decision_reason || msg.message);
+          return [];
+        }
+        return [];
       case 'stream_event':
         return this.mapStreamEvent(msg);
       case 'assistant':
@@ -97,6 +127,50 @@ export class ClaudeEventMapper {
       out.push({ kind: 'session', sessionId: msg.session_id });
     }
     return out;
+  }
+
+  /** The person approved a plan, so Claude leaves plan mode: that's not a fallback. */
+  expectModeChange(): void {
+    this.modeChangeApproved = true;
+  }
+
+  /** The app sets the mode itself: an approved plan's pending change no longer applies. */
+  setWantMode(mode: PermissionMode): void {
+    this.wantMode = mode;
+    this.modeChangeApproved = false;
+  }
+
+  /**
+   * Says when Claude runs in another mode than the one asked for (say, auto
+   * mode isn't available and it fell back to asking), and stops it if that
+   * mode approves everything.
+   */
+  checkMode(mode: string | undefined): AgentEvent[] {
+    if (!mode || mode === this.reportedMode) return [];
+    this.reportedMode = mode;
+    if (UNSAFE_MODES.has(mode)) {
+      this.unsafeMode = true;
+      return [
+        {
+          kind: 'error',
+          message: `Claude Code switched to the "${mode}" mode, which approves every action unchecked, so this session was stopped.`,
+        },
+        ...this.setStatus('error'),
+      ];
+    }
+    if (mode === this.wantMode) return [];
+    if (this.modeChangeApproved && (PERMISSION_MODES as readonly string[]).includes(mode)) {
+      this.modeChangeApproved = false;
+      this.wantMode = mode as PermissionMode;
+      // Saved as the agent's mode, so the menu and the next session agree.
+      return [{ kind: 'mode', mode: this.wantMode }];
+    }
+    return [
+      {
+        kind: 'notice',
+        text: `Claude Code is running in the "${mode}" mode, not the "${this.wantMode}" mode it was set to${this.wantMode === 'auto' ? ' (auto mode may not be available on this plan or model)' : ''}.`,
+      },
+    ];
   }
 
   private mapStreamEvent(msg: Extract<SDKMessage, { type: 'stream_event' }>): AgentEvent[] {
@@ -131,11 +205,14 @@ export class ClaudeEventMapper {
     const out: AgentEvent[] = [];
     for (const block of content) {
       if (block.type !== 'tool_result') continue;
+      const blocked = this.blocked.get(block.tool_use_id);
+      this.blocked.delete(block.tool_use_id);
       out.push({
         kind: 'tool_end',
         toolUseId: block.tool_use_id,
         ok: block.is_error !== true,
         summary: summarise(block.content),
+        ...(blocked !== undefined ? { blocked } : {}),
       });
     }
     if (out.length > 0) out.push(...this.setStatus('thinking'));

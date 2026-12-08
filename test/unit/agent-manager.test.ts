@@ -8,7 +8,7 @@ import type { LoginStatus } from '../../src/core/engines/types';
 import { EventHub } from '../../src/core/events/event-hub';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { AppEvent } from '../../src/shared/ipc';
-import { FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
@@ -212,13 +212,182 @@ describe('AgentManager', () => {
 
   it('keeps each agent’s permission mode, and switches a live session', async () => {
     const agent = await manager.create({ roomId, name: 'Pip' });
-    expect(agent.permissionMode).toBe('default');
+    expect(agent.permissionMode).toBe('auto');
+    expect(manager.ensureLead().permissionMode).toBe('auto');
     await manager.setPermissionMode(agent.id, 'plan');
     expect(repos.agents.get(agent.id)?.permissionMode).toBe('plan');
     await manager.send(agent.id, PROMPTS.hello);
     expect(engine.started[0]?.permissionMode).toBe('plan');
     await manager.setPermissionMode(agent.id, 'acceptEdits');
     expect(engine.sessions[0]?.modes).toEqual(['acceptEdits']);
+  });
+
+  it('keeps the old mode when the live session refuses a new one', async () => {
+    const refusing = new FakeEngine({ refuseModes: ['auto'] });
+    const rooms = new RoomRegistry(repos.rooms);
+    const m2 = new AgentManager({
+      repos,
+      rooms,
+      hub,
+      engines: { claude: refusing },
+      loginStatus: () => login,
+    });
+    try {
+      const agent = await m2.create({ roomId, name: 'Wren' });
+      await m2.setPermissionMode(agent.id, 'default');
+      await m2.send(agent.id, PROMPTS.hello);
+      await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+      await expect(m2.setPermissionMode(agent.id, 'auto')).rejects.toThrow(/refused the "auto" mode/);
+      expect(repos.agents.get(agent.id)?.permissionMode).toBe('default');
+    } finally {
+      await m2.shutdown();
+    }
+  });
+
+  it('marks calls auto mode blocked, and shows the engine’s notices as notes', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, FAKE_PROMPTS.blocked);
+    await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+    expect(transcript(agent.id)).toContainEqual(
+      expect.objectContaining({ type: 'tool', ok: false, blocked: 'Force-push' }),
+    );
+    await manager.send(agent.id, FAKE_PROMPTS.fallback);
+    await until(() => transcript(agent.id).filter((b) => b.type === 'turn_end').length === 2);
+    expect(transcript(agent.id)).toContainEqual({
+      type: 'note',
+      text: expect.stringMatching(/"default" mode, not the "auto" mode/),
+    });
+    // A notice isn't an error: nothing goes to Needs-you as one.
+    expect(transcript(agent.id).some((b) => b.type === 'error')).toBe(false);
+  });
+
+  it('lets the majordomo answer a worker’s tool prompt for the person, saying so in the chat', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, PROMPTS.toolAllow);
+    await until(() => manager.openPermissions().length === 1);
+    const [open] = manager.openPermissions(agent.id);
+    expect(open).toMatchObject({
+      agentName: 'Pip',
+      tool: 'Bash',
+      reason: 'Creates a folder outside the task',
+    });
+    manager.answerPermissionForPerson(open!.requestId, true, 'Part of the task');
+    await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+    expect(transcript(agent.id)).toContainEqual({
+      type: 'note',
+      text: 'Majordomo allowed Bash for you: Part of the task',
+    });
+    expect(transcript(agent.id)).toContainEqual(expect.objectContaining({ type: 'tool', ok: true }));
+    expect(events).toContainEqual(expect.objectContaining({ type: 'permission-resolved', outcome: 'allow' }));
+    expect(manager.openPermissions()).toEqual([]);
+  });
+
+  it('never lets the majordomo approve a plan, nor its own prompt', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, FAKE_PROMPTS.planApproval);
+    await until(() => manager.openPermissions().length === 1);
+    const plan = manager.openPermissions()[0]!;
+    expect(plan.plan).toBe(true);
+    expect(() => manager.answerPermissionForPerson(plan.requestId, true)).toThrow(
+      /only the person can approve a plan/,
+    );
+    expect(() => manager.answerPermissionForPerson(plan.requestId, false)).toThrow(/only the person/);
+    expect(manager.openPermissions()).toHaveLength(1);
+    // The person still can.
+    manager.respondPermission(plan.requestId, { behavior: 'allow' });
+    await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+
+    expect(() => manager.answerPermissionForPerson('nope', true)).toThrow(/no longer open/);
+  });
+
+  it('leaves prompts the person must answer to them: their own rules, Linear and Harvest, agents set to ask', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, FAKE_PROMPTS.connector);
+    await until(() => manager.openPermissions().length === 1);
+    const connector = manager.openPermissions()[0]!;
+    expect(() => manager.answerPermissionForPerson(connector.requestId, false)).toThrow(
+      /Only the person can answer Pip's mcp__claude_ai_Linear__delete_comment: Linear and Harvest/,
+    );
+    manager.respondPermission(connector.requestId, { behavior: 'deny', message: 'no' });
+    await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+
+    await manager.setPermissionMode(agent.id, 'default');
+    await manager.send(agent.id, PROMPTS.toolAllow);
+    await until(() => manager.openPermissions().length === 1);
+    const asking = manager.openPermissions()[0]!;
+    expect(() => manager.answerPermissionForPerson(asking.requestId, true)).toThrow(/set to ask the person/);
+    manager.respondPermission(asking.requestId, { behavior: 'allow' });
+  });
+
+  it('saves the mode a session moved to once the person approved its plan', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.setPermissionMode(agent.id, 'plan');
+    await manager.send(agent.id, FAKE_PROMPTS.leavePlan);
+    await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+    expect(repos.agents.get(agent.id)?.permissionMode).toBe('default');
+    expect(events.at(-1)).toMatchObject({ type: expect.any(String) });
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'agents-changed' &&
+          e.agents.some((a) => a.id === agent.id && a.permissionMode === 'default'),
+      ),
+    ).toBe(true);
+  });
+
+  it('frees the turn slot when a message can’t be sent', async () => {
+    const failing = new FakeEngine({ failSends: true });
+    const rooms = new RoomRegistry(repos.rooms);
+    const m2 = new AgentManager({
+      repos,
+      rooms,
+      hub,
+      engines: { claude: failing },
+      loginStatus: () => login,
+      concurrency: () => 1,
+    });
+    try {
+      const a = await m2.create({ roomId, name: 'Ash' });
+      await expect(m2.send(a.id, PROMPTS.hello)).rejects.toThrow(/session has ended/);
+      expect(m2.isBusy(a.id)).toBe(false);
+      // The cap of 1 isn't held by it: the next agent starts instead of queueing.
+      const b = await m2.create({ roomId, name: 'Elm' });
+      await expect(m2.send(b.id, PROMPTS.hello)).rejects.toThrow(/session has ended/);
+      expect(repos.agents.get(b.id)?.status).not.toBe('queued');
+    } finally {
+      await m2.shutdown();
+    }
+  });
+
+  it('drops a prompt the engine stopped waiting on', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, FAKE_PROMPTS.cancelledPrompt);
+    await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+    expect(manager.openPermissions()).toEqual([]);
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'permission-resolved', outcome: 'cancelled' }),
+    );
+  });
+
+  it('never lets the majordomo answer its own prompt', async () => {
+    const rooms = new RoomRegistry(repos.rooms);
+    const m2 = new AgentManager({
+      repos,
+      rooms,
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    try {
+      const lead = m2.ensureLead();
+      await m2.send(lead.id, PROMPTS.toolAllow);
+      await until(() => m2.openPermissions(lead.id).length === 1);
+      const own = m2.openPermissions(lead.id)[0]!;
+      expect(() => m2.answerPermissionForPerson(own.requestId, true)).toThrow(/your own/);
+    } finally {
+      await m2.shutdown();
+    }
   });
 
   it('hands the session to the terminal and back', async () => {

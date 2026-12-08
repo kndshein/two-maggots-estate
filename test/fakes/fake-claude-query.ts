@@ -14,19 +14,34 @@ const msg = (m: Record<string, unknown>) => m as unknown as SDKMessage;
 export interface FakeClaudeOptions {
   apiKeySource?: string;
   tickMs?: number;
+  /** The mode init reports. Default: the one asked for (say, another when auto mode isn't available). */
+  initMode?: string;
+  /** Modes setPermissionMode refuses. */
+  refuseModes?: string[];
+  /** setMcpPermissionModeOverride fails, as an older CLI would. */
+  noServerOverrides?: boolean;
+  /** Mode it reports in a status message after a plan is approved (ExitPlanMode allowed). */
+  afterPlan?: string;
+  /** The mode setPermissionMode answers it's in. Default: the one asked for. */
+  switchesTo?: string;
 }
 
 /** Every call records the options it was given, for assertions. */
-export function fakeClaudeQuery(fake: FakeClaudeOptions = {}): QueryFn & { calls: Options[] } {
+export function fakeClaudeQuery(
+  fake: FakeClaudeOptions = {},
+): QueryFn & { calls: Options[]; queries: FakeQuery[] } {
   const calls: Options[] = [];
+  const queries: FakeQuery[] = [];
   const fn = (params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }): QueryLike => {
     calls.push(params.options);
-    return new FakeQuery(params.prompt, params.options, fake);
+    const q = new FakeQuery(params.prompt, params.options, fake);
+    queries.push(q);
+    return q;
   };
-  return Object.assign(fn, { calls });
+  return Object.assign(fn, { calls, queries });
 }
 
-class FakeQuery implements QueryLike {
+export class FakeQuery implements QueryLike {
   private out = new AsyncQueue<SDKMessage>();
   private sessionId: string;
   private initSent = false;
@@ -94,6 +109,7 @@ class FakeQuery implements QueryLike {
           subtype: 'init',
           ...this.base(),
           apiKeySource: this.fake.apiKeySource ?? 'none',
+          permissionMode: this.fake.initMode ?? this.options.permissionMode,
         }),
       );
     }
@@ -157,9 +173,24 @@ class FakeQuery implements QueryLike {
 
   /** Permission modes it was switched to, in order. */
   readonly modes: string[] = [];
+  /** Per-server mode overrides it was given, in order. */
+  readonly serverOverrides: Array<[string, string | null]> = [];
 
-  async setPermissionMode(mode: string): Promise<void> {
+  async setMcpPermissionModeOverride(name: string, mode: 'default' | 'auto' | null): Promise<unknown> {
+    if (this.fake.noServerOverrides) throw new Error('Unknown control request');
+    this.serverOverrides.push([name, mode]);
+    return {};
+  }
+
+  async setPermissionMode(mode: string): Promise<{ mode?: string }> {
+    if (this.fake.refuseModes?.includes(mode)) throw new Error(`${mode} mode is unavailable`);
     this.modes.push(mode);
+    return { mode: this.fake.switchesTo ?? mode };
+  }
+
+  /** Sends a message as the CLI would between turns (say, a status with a mode change). */
+  push(m: Record<string, unknown>): void {
+    this.out.push(msg({ ...this.base(), ...m }));
   }
 
   async interrupt(): Promise<void> {

@@ -2,7 +2,12 @@
 
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
-import type { AgentStatus, EngineId, PermissionMode } from '../../shared/agent-events';
+import {
+  DEFAULT_PERMISSION_MODE,
+  type AgentStatus,
+  type EngineId,
+  type PermissionMode,
+} from '../../shared/agent-events';
 import {
   roleForBody,
   type Agent,
@@ -218,11 +223,12 @@ export class AgentRepo {
     engine: EngineId;
     model?: string | null;
     role?: Agent['role'];
+    permissionMode?: PermissionMode;
   }): Agent {
     const id = randomUUID();
     this.db
       .prepare(
-        "INSERT INTO agents (id, room_id, name, engine, model, role, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?)",
+        "INSERT INTO agents (id, room_id, name, engine, model, role, permission_mode, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'idle', ?)",
       )
       .run(
         id,
@@ -231,6 +237,7 @@ export class AgentRepo {
         input.engine,
         input.model ?? null,
         input.role ?? 'worker',
+        input.permissionMode ?? DEFAULT_PERMISSION_MODE,
         Date.now(),
       );
     return this.get(id) as Agent;

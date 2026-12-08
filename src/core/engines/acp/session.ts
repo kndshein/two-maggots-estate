@@ -3,20 +3,21 @@
 
 import { randomUUID } from 'node:crypto';
 import { AsyncQueue } from '../../util/async-queue';
-import type {
-  AgentEvent,
-  AgentSession,
-  EngineUsage,
-  PermissionDecision,
-  PermissionMode,
-  StartOptions,
+import {
+  DEFAULT_PERMISSION_MODE,
+  type AgentEvent,
+  type AgentSession,
+  type EngineUsage,
+  type PermissionDecision,
+  type PermissionMode,
+  type StartOptions,
 } from '../types';
 import { AcpConnection, AcpError, methodNotFound, type AcpTransport } from './connection';
 import { AcpEventMapper, statusForKind, toolName, type AcpToolCall } from './mapper';
 
 export interface AcpFlavour {
   displayName: string;
-  /** The CLI's session mode for each of the app's permission modes. No other mode is ever allowed. */
+  /** The CLI's session mode for each of the app's permission modes. A session only ever runs in the one it was set to. */
   modes: Record<PermissionMode, string>;
   /** Extra fields (`_meta`) for session/new and session/resume. */
   sessionMeta(opts: StartOptions): Record<string, unknown> | undefined;
@@ -46,6 +47,16 @@ interface ConfigOption {
   options?: Array<{ value?: unknown; name?: unknown }>;
 }
 
+/** A select option's choices: a flat list, or groups of them (ACP allows both). */
+function choices(option: ConfigOption | undefined): Array<{ value?: unknown; name?: unknown }> {
+  const list = Array.isArray(option?.options) ? option.options : [];
+  return list.flatMap((o) =>
+    Array.isArray((o as { options?: unknown }).options)
+      ? ((o as { options: Array<{ value?: unknown; name?: unknown }> }).options ?? [])
+      : [o],
+  );
+}
+
 function configOption(result: unknown, id: string): ConfigOption | undefined {
   const list = (result as { configOptions?: unknown } | undefined)?.configOptions;
   return Array.isArray(list) ? (list as ConfigOption[]).find((o) => o?.id === id) : undefined;
@@ -66,7 +77,13 @@ export class AcpSession implements AgentSession {
   private turnError: string | undefined;
   /** Permission prompts waiting on the person: cancelling a turn answers them. */
   private waiting = new Set<() => void>();
-  private allowedModes: Set<string>;
+  /**
+   * The CLI modes it may be in: the one the app asked for, and while a switch
+   * is under way the one it's leaving. Any other mode stops the session.
+   */
+  private expectedModes = new Set<string>();
+  /** The person approved leaving plan mode: the next mode the CLI reports is theirs to choose. */
+  private modeChangeApproved = false;
   /** Set once the app has chosen the mode: before that, the CLI's own default may show. */
   private ready = false;
   /** Waiting for the turn under way to end. */
@@ -83,7 +100,6 @@ export class AcpSession implements AgentSession {
     private readonly opts: StartOptions,
     private readonly flavour: AcpFlavour,
   ) {
-    this.allowedModes = new Set(Object.values(flavour.modes));
     this.sessionId = new Promise<string>((resolve, reject) => {
       this.resolveId = resolve;
       this.rejectId = reject;
@@ -173,7 +189,14 @@ export class AcpSession implements AgentSession {
     if (usage) this.emit([{ kind: 'usage', usage }]);
 
     // Always set the mode: the CLI's own default could approve tools by itself.
-    await this.applyMode(opts.permissionMode ?? 'default');
+    const want = opts.permissionMode ?? DEFAULT_PERMISSION_MODE;
+    const modeOption = configOption(result, 'mode');
+    if (modeOption && !choices(modeOption).some((o) => o?.value === flavour.modes[want])) {
+      throw new Error(
+        `${flavour.displayName} doesn't offer the "${flavour.modes[want]}" mode this agent is set to. Update ${flavour.displayName}, or pick another mode.`,
+      );
+    }
+    await this.applyMode(want);
     if (opts.model) await this.applyModel(opts.model, configOption(result, 'model'));
 
     this.ready = true;
@@ -189,29 +212,42 @@ export class AcpSession implements AgentSession {
 
   private async applyMode(mode: PermissionMode): Promise<void> {
     const want = this.flavour.modes[mode];
-    const res = await this.conn.call(
-      'session/set_config_option',
-      { sessionId: this.id, configId: 'mode', value: want },
-      this.flavour.handshakeTimeoutMs,
-    );
-    const now = configOption(res, 'mode')?.currentValue;
+    // The app sets the mode itself: an approved plan's pending change no longer applies.
+    this.modeChangeApproved = false;
+    const before = [...this.expectedModes];
+    // Expected from now: the CLI may report the switch before its answer arrives.
+    this.expectedModes.add(want);
+    let now: unknown;
+    try {
+      const res = await this.conn.call(
+        'session/set_config_option',
+        { sessionId: this.id, configId: 'mode', value: want },
+        this.flavour.handshakeTimeoutMs,
+      );
+      now = configOption(res, 'mode')?.currentValue;
+    } catch (err) {
+      this.expectedModes = new Set(before);
+      throw err;
+    }
     if (now !== want) {
+      this.expectedModes = new Set(before);
       throw new Error(
         `${this.flavour.displayName} didn't switch to the "${want}" mode, so it can't run safely here.`,
       );
     }
+    this.expectedModes = new Set([want]);
   }
 
   private async applyModel(model: string, option: ConfigOption | undefined): Promise<void> {
-    const choices = option?.options ?? [];
+    const models = choices(option);
     const wanted = model.trim().toLowerCase();
-    const match = choices.find(
+    const match = models.find(
       (c) =>
         (typeof c.value === 'string' && c.value.toLowerCase() === wanted) ||
         (typeof c.name === 'string' && c.name.toLowerCase() === wanted),
     );
     if (!match || typeof match.value !== 'string') {
-      const names = choices.map((c) => c.value).filter((v): v is string => typeof v === 'string');
+      const names = models.map((c) => c.value).filter((v): v is string => typeof v === 'string');
       throw new Error(
         `${this.flavour.displayName} has no model "${model}".${names.length ? ` Models: ${names.join(', ')}.` : ''}`,
       );
@@ -239,18 +275,32 @@ export class AcpSession implements AgentSession {
     this.emit(this.mapper.map(p.update));
   }
 
-  /** If the CLI ever switches itself to a mode the app didn't choose (one that approves tools by itself), stop. */
+  /**
+   * If the CLI ever switches itself to a mode the app didn't ask for, stop: it
+   * may approve more by itself (say, from plan or asking into auto).
+   */
   private guardMode(update: Record<string, unknown>): void {
     let mode: unknown;
     if (update.sessionUpdate === 'current_mode_update') mode = update.currentModeId ?? update.modeId;
     else if (update.sessionUpdate === 'config_option_update')
       mode = configOption(update, 'mode')?.currentValue;
-    if (this.fatal || !this.ready || typeof mode !== 'string' || this.allowedModes.has(mode)) return;
+    if (this.fatal || !this.ready || typeof mode !== 'string' || this.expectedModes.has(mode)) return;
+    const appMode = (Object.keys(this.flavour.modes) as PermissionMode[]).find(
+      (m) => this.flavour.modes[m] === mode,
+    );
+    if (this.modeChangeApproved && appMode) {
+      this.modeChangeApproved = false;
+      this.expectedModes = new Set([mode]);
+      // Saved as the agent's mode, so the menu and the next session agree.
+      this.emit([{ kind: 'mode', mode: appMode }]);
+      return;
+    }
     this.fatal = true;
+    const asked = [...this.expectedModes].join('" or "');
     this.emit([
       {
         kind: 'error',
-        message: `${this.flavour.displayName} switched itself to the "${mode}" mode, which approves actions without asking. The session was stopped.`,
+        message: `${this.flavour.displayName} switched itself to the "${mode}" mode instead of the "${asked}" mode it was set to, so it might act without the checks you chose. The session was stopped.`,
       },
       ...this.mapper.setStatus('error'),
     ]);
@@ -276,14 +326,16 @@ export class AcpSession implements AgentSession {
     // Make sure the chat has a card for the tool it's asking about.
     if (typeof call.toolCallId === 'string')
       this.emit(this.mapper.map({ ...call, sessionUpdate: 'tool_call' }));
-    const requestId = randomUUID();
-    const tool = toolName(call);
-    const input = call.rawInput ?? {};
-    const decision = this.opts.onPermission({ requestId, agentId: this.opts.agentId, tool, input });
-    this.emit([
-      { kind: 'permission_request', requestId, tool, input },
-      ...this.mapper.setStatus('waiting_permission'),
-    ]);
+    const request = {
+      requestId: randomUUID(),
+      tool: toolName(call),
+      input: call.rawInput ?? {},
+      ...(typeof call.title === 'string' && call.title ? { title: call.title } : {}),
+      // ACP's kind for a mode switch: in practice leaving plan mode, which is how an agent asks to go ahead with its plan.
+      ...(call.kind === 'switch_mode' ? { plan: true } : {}),
+    };
+    const decision = this.opts.onPermission({ ...request, agentId: this.opts.agentId });
+    this.emit([{ kind: 'permission_request', ...request }, ...this.mapper.setStatus('waiting_permission')]);
 
     let cancel!: () => void;
     const cancelledP = new Promise<'cancelled'>((resolve) => (cancel = () => resolve('cancelled')));
@@ -297,10 +349,15 @@ export class AcpSession implements AgentSession {
       this.waiting.delete(cancel);
     }
     // Answered after the turn (or the session) ended: nothing is waiting on it any more.
-    if (result === 'cancelled' || this.prompts === 0 || this.conn.isClosed || this.stopping) return cancelled;
+    if (result === 'cancelled' || this.prompts === 0 || this.conn.isClosed || this.stopping) {
+      this.emit([{ kind: 'permission_cancelled', requestId: request.requestId }]);
+      return cancelled;
+    }
     this.emit(this.mapper.setStatus(result.behavior === 'allow' ? statusForKind(call.kind) : 'thinking'));
     // Only ever a one-time answer: "always" choices would change the person's own settings.
     const optionId = result.behavior === 'allow' ? optionOf('allow_once') : optionOf('reject_once');
+    if (request.plan && result.behavior === 'allow' && typeof optionId === 'string')
+      this.modeChangeApproved = true;
     if (typeof optionId !== 'string') {
       if (result.behavior === 'allow') {
         this.emit([
@@ -357,7 +414,7 @@ export class AcpSession implements AgentSession {
       out.push({
         kind: 'turn_end',
         result: 'error',
-        text: 'Stopped: it switched to a mode that approves actions by itself.',
+        text: 'Stopped: it switched itself to another permission mode than the one it was set to.',
       });
     } else if (stopReason === 'cancelled' || seq <= this.cancelledThrough) {
       out.push({ kind: 'turn_end', result: 'interrupted' });
@@ -385,9 +442,13 @@ export class AcpSession implements AgentSession {
     for (const cancel of [...this.waiting]) cancel();
   }
 
-  async setPermissionMode(mode: PermissionMode): Promise<void> {
-    if (this.conn.isClosed) return;
-    await this.applyMode(mode);
+  /** Mode switches run one at a time, so each knows the modes it may pass through. */
+  private modeSwitch: Promise<unknown> = Promise.resolve();
+
+  setPermissionMode(mode: PermissionMode): Promise<void> {
+    const next = this.modeSwitch.then(() => (this.conn.isClosed ? undefined : this.applyMode(mode)));
+    this.modeSwitch = next.catch(() => undefined);
+    return next;
   }
 
   async stop(): Promise<void> {

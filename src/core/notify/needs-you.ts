@@ -163,6 +163,9 @@ export class NeedsYouService {
           requestId: event.requestId,
           tool: event.tool,
           input: event.input,
+          ...(event.title ? { title: event.title } : {}),
+          ...(event.reason ? { reason: event.reason } : {}),
+          ...(event.plan ? { plan: true } : {}),
         });
         break;
       case 'error':

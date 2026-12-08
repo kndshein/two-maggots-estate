@@ -194,6 +194,8 @@ for (const h of harnesses) {
         agentId: 'contract-agent',
         cwd,
         model: h.model,
+        // Ask every time: in auto mode the classifier could approve the test's command itself.
+        permissionMode: 'default',
         onPermission: approver.onPermission,
       });
       log = new EventLog(session);
@@ -268,6 +270,7 @@ for (const h of harnesses) {
         cwd,
         resumeSessionId: firstSessionId,
         model: h.model,
+        permissionMode: 'default',
         onPermission: approver.onPermission,
       });
       log = new EventLog(session);

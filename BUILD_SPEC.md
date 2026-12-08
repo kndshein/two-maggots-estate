@@ -22,7 +22,7 @@ Two Maggots Estate is a local desktop app for Windows that runs several coding a
 2. **Local-first.** No server component. All state in one SQLite file under `app.getPath('userData')`. The app's own HTTP listeners bind to `127.0.0.1` only and require a random per-launch token.
 3. **No telemetry.** No analytics or crash reporting. The only thing that may phone home is the updater (`update-electron-app` in `src/main/updates.ts`), which checks this repo's GitHub releases through Electron's public update service. Do not add any other dependency that phones home, for any purpose. Reject PRs that add one.
 4. **No Obsidian.** Never read or write an Obsidian vault.
-5. **Never approve plans on the person's behalf.** The majordomo can't answer for the person: work starts only after the person replies to a plan. It can't answer permission prompts either. Agents' tool permissions run in Claude Code's auto mode, where its classifier decides (planned: until it's built, agents ask and only a click in the UI approves).
+5. **Never approve plans on the person's behalf.** The majordomo can't answer for the person: work starts only after the person replies to a plan, and an agent's request to leave plan mode waits for the person. Agents' tool permissions run in auto mode (Claude Code's, and `agy`'s for Antigravity), where a classifier decides and hands over what it can't. The majordomo may answer those prompts on the person's behalf, only on work it handed out to an agent in auto mode, and never a planner's (that could start work before the person chose), the person's own ask rules', one Claude Code says needs the person, or an agent's not in auto mode; the person can always answer them in the UI. Linear and Harvest tools never go to the classifier in chat sessions: outside their allow list they ask the person.
 6. **Don't touch global config silently.** Anything that writes outside the app's data folder or the agent's worktree (for example `~/.claude/settings.json`) asks first, backs up the file, and can be undone.
 7. **Small, tested steps.** TypeScript `strict`. Every adapter method has a test. Every bug fix gets a regression test.
 
@@ -181,8 +181,8 @@ Verify each API name against the current docs before coding: https://code.claude
   - `model`: optional.
   - `resume`: previous session id when resuming.
   - `env`: `buildAgentEnv()` (the SDK replaces the env, so start from a copy of `process.env` to keep `PATH`).
-  - `canUseTool: (toolName, input, { signal }) => ...` → emit `permission_request`, await the UI decision via `onPermission`, return `{ behavior: 'allow', updatedInput: input }` or `{ behavior: 'deny', message }`. Respect `signal` (abort → deny).
-  - `permissionMode: 'default'` (UI can switch to `'acceptEdits'` or `'plan'` per agent via `setPermissionMode`). Never default to `bypassPermissions`.
+  - `canUseTool: (toolName, input, { signal, title, decisionReason }) => ...` → emit `permission_request` (with the title and the auto-mode classifier's reason), await the decision via `onPermission`, return `{ behavior: 'allow', updatedInput: input }` or `{ behavior: 'deny', message }`. Respect `signal` (abort → deny).
+  - `permissionMode: 'auto'` (UI can switch to `'default'`, `'acceptEdits'` or `'plan'` per agent via `setPermissionMode`, which fails if Claude refuses the mode). Never `bypassPermissions`: a session that reports it is stopped. The `init` and `status` messages say which mode Claude really runs in; another than the one set shows a note in the chat. Calls the classifier blocks (`permission_denied`) show on their tool card with its reason.
   - `settingSources: ['user', 'project', 'local']` so the person's normal Claude Code settings and CLAUDE.md files apply.
   - `systemPrompt: { type: 'preset', preset: 'claude_code', append: <agent name/role> }`.
   - `includePartialMessages: true` for live typing in chat.
@@ -321,7 +321,7 @@ Build:
 - Multiple concurrent agents; per-engine concurrency cap (default 5 for each engine, set per engine), extra starts queue.
 - Git worktree per agent in repo rooms: `git worktree add <userData>/worktrees/<roomId>/<agentName> -b estate/<agentName>`; clean up on archive (ask first if the worktree has uncommitted changes). Workspace rooms run in the workspace folder (no worktree) unless the person picks a repo.
 - Agent panel with **Chat** and **Terminal** tabs. Terminal uses `node-pty` + xterm, runs `claude --resume <sessionId>`; follow the hand-off rule in section 5.
-- Per-agent permission mode switch (default / accept edits / plan).
+- Per-agent permission mode switch (auto, the default / ask every time / accept edits / plan). The terminal starts in the agent's mode.
 - Persistence: on app start, restore rooms, agents, transcripts; agents come back `idle` and resume their session on the next message.
 - Graceful shutdown: interrupt and close all sessions on quit.
 
@@ -354,10 +354,11 @@ Tools:
 | `collect` | `{ delegationId }` | Final answer, files changed, branch name |
 | `cancel` | `{ delegationId }` | Interrupts the worker |
 | `ask_papa` | `{ question, options? }` | Adds a Needs-you item and notification; returns when answered |
+| `answer_permission` | `{ requestId, allow, reason? }` | Answers a worker's open tool prompt for the person (refuses a plan's approval); notes it in the worker's chat |
 
 Guardrails:
 - Workers don't get these tools: delegation is one level deep.
-- The lead never answers permission prompts; workers' prompts go to the person.
+- Workers' tool prompts go to the person; the lead hears about those on its work delegations and may answer them for the person with `answer_permission`, never a plan's approval (an agent asking to leave plan mode), a planner's prompt, its own, the person's own ask rules, one Claude Code says needs the person, Linear and Harvest actions, or an agent not in auto mode.
 - Caps: per-engine concurrency cap applies; max 5 delegations running per engine; max 5 workers per goal; loop breaker pauses the lead and asks the person if the same worker is re-delegated 3 times without a `done` result.
 - Every delegation is logged in `delegations` and shown in the Lead chat as a thread linking to the worker's chat.
 
