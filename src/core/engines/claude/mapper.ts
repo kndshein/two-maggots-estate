@@ -44,6 +44,11 @@ export class ClaudeEventMapper {
   sessionId: string | undefined;
   /** Set when the SDK reports an API-key login. The engine must stop the session. */
   apiKeyDetected = false;
+  /**
+   * The app asked for a stop. Only used when Claude's result doesn't say why the
+   * turn ended (older CLIs): a stop that arrives just after a turn finished would
+   * otherwise mark the next turn as stopped.
+   */
   private interrupting = false;
 
   /** Returns a status event if the status changed, else nothing. */
@@ -138,7 +143,9 @@ export class ClaudeEventMapper {
   }
 
   private mapResult(msg: Extract<SDKMessage, { type: 'result' }>): AgentEvent[] {
-    const interrupted = this.interrupting;
+    // Claude says itself whether the turn was cut short.
+    const reason = msg.terminal_reason;
+    const interrupted = reason ? reason.startsWith('aborted') : this.interrupting;
     this.interrupting = false;
     const out: AgentEvent[] = [];
     if (msg.session_id && msg.session_id !== this.sessionId) {

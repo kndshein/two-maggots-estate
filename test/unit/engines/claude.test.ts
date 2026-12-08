@@ -118,6 +118,31 @@ describe('ClaudeEventMapper', () => {
     expect(next.find((e) => e.kind === 'turn_end')).toMatchObject({ result: 'error' });
   });
 
+  it('goes by why Claude says a turn ended, so a stop that came too late marks nothing', () => {
+    const mapper = new ClaudeEventMapper();
+    const result = (terminal_reason: string, ok: boolean) =>
+      mapper.map(
+        m({
+          type: 'result',
+          ...base,
+          ...(ok
+            ? { subtype: 'success', is_error: false, result: 'done' }
+            : { subtype: 'error_during_execution', is_error: true }),
+          terminal_reason,
+        }),
+      );
+    // Stopped by the app.
+    mapper.markInterrupting();
+    expect(result('aborted_streaming', false)).toContainEqual({ kind: 'turn_end', result: 'interrupted' });
+    // The stop arrived after the turn had already finished: it finished.
+    mapper.markInterrupting();
+    expect(result('completed', true)).toContainEqual({ kind: 'turn_end', result: 'success', text: 'done' });
+    // ...and the next turn isn't taken for stopped either.
+    expect(result('completed', true)).toContainEqual({ kind: 'turn_end', result: 'success', text: 'done' });
+    // Stopped while running tools.
+    expect(result('aborted_tools', false)).toContainEqual({ kind: 'turn_end', result: 'interrupted' });
+  });
+
   it('reports how much of each usage limit is left (as Claude sends it with each reply)', () => {
     const mapper = new ClaudeEventMapper();
     const rate = (info: unknown) =>

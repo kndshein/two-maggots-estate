@@ -7,7 +7,7 @@
 import type { EngineId, EngineInfo, EngineUsage, LoginStatus } from '../core/engines/types';
 import type { EngineLogin } from '../shared/ipc';
 
-/** How stale an engine's limits may get before its agents' turns trigger a fresh check. */
+/** How long a login check counts as fresh: agents' turns trigger another once it's older. */
 export const USAGE_RECHECK_MS = 60_000;
 
 interface Stored extends EngineUsage {
@@ -75,13 +75,13 @@ export class Logins {
   }
 
   /**
-   * An agent of this engine finished a turn. Engines whose sessions don't
-   * report limits (agy's come only from `agy usage`) are checked again, at
-   * most once a minute.
+   * An agent of this engine finished a turn: checked again, at most once a
+   * minute. That refreshes agy's limits (they come only from `agy usage`), and
+   * for every engine confirms who's signed in: limits a session reports don't
+   * say whose they are, so a switch to another account shows within a minute.
    */
   turnEnded(id: EngineId): void {
-    // Also since the last check: one that brought no limits (or failed) needn't run every turn.
-    const last = Math.max(this.stored(id).limitsAt ?? 0, this.state.get(id)?.checkedAt ?? 0);
+    const last = this.state.get(id)?.checkedAt ?? 0;
     if (this.now() - last < USAGE_RECHECK_MS || this.checking.has(id)) return;
     this.refresh(id).catch(() => undefined);
   }
