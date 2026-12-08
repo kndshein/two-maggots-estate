@@ -921,6 +921,10 @@ export class LeadService {
 
     // A new task: what it says from here belongs to that, not to one reported at the cap.
     this.late.delete(worker.id);
+    // Its session is taken to be for the issue it was last handed work on; another issue starts afresh.
+    const sessionIssue = repos.delegations.list({ workerAgentId: worker.id }).find((x) => x.issue)?.issue;
+    const newIssue =
+      args.issue && sessionIssue && sessionIssue.id !== args.issue.id ? args.issue.id : undefined;
     // Queued work leaves the queue as its delegation is written: a quit between can't leave both.
     const d = repos.db.transaction(() => {
       if (ctx.queued) repos.workQueue.remove(ctx.queued.id);
@@ -939,9 +943,7 @@ export class LeadService {
       await agents.send(
         worker.id,
         `${args.task}${branchNote}\n\n${phase === 'plan' ? PLAN_NOTE : WORK_NOTE}`,
-        {
-          from: MAJORDOMO_NAME,
-        },
+        { from: MAJORDOMO_NAME, newIssue },
       );
     } catch (err) {
       // It never got going: the majordomo hears from this throw.

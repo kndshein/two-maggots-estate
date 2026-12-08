@@ -166,6 +166,13 @@ export function connectorPermissions(logsTime: boolean): { allow: string[] } {
   return { allow: logsTime ? [...CONNECTOR_PERMISSIONS.allow, LOG_TIME] : CONNECTOR_PERMISSIONS.allow };
 }
 
+/**
+ * Tokens at which a session compacts its conversation. Claude Code compacts
+ * near the model's window, and on a 1M-token model that's so far off sessions
+ * grew past 500K, re-reading it all (from cache) every call.
+ */
+export const AUTO_COMPACT_WINDOW = 200_000;
+
 /** The name app tools are served under: the model sees them as `mcp__estate__<tool>`. */
 export const APP_MCP_NAME = 'estate';
 
@@ -301,7 +308,10 @@ class ClaudeSession implements AgentSession {
       settingSources: cfg.settingSources,
       systemPrompt: { type: 'preset', preset: 'claude_code', append: opts.systemPromptAppend },
       includePartialMessages: true,
-      settings: { permissions: connectorPermissions(Boolean(opts.logsTime)) },
+      settings: {
+        permissions: connectorPermissions(Boolean(opts.logsTime)),
+        autoCompactWindow: AUTO_COMPACT_WINDOW,
+      },
       canUseTool: (toolName, input, ctx) =>
         this.askPermission(toolName, input, ctx.signal, {
           title: ctx.title,

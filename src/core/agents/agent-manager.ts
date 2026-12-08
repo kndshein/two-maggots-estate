@@ -51,6 +51,8 @@ interface LiveAgent {
   session: Promise<AgentSession>;
   /** Open tool cards by toolUseId, so tool_end can update them. */
   tools: Map<string, ChatMessage>;
+  /** Its events being handled, once the session started: done when the session has ended. */
+  pumping?: Promise<void>;
 }
 
 export const MAJORDOMO_NAME = 'Majordomo';
@@ -105,6 +107,12 @@ export interface SendOptions {
   queuedAt?: number;
   /** Called once it's in the agent's transcript and on its way: for the majordomo, maybe after a wait. */
   onDeliver?: () => void;
+  /**
+   * Work on another Linear issue (its id) than the agent's session was for: it
+   * starts on a fresh session with a recap, so the old issue's context isn't
+   * carried (and re-read on every call) through the new one.
+   */
+  newIssue?: string;
 }
 
 export interface AgentManagerDeps {
@@ -134,6 +142,10 @@ export class AgentManager {
   private running = new Set<string>();
   /** Agents waiting for a free slot, oldest first, with what they were sent. */
   private queue: Array<{ agentId: string; texts: string[] }> = [];
+  /** Recaps for fresh sessions not started yet, taken when the old session ended. */
+  private recaps = new Map<string, string>();
+  /** Sessions being ended for a new issue: anything sent meanwhile waits for the fresh one. */
+  private resets = new Map<string, Promise<void>>();
   /**
    * The majordomo's queue: messages that came while it was mid-reply, oldest
    * first, the person's and the app's alike. The engine decides whether a
@@ -456,6 +468,21 @@ export class AgentManager {
 
   private async deliver(agent: Agent, text: string, opts: SendOptions): Promise<void> {
     const agentId = agent.id;
+    const resetting = this.resets.get(agentId);
+    if (resetting) {
+      await resetting;
+      agent = this.requireAgent(agentId);
+    }
+    if (opts.newIssue && agent.role !== 'lead' && !this.isBusy(agentId)) {
+      const reset = this.endSessionForIssue(agent, opts.newIssue);
+      this.resets.set(agentId, reset);
+      try {
+        await reset;
+      } finally {
+        if (this.resets.get(agentId) === reset) this.resets.delete(agentId);
+      }
+      agent = this.requireAgent(agentId);
+    }
     const userMsg: MessageBody = {
       type: 'user',
       text,
@@ -503,8 +530,36 @@ export class AgentManager {
     }
   }
 
+  /**
+   * Ends the agent's session (stopping it if it runs), so its next turn starts a
+   * fresh one, with a recap of the chat so far, taken now: a task that waits for
+   * a slot is in the chat by the time the session starts.
+   */
+  private async endSessionForIssue(agent: Agent, issue: string): Promise<void> {
+    const recap = this.recap(
+      agent.id,
+      `This task is for ${issue}, another issue than your earlier session's, so it starts a fresh session. This is how the earlier one ended:`,
+    );
+    const live = this.live.get(agent.id);
+    if (live) {
+      const stopped = await this.stop(agent.id).then(
+        () => true,
+        () => false,
+      );
+      // A session that won't stop gets the task, rather than a second session beside it.
+      if (!stopped) return;
+      // Its end (status, turn bookkeeping) must be over before the new session's turn begins.
+      await live.pumping;
+    }
+    if (agent.sessionId) this.deps.repos.agents.setSessionId(agent.id, null);
+    // Replaces one left by a hand-off that never started, which named another issue.
+    if (recap) this.recaps.set(agent.id, recap);
+    else this.recaps.delete(agent.id);
+  }
+
   /** Starts (or resumes) the agent's session without sending anything. */
   async resume(agentId: string): Promise<void> {
+    await this.resets.get(agentId);
     await this.ensureSession(this.requireAgent(agentId));
   }
 
@@ -886,7 +941,9 @@ export class AgentManager {
       const where = agent.branch ? ` on the git branch "${agent.branch}" (its own worktree)` : '';
       prompt = `You are "${agent.name}", one of several agents working in Two Maggots Estate, in the room "${room.name}"${where}. Tasks may come from the person or from the majordomo, which coordinates the agents.`;
     }
-    if (!agent.sessionId) prompt += this.recap(agent.id);
+    const recap = this.recaps.get(agent.id);
+    this.recaps.delete(agent.id);
+    if (!agent.sessionId) prompt += recap ?? this.recap(agent.id);
     // If resuming fails, an engine that falls back to a fresh session adds this.
     const recapIfFresh = agent.sessionId ? this.recap(agent.id) || undefined : undefined;
 
@@ -914,6 +971,7 @@ export class AgentManager {
     live.session.then(
       (session) => {
         const pumping = this.pump(agent.id, live, session);
+        live.pumping = pumping;
         this.pumps.add(pumping);
         void pumping.finally(() => this.pumps.delete(pumping));
       },
@@ -1080,11 +1138,14 @@ export class AgentManager {
 
   /**
    * The end of the agent's chat so far, for a session that starts fresh: added
-   * to the prompt when the agent has no session but a chat (an older version
-   * moved it and dropped its session), and handed to engines that start fresh
-   * when resuming fails (`recapIfFresh`).
+   * to the prompt when the agent has no session but a chat (it was handed a new
+   * issue, or an older version moved it and dropped its session), and handed to
+   * engines that start fresh when resuming fails (`recapIfFresh`).
    */
-  private recap(agentId: string): string {
+  private recap(
+    agentId: string,
+    heading = "Your earlier conversation was in a session that can't be resumed here. This is how it ended:",
+  ): string {
     const msgs = this.deps.repos.messages
       .list(agentId)
       .map((m) => m.body)
@@ -1096,7 +1157,7 @@ export class AgentManager {
       if (b.type === 'user') return `${b.from ?? 'The person'}: ${clip(b.text)}`;
       return '';
     });
-    return `\n\nYour earlier conversation was in a session that can't be resumed here. This is how it ended:\n\n${lines.join('\n\n')}`;
+    return `\n\n${heading}\n\n${lines.join('\n\n')}`;
   }
 
   private addMessage(agentId: string, body: MessageBody): ChatMessage {
