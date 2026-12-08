@@ -75,7 +75,7 @@ App data (one SQLite file) lives in `%APPDATA%\Two Maggots Estate`. Set `ESTATE_
 
 ## Where it's at
 
-Version 0.10.1. [CHANGELOG.md](CHANGELOG.md) lists what each version added.
+[CHANGELOG.md](CHANGELOG.md) lists what each version added; the newest is at the top.
 
 - **Built:**
   - Phase 1: rooms, Claude agents, chat with streaming text, tool-call cards, permission buttons, interrupt and steering, login status.
