@@ -200,6 +200,57 @@ describe('AgentManager', () => {
     }
   });
 
+  it('starts a new issue on a fresh session even after waiting for a slot, recapping only what came before', async () => {
+    const capped = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      cap: () => 1,
+    });
+    try {
+      const a = await capped.create({ roomId, name: 'Pip' });
+      const b = await capped.create({ roomId, name: 'Moss' });
+      await capped.send(b.id, PROMPTS.hello);
+      await until(() => transcript(b.id).some((m) => m.type === 'turn_end'));
+      await capped.send(a.id, PROMPTS.long);
+      await capped.send(b.id, 'Start ME-2', {
+        from: 'Majordomo',
+        newIssue: 'ME-2',
+      });
+      // Its old session ended as the task came, though the task waits.
+      expect(repos.agents.get(b.id)?.sessionId).toBeNull();
+      expect(repos.agents.get(b.id)?.status).toBe('queued');
+      await capped.interrupt(a.id);
+      await until(() => transcript(b.id).filter((m) => m.type === 'turn_end').length === 2);
+      const fresh = engine.started.at(-1)!;
+      expect(fresh.agentId).toBe(b.id);
+      expect(fresh.resumeSessionId).toBeUndefined();
+      expect(fresh.systemPromptAppend).toContain('This task is for ME-2, another issue');
+      expect(fresh.systemPromptAppend).toContain('You: pong');
+      expect(fresh.systemPromptAppend).not.toContain('Start ME-2');
+    } finally {
+      await capped.shutdown();
+    }
+  });
+
+  it('recaps for the issue a fresh session really starts on, after a hand-off that failed', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, PROMPTS.hello);
+    await until(() => transcript(agent.id).some((m) => m.type === 'turn_end'));
+    login = { ok: false, detail: 'logged out' };
+    await expect(
+      manager.send(agent.id, 'Start ME-2', { from: 'Majordomo', newIssue: 'ME-2' }),
+    ).rejects.toThrow();
+    login = { ok: true, detail: 'ok' };
+    await manager.send(agent.id, 'Back to ME-1', { from: 'Majordomo', newIssue: 'ME-1' });
+    const fresh = engine.started.at(-1)!;
+    expect(fresh.resumeSessionId).toBeUndefined();
+    expect(fresh.systemPromptAppend).toContain('This task is for ME-1');
+    expect(fresh.systemPromptAppend).not.toContain('ME-2');
+  });
+
   it('starts queued turns at once when the cap goes up, and stops nothing when it goes down', async () => {
     let cap = 1;
     const capped = new AgentManager({
