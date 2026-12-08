@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.1 — Tasks that wait for background work, and a tighter status bar
 
 - The status bar drops the "5h" from each engine, as the 5-hour limit is the only one it shows: `● Claude 66% ↻5:20pm`. The tooltip, and what screen readers hear, still say it's the 5-hour limit.
 - **Tasks wait for an agent's background work.** An agent that ends its turn with a command or subagent still running in the background (say, a reviewer, or a watch on CI) shows **Waiting on background work**, and its task stays open: the Majordomo gets a note saying what it waits on, not a report. When the work ends, Claude picks up on its own, and the task is reported when that turn ends. Before, the task was reported as finished when the first turn ended, and the follow-up was never reported.
