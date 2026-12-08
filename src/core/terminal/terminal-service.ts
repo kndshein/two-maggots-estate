@@ -3,7 +3,7 @@
 // the session over from chat; closing it hands it back (BUILD_SPEC section 5).
 
 import { randomUUID } from 'node:crypto';
-import { isAbsolute } from 'node:path';
+import { win32 } from 'node:path';
 import type { AgentManager } from '../agents/agent-manager';
 import type { EngineId, EngineInfo } from '../engines/types';
 import { buildAgentEnv } from '../env';
@@ -46,7 +46,8 @@ export function ptyCommand(
   platform = process.platform,
 ): { file: string; args: string[] } {
   if (platform !== 'win32') return { file, args };
-  if (isAbsolute(file) && file.toLowerCase().endsWith('.exe')) return { file, args };
+  // Windows' path rules, whatever this runs on: the decision is about launching on Windows.
+  if (win32.isAbsolute(file) && file.toLowerCase().endsWith('.exe')) return { file, args };
   return { file: 'cmd.exe', args: ['/d', '/c', file, ...args] };
 }
 
