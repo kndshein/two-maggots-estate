@@ -109,6 +109,27 @@ describe('plan first, then Claude works', () => {
     expect(report?.text).toMatch(/## Antigravity: Moss/);
   });
 
+  it('reports each plan whole, so collect leaves it out unless asked', async () => {
+    const task = `Add a footer ${'x'.repeat(10_000)}`;
+    await lead.plan({ room: 'Garden', task });
+    await until(() => fromWorkers().length === 1);
+    const [report] = fromWorkers();
+    expect(report?.text).toContain(task);
+    expect(report?.text).not.toMatch(/Cut at/);
+    const [d] = repos.delegations.list({ workerAgentId: worker('claude').id });
+    await until(() => repos.delegations.get(d!.id)?.reportedAt !== null);
+    expect((await lead.collect(d!.id)).answer).not.toContain(task);
+    expect((await lead.collect(d!.id, { full: true })).answer).toContain(task);
+  });
+
+  it('cuts only a runaway plan, and says so', async () => {
+    await lead.plan({ room: 'Garden', task: `Add a footer ${'x'.repeat(45_000)}` });
+    await until(() => fromWorkers().length === 1);
+    expect(fromWorkers()[0]?.text).toMatch(
+      /Cut at 40,000 of \d[\d,]* characters: collect with full: true for the rest\./,
+    );
+  });
+
   it('plans with Claude alone when Antigravity isn’t ready, and says so', async () => {
     agyReady = false;
     const out = await lead.plan({ room: 'Garden', task: 'Add a footer' });

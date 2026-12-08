@@ -255,8 +255,12 @@ describe('LeadService (the majordomo’s tools)', () => {
 
     const id = delegationId(out);
     expect(lead.check(id)).toMatchObject({ status: 'done', agent: 'Pip' });
+    // Reported already: collect leaves the answer out unless asked for it.
+    await until(() => repos.delegations.get(id)?.reportedAt !== null);
     const collected = await lead.collect(id);
-    expect(collected.answer).toContain('Water the plants');
+    expect(collected.answer).not.toContain('Water the plants');
+    expect(collected).toMatchObject({ status: 'done', agent: 'Pip', branch: null });
+    expect((await lead.collect(id, { full: true })).answer).toContain('Water the plants');
     expect(lead.listAgents()).toEqual([
       expect.objectContaining({
         name: 'Pip',
@@ -265,6 +269,29 @@ describe('LeadService (the majordomo’s tools)', () => {
         lastTask: 'Water the plants',
       }),
     ]);
+  });
+
+  it('reports a task with its branch, and says when its answer was cut', async () => {
+    const moss = await agents.create({ roomId: garden.id, name: 'Moss' });
+    repos.agents.setWorktree(moss.id, null, 'me-1-water-the-plants');
+    const task = `Water the plants ${'x'.repeat(4000)}`;
+    const id = delegationId(await lead.delegate({ direct: true, agent: 'moss', task }));
+    await until(() => transcript(majordomo.id).some((b) => b.type === 'user' && b.from === 'Moss'));
+    const report = transcript(majordomo.id).find((b) => b.type === 'user' && b.from === 'Moss');
+    const text = report && 'text' in report ? report.text : '';
+    expect(text).toMatch(/Cut at 3,000 of \d[\d,]* characters: collect with full: true for the rest\./);
+    expect(text).toContain('Branch: me-1-water-the-plants');
+    await until(() => repos.delegations.get(id)?.reportedAt !== null);
+    expect(await lead.collect(id)).toMatchObject({ branch: 'me-1-water-the-plants' });
+    expect((await lead.collect(id, { full: true })).answer).toContain(task);
+  });
+
+  it('collect gives the answer of a task not reported yet', async () => {
+    const id = delegationId(await lead.delegate({ direct: true, room: 'garden', task: 'Rake the leaves' }));
+    await until(() => repos.delegations.get(id)?.status === 'done');
+    // As if the report never reached the majordomo (the app quit first).
+    repos.db.prepare('UPDATE delegations SET reported_at = NULL WHERE id = ?').run(id);
+    expect((await lead.collect(id)).answer).toContain('Rake the leaves');
   });
 
   it('won’t hand an agent work in another room: agents stay where they were created', async () => {

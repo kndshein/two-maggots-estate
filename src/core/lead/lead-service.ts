@@ -72,6 +72,19 @@ const NAMES = [
 
 const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…` : t);
 
+/**
+ * A reply as it goes into a report: whole up to `n` characters, else cut with a
+ * line saying so, since `collect` leaves out answers already reported.
+ */
+const reported = (t: string, n: number, rest = ': collect with full: true for the rest') =>
+  t.length > n
+    ? `${t.slice(0, n)}…\n\n(Cut at ${n.toLocaleString('en-US')} of ${t.length.toLocaleString('en-US')} characters${rest}.)`
+    : t;
+
+/** Plans are reported whole, to be compared; this only stops a runaway one. */
+const PLAN_REPORT_MAX = 40_000;
+const TASK_REPORT_MAX = 3_000;
+
 /** A git branch name that can't be read as an option or escape the refs. */
 const BRANCH = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,200}$/;
 
@@ -303,9 +316,9 @@ export class LeadService {
       {
         name: 'collect',
         description:
-          "A delegation's final answer, plus the agent's branch and any files it left uncommitted.",
-        input: { delegationId: z.string().min(1).max(100) },
-        run: async (a) => json(await this.collect(String(a.delegationId))),
+          "A delegation's agent's branch, worktree and any files it left uncommitted, and its final answer if you haven't had it in a report. With full: true, the answer even if you have (for one the report says was cut).",
+        input: { delegationId: z.string().min(1).max(100), full: z.boolean().optional() },
+        run: async (a) => json(await this.collect(String(a.delegationId), { full: a.full === true })),
       },
       {
         name: 'cancel',
@@ -1106,13 +1119,18 @@ export class LeadService {
     };
   }
 
-  async collect(delegationId: string) {
+  async collect(delegationId: string, opts: { full?: boolean } = {}) {
     const d = this.requireDelegation(delegationId);
     const worker = this.deps.agents.get(d.workerAgentId);
+    // Already in the majordomo's context from the report: sending it again only doubles it.
+    const inReport = d.reportedAt !== null && d.resultText !== null && (!d.planGroup || d.status === 'done');
     return {
       status: d.status,
       agent: worker?.name ?? '(archived)',
-      answer: d.resultText ?? (worker ? this.deps.agents.lastReply(worker.id) : null),
+      answer:
+        inReport && !opts.full
+          ? '(In the report you got. Pass full: true for it again.)'
+          : (d.resultText ?? (worker ? this.deps.agents.lastReply(worker.id) : null)),
       branch: worker?.branch ?? null,
       worktree: worker?.worktreePath ?? null,
       uncommittedFiles: worker?.worktreePath
@@ -1320,7 +1338,7 @@ export class LeadService {
     agents
       .send(
         lead.id,
-        `${worker.name} picked up again after its task was reported:\n\n${clip(agents.lastReply(worker.id) ?? '(No reply.)', 3000)}`,
+        `${worker.name} picked up again after its task was reported:\n\n${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it said before')}`,
         { from: worker.name, fromAgentIds: [worker.id] },
       )
       .catch(() => undefined);
@@ -1363,7 +1381,7 @@ export class LeadService {
           const name = who ? `${this.engineName(who.engine)}: ${who.name}` : 'An archived agent';
           const body =
             g.status === 'done' ? (g.resultText ?? '(No reply.)') : `(It ${what(g.status)} the plan.)`;
-          return `## ${name} (delegation ${g.id})\n\n${clip(body, 6000)}`;
+          return `## ${name} (delegation ${g.id})\n\n${reported(body, PLAN_REPORT_MAX)}`;
         }),
         'Compare them for the person now, as your instructions say, then wait for their decision.',
       ];
@@ -1372,7 +1390,8 @@ export class LeadService {
       if (!opts.quiet) {
         parts = [
           `${from} ${what(d.status)} the ${d.phase === 'plan' ? 'plan' : 'task'} (delegation ${d.id}).`,
-          d.resultText ? clip(d.resultText, 3000) : '(No reply.)',
+          d.resultText ? reported(d.resultText, TASK_REPORT_MAX) : '(No reply.)',
+          ...(worker?.branch ? [`Branch: ${worker.branch}`] : []),
         ];
       }
     }
