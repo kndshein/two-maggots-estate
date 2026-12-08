@@ -16,9 +16,17 @@ export type AgentStatus =
   | 'editing'
   | 'running_command'
   | 'waiting_permission'
+  /** Its turn ended, but work it started in the background (a command, a subagent) still runs; it picks up when that ends. */
+  | 'waiting_background'
   | 'idle'
   | 'error'
   | 'stopped';
+
+/** A command or subagent the session runs in the background. */
+export interface BackgroundTask {
+  id: string;
+  description: string;
+}
 
 export type AgentEvent =
   | { kind: 'session'; sessionId: string }
@@ -31,7 +39,17 @@ export type AgentEvent =
   /** The engine stopped waiting on a prompt (say, Claude cancelled the call): it can't be answered any more. */
   | { kind: 'permission_cancelled'; requestId: string }
   | { kind: 'status'; status: AgentStatus }
-  | { kind: 'turn_end'; result: 'success' | 'error' | 'interrupted'; text?: string }
+  /** `background`: work the session started in the background that was still running when the turn ended. */
+  | {
+      kind: 'turn_end';
+      result: 'success' | 'error' | 'interrupted';
+      text?: string;
+      background?: BackgroundTask[];
+    }
+  /** Everything the session runs in the background now (replaces the last list). */
+  | { kind: 'background'; tasks: BackgroundTask[] }
+  /** A background task ended. */
+  | { kind: 'background_done'; taskId: string; status: 'completed' | 'failed' | 'stopped'; summary: string }
   | { kind: 'error'; message: string }
   /** Something the person should know that isn't a failure, shown as a note in the chat. */
   | { kind: 'notice'; text: string }

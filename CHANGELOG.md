@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Tasks wait for an agent's background work.** An agent that ends its turn with a command or subagent still running in the background (say, a reviewer, or a watch on CI) shows **Waiting on background work**, and its task stays open: the Majordomo gets a note saying what it waits on, not a report. When the work ends, Claude picks up on its own, and the task is reported when that turn ends. Before, the task was reported as finished when the first turn ended, and the follow-up was never reported.
+  - If the work ends and the agent doesn't pick up within 5 seconds, the app tells it once. After 30 minutes of waiting, the Majordomo hears anyway, with what's still running, and hears later what the agent says when it picks up.
+  - **Interrupt** (and the Majordomo's `cancel`) stops the background work and ends the task. Archiving and opening the terminal wait for it to end. A waiting agent can't be handed another task, and `check` lists what it waits on.
+  - Agents are asked not to end a reply waiting on an outside check that nothing watches (like CI), but to wait for it in their turn or watch it in the background.
 - **Settings page.** Open it with the ⚙ next to **+ Room**, from the command palette (**Ctrl+K**, "Settings"), or with **Ctrl+,**. Changes save as you make them, and values that don't fit (like a cap of 0) say why and aren't saved.
 - **One cap per engine** (1–20, default 5) sets both how many of its turns run at once and how many tasks the Majordomo can have out on it. Raising it starts queued turns straight away; lowering it doesn't stop work under way. Caps you set before with the `engines.<engine>.concurrency` settings carry over.
 - **Permission mode for new agents** (default **Auto**). Each agent's own mode stays in its chat header.

@@ -11,7 +11,7 @@ import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { Agent, MessageBody, Room } from '../../src/shared/models';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
-import { FAKE_PROMPTS, FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FAKE_REVIEWER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
@@ -32,6 +32,8 @@ describe('LeadService (the majordomo’s tools)', () => {
   let workshop: Room;
   let loginOk: boolean;
   let garden: Room;
+  /** How long a task waits on background work before it's reported anyway; tests shorten it. */
+  let waitCapMs: number;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'estate-lead-'));
@@ -51,7 +53,16 @@ describe('LeadService (the majordomo’s tools)', () => {
       loginStatus: () => ({ ok: loginOk, detail: loginOk ? 'ok' : 'logged out' }),
       leadDir: join(dir, 'majordomo'),
     });
-    lead = new LeadService({ agents, repos, rooms });
+    waitCapMs = 60_000;
+    lead = new LeadService({
+      agents,
+      repos,
+      rooms,
+      get waitCapMs() {
+        return waitCapMs;
+      },
+      wakeMs: 30,
+    });
     agents.setLeadTools(() => lead.tools());
     majordomo = agents.ensureLead();
   });
@@ -217,6 +228,104 @@ describe('LeadService (the majordomo’s tools)', () => {
     expect(agents.list()).toHaveLength(before);
     // Its own room, named or not, is fine.
     await lead.delegate({ direct: true, agent: 'moss', room: 'Workshop', task: 'Sharpen the tools' });
+  });
+
+  describe('work an agent leaves running in the background', () => {
+    const reportsFrom = (name: string) =>
+      transcript(majordomo.id).filter((b) => b.type === 'user' && b.from === name);
+    const start = async () => {
+      const out = await lead.delegate({
+        direct: true,
+        room: 'Workshop',
+        name: 'Pip',
+        task: FAKE_PROMPTS.background,
+      });
+      const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
+      await until(() => agents.get(pip.id)?.status === 'waiting_background');
+      return { id: delegationId(out), pip, session: engine.sessions.at(-1)! };
+    };
+
+    it('keeps the task open while it waits, and reports once when it picks up by itself', async () => {
+      const { id, pip, session } = await start();
+      expect(repos.delegations.get(id)?.status).toBe('running');
+      expect(lead.check(id).backgroundWork).toEqual([FAKE_REVIEWER.description]);
+      expect(transcript(majordomo.id)).toContainEqual(
+        expect.objectContaining({
+          type: 'note',
+          text: expect.stringContaining('waiting on work it runs in the background'),
+        }),
+      );
+      expect(reportsFrom('Pip')).toHaveLength(0);
+      // No turn runs while it waits, so it holds none of its engine's slots.
+      expect(agents.isBusy(pip.id)).toBe(false);
+      // It can't take on more meanwhile.
+      await expect(lead.delegate({ direct: true, agent: 'Pip', task: 'Something else' })).rejects.toThrow(
+        /busy/,
+      );
+
+      session.finishBackground({ wake: true });
+      await until(() => repos.delegations.get(id)?.status === 'done');
+      expect(repos.delegations.get(id)?.resultText).toContain('PR #12 is open');
+      await until(() => reportsFrom('Pip').length === 1);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(reportsFrom('Pip')).toHaveLength(1);
+      expect(agents.get(pip.id)?.status).toBe('idle');
+    });
+
+    it('tells it once when the work ended and it didn’t pick up, then reports its answer', async () => {
+      const { id, pip, session } = await start();
+      session.finishBackground({ wake: false });
+      await until(() =>
+        transcript(pip.id).some(
+          (b) => b.type === 'user' && b.from === 'Two Maggots Estate' && b.text.includes('No problems found'),
+        ),
+      );
+      await until(() => repos.delegations.get(id)?.status === 'done');
+      expect(repos.delegations.get(id)?.resultText).toContain('The work you ran in the background has ended');
+      await until(() => reportsFrom('Pip').length === 1);
+      const nudges = transcript(pip.id).filter((b) => b.type === 'user' && b.from === 'Two Maggots Estate');
+      expect(nudges).toHaveLength(1);
+    });
+
+    it('reports at the cap with what’s still running, then what it says when it picks up', async () => {
+      waitCapMs = 40;
+      const { id, session } = await start();
+      await until(() => repos.delegations.get(id)?.status === 'done');
+      expect(repos.delegations.get(id)?.resultText).toContain(
+        `Still running in the background: ${FAKE_REVIEWER.description}`,
+      );
+      await until(() => reportsFrom('Pip').length === 1);
+
+      session.finishBackground({ wake: true });
+      await until(() => reportsFrom('Pip').length === 2);
+      expect(reportsFrom('Pip')[1]).toMatchObject({ text: expect.stringContaining('picked up again') });
+    });
+
+    it('interrupting it stops the background work and ends the task', async () => {
+      const { id, pip, session } = await start();
+      await agents.interrupt(pip.id);
+      expect(session.stoppedBackground).toEqual([FAKE_REVIEWER.id]);
+      await until(() => repos.delegations.get(id)?.status === 'cancelled');
+      await until(() => agents.get(pip.id)?.status === 'idle');
+      expect(agents.isWaiting(pip.id)).toBe(false);
+    });
+
+    it('cancelling it does the same', async () => {
+      const { id, pip, session } = await start();
+      expect(await lead.cancel(id)).toMatch(/Cancelled/);
+      expect(session.stoppedBackground).toEqual([FAKE_REVIEWER.id]);
+      expect(repos.delegations.get(id)?.status).toBe('cancelled');
+      expect(agents.isWaiting(pip.id)).toBe(false);
+    });
+
+    it('a stopped session takes its background work with it, and the task ends', async () => {
+      const { id, pip } = await start();
+      await expect(agents.archive(pip.id)).rejects.toThrow(/waiting on work it runs in the background/);
+      await agents.stop(pip.id);
+      await until(() => repos.delegations.get(id)?.status === 'cancelled');
+      expect(agents.backgroundTasks(pip.id)).toEqual([]);
+      expect(agents.get(pip.id)?.status).not.toBe('waiting_background');
+    });
   });
 
   it('won’t give a busy agent more work, and cancels on request', async () => {

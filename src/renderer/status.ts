@@ -22,6 +22,7 @@ export const STATUS_LABEL: Record<AgentStatus, string> = {
   editing: 'Editing',
   running_command: 'Running a command',
   waiting_permission: 'Needs you',
+  waiting_background: 'Waiting on background work',
   idle: 'Idle',
   error: 'Error',
   stopped: 'Stopped',
@@ -35,4 +36,6 @@ export const BUSY_STATUSES: AgentStatus[] = [
   'editing',
   'running_command',
   'waiting_permission',
+  // Interrupt stops its background work, and archiving waits for it.
+  'waiting_background',
 ];

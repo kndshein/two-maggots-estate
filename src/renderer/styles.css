@@ -314,6 +314,7 @@ code {
 .status-reading,
 .status-editing,
 .status-running_command,
+.status-waiting_background,
 .status-starting {
   --status: var(--sky);
 }

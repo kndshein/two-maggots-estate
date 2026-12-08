@@ -12,7 +12,7 @@
 //   entry per day. Work after that is rework: a new entry of its own.
 
 import type { Repos } from '../db';
-import type { AgentManager } from '../agents/agent-manager';
+import { APP_SENDER, type AgentManager } from '../agents/agent-manager';
 import type { EventHub } from '../events/event-hub';
 import type { AgentStatus } from '../../shared/agent-events';
 import type { IssueEntry, IssueRef, IssueTime, TimeHistory } from '../../shared/models';
@@ -253,7 +253,7 @@ export class TimeKeeper {
   }
 
   private async send(leadId: string, entry: IssueEntry, text: string): Promise<void> {
-    await this.deps.agents.send(leadId, text, { from: 'Two Maggots Estate' });
+    await this.deps.agents.send(leadId, text, { from: APP_SENDER });
     this.deps.repos.issueTime.markSent(entry.id, this.now());
   }
 

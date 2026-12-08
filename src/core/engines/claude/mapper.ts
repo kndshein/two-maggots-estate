@@ -8,6 +8,7 @@ import {
   statusForTool,
   type AgentEvent,
   type AgentStatus,
+  type BackgroundTask,
   type PermissionMode,
   type UsageLimit,
 } from '../types';
@@ -71,6 +72,12 @@ export class ClaudeEventMapper {
    * otherwise mark the next turn as stopped.
    */
   private interrupting = false;
+  /**
+   * What the session runs in the background now, per the CLI's last list. The
+   * CLI sends the whole list whenever it changes, and none at startup: a new
+   * process (a new mapper) starts with none.
+   */
+  background: BackgroundTask[] = [];
 
   /** Returns a status event if the status changed, else nothing. */
   setStatus(status: AgentStatus): AgentEvent[] {
@@ -94,6 +101,16 @@ export class ClaudeEventMapper {
           if (msg.decision_reason_type === 'classifier' && !msg.agent_id)
             this.blocked.set(msg.tool_use_id, msg.decision_reason || msg.message);
           return [];
+        }
+        if (msg.subtype === 'background_tasks_changed') {
+          // Ambient tasks (watchers the CLI starts itself) aren't work the agent waits on.
+          this.background = msg.tasks
+            .filter((t) => !t.ambient)
+            .map((t) => ({ id: t.task_id, description: t.description }));
+          return [{ kind: 'background', tasks: [...this.background] }];
+        }
+        if (msg.subtype === 'task_notification') {
+          return [{ kind: 'background_done', taskId: msg.task_id, status: msg.status, summary: msg.summary }];
         }
         return [];
       case 'stream_event':
@@ -230,9 +247,19 @@ export class ClaudeEventMapper {
       out.push({ kind: 'session', sessionId: msg.session_id });
     }
     if (interrupted) {
+      // An interrupt mid-turn ends the background work too (the app doesn't offer stopping tasks one by one).
+      if (this.background.length) {
+        this.background = [];
+        out.push({ kind: 'background', tasks: [] });
+      }
       out.push({ kind: 'turn_end', result: 'interrupted' });
     } else if (msg.subtype === 'success' && !msg.is_error) {
-      out.push({ kind: 'turn_end', result: 'success', text: msg.result });
+      out.push({
+        kind: 'turn_end',
+        result: 'success',
+        text: msg.result,
+        ...(this.background.length ? { background: [...this.background] } : {}),
+      });
     } else {
       const text = msg.subtype === 'success' ? msg.result : resultErrorText(msg.subtype);
       out.push({ kind: 'turn_end', result: 'error', text });
