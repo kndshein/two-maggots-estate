@@ -129,12 +129,12 @@ export function createApp(opts: {
   });
   /**
    * Issues in flight, a queue, or space for one may have changed: the window
-   * hears, and Needs-you asks about (or stops asking about) queued work.
+   * hears, and the majordomo is told about queued work that could start now.
    */
   function roomsChanged(): void {
     if (agents.isClosing()) return;
     hub.publish({ type: 'room-load-changed', load: lead.roomLoad() });
-    needsYou.syncQueued(lead.fullRooms(), (skip) => lead.readyQueues(skip));
+    lead.announceFreeSlots();
   }
   hub.subscribe((e) => {
     // A limit, a room, an agent (archived, say), an engine's sign-in (checked after startup) or a terminal (its agent can't take work while open) changed.
@@ -149,7 +149,7 @@ export function createApp(opts: {
   });
   agents.setLeadTools(() => lead.tools());
   agents.ensureLead();
-  // Queued work survives a restart: ask about any that has space now.
+  // Queued work survives a restart: tell the majordomo about any that could start now.
   roomsChanged();
 
   const terminals: TerminalService = new TerminalService({

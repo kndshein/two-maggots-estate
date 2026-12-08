@@ -181,9 +181,7 @@ export type NeedsYouPayload =
   /** The majordomo compared plans and waits for the person to choose. */
   | { kind: 'plans'; task: string }
   /** An issue is done: its agents can be archived and their worktrees removed. */
-  | { kind: 'tidy'; issue: IssueRef; agentIds: string[] }
-  /** A room and the engine for the head of its queue both have space: start it? */
-  | { kind: 'queued'; roomId: string; queuedId: string; issue: IssueRef; task: string };
+  | { kind: 'tidy'; issue: IssueRef; agentIds: string[] };
 
 export type NeedsYouKind = NeedsYouPayload['kind'];
 

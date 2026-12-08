@@ -4,10 +4,6 @@
 // New items raise a notification, except during do-not-disturb hours, when
 // they wait silently and one summary follows when the hours end.
 //
-// Queued work: one "queued" item per room whose queue's head could start now
-// (its room and its engine both have space), kept in step by syncQueued. It
-// only asks: nothing in a queue starts without the person.
-//
 // Kept quiet on purpose: no "finished" item for an agent the person is looking
 // at, and none (nor errors) for work the majordomo handed out: it hears about
 // those itself and reports back.
@@ -16,7 +12,6 @@ import type { AgentManager } from '../agents/agent-manager';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
 import type { AppEvent } from '../../shared/ipc';
-import type { ReadyQueue } from '../lead/lead-service';
 import type { DoNotDisturb, IssueRef, NeedsYouItem, NeedsYouPayload } from '../../shared/models';
 import { inDoNotDisturb } from '../../shared/settings';
 import { plainText } from './plain-text';
@@ -48,10 +43,6 @@ export class NeedsYouService {
   /** Agents whose reply under way compares plans, with what for. */
   private comparing = new Map<string, string>();
   private timer: ReturnType<typeof setInterval> | undefined;
-  /** Queued work the person put off (Later), by id, with its room: not asked about until the room fills up. */
-  private later = new Map<string, string>();
-  /** Queued work the person was notified about, by id, with its room: once until the room fills up. */
-  private notified = new Map<string, string>();
 
   constructor(
     private readonly deps: {
@@ -85,54 +76,14 @@ export class NeedsYouService {
     if (agentId && focused) this.seen(agentId);
   }
 
-  /** Clears a finished, error, plans, tidy or queued item. Prompts and questions need an answer instead. */
+  /** Clears a finished, error or plans item. Prompts and questions need an answer instead. */
   dismiss(id: string): void {
     const item = this.deps.repos.needsYou.get(id);
     if (!item || item.resolvedAt) return;
     if (item.kind === 'permission' || item.kind === 'question') {
       throw new Error('That needs an answer, not a dismissal.');
     }
-    if (item.kind === 'queued') this.later.set(item.queuedId, item.roomId);
     this.resolve([id]);
-  }
-
-  /**
-   * Keeps one "queued" item per room, for the first queued work there that
-   * would start now and wasn't put off (Later), and closes the rest. The
-   * person is notified (and the majordomo's chat noted) once per queued work
-   * until its room fills up: the item closing and opening again as its engine
-   * fills and frees stays quiet. `ready` gives the work to ask about, passing
-   * over what it's told to skip.
-   */
-  syncQueued(fullRooms: string[], ready: (skip: (queuedId: string) => boolean) => ReadyQueue[]): void {
-    const full = new Set(fullRooms);
-    for (const map of [this.later, this.notified]) {
-      for (const [id, roomId] of map) if (full.has(roomId)) map.delete(id);
-    }
-    const asks = ready((id) => this.later.has(id));
-    const open = this.list().filter(
-      (i): i is Extract<NeedsYouItem, { kind: 'queued' }> => i.kind === 'queued',
-    );
-    const stale = open.filter((i) => !asks.some((r) => r.roomId === i.roomId && r.queuedId === i.queuedId));
-    this.resolve(stale.map((i) => i.id));
-    const lead = this.deps.agents.lead();
-    if (!lead) return;
-    for (const r of asks) {
-      if (open.some((i) => i.queuedId === r.queuedId && !stale.includes(i))) continue;
-      const first = !this.notified.has(r.queuedId);
-      this.notified.set(r.queuedId, r.roomId);
-      this.add(
-        lead.id,
-        { kind: 'queued', roomId: r.roomId, queuedId: r.queuedId, issue: r.issue, task: r.task },
-        first,
-      );
-      if (first) {
-        this.deps.agents.note(
-          lead.id,
-          `${r.roomName} has space for its queued work on ${r.issue.id}. The person can start it from Needs you; don't start it unless they ask.`,
-        );
-      }
-    }
   }
 
   /** Asks the person a question for an agent; resolves with their answer. */
@@ -344,13 +295,6 @@ export class NeedsYouService {
         return { title: 'Plans are ready', body: `Choose one for: ${oneLine(item.task, 160)}` };
       case 'tidy':
         return { title: `${item.issue.id} is done`, body: 'Archive the agents that worked on it?' };
-      case 'queued': {
-        const room = this.deps.repos.rooms.get(item.roomId)?.name ?? 'A room';
-        return {
-          title: `${room} has space`,
-          body: `Start ${item.issue.id} ${oneLine(item.issue.title, 140)}?`,
-        };
-      }
     }
   }
 

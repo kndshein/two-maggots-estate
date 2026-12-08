@@ -1152,14 +1152,7 @@ code.branch {
   gap: 14px;
   margin-top: 6px;
 }
-.ny-task {
-  margin: 4px 0;
-  color: var(--ink-soft);
-  font-size: 13px;
-}
-.ny-actions .btn {
-  align-self: center;
-}
+
 .ny-item .permission {
   margin: 6px 0;
 }

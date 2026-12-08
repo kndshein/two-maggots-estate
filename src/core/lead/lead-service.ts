@@ -14,7 +14,8 @@
 // new issue for a full room waits in the room's queue (work_queue) until the
 // person starts it. Plans, work without an issue and follow-up work on an issue
 // already in flight there always go through. Nothing in the queue starts on its
-// own: the person is asked (a Needs-you item) once there's space.
+// own: once there's space the majordomo is told (announceFreeSlots), asks the
+// person, and starts it (start_queued) only if they say yes.
 //
 // Plan first, then work (the person's way of working): `plan` asks a Claude
 // and an Antigravity agent for a plan each; the majordomo compares them for the
@@ -120,15 +121,6 @@ interface Checked {
   wait: 'full' | 'behind' | null;
 }
 
-/** Queued work that would start now (its room and engine both have space): the person can start it. */
-export interface ReadyQueue {
-  roomId: string;
-  roomName: string;
-  queuedId: string;
-  issue: IssueRef;
-  task: string;
-}
-
 export class LeadService {
   /** Plan groups still being handed out: not reported until all are asked. */
   private openGroups = new Set<string>();
@@ -144,6 +136,8 @@ export class LeadService {
    * take a while, and a second delegate meanwhile mustn't take the same space.
    */
   private reserved = new Map<string, Set<string>>();
+  /** Per room, the queued work the majordomo was last told could start (announceFreeSlots). */
+  private announced = new Map<string, string>();
   /** Queued work being started: a second Start mustn't run it twice. */
   private starting = new Set<string>();
 
@@ -420,34 +414,38 @@ export class LeadService {
   }
 
   /**
-   * Per room, the first queued work that would start now (all of delegate's
-   * checks pass, so the room and its engine have space): the person is asked
-   * about it. Work that can't start (its agent archived, say), and work `skip`
-   * says to pass over (put off with Later), is passed over; checks stop at the
-   * first that would start.
+   * Tells the majordomo when a room's next queued work could start (all of
+   * delegate's checks pass, so the room and its engine have space), for it to
+   * ask the person: it never starts on its own. Work that can't start (its
+   * agent archived, say) is passed over, and checks stop at the first that
+   * would. One message per work becoming startable: not again for the same
+   * work until it starts, is dropped or moved, or the room fills up and frees.
    */
-  readyQueues(skip: (queuedId: string) => boolean = () => false): ReadyQueue[] {
-    const ready: ReadyQueue[] = [];
+  announceFreeSlots(): void {
+    const { agents, repos } = this.deps;
+    const lead = agents.lead();
+    // Not until it can take the message: its engine's sign-in is checked after startup (and re-checks then).
+    if (!lead || !agents.engines().find((e) => e.id === lead.engine)?.ready) return;
     for (const room of this.deps.rooms.list()) {
-      const next = this.deps.repos.workQueue.list(room.id).find((q) => !skip(q.id) && this.startable(q));
-      if (!next) continue;
-      ready.push({
-        roomId: room.id,
-        roomName: room.name,
-        queuedId: next.id,
-        issue: next.args.issue,
-        task: clip(next.args.task, 300),
+      if (this.full(room)) {
+        this.announced.delete(room.id);
+        continue;
+      }
+      const queue = repos.workQueue.list(room.id);
+      const next = queue.find((q) => this.startable(q));
+      if (!next || this.announced.get(room.id) === next.id) continue;
+      this.announced.set(room.id, next.id);
+      const more = queue.length - 1;
+      const text = [
+        `A slot is free in ${room.name}: ${next.args.issue.id} "${clip(next.args.issue.title, 120)}" is next in its queue${next.position > 1 ? ' that can start' : ''} (queued id ${next.id})`,
+        more ? `, and ${more} more ${more === 1 ? 'is' : 'are'} queued` : '',
+        '. Ask the person whether to start it, and call start_queued only if they say yes.',
+      ].join('');
+      agents.send(lead.id, text, { from: 'Two Maggots Estate' }).catch(() => {
+        // Not delivered (the app is closing, say): tell it on the next re-check.
+        if (this.announced.get(room.id) === next.id) this.announced.delete(room.id);
       });
     }
-    return ready;
-  }
-
-  /** Rooms at (or over) their limit. */
-  fullRooms(): string[] {
-    return this.deps.rooms
-      .list()
-      .filter((r) => this.full(r))
-      .map((r) => r.id);
   }
 
   /** For list_queue: rooms with anything queued. */
@@ -641,8 +639,9 @@ export class LeadService {
   /**
    * Every check before a hand-out, throwing why it can't go. For work on a new
    * issue in a room, `wait` says it should be queued instead: the room is full,
-   * or other queued work there could start first. Readiness of queued work
-   * (readyQueues, roomLoad) uses the same checks, so Start only offers what would start.
+   * or other queued work there could start first. Whether queued work could
+   * start (announceFreeSlots, list_queue) uses the same checks, so the majordomo
+   * is only told about work that would start.
    */
   private vet(args: DelegateArgs, opts: CheckOpts): Checked {
     const { agents, repos } = this.deps;
@@ -840,7 +839,7 @@ export class LeadService {
         ? `${this.fullText(room)}, so this is queued instead (#${q.position} in its queue).`
         : `Work is already waiting in ${room.name}'s queue, so this is queued behind it (#${q.position}).`,
       `Queued id: ${q.id}`,
-      `Tell the person it's queued. Don't hand it to another room or try again: they're asked to start it when there's space, and you'll get a message when it starts.`,
+      `Tell the person it's queued. Don't hand it to another room or try again: you'll get a message when a slot is free for it, and then ask the person whether to start it.`,
       `Don't set ${args.issue.id} to In Progress in Linear until it starts.`,
     ].join('\n');
   }
