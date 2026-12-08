@@ -325,27 +325,26 @@ describe('time kept per issue', () => {
     expect(repos.issueTime.open(ISSUE.id).spans.every(([s]) => s >= now)).toBe(true);
   });
 
-  it('two reports that wait together each count toward their own reply', async () => {
+  it('reports that wait together share one reply, which counts toward each of their issues', async () => {
     await agents.send(majordomo.id, PROMPTS.long);
     await until(() => repos.agents.get(majordomo.id)?.status === 'thinking');
-    const start = now;
     const first = agents.send(majordomo.id, 'Pip finished GRN-42.', {
       from: 'Pip',
       onDeliver: () => time.waitsOnPerson(ISSUE),
     });
     const second = agents.send(majordomo.id, 'Moss finished GRN-43.', {
       from: 'Moss',
-      onDeliver: () => {
-        tick(30 * MIN); // The first one's reply took a while.
-        time.waitsOnPerson(OTHER);
-      },
+      onDeliver: () => time.waitsOnPerson(OTHER),
     });
+    // The reply under way is about neither.
+    tick(30 * MIN);
+    const theirs = now;
     await agents.interrupt(majordomo.id);
     await Promise.all([first, second]);
-    await until(() => repos.issueTime.open(OTHER.id).spans.length > 0);
-    // GRN-43 counts only from its own reply, not the first report's.
-    expect(repos.issueTime.open(OTHER.id).spans.every(([s]) => s >= start + 30 * MIN)).toBe(true);
-    expect(repos.issueTime.open(ISSUE.id).spans.some(([s]) => s < start + 30 * MIN)).toBe(true);
+    await until(() => [ISSUE, OTHER].every((i) => repos.issueTime.open(i.id).spans.length > 0));
+    for (const i of [ISSUE, OTHER]) {
+      expect(repos.issueTime.open(i.id).spans.every(([s]) => s >= theirs)).toBe(true);
+    }
   });
 
   it("the Time tab's history: today so far (open and logged), and each entry handed over", async () => {

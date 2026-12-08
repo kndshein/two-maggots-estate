@@ -21,6 +21,8 @@ describe('SettingsService', () => {
       'engines.antigravity.concurrency': DEFAULT_ENGINE_CAP,
       'rooms.issueLimit': 2,
       'agents.permissionMode': 'auto',
+      'majordomo.model': 'default',
+      'majordomo.effort': 'default',
       'notify.dnd': DEFAULT_DND,
     });
   });
@@ -46,6 +48,9 @@ describe('SettingsService', () => {
     ]);
     expect(settings.engineCap('claude')).toBe(8);
     expect(settings.engineCap('codex')).toBe(DEFAULT_ENGINE_CAP);
+    settings.set('majordomo.model', 'sonnet');
+    settings.set('majordomo.effort', 'xhigh');
+    expect(settings.all()).toMatchObject({ 'majordomo.model': 'sonnet', 'majordomo.effort': 'xhigh' });
   });
 
   it('refuses values that break the rules, and keys that aren’t settings', () => {
@@ -59,6 +64,8 @@ describe('SettingsService', () => {
     expect(() => settings.set('notify.dnd', { enabled: true, start: '25:00', end: '08:00' })).toThrow(
       /Use a time like 22:00/,
     );
+    expect(() => settings.set('majordomo.model', 'claude-opus-5-5')).toThrow(/^Majordomo model: /);
+    expect(() => settings.set('majordomo.effort', 'ultra')).toThrow(/^Majordomo effort: /);
     expect(() => settings.set('engines.claude.usage', {})).toThrow(/no setting called/);
     expect(repos.settings.get('engines.claude.concurrency')).toBeUndefined();
     expect(events).toEqual([]);

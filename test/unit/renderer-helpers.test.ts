@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { languageOf } from '../../src/renderer/chat/highlight';
-import { matches } from '../../src/renderer/CommandPalette';
+import { matches } from '../../src/renderer/palette-match';
 
 describe('command palette matching', () => {
   it('matches every typed word anywhere, in any order, ignoring case', () => {

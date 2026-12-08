@@ -3,6 +3,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { AsyncQueue } from '../../src/core/util/async-queue';
+import type { EffortLevel } from '../../src/shared/settings';
 import type {
   AgentEvent,
   AgentSession,
@@ -96,6 +97,8 @@ export class FakeSession implements AgentSession {
   private ended = false;
   /** What it runs in the background now. */
   private background: Array<{ id: string; description: string }> = [];
+  /** Model and effort changes made mid-session, in order. */
+  readonly configured: Array<{ model?: string; effort?: string }> = [];
 
   constructor(
     private readonly opts: StartOptions,
@@ -125,6 +128,10 @@ export class FakeSession implements AgentSession {
 
   private tick(): Promise<void> {
     return new Promise((r) => setTimeout(r, this.tickMs));
+  }
+
+  async configure(c: { model?: string; effort?: EffortLevel }): Promise<void> {
+    this.configured.push(c);
   }
 
   async send(text: string): Promise<void> {

@@ -1,9 +1,17 @@
-// Agent actions used from more than one place: the chat header and the
-// Needs-you tidy-up after an issue is done.
+// Agent actions used from more than one place: the chat header, the command
+// palette and the Needs-you tidy-up after an issue is done.
 
 import type { Agent } from '../../shared/models';
 import { estate } from '../estate';
 import { attempt } from '../store/app';
+
+/** Starts the majordomo on a fresh session, asking first. */
+export async function freshSession(agent: Agent): Promise<void> {
+  const ok = window.confirm(
+    `Start ${agent.name} on a fresh session? Its chat stays here, but it forgets the conversation: it starts with a short summary of the work under way (open issues, tasks, queues and rooms). Its next message starts the new session.`,
+  );
+  if (ok) await attempt(() => estate.invoke('agents.freshSession', { id: agent.id }));
+}
 
 /** Git doesn't list ignored files as changes, but removing the worktree deletes them too. */
 const IGNORED_NOTE = '\n\nFiles git ignores in its worktree (like .env or node_modules) are deleted too.';

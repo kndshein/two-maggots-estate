@@ -76,6 +76,8 @@ export const schemas = {
   'agents.interrupt': z.object({ id }),
   'agents.stop': z.object({ id }),
   'agents.resume': z.object({ id }),
+  /** The majordomo starts on a fresh session next time, with a summary of the work under way. */
+  'agents.freshSession': z.object({ id }),
   'agents.archive': z.object({ id, discardChanges: z.boolean().optional() }),
   'agents.uncommitted': z.object({ id }),
   'agents.setPermissionMode': z.object({ id, mode: z.enum(PERMISSION_MODES) }),
@@ -162,6 +164,7 @@ export interface Outputs {
   'agents.interrupt': void;
   'agents.stop': void;
   'agents.resume': void;
+  'agents.freshSession': void;
   'agents.archive': void;
   'agents.uncommitted': string[];
   'agents.setPermissionMode': void;

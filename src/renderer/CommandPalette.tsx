@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { freshSession } from './chat/agent-actions';
+import { matches } from './palette-match';
 import { useAgents } from './store/agents';
 import { useRooms } from './store/rooms';
 import { useView } from './store/view';
@@ -9,17 +11,7 @@ interface Command {
   run(): void;
 }
 
-/** Every word typed appears somewhere in the label, in any order. */
-export function matches(label: string, query: string): boolean {
-  const l = label.toLowerCase();
-  return query
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean)
-    .every((w) => l.includes(w));
-}
-
-/** Ctrl+K: jump to an agent or a panel, or add a room or an agent. */
+/** Ctrl+K: jump to an agent or a panel, add a room or an agent, or start the Majordomo fresh. */
 export function CommandPalette() {
   const open = useView((s) => s.palette);
   const setPalette = useView((s) => s.setPalette);
@@ -56,6 +48,14 @@ function Palette({ onClose }: { onClose: () => void }) {
         label: a.name,
         hint: a.role === 'lead' ? 'Majordomo' : roomName(a.roomId),
         run: () => select(a.id),
+      })),
+      ...lead.map((a) => ({
+        label: `New ${a.name} session`,
+        hint: 'Action',
+        run: () => {
+          select(a.id);
+          void freshSession(a);
+        },
       })),
       { label: 'Needs you', hint: 'Panel', run: () => show('needs-you') },
       { label: 'Time', hint: 'Panel', run: () => show('time') },

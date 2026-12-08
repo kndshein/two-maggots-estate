@@ -3,6 +3,7 @@
 // Antigravity in phase 6) implements EngineInfo.
 
 import type { ZodRawShape } from 'zod';
+import type { EffortLevel } from '../../shared/settings';
 import type {
   AgentEvent,
   AgentStatus,
@@ -75,6 +76,8 @@ export interface StartOptions {
   agentId: string;
   cwd: string; // room folder or the agent's worktree
   model?: string;
+  /** How hard it thinks, for engines that take it. Unset: the model's default. */
+  effort?: EffortLevel;
   resumeSessionId?: string;
   /** How it asks before using tools. Default: DEFAULT_PERMISSION_MODE (auto). */
   permissionMode?: PermissionMode;
@@ -104,6 +107,8 @@ export interface AgentSession {
   interrupt(): Promise<void>;
   /** Changes how it asks before using tools, mid-session. */
   setPermissionMode(mode: PermissionMode): Promise<void>;
+  /** Changes its model and effort mid-session (unset: the defaults), for engines that can. */
+  configure?(c: { model?: string; effort?: EffortLevel }): Promise<void>;
   stop(): Promise<void>; // graceful, then kill after timeout
   /** Stops the work it runs in the background, for engines that run any. */
   stopBackground?(): Promise<void>;

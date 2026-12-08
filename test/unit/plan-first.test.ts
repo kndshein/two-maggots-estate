@@ -35,6 +35,8 @@ describe('plan first, then Claude works', () => {
   let majordomo: Agent;
   let agyReady: boolean;
   let answer: string;
+  /** What the majordomo's replies compared plans for (Needs-you hears this). */
+  let comparing: string[];
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'estate-plan-'));
@@ -42,6 +44,7 @@ describe('plan first, then Claude works', () => {
     repos = createRepos(openDatabase(':memory:'));
     agyReady = true;
     answer = 'Go with Pip.';
+    comparing = [];
     const rooms = new RoomRegistry(repos.rooms);
     rooms.createWorkspaceRoom({ path: join(dir, 'garden'), name: 'Garden' });
     agents = new AgentManager({
@@ -58,7 +61,13 @@ describe('plan first, then Claude works', () => {
           : { ok: true, detail: 'ok' },
       leadDir: join(dir, 'majordomo'),
     });
-    lead = new LeadService({ agents, repos, rooms, ask: async () => answer });
+    lead = new LeadService({
+      agents,
+      repos,
+      rooms,
+      ask: async () => answer,
+      plansComing: (_id, task) => comparing.push(task),
+    });
     agents.setLeadTools(() => lead.tools());
     majordomo = agents.ensureLead();
   });
@@ -165,6 +174,29 @@ describe('plan first, then Claude works', () => {
     await expect(lead.delegate({ room: 'Garden', task: 'Build it' })).rejects.toThrow(
       /seen a plan and replied/,
     );
+    await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);
+  });
+
+  it('compares plans that arrive with another report in one reply, and counts the person’s choice after it', async () => {
+    await personSays(PROMPTS.long);
+    await until(() => repos.agents.get(majordomo.id)?.status === 'thinking');
+    await lead.plan({ room: 'Garden', task: 'Add a footer' });
+    const pip = worker('claude');
+    await lead.delegate({ direct: true, room: 'Garden', task: 'Water the plants' });
+    // Both wait while the majordomo replies, then go together.
+    await until(() => agents.queued(majordomo.id).length === 2, 5000);
+    await agents.interrupt(majordomo.id);
+    await until(() => fromWorkers().length === 2);
+    await majordomoReplied();
+    const bodies = repos.messages.list(majordomo.id).map((m) => m.body);
+    const first = bodies.findIndex((b) => b.type === 'user' && Boolean(b.from));
+    // Both reports, then one reply.
+    expect(bodies.slice(first, first + 2).every((b) => b.type === 'user' && b.from)).toBe(true);
+    const replies = bodies.slice(first).filter((b) => b.type === 'turn_end' || b.type === 'user');
+    expect(replies.map((b) => b.type)).toEqual(['user', 'user', 'turn_end']);
+    expect(comparing).toEqual(['Add a footer']);
+    await new Promise((r) => setTimeout(r, 5));
+    await personSays("Go with Claude's plan.");
     await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);
   });
 

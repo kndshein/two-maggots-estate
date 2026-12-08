@@ -255,7 +255,7 @@ export class AgentRepo {
     this.db.prepare('UPDATE agents SET status = ? WHERE id = ?').run(status, id);
   }
 
-  setSessionId(id: string, sessionId: string): void {
+  setSessionId(id: string, sessionId: string | null): void {
     this.db.prepare('UPDATE agents SET session_id = ? WHERE id = ?').run(sessionId, id);
   }
 
