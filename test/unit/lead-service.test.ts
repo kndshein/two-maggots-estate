@@ -2,10 +2,10 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AgentManager } from '../../src/core/agents/agent-manager';
+import { AgentManager, DEFAULT_CONCURRENCY } from '../../src/core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
-import { LeadService } from '../../src/core/lead/lead-service';
+import { LeadService, MAX_OUT_PER_ENGINE } from '../../src/core/lead/lead-service';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { Agent, MessageBody, Room } from '../../src/shared/models';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
@@ -177,12 +177,19 @@ describe('LeadService (the majordomo’s tools)', () => {
     );
   });
 
-  it('closes a delegation whose agent is interrupted while still queued', async () => {
-    // Fill the cap (3) with work the person started, so the delegated agent waits.
-    for (const name of ['Ash', 'Elm', 'Oak']) {
-      const a = await agents.create({ roomId: workshop.id, name });
+  /** Fills the engine's turn cap with work the person started, so a delegated agent waits. */
+  async function fillTurnCap(): Promise<Agent[]> {
+    const busy: Agent[] = [];
+    for (let i = 0; i < DEFAULT_CONCURRENCY; i++) {
+      const a = await agents.create({ roomId: workshop.id, name: `Busy ${i}` });
       await agents.send(a.id, PROMPTS.long);
+      busy.push(a);
     }
+    return busy;
+  }
+
+  it('closes a delegation whose agent is interrupted while still queued', async () => {
+    await fillTurnCap();
     const out = await lead.delegate({ direct: true, room: 'Garden', name: 'Wren', task: 'Later' });
     const wren = agents.list().find((a) => a.name === 'Wren') as Agent;
     expect(repos.agents.get(wren.id)?.status).toBe('queued');
@@ -192,12 +199,7 @@ describe('LeadService (the majordomo’s tools)', () => {
   });
 
   it('closes a delegation whose queued agent then fails to start', async () => {
-    const busy: Agent[] = [];
-    for (const name of ['Ash', 'Elm', 'Oak']) {
-      const a = await agents.create({ roomId: workshop.id, name });
-      await agents.send(a.id, PROMPTS.long);
-      busy.push(a);
-    }
+    const busy = await fillTurnCap();
     const out = await lead.delegate({ direct: true, room: 'Garden', name: 'Wren', task: 'Later' });
     loginOk = false; // its session can't start once a slot frees
     await agents.interrupt(busy[0]?.id ?? '');
@@ -287,6 +289,28 @@ describe('LeadService with more than one engine', () => {
         .filter((a) => a.role !== 'lead')
         .map((a) => a.name),
     ).toEqual(['Moss']);
+  });
+
+  it('caps the tasks out per engine: a full Claude still lets Antigravity plan', async () => {
+    const garden = repos.rooms.list()[0]!;
+    const lead_ = agents.lead()!;
+    for (let i = 0; i < MAX_OUT_PER_ENGINE; i++) {
+      const a = await agents.create({ roomId: garden.id, name: `Claude ${i}` });
+      repos.delegations.create({ leadAgentId: lead_.id, workerAgentId: a.id, goalId: 'earlier', task: 't' });
+    }
+    const full = new RegExp(`${MAX_OUT_PER_ENGINE} Fake engine tasks are already out`);
+    await expect(lead.delegate({ room: 'Garden', task: 'x', phase: 'plan' })).rejects.toThrow(full);
+    await expect(lead.delegate({ direct: true, room: 'Garden', task: 'x' })).rejects.toThrow(full);
+
+    // `plan` asks each engine on its own: Claude is refused, Antigravity still plans.
+    const out = await lead.plan({ task: PROMPTS.hello, room: 'Garden' });
+    expect(out).toMatch(new RegExp(`Fake engine couldn't be asked: ${full.source}`));
+    expect(out).toContain('(Antigravity)');
+    const agy = repos.delegations
+      .list({ status: 'running' })
+      .find((d) => repos.agents.get(d.workerAgentId)?.engine === 'antigravity');
+    expect(agy).toBeDefined();
+    await until(() => lead.check(agy!.id).status === 'done');
   });
 
   it('refuses an engine the app has no adapter for', async () => {

@@ -20,9 +20,9 @@ Two Maggots Estate is a local desktop app for Windows that runs several coding a
 
 1. **Subscription only, never API billing.** Every agent is the vendor's real CLI using the person's own login. When spawning any agent process, build its env from `process.env` and **delete** `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`. Add a unit test that asserts these are stripped.
 2. **Local-first.** No server component. All state in one SQLite file under `app.getPath('userData')`. The app's own HTTP listeners bind to `127.0.0.1` only and require a random per-launch token.
-3. **No telemetry.** No analytics, crash reporting, or auto-update libraries. Do not add any dependency that phones home. Reject PRs that add one.
+3. **No telemetry.** No analytics or crash reporting. The only thing that may phone home is the updater (`update-electron-app` in `src/main/updates.ts`), which checks this repo's GitHub releases through Electron's public update service. Do not add any other dependency that phones home, for any purpose. Reject PRs that add one.
 4. **No Obsidian.** Never read or write an Obsidian vault.
-5. **Never auto-approve on the person's behalf.** The lead agent can't answer permission prompts. Only a click in the UI approves.
+5. **Never approve plans on the person's behalf.** The majordomo can't answer for the person: work starts only after the person replies to a plan. It can't answer permission prompts either. Agents' tool permissions run in Claude Code's auto mode, where its classifier decides (planned: until it's built, agents ask and only a click in the UI approves).
 6. **Don't touch global config silently.** Anything that writes outside the app's data folder or the agent's worktree (for example `~/.claude/settings.json`) asks first, backs up the file, and can be undone.
 7. **Small, tested steps.** TypeScript `strict`. Every adapter method has a test. Every bug fix gets a regression test.
 
@@ -318,7 +318,7 @@ Gate: with two Claude agents in two rooms of the hall, the person can tell at a 
 ### Phase 3: Many Claude agents and steering
 
 Build:
-- Multiple concurrent agents; per-engine concurrency cap (default 3 for Claude), extra starts queue.
+- Multiple concurrent agents; per-engine concurrency cap (default 5 for each engine, set per engine), extra starts queue.
 - Git worktree per agent in repo rooms: `git worktree add <userData>/worktrees/<roomId>/<agentName> -b estate/<agentName>`; clean up on archive (ask first if the worktree has uncommitted changes). Workspace rooms run in the workspace folder (no worktree) unless the person picks a repo.
 - Agent panel with **Chat** and **Terminal** tabs. Terminal uses `node-pty` + xterm, runs `claude --resume <sessionId>`; follow the hand-off rule in section 5.
 - Per-agent permission mode switch (default / accept edits / plan).
@@ -358,7 +358,7 @@ Tools:
 Guardrails:
 - Workers don't get these tools: delegation is one level deep.
 - The lead never answers permission prompts; workers' prompts go to the person.
-- Caps: per-engine concurrency cap applies; max 5 workers per goal; loop breaker pauses the lead and asks the person if the same worker is re-delegated 3 times without a `done` result.
+- Caps: per-engine concurrency cap applies; max 5 delegations running per engine; max 5 workers per goal; loop breaker pauses the lead and asks the person if the same worker is re-delegated 3 times without a `done` result.
 - Every delegation is logged in `delegations` and shown in the Lead chat as a thread linking to the worker's chat.
 
 UI: a **Lead chat** panel. In the office, the lead walks to the worker's desk and drops a note when delegating, then walks back.
