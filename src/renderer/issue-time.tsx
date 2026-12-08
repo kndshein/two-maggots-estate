@@ -1,6 +1,8 @@
+// An issue's time, as the Time tab and the chat header show it.
+
 import { useEffect, useState } from 'react';
 import { ADJUST_STEPS, type IssueTime } from '../shared/models';
-import { attempt, useAppState } from './store/app';
+import { attempt } from './store/app';
 import { estate } from './estate';
 
 export function issueMs(t: IssueTime, now: number): number {
@@ -24,46 +26,6 @@ export function useTimeNow(issues: IssueTime[]): number {
     return () => clearInterval(timer);
   }, [growing]);
   return now;
-}
-
-export function TimeStrip() {
-  const issues = useAppState((s) => s.issueTimes);
-  const [open, setOpen] = useState<string | null>(null);
-  const now = useTimeNow(issues);
-
-  // Gone from the list (done) closes it, so rework later doesn't pop it open again.
-  const shown = issues.find((t) => t.issue.id === open);
-  if (open && !shown) setOpen(null);
-  return (
-    <span className="time-strip">
-      {issues.map((t) => (
-        <button
-          key={t.issue.id}
-          className={`link time-chip${t.growing ? ' time-growing' : ''}`}
-          title={`${t.issue.title}\nTime kept for this issue. Click to adjust it or mark it done.`}
-          aria-expanded={open === t.issue.id}
-          onClick={() => setOpen(open === t.issue.id ? null : t.issue.id)}
-        >
-          {t.issue.id} {formatMs(issueMs(t, Math.max(now, t.asOf)))}
-        </button>
-      ))}
-      {shown && <TimePanel time={shown} now={Math.max(now, shown.asOf)} onClose={() => setOpen(null)} />}
-    </span>
-  );
-}
-
-function TimePanel({ time, now, onClose }: { time: IssueTime; now: number; onClose: () => void }) {
-  return (
-    <div className="time-panel" role="dialog" aria-label={`Time for ${time.issue.id}`}>
-      <div className="time-panel-head">
-        <IssueLink issue={time.issue} />
-        <button className="icon" aria-label="Close" onClick={onClose}>
-          ×
-        </button>
-      </div>
-      <TimeControls time={time} now={now} />
-    </div>
-  );
 }
 
 export function IssueLink({ issue }: { issue: IssueTime['issue'] }) {

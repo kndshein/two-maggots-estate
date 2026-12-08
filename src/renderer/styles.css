@@ -738,21 +738,38 @@ code {
   grid-row: 2;
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding: 5px 14px;
+  gap: 10px;
+  padding: 3px 12px;
   font-size: 12px;
   background: var(--wood-dark);
   color: var(--paper-dim);
-  /* Above the views; overflow stays visible so the time panel can open upwards. */
-  position: relative;
-  z-index: 2;
 }
 
-.statusbar .link {
-  color: var(--paper-dim);
+.statusbar .recheck {
+  font-size: 14px;
+  padding: 0 4px;
+}
+
+.statusbar .recheck[aria-busy='true'] {
+  animation: spin 1s linear infinite;
+  opacity: 0.45;
+  cursor: progress;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .statusbar .recheck[aria-busy='true'] {
+    animation: none;
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .statusbar .update-ready {
+  margin-left: auto;
   font: inherit;
   color: var(--wood-dark);
   background: var(--honey);
@@ -766,6 +783,8 @@ code {
   display: flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .login-ok .dot {
@@ -785,67 +804,9 @@ code {
 
 /* Time per issue */
 
-.time-strip {
-  position: relative;
-  margin-left: auto;
-  display: flex;
-  gap: 12px;
-}
-
-.statusbar .time-chip {
-  text-decoration: none;
-  font-variant-numeric: tabular-nums;
-}
-
-.statusbar .time-growing::before {
-  content: '● ';
-  color: var(--leaf);
-}
-
-.time-panel {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 10px);
-  box-sizing: border-box;
-  width: 340px;
-  padding: 12px 14px;
-  border-radius: var(--radius);
-  background: var(--cream);
-  color: var(--ink);
-  box-shadow: 0 6px 24px rgb(20 12 6 / 0.35);
-  display: grid;
-  gap: 8px;
-  z-index: 10;
-}
-
-.time-panel p {
-  margin: 0;
-}
-
-.time-panel-head {
-  display: flex;
-  gap: 6px;
-  align-items: baseline;
-  font-weight: 600;
-}
-
-.time-panel-head a {
-  color: var(--sky);
-}
-
-.time-panel-head .icon {
-  margin-left: auto;
-  color: var(--ink-soft);
-}
-
 .time-total {
   font-size: 18px;
   font-variant-numeric: tabular-nums;
-}
-
-.time-panel .muted {
-  color: var(--ink-soft);
-  font-size: 12px;
 }
 
 .time-adjust {
@@ -1456,6 +1417,17 @@ code.branch {
 
 .time-card p {
   margin: 0;
+}
+
+.time-card-head {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  font-weight: 600;
+}
+
+.time-card-head a {
+  color: var(--sky);
 }
 
 .time-live {

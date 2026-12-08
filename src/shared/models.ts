@@ -121,7 +121,7 @@ export interface DayTime {
   hours: number;
 }
 
-/** An issue's time not yet logged, for the status bar. */
+/** An issue's time not yet logged, for the Time tab and the chat header. */
 export interface IssueTime {
   issue: IssueRef;
   /** Kept by the app from activity, as of `asOf`. */
