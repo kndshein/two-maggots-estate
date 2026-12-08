@@ -8,11 +8,14 @@ interface AppState {
   issueTimes: IssueTime[];
   /** Agents whose session is open in a terminal. */
   terminals: OpenTerminal[];
+  /** A new version is downloaded and waits for a restart. */
+  updateReady: boolean;
   /** Last error to show in the toast, if any. */
   error: string | null;
   setLogins(logins: EngineLogin[]): void;
   setIssueTimes(issueTimes: IssueTime[]): void;
   setTerminals(terminals: OpenTerminal[]): void;
+  setUpdateReady(ready: boolean): void;
   showError(error: string | null): void;
 }
 
@@ -20,10 +23,12 @@ export const useAppState = create<AppState>((set) => ({
   logins: [],
   issueTimes: [],
   terminals: [],
+  updateReady: false,
   error: null,
   setLogins: (logins) => set({ logins }),
   setIssueTimes: (issueTimes) => set({ issueTimes }),
   setTerminals: (terminals) => set({ terminals }),
+  setUpdateReady: (updateReady) => set({ updateReady }),
   showError: (error) => set({ error }),
 }));
 

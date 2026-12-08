@@ -29,6 +29,9 @@ export function handleEvent(e: AppEvent): void {
     case 'needs-you-changed':
       useNeedsYou.getState().setItems(e.items);
       break;
+    case 'update-ready':
+      useAppState.getState().setUpdateReady(true);
+      break;
     case 'show-needs-you':
       useView.getState().show('needs-you');
       break;
@@ -64,14 +67,17 @@ export function handleEvent(e: AppEvent): void {
 export function connect(): () => void {
   const off = estate.onEvent(handleEvent);
   void attempt(async () => {
-    const [rooms, agents, logins, terminals, needsYou, issueTimes] = await Promise.all([
+    const [rooms, agents, logins, terminals, needsYou, issueTimes, updateReady] = await Promise.all([
       estate.invoke('rooms.list', {}),
       estate.invoke('agents.list', {}),
       estate.invoke('engines.loginStatus', {}),
       estate.invoke('terminal.list', {}),
       estate.invoke('needsYou.list', {}),
       estate.invoke('time.list', {}),
+      estate.invoke('updates.ready', {}),
     ]);
+    // An update-ready event may have come in first: never turn it back off.
+    if (updateReady) useAppState.getState().setUpdateReady(true);
     useAppState.getState().setIssueTimes(issueTimes);
     useNeedsYou.getState().setItems(needsYou);
     useAppState.getState().setTerminals(terminals);

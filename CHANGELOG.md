@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.0 — Install from GitHub, and automatic updates
+
+- Install from the latest GitHub release instead of building the installer yourself.
+- The installed app updates itself: it checks for a new release when it starts and every 10 minutes, downloads it in the background, and shows **Update ready: restart** in the status bar. It never restarts on its own; a download left waiting is applied the next time the app starts.
+- Pushing a version tag (like `v0.11.0`) builds the installer on GitHub and publishes the release.
+- CI runs on every pull request (when it's opened and on each push to it) and on merges into `main`, not on pushes to branches without one, and not for changes to Markdown or `docs/` only. It now passes on Windows and Linux.
+
 ## 0.10.1 — Fixes
 
 - Switching Claude accounts while the app runs now shows within a minute: the sign-in is checked again at most once a minute while agents work. Before, the limits that come with every reply kept the check from ever running, so the old account's plan and limits stayed until a Recheck.

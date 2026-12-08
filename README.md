@@ -23,7 +23,17 @@ npm start
 
 ### Installing it
 
-`npm run make` builds a Windows installer at `out/make/squirrel.windows/x64/TwoMaggotsEstateSetup.exe`. Run it to install for your user only (no admin): it goes to `%LOCALAPPDATA%\two_maggots_estate`, adds Start Menu and desktop shortcuts, and starts the app. Uninstall it from Windows' Apps settings.
+Download `TwoMaggotsEstateSetup.exe` from the [latest release](https://github.com/kndshein/two-maggots-estate/releases/latest) and run it. It installs for your user only (no admin): it goes to `%LOCALAPPDATA%\two_maggots_estate`, adds Start Menu and desktop shortcuts, and starts the app. Uninstall it from Windows' Apps settings. (`npm run make` builds the same installer locally, at `out/make/squirrel.windows/x64/`.)
+
+- **Updates:** the installed app checks for a new release when it starts and every 10 minutes after, through Electron's free update service (update.electronjs.org), and downloads it in the background. Then the status bar shows **Update ready: restart**. Click it to restart into the new version: like quitting, that stops any agent mid-reply. Or carry on and quit as usual; the next start is the new version. Under `npm start` it never checks. Each update puts the desktop shortcut back if you deleted it (the Squirrel installer remakes shortcuts on update).
+- **Releasing a version:** set `version` in `package.json`, add its section to the changelog, and merge into `main`. Then tag that commit and push the tag:
+
+  ```
+  git tag v0.11.0
+  git push origin v0.11.0
+  ```
+
+  The **Release** workflow checks the tag matches `package.json` and is on `main`, runs the checks, builds the installer, uploads it to a draft release, and publishes the release once every file is up. Installed copies usually pick it up within half an hour: the update service caches what it has seen for a while, the app checks every 10 minutes, then it downloads.
 
 - Clicking a notification only brings the app back when it's installed: Windows needs the Start Menu shortcut to know what to start. Under `npm start`, a click opens a bare Electron window instead.
 - The installed app uses your installed `claude`. It doesn't bundle its own copy (that would add 400 MB).

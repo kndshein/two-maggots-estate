@@ -113,6 +113,9 @@ export const schemas = {
   'settings.get': z.object({ key: z.string().min(1).max(200) }),
   'settings.set': z.object({ key: z.string().min(1).max(200), value: z.unknown() }),
   'system.pickFolder': z.object({ title: z.string().max(200).optional() }),
+  /** Whether a new version is downloaded and waiting for a restart. */
+  'updates.ready': z.object({}),
+  'updates.restart': z.object({}),
 } as const;
 
 export type Channel = keyof typeof schemas;
@@ -170,6 +173,8 @@ export interface Outputs {
   'settings.get': unknown;
   'settings.set': void;
   'system.pickFolder': string | null;
+  'updates.ready': boolean;
+  'updates.restart': void;
 }
 
 /** Events main pushes to the renderer on the `estate:event` channel. */
@@ -197,7 +202,9 @@ export type AppEvent =
   /** Show this agent (a notification was clicked). */
   | { type: 'open-agent'; agentId: string }
   /** Show the Needs-you panel (the app was launched again, e.g. from a notification). */
-  | { type: 'show-needs-you' };
+  | { type: 'show-needs-you' }
+  /** A new version is downloaded: restarting starts it. */
+  | { type: 'update-ready' };
 
 /** A terminal running an agent's session. */
 export interface OpenTerminal {
