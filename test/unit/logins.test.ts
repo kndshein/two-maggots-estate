@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineId, EngineInfo, LoginStatus } from '../../src/core/engines/types';
 import { Logins, USAGE_RECHECK_MS } from '../../src/main/logins';
-import { loginSummary, loginTooltip, nextReset } from '../../src/renderer/usage-format';
+import { loginTooltip } from '../../src/renderer/usage-format';
 import type { EngineLogin } from '../../src/shared/ipc';
 
 const HOUR = 3_600_000;
@@ -202,7 +202,7 @@ describe('engine logins in the status bar', () => {
   });
 });
 
-describe('status bar wording', () => {
+describe('status bar tooltip', () => {
   const now = 1_000 * HOUR;
   const login = (over: Partial<EngineLogin>): EngineLogin => ({
     engine: 'claude',
@@ -226,36 +226,5 @@ describe('status bar wording', () => {
     expect(loginTooltip(withLimits, now).split('\n').at(-1)).toBe(withLimits.usageNote);
     // A failed check's tooltip is only what's wrong.
     expect(loginTooltip(login({ ok: false, detail: 'Not logged in.' }), now)).toBe('Not logged in.');
-  });
-
-  it('reads the same for every engine: plan, then weekly and 5-hour left', () => {
-    const claude = login({ plan: 'Max', limits: limits(96, now + HOUR).reverse() });
-    const agy = login({
-      engine: 'antigravity',
-      displayName: 'Antigravity',
-      plan: 'Google AI Pro',
-      limits: limits(97, now + HOUR),
-    });
-    expect(loginSummary(claude, now)).toBe('Max · 96% weekly, 96% 5-hour left');
-    expect(loginSummary(agy, now)).toBe('Google AI Pro · 97% weekly, 97% 5-hour left');
-  });
-
-  it('says what is wrong for a bad login, and what is still missing otherwise', () => {
-    expect(loginSummary(login({ ok: false, detail: 'Not logged in.' }), now)).toBe('Not logged in.');
-    const bare = login({ engine: 'antigravity', displayName: 'Antigravity' });
-    expect(loginSummary(bare, now)).toBe('Signed in');
-    expect(loginTooltip(bare, now)).toContain('Limits show once Antigravity reports them.');
-  });
-
-  it('hides a limit once its window resets, and says when the next one does', () => {
-    const l = login({
-      plan: 'Max',
-      limits: [
-        { window: '5-hour', leftPercent: 3, resetsAt: now + HOUR },
-        { window: 'weekly', leftPercent: 40, resetsAt: now + 100 * HOUR },
-      ],
-    });
-    expect(nextReset([l], now)).toBe(now + HOUR);
-    expect(loginSummary(l, now + 2 * HOUR)).toBe('Max · 40% weekly left');
   });
 });

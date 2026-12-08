@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
-import { loginSummary, loginTooltip, nextReset } from './usage-format';
-import { TimeStrip } from './TimeStrip';
+import { loginEntry, loginLabel, loginTooltip, nextReset } from './usage-format';
 
 export function StatusBar() {
   const logins = useAppState((s) => s.logins);
@@ -22,6 +21,7 @@ export function StatusBar() {
   }, [logins, now]);
 
   const refresh = async () => {
+    if (checking) return;
     setChecking(true);
     const res = await attempt(() => estate.invoke('engines.loginStatus', { refresh: true }));
     if (res) setLogins(res);
@@ -30,19 +30,30 @@ export function StatusBar() {
 
   return (
     <footer className="statusbar">
-      {logins.length === 0 && <span className="login">Checking logins…</span>}
+      {logins.length === 0 && <span className="login">Checking…</span>}
       {logins.map((l) => (
         <span
           key={l.engine}
           className={`login ${l.ok ? 'login-ok' : 'login-bad'}`}
           title={loginTooltip(l, now)}
+          // An image to assistive tech: read as its label, not as the glyphs inside.
+          role="img"
+          aria-label={loginLabel(l, now)}
         >
           <span className="dot" aria-hidden />
-          {l.displayName}: {loginSummary(l, now)}
+          {loginEntry(l, now)}
         </span>
       ))}
-      <button className="link" onClick={() => void refresh()} disabled={checking}>
-        {checking ? 'Checking…' : 'Recheck'}
+      {/* aria-disabled, not disabled: a disabled button drops keyboard focus, and its new label wouldn't be read. */}
+      <button
+        className="icon recheck"
+        title={checking ? 'Checking…' : 'Recheck'}
+        aria-label={checking ? 'Checking sign-in and usage…' : 'Recheck sign-in and usage'}
+        aria-busy={checking}
+        aria-disabled={checking}
+        onClick={() => void refresh()}
+      >
+        ⟳
       </button>
       {updateReady && (
         <button
@@ -56,10 +67,9 @@ export function StatusBar() {
             });
           }}
         >
-          {restarting ? 'Restarting…' : 'Update ready: restart'}
+          {restarting ? 'Restarting…' : '↑ Restart to update'}
         </button>
       )}
-      <TimeStrip />
     </footer>
   );
 }
