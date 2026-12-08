@@ -47,22 +47,22 @@ describe('the reset clock', () => {
 
 describe("an engine's entry in the status bar", () => {
   it('shows the short name, the 5-hour limit left and when it resets', () => {
-    expect(loginEntry(login(), NOW, 'en-US')).toBe('Claude 5h 40% ↻3:40pm');
-    expect(loginEntry(login(), NOW, 'en-GB')).toBe('Claude 5h 40% ↻15:40');
+    expect(loginEntry(login(), NOW, 'en-US')).toBe('Claude 40% ↻3:40pm');
+    expect(loginEntry(login(), NOW, 'en-GB')).toBe('Claude 40% ↻15:40');
     expect(loginEntry(login({ engine: 'antigravity', displayName: 'Antigravity' }), NOW, 'en-US')).toBe(
-      'Antigravity 5h 40% ↻3:40pm',
+      'Antigravity 40% ↻3:40pm',
     );
   });
 
   it('reads the same whatever order the engine lists its limits in', () => {
     const reversed = login({ limits: [...login().limits!].reverse() });
-    expect(loginEntry(reversed, NOW, 'en-US')).toBe('Claude 5h 40% ↻3:40pm');
+    expect(loginEntry(reversed, NOW, 'en-US')).toBe('Claude 40% ↻3:40pm');
     expect(loginTooltip(reversed, NOW)).toBe(loginTooltip(login(), NOW));
   });
 
   it('leaves out the reset when it isn’t known', () => {
     const l = login({ limits: [{ window: '5-hour', leftPercent: 40 }] });
-    expect(loginEntry(l, NOW, 'en-US')).toBe('Claude 5h 40%');
+    expect(loginEntry(l, NOW, 'en-US')).toBe('Claude 40%');
   });
 
   it('shows just the name with no 5-hour limit yet, or once it has reset', () => {
