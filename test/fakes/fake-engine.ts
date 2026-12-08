@@ -23,6 +23,7 @@ export interface FakeEngineOptions {
 export class FakeEngine implements EngineInfo {
   readonly id = 'claude' as const;
   readonly displayName = 'Fake engine';
+  readonly usageNote = 'Fake usage.';
   readonly capabilities = {
     structuredChat: true,
     permissionRequests: true,

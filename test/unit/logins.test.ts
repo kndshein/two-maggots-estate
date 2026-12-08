@@ -19,6 +19,7 @@ function fakeEngine(id: EngineId, name: string, statuses: LoginStatus[]) {
   const engine = {
     id,
     displayName: name,
+    usageNote: `${name}'s usage note.`,
     checkLogin: async () => {
       calls++;
       return statuses[Math.min(calls, statuses.length) - 1]!;
@@ -206,10 +207,25 @@ describe('status bar wording', () => {
   const login = (over: Partial<EngineLogin>): EngineLogin => ({
     engine: 'claude',
     displayName: 'Claude Code',
+    usageNote: 'Usage updates when a Claude agent replies; Recheck checks the sign-in.',
     ok: true,
     detail: 'Signed in',
     checkedAt: now,
     ...over,
+  });
+
+  it("says in the tooltip where each engine's usage comes from, with or without limits", async () => {
+    const claude = fakeEngine('claude', 'Claude Code', [{ ok: true, detail: 'Signed in', plan: 'Max' }]);
+    const b = board({ claude: claude.engine });
+    await b.logins.refreshAll();
+    const checked = b.logins.get('claude')!;
+    expect(checked.usageNote).toBe("Claude Code's usage note.");
+    expect(loginTooltip(checked, now).split('\n').at(-1)).toBe("Claude Code's usage note.");
+
+    const withLimits = login({ plan: 'Max', limits: limits(96, now + HOUR) });
+    expect(loginTooltip(withLimits, now).split('\n').at(-1)).toBe(withLimits.usageNote);
+    // A failed check's tooltip is only what's wrong.
+    expect(loginTooltip(login({ ok: false, detail: 'Not logged in.' }), now)).toBe('Not logged in.');
   });
 
   it('reads the same for every engine: plan, then weekly and 5-hour left', () => {
