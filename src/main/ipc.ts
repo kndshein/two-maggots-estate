@@ -52,8 +52,6 @@ function handlers(app: App): Handlers {
     'agents.archive': (input: { id: string; discardChanges?: boolean }) =>
       agents.archive(input.id, { discardChanges: input.discardChanges }),
     'agents.uncommitted': (input: { id: string }) => agents.uncommitted(input.id),
-    'agents.move': (input: { id: string; roomId: string; discardChanges?: boolean }) =>
-      agents.move(input.id, input.roomId, { discardChanges: input.discardChanges }),
     'agents.setPermissionMode': (input: { id: string; mode: PermissionMode }) =>
       agents.setPermissionMode(input.id, input.mode),
     'needsYou.list': () => app.needsYou.list(),

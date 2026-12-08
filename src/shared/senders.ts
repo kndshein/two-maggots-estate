@@ -10,7 +10,7 @@ export function senders(names: string[]): string {
 
 /**
  * The label for a message from agents: each name with its room, as they are now
- * (so a move doesn't leave the old room on it). Agents in one room share it:
+ * (so renaming a room renames it here too). Agents in one room share it:
  * "Pip & Moss · garden"; in different rooms each has its own: "Pip · garden & Moss · shed".
  * Falls back to `from`, as stored, when there are no ids (the app, the majordomo,
  * older messages) or an agent isn't known any more (archived).

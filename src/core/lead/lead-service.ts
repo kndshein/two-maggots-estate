@@ -1,5 +1,5 @@
 // The majordomo's tools (BUILD_SPEC phase 5): see the rooms and agents, hand
-// tasks to agents (creating or moving one if needed), check on them, collect
+// tasks to agents (creating one if needed), check on them, collect
 // their answers. Every hand-off is logged in `delegations`, and when a worker's
 // turn ends the majordomo gets a message, so it never has to poll.
 //
@@ -135,7 +135,7 @@ export class LeadService {
       {
         name: 'delegate',
         description:
-          "Hands a task to an agent. `phase: 'plan'` asks it to plan (any engine; use it for follow-up questions to the agent that planned). `phase: 'work'` (the default) has it do the work: Claude agents only, and only after the person has replied to a plan from that agent, or with `direct: true` for a short, direct command from the person. Give `agent` to use an existing one where it is, or just `room` to create a new agent there (optionally named `name`). Agents keep their context in their room: to move one to a different `room`, you must also pass `move: true`, and it starts fresh there. Returns a delegation id. You get a message when the agent finishes.",
+          "Hands a task to an agent. `phase: 'plan'` asks it to plan (any engine; use it for follow-up questions to the agent that planned). `phase: 'work'` (the default) has it do the work: Claude agents only, and only after the person has replied to a plan from that agent, or with `direct: true` for a short, direct command from the person. Give `agent` to use an existing one in its own room, or just `room` to create a new agent there (optionally named `name`). Agents stay in the room they were created in and never move: for another room, use an agent there or create one, with the context it needs in `task`. Returns a delegation id. You get a message when the agent finishes.",
         input: {
           task: z.string().min(1).max(20_000).describe('What to do, with enough context to do it alone.'),
           room: z.string().max(200).optional().describe('Room id or name.'),
@@ -147,10 +147,6 @@ export class LeadService {
             .describe(
               'Engine for a new agent. Default claude. Pick another only when the person asks for it.',
             ),
-          move: z
-            .boolean()
-            .optional()
-            .describe('Move `agent` to `room`. Only when nothing in that room fits: it loses its session.'),
           phase: z.enum(['plan', 'work']).optional().describe("Default 'work'."),
           issue: issueInput,
           direct: z
@@ -313,7 +309,6 @@ export class LeadService {
     room?: string;
     agent?: string;
     name?: string;
-    move?: boolean;
     engine?: EngineId;
     phase?: Delegation['phase'];
     issue?: IssueRef;
@@ -329,6 +324,11 @@ export class LeadService {
     const existing = args.agent ? this.findWorker(args.agent) : undefined;
     if (!existing && !room) {
       throw new Error('Say which room the task is for (room), or which agent should do it (agent).');
+    }
+    if (existing && room && existing.roomId !== room.id) {
+      throw new Error(
+        `${existing.name} lives in ${this.roomName(existing)}, not ${room.name}: agents don't move between rooms. Use an agent in ${room.name} or leave out agent to create one there.`,
+      );
     }
 
     if (existing && args.engine && existing.engine !== args.engine) {
@@ -366,12 +366,6 @@ export class LeadService {
     if (out >= cap) {
       throw new Error(
         `${cap} ${this.engineName(engine)} task${cap === 1 ? ' is' : 's are'} already out. Wait for one to finish (you'll get a message), or cancel one.`,
-      );
-    }
-
-    if (existing && room && existing.roomId !== room.id && !args.move) {
-      throw new Error(
-        `${existing.name} works in ${this.roomName(existing)} and keeps its context there; moving it to ${room.name} starts it fresh. Use an agent already in ${room.name}, or a new one there (leave out agent). If moving ${existing.name} really is best, call delegate again with move: true.`,
       );
     }
 
@@ -423,16 +417,13 @@ export class LeadService {
   ): Promise<string> {
     const { agents, repos } = this.deps;
     const { phase, engine, lead, room, existing, goalId } = ctx;
-    let worker: Agent;
-    if (existing) {
-      worker = room && existing.roomId !== room.id ? await agents.move(existing.id, room.id) : existing;
-    } else {
-      worker = await agents.create({
+    let worker: Agent =
+      existing ??
+      (await agents.create({
         roomId: (room as Room).id,
         name: args.name?.trim() || this.freeName(),
         engine,
-      });
-    }
+      }));
     // Work on an issue happens on Linear's branch for it.
     let branchNote = '';
     if (phase === 'work' && args.issue?.branch && worker.branch !== args.issue.branch) {

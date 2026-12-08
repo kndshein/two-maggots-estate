@@ -6,6 +6,7 @@
 - **One cap per engine** (1–20, default 5) sets both how many of its turns run at once and how many tasks the Majordomo can have out on it. Raising it starts queued turns straight away; lowering it doesn't stop work under way. Caps you set before with the `engines.<engine>.concurrency` settings carry over.
 - **Permission mode for new agents** (default **Auto**). Each agent's own mode stays in its chat header.
 - **Do-not-disturb hours** moved from the top of **Needs you** to Settings. Needs you now says whether they're set (and on now), and clicking that opens Settings. Turning them off sends the summary of what was held at once.
+- **Agents stay in the room they were created in.** The room menu in the chat header is gone, and the Majordomo no longer moves agents: asked to, it says so and uses or adds an agent in the other room, with what it needs to know written into its task. Moving never kept an agent's memory (it started a fresh session with a short recap), and agents moved before keep the room they're in now.
 
 ## 0.12.0 — Auto mode, and reports apart in chat
 

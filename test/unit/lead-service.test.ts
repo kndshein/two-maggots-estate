@@ -205,15 +205,18 @@ describe('LeadService (the majordomo’s tools)', () => {
     ]);
   });
 
-  it('moves an existing agent to the task’s room', async () => {
+  it('won’t hand an agent work in another room: agents stay where they were created', async () => {
     const moss = await agents.create({ roomId: workshop.id, name: 'Moss' });
-    // Moss keeps its context in the Workshop unless moving is asked for outright.
+    const before = agents.list().length;
     await expect(
       lead.delegate({ direct: true, agent: 'moss', room: 'Garden', task: 'Weed the beds' }),
-    ).rejects.toThrow(/keeps its context there.*move: true/);
+    ).rejects.toThrow(
+      "Moss lives in Workshop, not Garden: agents don't move between rooms. Use an agent in Garden or leave out agent to create one there.",
+    );
     expect(agents.get(moss.id)?.roomId).toBe(workshop.id);
-    await lead.delegate({ direct: true, agent: 'moss', room: 'Garden', task: 'Weed the beds', move: true });
-    expect(agents.get(moss.id)?.roomId).toBe(garden.id);
+    expect(agents.list()).toHaveLength(before);
+    // Its own room, named or not, is fine.
+    await lead.delegate({ direct: true, agent: 'moss', room: 'Workshop', task: 'Sharpen the tools' });
   });
 
   it('won’t give a busy agent more work, and cancels on request', async () => {

@@ -5,6 +5,7 @@ import type { Agent } from '../../shared/models';
 import { estate } from '../estate';
 import { attempt } from '../store/app';
 
+/** Git doesn't list ignored files as changes, but removing the worktree deletes them too. */
 export const IGNORED_NOTE =
   '\n\nFiles git ignores in its worktree (like .env or node_modules) are deleted too.';
 

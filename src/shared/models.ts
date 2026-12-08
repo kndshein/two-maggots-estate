@@ -17,7 +17,7 @@ export interface Room {
 
 export interface Agent {
   id: string;
-  /** Null for the majordomo, which isn't in any room. Workers can be moved between rooms. */
+  /** Null for the majordomo, which isn't in any room. Workers stay in the room they were created in. */
   roomId: string | null;
   name: string;
   engine: EngineId;
@@ -75,7 +75,7 @@ export type MessageBody =
     }
   | { type: 'turn_end'; result: 'success' | 'error' | 'interrupted'; text?: string }
   | { type: 'error'; message: string }
-  /** Something the app did, such as moving the agent or handing it a task. Links to `agentId` if set. */
+  /** Something the app did, such as handing the agent a task. Links to `agentId` if set. */
   | { type: 'note'; text: string; agentId?: string };
 
 export type MessageRole = 'user' | 'assistant' | 'tool' | 'system';

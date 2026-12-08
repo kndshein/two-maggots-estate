@@ -14,7 +14,7 @@ import { PermissionPrompt } from './PermissionPrompt';
 import { TerminalView } from './TerminalView';
 import { ToolCard } from './ToolCard';
 import { Markdown } from './Markdown';
-import { archiveAgent, IGNORED_NOTE } from './agent-actions';
+import { archiveAgent } from './agent-actions';
 import { Report, summaryLine } from './report';
 import { senderLabel } from '../../shared/senders';
 import { useShallow } from 'zustand/react/shallow';
@@ -28,31 +28,6 @@ const NO_ROOMS: Room[] = [];
 
 /** Within this many pixels of the end, the transcript counts as at the bottom and follows new output. */
 const NEAR_BOTTOM = 40;
-
-/** Git doesn't list ignored files as changes, but removing the worktree deletes them too. */
-/** Moves the agent to another room, asking first (and again if its worktree has uncommitted changes). */
-async function moveAgent(agent: Agent, from: Room | undefined, to: Room): Promise<void> {
-  const files = await attempt(() => estate.invoke('agents.uncommitted', { id: agent.id }));
-  if (files === undefined) return;
-  const branch = agent.branch ? ` Its branch ${agent.branch} stays in ${from?.name ?? 'the old repo'}.` : '';
-  const fresh = `It starts a fresh session in ${to.name}, with a recap of this chat.`;
-  let discardChanges = false;
-  if (files.length > 0) {
-    const list = files.slice(0, 8).join('\n') + (files.length > 8 ? `\n…and ${files.length - 8} more` : '');
-    const ok = window.confirm(
-      `${agent.name}'s worktree has uncommitted changes:\n\n${list}\n\nMove it to ${to.name} anyway? These changes are deleted.${branch} ${fresh}${IGNORED_NOTE}`,
-    );
-    if (!ok) return;
-    discardChanges = true;
-  } else if (
-    !window.confirm(
-      `Move ${agent.name} to ${to.name}? ${fresh}${branch}${agent.worktreePath ? IGNORED_NOTE : ''}`,
-    )
-  ) {
-    return;
-  }
-  await attempt(() => estate.invoke('agents.move', { id: agent.id, roomId: to.id, discardChanges }));
-}
 
 /** Memoised: while a reply streams the chat re-renders often, and old messages don't change. */
 const Message = memo(function Message({ m }: { m: ChatMessage }) {
@@ -285,25 +260,6 @@ export function ChatView({ agent }: { agent: Agent }) {
           </div>
         </div>
         <div className="chat-actions">
-          {!isLead && (
-            <select
-              className="mode-select"
-              aria-label="Room"
-              title={busy || terminal ? 'Wait for it to finish to move it' : 'Move it to another room'}
-              value={agent.roomId ?? ''}
-              disabled={busy || Boolean(terminal)}
-              onChange={(e) => {
-                const to = rooms.find((r) => r.id === e.target.value);
-                if (to) void moveAgent(agent, room, to);
-              }}
-            >
-              {rooms.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.id === agent.roomId ? `In ${r.name}` : `Move to ${r.name}`}
-                </option>
-              ))}
-            </select>
-          )}
           <select
             className="mode-select"
             aria-label="Permissions"
@@ -404,8 +360,8 @@ export function ChatView({ agent }: { agent: Agent }) {
                 <>
                   <p>Give the majordomo a goal.</p>
                   <p className="hint">
-                    It hands the work to your agents, moving or adding them as needed, and reports back. You
-                    can still message any agent directly.
+                    It hands the work to your agents, adding them as needed, and reports back. You can still
+                    message any agent directly.
                   </p>
                 </>
               ) : (
