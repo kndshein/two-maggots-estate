@@ -21,8 +21,9 @@ import {
   type QueuedMessage,
   type TimeHistory,
   type Room,
+  type RoomLoad,
 } from './models';
-import { SETTING_KEYS, type SettingKey, type Settings } from './settings';
+import { SETTING_KEYS, roomLimitOverride, type SettingKey, type Settings } from './settings';
 
 const id = z.string().min(1).max(100);
 const path = z.string().min(1).max(4096);
@@ -41,7 +42,21 @@ export const schemas = {
       repos: z.array(path).max(50).default([]),
     }),
   ]),
-  'rooms.update': z.object({ id, name: name.optional(), repos: z.array(path).max(50).optional() }),
+  /** `issueLimit`: the room's own limit on issues in flight (null: the default, 0: none). */
+  'rooms.update': z.object({
+    id,
+    name: name.optional(),
+    repos: z.array(path).max(50).optional(),
+    issueLimit: roomLimitOverride.optional(),
+  }),
+  /** Each room's issues in flight against its limit, and its queue. */
+  'rooms.load': z.object({}),
+  /** Starts queued work now; `anyway` (confirmed by the person) goes over the room's limit. */
+  'queue.start': z.object({ id, anyway: z.boolean().optional() }),
+  'queue.drop': z.object({ id }),
+  'queue.move': z.object({ id, by: z.union([z.literal(-1), z.literal(1)]) }),
+  /** "Stop counting" an abandoned issue in flight, until it's handed out again. */
+  'issues.release': z.object({ issueId: id }),
   'rooms.remove': z.object({ id }),
   'agents.list': z.object({}),
   'agents.create': z.object({
@@ -133,6 +148,11 @@ export interface Outputs {
   'rooms.create': Room;
   'rooms.update': Room;
   'rooms.remove': void;
+  'rooms.load': RoomLoad[];
+  'queue.start': void;
+  'queue.drop': void;
+  'queue.move': void;
+  'issues.release': void;
   'agents.create': Agent;
   'agents.messages': ChatMessage[];
   'agents.send': void;
@@ -182,6 +202,8 @@ export type AppEvent =
       outcome: PermissionDecision['behavior'] | 'cancelled';
     }
   | { type: 'rooms-changed'; rooms: Room[] }
+  /** Issues in flight per room, a limit or a queue changed. */
+  | { type: 'room-load-changed'; load: RoomLoad[] }
   | { type: 'agents-changed'; agents: Agent[] }
   /** The majordomo's queue changed. */
   | { type: 'queue-changed'; agentId: string; queued: QueuedMessage[] }

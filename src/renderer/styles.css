@@ -222,7 +222,93 @@ code {
   text-transform: uppercase;
   letter-spacing: 0.5px;
   color: var(--paper-dim);
-  flex: 1;
+  /* Takes what's left: it gives way before the room's name and count. */
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Issues in flight / the room's limit, and the work queued for space. */
+.room-load {
+  flex: none;
+  background: none;
+  border: 1px solid rgb(255 255 255 / 0.18);
+  border-radius: 10px;
+  padding: 0 7px;
+  font-size: 11px;
+  color: var(--paper-dim);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.room-load:disabled {
+  cursor: default;
+}
+.room-load.full {
+  color: var(--paper);
+}
+.room-load.over {
+  border-color: var(--berry);
+}
+
+.room-work {
+  margin: 0 0 6px;
+  padding: 4px 8px 6px;
+  border-radius: 6px;
+  background: rgb(0 0 0 / 0.12);
+  font-size: 12px;
+}
+.work-label {
+  margin-top: 2px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--paper-dim);
+}
+.work-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.work-item {
+  padding: 3px 0;
+}
+.work-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.work-line a {
+  color: var(--paper);
+}
+.work-pos {
+  color: var(--paper-dim);
+}
+.work-who {
+  color: var(--paper-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.work-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 1px;
+}
+.work-actions .link {
+  font-size: 12px;
+}
+.icon.small {
+  font-size: 12px;
+  padding: 0 2px;
+}
+.icon:disabled,
+.link:disabled {
+  opacity: 0.4;
 }
 
 .agent {
@@ -1128,6 +1214,14 @@ code.branch {
   display: flex;
   gap: 14px;
   margin-top: 6px;
+}
+.ny-task {
+  margin: 4px 0;
+  color: var(--ink-soft);
+  font-size: 13px;
+}
+.ny-actions .btn {
+  align-self: center;
 }
 .ny-item .permission {
   margin: 6px 0;

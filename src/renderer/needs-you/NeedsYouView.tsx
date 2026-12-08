@@ -7,6 +7,7 @@ import { inDoNotDisturb } from '../../shared/settings';
 import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
 import { archiveAgent } from '../chat/agent-actions';
+import { openQueue } from '../rooms/RoomWork';
 import { estate } from '../estate';
 import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
@@ -88,7 +89,50 @@ const KIND_LABEL: Record<NeedsYouItem['kind'], string> = {
   done: 'Finished',
   plans: 'Plans ready',
   tidy: 'Issue done',
+  queued: 'Room has space',
 };
+
+/** A room and its engine have space for the head of its queue: start it, later, or see the queue. */
+function QueuedCard({ item }: { item: Extract<NeedsYouItem, { kind: 'queued' }> }) {
+  const room = useRooms((s) => s.rooms.find((r) => r.id === item.roomId));
+  const [busy, setBusy] = useState(false);
+  const run = async (fn: () => Promise<unknown>) => {
+    setBusy(true);
+    await attempt(fn);
+    setBusy(false);
+  };
+  return (
+    <div className="ny-body">
+      <p>
+        {room?.name ?? 'A room'} has space for its next queued work:{' '}
+        <a href={item.issue.url} target="_blank" rel="noreferrer">
+          {item.issue.id}
+        </a>{' '}
+        {item.issue.title}.
+      </p>
+      <p className="ny-task">{item.task}</p>
+      <div className="ny-actions">
+        <button
+          className="btn primary small"
+          disabled={busy}
+          onClick={() => void run(() => estate.invoke('queue.start', { id: item.queuedId }))}
+        >
+          Start
+        </button>
+        <button
+          className="btn small"
+          disabled={busy}
+          onClick={() => void run(() => estate.invoke('needsYou.dismiss', { id: item.id }))}
+        >
+          Later
+        </button>
+        <button className="link" onClick={() => openQueue(item.roomId)}>
+          Open queue
+        </button>
+      </div>
+    </div>
+  );
+}
 
 /** An issue is done: archive the agents that worked on it, or keep them. */
 function TidyCard({ item }: { item: Extract<NeedsYouItem, { kind: 'tidy' }> }) {
@@ -159,6 +203,7 @@ function Item({ item }: { item: NeedsYouItem }) {
         </div>
       )}
       {item.kind === 'tidy' && <TidyCard item={item} />}
+      {item.kind === 'queued' && <QueuedCard item={item} />}
       {item.kind === 'plans' && (
         <p className="ny-body">
           The plans for <em>{item.task}</em> are compared in the majordomo&apos;s chat. Reply there to choose
@@ -192,7 +237,8 @@ export function NeedsYouView() {
         <div>
           <h2>Needs you</h2>
           <div className="chat-sub">
-            Prompts, questions, plans to choose from, errors, finished work and done issues, oldest first
+            Prompts, questions, plans to choose from, errors, finished work, done issues and queued work with
+            space to start, oldest first
           </div>
         </div>
         <DoNotDisturbStatus />

@@ -41,14 +41,18 @@ describe('time kept per issue', () => {
     const t = time.list().find((x) => x.issue.id === id);
     return t ? (t.trackedMs + t.adjustMs) / MIN : undefined;
   };
-  const task = (worker: Agent, issue: IssueRef | undefined) =>
-    repos.delegations.create({
+  const task = (worker: Agent, issue: IssueRef | undefined) => {
+    const d = repos.delegations.create({
       leadAgentId: majordomo.id,
       workerAgentId: worker.id,
       goalId: 'g',
       task: 't',
       issue,
     });
+    // On the test's clock, like the issue entries it's compared with (both use Date.now() in the app).
+    repos.db.prepare('UPDATE delegations SET created_at = ? WHERE id = ?').run(now, d.id);
+    return d;
+  };
   const totalOpen = () => {
     const spans = repos.issueTime.open(ISSUE.id).spans;
     return spans.reduce((t, [a, b]) => t + b - a, 0) / MIN;

@@ -4,6 +4,10 @@
 // New items raise a notification, except during do-not-disturb hours, when
 // they wait silently and one summary follows when the hours end.
 //
+// Queued work: one "queued" item per room whose queue's head could start now
+// (its room and its engine both have space), kept in step by syncQueued. It
+// only asks: nothing in a queue starts without the person.
+//
 // Kept quiet on purpose: no "finished" item for an agent the person is looking
 // at, and none (nor errors) for work the majordomo handed out: it hears about
 // those itself and reports back.
@@ -12,6 +16,7 @@ import type { AgentManager } from '../agents/agent-manager';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
 import type { AppEvent } from '../../shared/ipc';
+import type { ReadyQueue } from '../lead/lead-service';
 import type { DoNotDisturb, IssueRef, NeedsYouItem, NeedsYouPayload } from '../../shared/models';
 import { inDoNotDisturb } from '../../shared/settings';
 import { plainText } from './plain-text';
@@ -43,6 +48,8 @@ export class NeedsYouService {
   /** Agents whose reply under way compares plans, with what for. */
   private comparing = new Map<string, string>();
   private timer: ReturnType<typeof setInterval> | undefined;
+  /** Rooms whose "queued" item the person put off (Later): not asked again until that space is gone. */
+  private later = new Set<string>();
 
   constructor(
     private readonly deps: {
@@ -76,14 +83,51 @@ export class NeedsYouService {
     if (agentId && focused) this.seen(agentId);
   }
 
-  /** Clears a finished, error or plans item. Prompts and questions need an answer instead. */
+  /** Clears a finished, error, plans, tidy or queued item. Prompts and questions need an answer instead. */
   dismiss(id: string): void {
     const item = this.deps.repos.needsYou.get(id);
     if (!item || item.resolvedAt) return;
     if (item.kind === 'permission' || item.kind === 'question') {
       throw new Error('That needs an answer, not a dismissal.');
     }
+    if (item.kind === 'queued') this.later.add(item.roomId);
     this.resolve([id]);
+  }
+
+  /**
+   * Keeps one "queued" item per room whose queue's head could start now, and
+   * closes the rest. A new one notifies and notes it in the majordomo's chat;
+   * one whose head changed (reordered, say) is replaced quietly.
+   */
+  syncQueued(ready: ReadyQueue[]): void {
+    const lead = this.deps.agents.lead();
+    const open = this.list().filter(
+      (i): i is Extract<NeedsYouItem, { kind: 'queued' }> => i.kind === 'queued',
+    );
+    const readyRooms = new Set(ready.map((r) => r.roomId));
+    for (const roomId of this.later) if (!readyRooms.has(roomId)) this.later.delete(roomId);
+    const stale = open.filter((i) => {
+      const r = ready.find((x) => x.roomId === i.roomId);
+      return !r || r.queuedId !== i.queuedId || this.later.has(i.roomId);
+    });
+    this.resolve(stale.map((i) => i.id));
+    if (!lead) return;
+    for (const r of ready) {
+      if (this.later.has(r.roomId)) continue;
+      if (open.some((i) => i.roomId === r.roomId && i.queuedId === r.queuedId)) continue;
+      const replacing = stale.some((i) => i.roomId === r.roomId);
+      this.add(
+        lead.id,
+        { kind: 'queued', roomId: r.roomId, queuedId: r.queuedId, issue: r.issue, task: r.task },
+        !replacing,
+      );
+      if (!replacing) {
+        this.deps.agents.note(
+          lead.id,
+          `${r.roomName} has space for its queued work on ${r.issue.id}. The person can start it from Needs you; don't start it unless they ask.`,
+        );
+      }
+    }
   }
 
   /** Asks the person a question for an agent; resolves with their answer. */
@@ -295,6 +339,13 @@ export class NeedsYouService {
         return { title: 'Plans are ready', body: `Choose one for: ${oneLine(item.task, 160)}` };
       case 'tidy':
         return { title: `${item.issue.id} is done`, body: 'Archive the agents that worked on it?' };
+      case 'queued': {
+        const room = this.deps.repos.rooms.get(item.roomId)?.name ?? 'A room';
+        return {
+          title: `${room} has space`,
+          body: `Start ${item.issue.id} ${oneLine(item.issue.title, 140)}?`,
+        };
+      }
     }
   }
 

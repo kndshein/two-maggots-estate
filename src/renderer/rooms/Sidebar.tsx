@@ -10,6 +10,7 @@ import { isBlocking, useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { estate } from '../estate';
 import { AddRoomDialog } from './AddRoomDialog';
+import { RoomCount, RoomWork } from './RoomWork';
 import { useView } from '../store/view';
 
 function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
@@ -109,11 +110,13 @@ function RoomItem({ room }: { room: Room }) {
         <span className="room-sign" title={room.path}>
           {room.name}
         </span>
+        <RoomCount roomId={room.id} />
         <span className="room-kind">{room.kind}</span>
         <button className="icon" title="Remove room" aria-label={`Remove ${room.name}`} onClick={remove}>
           ×
         </button>
       </div>
+      <RoomWork roomId={room.id} roomName={room.name} />
       <ul className="agent-list">
         {agents.map((a) => {
           const needsYou =

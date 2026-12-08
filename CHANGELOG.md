@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A limit on issues in flight per room** (default 2), so one repo doesn't juggle overlapping branches and PRs. Set it in **Settings → Rooms** (1–20), and override it for any room (blank uses the default, 0 is no limit). An issue counts from when the Majordomo hands out work on it until it's done; plans, work without an issue and more work on an issue already in flight there don't. Lowering a limit stops nothing.
+- When a room is full, the Majordomo's new work waits in the room's queue (kept across restarts) instead of starting, and the Majordomo leaves the issue out of In Progress in Linear until it starts. Nothing starts on its own: once the room and the engine both have space, **Needs you** asks you to **Start** it (with a notification, held during do-not-disturb), or **Later**, or **Open queue**. Starting runs the hand-off as it was given and tells the Majordomo.
+- The room's header in the sidebar shows how full it is ("2/2 · 1 queued"), with a list under it: each issue in flight with **Done** and **Stop counting** (for an abandoned issue; it counts again if handed out again), and the queue with **Start**, **↑**/**↓**, **Drop** and, when the room is full, **Start anyway**.
+- The Majordomo's `list_rooms` shows each room's issues in flight, limit and queue, and its new `list_queue`, `start_queued` and `drop_queued` tools see and act on queues (starting or dropping only when you say so). When it learns an issue's PR merged, it sets the issue to done and calls `issue_done`.
+- Marking an issue done with no time open now records it as done (so it leaves its room's count) instead of only saying there's nothing to log. Doing so twice in a row still logs once.
 - **Settings page.** Open it with the ⚙ next to **+ Room**, from the command palette (**Ctrl+K**, "Settings"), or with **Ctrl+,**. Changes save as you make them, and values that don't fit (like a cap of 0) say why and aren't saved.
 - **One cap per engine** (1–20, default 5) sets both how many of its turns run at once and how many tasks the Majordomo can have out on it. Raising it starts queued turns straight away; lowering it doesn't stop work under way. Caps you set before with the `engines.<engine>.concurrency` settings carry over.
 - **Permission mode for new agents** (default **Auto**). Each agent's own mode stays in its chat header.

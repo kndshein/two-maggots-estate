@@ -27,7 +27,7 @@ function handlers(app: App): Handlers {
       publishRooms();
       return room;
     },
-    'rooms.update': (input: { id: string; name?: string; repos?: string[] }) => {
+    'rooms.update': (input: { id: string; name?: string; repos?: string[]; issueLimit?: number | null }) => {
       const room = rooms.update(input.id, input);
       publishRooms();
       return room;
@@ -36,6 +36,15 @@ function handlers(app: App): Handlers {
       await agents.removeRoom(input.id);
       publishRooms();
     },
+    'rooms.load': () => app.lead.roomLoad(),
+    'queue.start': async (input: { id: string; anyway?: boolean }) => {
+      await app.lead.startQueued(input.id, { by: 'person', anyway: input.anyway });
+    },
+    'queue.drop': (input: { id: string }) => {
+      app.lead.dropQueued(input.id, 'person');
+    },
+    'queue.move': (input: { id: string; by: -1 | 1 }) => app.lead.moveQueued(input.id, input.by),
+    'issues.release': (input: { issueId: string }) => app.lead.release(input.issueId),
     'agents.list': () => agents.list(),
     'agents.create': (input: { roomId: string; name: string; model?: string; engine?: EngineId }) =>
       agents.create(input),
