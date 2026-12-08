@@ -73,16 +73,24 @@ App data (one SQLite file) lives in `%APPDATA%\Two Maggots Estate`. Set `ESTATE_
 | `npm run make`                       | Builds the Windows installer (see Installing it)                                                                            |
 | `npm run typecheck` / `npm run lint` | TypeScript and ESLint + Prettier                                                                                            |
 
-## Phases so far
+## Where it's at
 
-- Phase 1: rooms, Claude agents, chat with streaming text, tool-call cards, permission buttons, interrupt and steering, login status.
-- Phase 3: many agents at once with a concurrency cap and queue, a git worktree per agent in repo rooms, the Terminal tab, per-agent permission mode. Agents and chats survive a restart; quitting interrupts and closes every session.
+[CHANGELOG.md](CHANGELOG.md) lists what each version added; the newest is at the top.
 
-- Phase 4 (this version): the Needs-you list, Windows notifications, taskbar badge, do-not-disturb hours, and the majordomo's `ask_papa`.
-- Phase 5, early: the Majordomo lead agent, and moving agents between rooms.
-- Phase 6, first part: Antigravity agents (over `agy acp`, the Agent Client Protocol), side by side with Claude ones; the majordomo can hand tasks to either. Codex isn't built yet.
+- **Built:**
+  - Phase 1: rooms, Claude agents, chat with streaming text, tool-call cards, permission buttons, interrupt and steering, login status.
+  - Phase 3: many agents at once with a concurrency cap and queue, a git worktree per agent in repo rooms, the Terminal tab, per-agent permission mode. Agents and chats survive a restart; quitting interrupts and closes every session.
+  - Phase 4: the Needs-you list, Windows notifications, taskbar badge, do-not-disturb hours, and the Majordomo's `ask_papa`.
+  - Phase 5: the Majordomo, which plans with a Claude and an Antigravity agent, hands the work to Claude, moves agents between rooms, keeps time per Linear issue and logs it to Harvest.
+  - Antigravity agents (over `agy acp`, the Agent Client Protocol), side by side with Claude ones.
+- **Not planned for now:**
+  - The rest of Phase 6 (Codex).
+  - Phase 2, the pixel office.
+  - Phase 4's optional Claude Code hooks, to show sessions started outside the app: they'd write to your global `~/.claude/settings.json`.
 
-Phase 2 (the pixel office) is set aside for now. Phase 4's optional Claude Code hooks (to show sessions started outside the app) aren't built: they'd write to your global `~/.claude/settings.json`. See [CHANGELOG.md](CHANGELOG.md).
+## Development
+
+The code is at [github.com/kndshein/two-maggots-estate](https://github.com/kndshein/two-maggots-estate). CI (GitHub Actions) runs on Windows and Ubuntu: it installs, checks the native modules load in Electron, then runs the typecheck, lint and tests, and packages the app. It runs on every pull request (when it's opened and on each push to it) and when a change lands on `main`. Changes that only touch Markdown or `docs/` don't run it.
 
 ## Known issues
 

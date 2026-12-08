@@ -1,9 +1,13 @@
 name: CI
 
+# A branch is checked once it has a pull request, so pushes to a branch with no
+# PR yet don't run it twice over. Changes that only touch docs can't break the build.
 on:
   push:
     branches: [main]
+    paths-ignore: ['**/*.md', 'docs/**']
   pull_request:
+    paths-ignore: ['**/*.md', 'docs/**']
 
 jobs:
   check:
