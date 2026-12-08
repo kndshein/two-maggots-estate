@@ -34,6 +34,7 @@ describe('LeadService (the majordomo’s tools)', () => {
   let garden: Room;
   /** How long a task waits on background work before it's reported anyway; tests shorten it. */
   let waitCapMs: number;
+  let wakeMs: number;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'estate-lead-'));
@@ -54,6 +55,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       leadDir: join(dir, 'majordomo'),
     });
     waitCapMs = 60_000;
+    wakeMs = 30;
     lead = new LeadService({
       agents,
       repos,
@@ -61,7 +63,9 @@ describe('LeadService (the majordomo’s tools)', () => {
       get waitCapMs() {
         return waitCapMs;
       },
-      wakeMs: 30,
+      get wakeMs() {
+        return wakeMs;
+      },
     });
     agents.setLeadTools(() => lead.tools());
     majordomo = agents.ensureLead();
@@ -316,6 +320,53 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(session.stoppedBackground).toEqual([FAKE_REVIEWER.id]);
       expect(repos.delegations.get(id)?.status).toBe('cancelled');
       expect(agents.isWaiting(pip.id)).toBe(false);
+    });
+
+    it('work that ended just as the turn did: waits a moment for Claude to pick up, then reports', async () => {
+      wakeMs = 150;
+      const out = await lead.delegate({
+        direct: true,
+        room: 'Workshop',
+        name: 'Pip',
+        task: FAKE_PROMPTS.backgroundEndsFirst,
+      });
+      const id = delegationId(out);
+      const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
+      await until(() => transcript(pip.id).some((b) => b.type === 'turn_end'));
+      expect(repos.delegations.get(id)?.status).toBe('running');
+      // Not handed anything else meanwhile, though nothing runs.
+      await expect(lead.delegate({ direct: true, agent: 'Pip', task: 'Something else' })).rejects.toThrow(
+        /busy/,
+      );
+      await until(() => repos.delegations.get(id)?.status === 'done');
+      expect(repos.delegations.get(id)?.resultText).toContain('The quick review is done.');
+      // It wasn't waiting on that work, so it isn't told about it.
+      expect(transcript(pip.id).some((b) => b.type === 'user' && b.from === 'Two Maggots Estate')).toBe(
+        false,
+      );
+      await until(() => reportsFrom('Pip').length === 1);
+    });
+
+    it('interrupting a turn while background work runs stops that work too', async () => {
+      const { id, pip, session } = await start();
+      await agents.send(pip.id, PROMPTS.long);
+      await until(() => agents.isBusy(pip.id));
+      await agents.interrupt(pip.id);
+      expect(session.stoppedBackground).toEqual([FAKE_REVIEWER.id]);
+      await until(() => repos.delegations.get(id)?.status === 'cancelled');
+    });
+
+    it('after the cap, an interrupt or a new task means nothing more is passed on', async () => {
+      waitCapMs = 40;
+      const { id, pip } = await start();
+      await until(() => repos.delegations.get(id)?.status === 'done');
+      await until(() => reportsFrom('Pip').length === 1);
+      await agents.interrupt(pip.id);
+      await new Promise((r) => setTimeout(r, 60));
+      await agents.send(pip.id, PROMPTS.hello);
+      await until(() => transcript(pip.id).filter((b) => b.type === 'turn_end').length >= 2);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(reportsFrom('Pip')).toHaveLength(1);
     });
 
     it('a stopped session takes its background work with it, and the task ends', async () => {

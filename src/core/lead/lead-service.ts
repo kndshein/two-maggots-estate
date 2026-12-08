@@ -397,7 +397,7 @@ export class LeadService {
     }
 
     if (existing) {
-      if (agents.isBusy(existing.id) || agents.isWaiting(existing.id) || this.claimed.has(existing.id)) {
+      if (agents.isBusy(existing.id) || this.occupied(existing.id) || this.claimed.has(existing.id)) {
         throw new Error(`${existing.name} is busy with something else. Pick another agent, or wait.`);
       }
       if (this.struggling(existing.id)) {
@@ -460,6 +460,8 @@ export class LeadService {
       }
     }
 
+    // A new task: what it says from here belongs to that, not to one reported at the cap.
+    this.late.delete(worker.id);
     const d = repos.delegations.create({
       leadAgentId: lead.id,
       workerAgentId: worker.id,
@@ -575,6 +577,7 @@ export class LeadService {
         a.roomId === room.id &&
         a.engine === engine &&
         !this.deps.agents.isBusy(a.id) &&
+        !this.occupied(a.id) &&
         !this.claimed.has(a.id) &&
         !this.deps.agents.isInTerminal(a.id) &&
         !this.struggling(a.id),
@@ -744,6 +747,11 @@ export class LeadService {
     this.backgroundChanged(worker.id);
   }
 
+  /** Waiting on background work, or its task still open while it picks up again. */
+  private occupied(agentId: string): boolean {
+    return this.deps.agents.isWaiting(agentId) || this.holding.has(agentId);
+  }
+
   private letGo(agentId: string): void {
     const held = this.holding.get(agentId);
     if (!held) return;
@@ -780,11 +788,18 @@ export class LeadService {
     if (!held) return;
     held.wake = undefined;
     const { agents, repos } = this.deps;
+    // Closing: the next start ends every open task.
+    if (agents.isClosing()) return;
     // A turn of its own (whose end decides) or new background work.
     if (agents.isBusy(agentId) || agents.backgroundTasks(agentId).length) return;
     const d = repos.delegations.get(held.delegationId);
     if (!d || d.status !== 'running') {
       this.letGo(agentId);
+      return;
+    }
+    // Archived meanwhile: nothing more will come.
+    if (!agents.get(agentId)) {
+      this.close(d, 'cancelled');
       return;
     }
     if (held.awaited && !held.nudged) {
@@ -806,7 +821,7 @@ export class LeadService {
   /** Still waiting at the cap: the majordomo hears now, with what's still running, and later of what follows. */
   private capReached(agentId: string): void {
     const held = this.holding.get(agentId);
-    if (!held) return;
+    if (!held || this.deps.agents.isClosing()) return;
     const d = this.deps.repos.delegations.get(held.delegationId);
     if (!d || d.status !== 'running') {
       this.letGo(agentId);
@@ -830,6 +845,8 @@ export class LeadService {
     const { agents } = this.deps;
     if (result === 'success' && agents.backgroundTasks(worker.id).length) return;
     this.late.delete(worker.id);
+    // Interrupted or failed: nothing to pass on.
+    if (result !== 'success') return;
     const lead = agents.lead();
     if (!lead) return;
     agents

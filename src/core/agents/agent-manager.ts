@@ -517,15 +517,20 @@ export class AgentManager {
     }
     const live = this.live.get(agentId);
     if (!live) return;
-    if (this.isWaiting(agentId)) {
-      // Between turns an interrupt leaves background work running, so it's stopped task by task.
-      await (await live.session).stopBackground?.();
+    const session = await live.session;
+    // An interrupt, mid-turn or between turns, leaves background work running: it's stopped task by task.
+    const waiting = this.isWaiting(agentId);
+    if (this.backgroundTasks(agentId).length) {
+      await session.stopBackground?.();
       this.note(agentId, 'Stopped the work it ran in the background.');
-      // Its task (from the majordomo) ends here, as an interrupted turn would end it.
+    }
+    if (waiting && !this.running.has(agentId)) {
+      // No turn to interrupt: its task (from the majordomo) ends here, as an interrupted turn would end it.
       this.emitTurnEnd(agentId, 'interrupted');
       return;
     }
-    await (await live.session).interrupt();
+    // A turn is under way (one it started by itself as the work ended, perhaps).
+    await session.interrupt();
     // An interrupt answers open permission prompts; don't leave their cards up
     // until a message sent meanwhile finishes.
     this.cancelPermissions(agentId);
@@ -991,6 +996,9 @@ export class AgentManager {
         break;
       }
       case 'turn_end':
+        // What still runs in the background as the turn ends, as the engine has it then.
+        if (event.background)
+          this.background.set(agentId, { tasks: event.background, ended: this.endedBackground(agentId) });
         this.cancelPermissions(agentId);
         this.addMessage(agentId, {
           type: 'turn_end',

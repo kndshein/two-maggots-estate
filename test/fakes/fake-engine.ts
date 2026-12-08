@@ -40,6 +40,8 @@ export const FAKE_PROMPTS = {
   cancelledPrompt: 'FAKE: ask, then give up',
   /** Starts a reviewer in the background and ends its turn waiting for it. */
   background: 'FAKE: start a background reviewer',
+  /** Starts a reviewer in the background that ends just before the turn does. */
+  backgroundEndsFirst: 'FAKE: start a quick background reviewer',
 } as const;
 
 /** The background task FAKE_PROMPTS.background starts. */
@@ -193,6 +195,18 @@ export class FakeSession implements AgentSession {
       this.emit({ kind: 'permission_cancelled', requestId });
       return this.endTurn('success');
     }
+    if (text.startsWith(FAKE_PROMPTS.backgroundEndsFirst)) {
+      this.emit({ kind: 'background', tasks: [FAKE_REVIEWER] });
+      this.emit({
+        kind: 'background_done',
+        taskId: FAKE_REVIEWER.id,
+        status: 'completed',
+        summary: 'Quick review done',
+      });
+      this.emit({ kind: 'background', tasks: [] });
+      this.emit({ kind: 'assistant_text', text: 'The quick review is done.' });
+      return this.endTurn('success');
+    }
     if (text.startsWith(FAKE_PROMPTS.background)) {
       this.background = [FAKE_REVIEWER];
       this.emit({ kind: 'background', tasks: [...this.background] });
@@ -255,10 +269,6 @@ export class FakeSession implements AgentSession {
   }
 
   private endTurn(result: 'success' | 'interrupted'): void {
-    if (result === 'interrupted' && this.background.length) {
-      this.background = [];
-      this.emit({ kind: 'background', tasks: [] });
-    }
     this.emit({
       kind: 'turn_end',
       result,

@@ -220,7 +220,7 @@ describe('ClaudeEventMapper', () => {
     expect(later.find((e) => e.kind === 'turn_end')).not.toHaveProperty('background');
   });
 
-  it('forgets background work an interrupt ended', () => {
+  it('keeps the background list after an interrupt, which doesn’t stop that work', () => {
     const mapper = new ClaudeEventMapper();
     mapper.map(
       m({
@@ -233,11 +233,33 @@ describe('ClaudeEventMapper', () => {
     mapper.setStatus('thinking');
     mapper.markInterrupting();
     const out = mapper.map(m({ type: 'result', ...base, subtype: 'error_during_execution', is_error: true }));
-    expect(out.filter((e) => e.kind !== 'session').slice(0, 2)).toEqual([
-      { kind: 'background', tasks: [] },
-      { kind: 'turn_end', result: 'interrupted' },
+    expect(out).toContainEqual({ kind: 'turn_end', result: 'interrupted' });
+    expect(mapper.background).toEqual([{ id: 't1', description: 'Tests' }]);
+  });
+
+  it('counts only background tasks ending, not foreground ones', () => {
+    const mapper = new ClaudeEventMapper();
+    const ended = mapper.map(
+      m({
+        type: 'system',
+        subtype: 'task_notification',
+        ...base,
+        task_id: 'fg1',
+        status: 'stopped',
+        summary: 'node',
+        output_file: '',
+      }),
+    );
+    expect(ended).toEqual([]);
+  });
+
+  it('marks a turn Claude starts by itself as working from its first event, before any text', () => {
+    const mapper = new ClaudeEventMapper();
+    mapper.setStatus('idle');
+    expect(mapper.map(m({ type: 'stream_event', ...base, event: { type: 'message_start' } }))).toEqual([
+      { kind: 'status', status: 'thinking' },
     ]);
-    expect(mapper.background).toEqual([]);
+    expect(mapper.map(m({ type: 'stream_event', ...base, event: { type: 'message_start' } }))).toEqual([]);
   });
 
   it('goes by why Claude says a turn ended, so a stop that came too late marks nothing', () => {

@@ -110,6 +110,8 @@ export class ClaudeEventMapper {
           return [{ kind: 'background', tasks: [...this.background] }];
         }
         if (msg.subtype === 'task_notification') {
+          // Foreground commands and subagents report their end too: only background work counts.
+          if (!this.background.some((t) => t.id === msg.task_id)) return [];
           return [{ kind: 'background_done', taskId: msg.task_id, status: msg.status, summary: msg.summary }];
         }
         return [];
@@ -196,7 +198,9 @@ export class ClaudeEventMapper {
     if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
       return [...this.setStatus('thinking'), { kind: 'assistant_text', text: ev.delta.text, partial: true }];
     }
-    return [];
+    // A turn Claude starts by itself (about finished background work) may think a
+    // while before any text: its first event marks it as working.
+    return this.status === 'idle' ? this.setStatus('thinking') : [];
   }
 
   private mapAssistant(msg: Extract<SDKMessage, { type: 'assistant' }>): AgentEvent[] {
@@ -247,11 +251,7 @@ export class ClaudeEventMapper {
       out.push({ kind: 'session', sessionId: msg.session_id });
     }
     if (interrupted) {
-      // An interrupt mid-turn ends the background work too (the app doesn't offer stopping tasks one by one).
-      if (this.background.length) {
-        this.background = [];
-        out.push({ kind: 'background', tasks: [] });
-      }
+      // Background work outlives an interrupt; the app stops it task by task (AgentManager.interrupt).
       out.push({ kind: 'turn_end', result: 'interrupted' });
     } else if (msg.subtype === 'success' && !msg.is_error) {
       out.push({
