@@ -177,7 +177,9 @@ export class NeedsYouService {
    * isn't choosing.
    */
   plansComing(agentId: string, task: string): void {
-    this.comparing.set(agentId, task);
+    // Two plan groups' reports can arrive together and share one reply.
+    const also = this.comparing.get(agentId);
+    this.comparing.set(agentId, also ? `${also}; ${task}` : task);
   }
 
   /** An issue is done: offers to archive the agents that worked on it (quietly: nothing is waiting on them). */

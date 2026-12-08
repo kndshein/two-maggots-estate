@@ -14,7 +14,7 @@ import { PermissionPrompt } from './PermissionPrompt';
 import { TerminalView } from './TerminalView';
 import { ToolCard } from './ToolCard';
 import { Markdown } from './Markdown';
-import { archiveAgent } from './agent-actions';
+import { archiveAgent, freshSession } from './agent-actions';
 import { Report, summaryLine } from './report';
 import { senderLabel } from '../../shared/senders';
 import { useShallow } from 'zustand/react/shallow';
@@ -288,6 +288,20 @@ export function ChatView({ agent }: { agent: Agent }) {
               onClick={() => void attempt(() => estate.invoke('agents.interrupt', { id: agent.id }))}
             >
               Interrupt
+            </button>
+          )}
+          {isLead && (
+            <button
+              className="btn"
+              onClick={() => void freshSession(agent)}
+              disabled={busy || queued.length > 0}
+              title={
+                busy || queued.length > 0
+                  ? 'Wait for it to finish replying (and its queue to empty), or interrupt it'
+                  : 'Start it on a fresh session, with a summary of the work under way'
+              }
+            >
+              New session
             </button>
           )}
           {!isLead && (

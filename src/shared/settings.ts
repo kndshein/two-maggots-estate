@@ -4,6 +4,7 @@
 // table holds main's own caches too (like each engine's usage), under other
 // keys, which nothing outside main can reach.
 
+import type { EffortLevel as SdkEffortLevel } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { AVAILABLE_ENGINES, DEFAULT_PERMISSION_MODE, PERMISSION_MODES } from './agent-events';
 import type { DoNotDisturb } from './models';
@@ -48,6 +49,21 @@ const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use a time like 22:0
 
 export const DEFAULT_DND: DoNotDisturb = { enabled: false, start: '22:00', end: '08:00' };
 
+/**
+ * The models the majordomo can run on: Claude Code's aliases, which follow each
+ * family's latest model (as its own /model list does). 'default' leaves the
+ * choice to Claude Code.
+ */
+export const MAJORDOMO_MODELS = ['default', 'opus', 'fable', 'sonnet', 'haiku'] as const;
+export type MajordomoModel = (typeof MAJORDOMO_MODELS)[number];
+
+/** How hard Claude thinks: the Agent SDK's levels. */
+export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type EffortLevel = (typeof EFFORT_LEVELS)[number];
+// The same levels as the installed SDK's, both ways: an SDK update that adds or drops one fails to compile.
+EFFORT_LEVELS satisfies readonly SdkEffortLevel[];
+({}) as SdkEffortLevel satisfies EffortLevel;
+
 interface Definition<T> {
   schema: z.ZodType<T>;
   default: T;
@@ -77,6 +93,16 @@ export const SETTINGS = {
     schema: z.enum(PERMISSION_MODES),
     default: DEFAULT_PERMISSION_MODE,
     label: 'Permission mode for new agents',
+  }),
+  'majordomo.model': define({
+    schema: z.enum(MAJORDOMO_MODELS),
+    default: 'default' as MajordomoModel,
+    label: 'Majordomo model',
+  }),
+  'majordomo.effort': define({
+    schema: z.enum(['default', ...EFFORT_LEVELS]),
+    default: 'default' as 'default' | EffortLevel,
+    label: 'Majordomo effort',
   }),
   'notify.dnd': define<DoNotDisturb>({
     schema: z.object({ enabled: z.boolean(), start: hhmm, end: hhmm }),

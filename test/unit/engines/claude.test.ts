@@ -449,6 +449,27 @@ describe('ClaudeEngine options', () => {
     await session.stop();
   });
 
+  it('starts on the model and effort given, and switches them mid-session (unset: the defaults)', async () => {
+    const query = fakeClaudeQuery();
+    const session = await new ClaudeEngine({ query }).start({
+      agentId: 'a1',
+      cwd: process.cwd(),
+      model: 'sonnet',
+      effort: 'high',
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    expect(query.calls[0]).toMatchObject({ model: 'sonnet', effort: 'high' });
+    await session.configure?.({ model: 'opus', effort: 'max' });
+    await session.configure?.({});
+    expect(query.queries[0]!.configured).toEqual([
+      { model: 'opus' },
+      { effortLevel: 'max' },
+      { model: undefined },
+      { effortLevel: null },
+    ]);
+    await session.stop();
+  });
+
   it('stops background work task by task, since an interrupt between turns leaves it running', async () => {
     const query = fakeClaudeQuery();
     const session = await new ClaudeEngine({ query }).start({

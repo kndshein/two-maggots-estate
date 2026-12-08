@@ -207,6 +207,17 @@ describe('NeedsYouService', () => {
     await until(() => !kinds().includes('plans'));
   });
 
+  it('names both tasks when two rounds of plans share one comparison', async () => {
+    const lead = agents.ensureLead();
+    needsYou.plansComing(lead.id, 'Add a footer');
+    needsYou.plansComing(lead.id, 'Fix the header');
+    await agents.send(lead.id, 'The plans are in.', { from: 'Moss' });
+    await until(() => kinds().includes('plans'));
+    expect(notices).toEqual([
+      expect.objectContaining({ body: 'Choose one for: Add a footer; Fix the header' }),
+    ]);
+  });
+
   it("doesn't clear Plans ready for a message written before the plans were shown", async () => {
     const lead = agents.ensureLead();
     needsYou.plansComing(lead.id, 'Add a footer');

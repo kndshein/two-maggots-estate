@@ -3,14 +3,18 @@ import { AVAILABLE_ENGINES, PERMISSION_MODES, type PermissionMode } from '../../
 import type { z } from 'zod';
 import type { DoNotDisturb, Room } from '../../shared/models';
 import {
+  EFFORT_LEVELS,
   ENGINE_CAP_MAX,
   ENGINE_CAP_MIN,
+  MAJORDOMO_MODELS,
   ROOM_LIMIT_MAX,
   ROOM_LIMIT_MIN,
   SETTINGS,
   engineCapKey,
   roomLimitOverride,
   type AvailableEngine,
+  type EffortLevel,
+  type MajordomoModel,
   type Settings,
 } from '../../shared/settings';
 import { estate } from '../estate';
@@ -191,6 +195,61 @@ function NewAgentMode({ value }: { value: PermissionMode }) {
   );
 }
 
+const MODEL_LABEL: Record<MajordomoModel, string> = {
+  default: "Default (Claude Code's)",
+  opus: 'Opus',
+  fable: 'Fable',
+  sonnet: 'Sonnet',
+  haiku: 'Haiku',
+};
+
+const EFFORT_LABEL: Record<'default' | EffortLevel, string> = {
+  default: "Default (the model's)",
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra high',
+  max: 'Max',
+};
+
+/** Under the Majordomo heading, so the labels leave out its name (errors keep it, from SETTINGS). */
+function MajordomoModelAndEffort({ settings }: { settings: Settings }) {
+  return (
+    <>
+      <div className="settings-row">
+        <label htmlFor="majordomo.model">Model</label>
+        <select
+          id="majordomo.model"
+          className="mode-select"
+          value={settings['majordomo.model']}
+          onChange={(e) => void saveSetting('majordomo.model', e.target.value as MajordomoModel)}
+        >
+          {MAJORDOMO_MODELS.map((m) => (
+            <option key={m} value={m}>
+              {MODEL_LABEL[m]}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="settings-row">
+        <label htmlFor="majordomo.effort">Effort</label>
+        <select
+          id="majordomo.effort"
+          className="mode-select"
+          value={settings['majordomo.effort']}
+          onChange={(e) => void saveSetting('majordomo.effort', e.target.value as 'default' | EffortLevel)}
+        >
+          {(['default', ...EFFORT_LEVELS] as const).map((l) => (
+            <option key={l} value={l}>
+              {EFFORT_LABEL[l]}
+            </option>
+          ))}
+        </select>
+      </div>
+    </>
+  );
+}
+
 function DoNotDisturbHours({ value }: { value: DoNotDisturb }) {
   const save = (next: DoNotDisturb) => void saveSetting('notify.dnd', next);
   return (
@@ -235,6 +294,12 @@ function Sections({ settings }: { settings: Settings }) {
         intro="How many Linear issues can be in flight in each room: handed out as work by the Majordomo and not yet done. When a room is full, new work waits in its queue (the badge on the room in the sidebar counts it) and once there's space the Majordomo asks you in chat whether to start it. Plans, work without an issue and more work on an issue already in flight don't count. Leave a room blank to use the default, or put 0 for no limit. Lowering a limit doesn't stop work under way."
       >
         <RoomLimits fallback={settings['rooms.issueLimit']} />
+      </Section>
+      <Section
+        title="Majordomo"
+        intro="The model it runs on (each family's latest) and how hard it thinks. A change applies from its next reply, without a fresh session; a reply under way finishes as it started. If Claude Code can't switch, its chat says so, and the change applies from its next fresh session (New session in its chat header)."
+      >
+        <MajordomoModelAndEffort settings={settings} />
       </Section>
       <Section
         title="New agents"

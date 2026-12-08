@@ -10,7 +10,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
-import { DEFAULT_ENGINE_CAP } from '../../shared/settings';
+import { DEFAULT_ENGINE_CAP, type EffortLevel } from '../../shared/settings';
 import { toolFile } from '../../shared/tool-input';
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
@@ -53,9 +53,14 @@ interface LiveAgent {
   tools: Map<string, ChatMessage>;
   /** Its events being handled, once the session started: done when the session has ended. */
   pumping?: Promise<void>;
+  /** The model and effort it runs on, as last set (the majordomo's follow the person's settings). */
+  config?: string;
 }
 
 export const MAJORDOMO_NAME = 'Majordomo';
+
+/** Between messages that go to the majordomo as one turn. */
+const TOGETHER = '\n\n---\n\n';
 
 /** Who messages from the app itself are from. */
 export const APP_SENDER = 'Two Maggots Estate';
@@ -133,6 +138,8 @@ export interface AgentManagerDeps {
   newAgentMode?: () => PermissionMode;
   /** The majordomo's own folder (it has no room). */
   leadDir?: string;
+  /** The majordomo's model and effort (the person's settings); unset: the defaults. */
+  leadConfig?: () => { model?: string; effort?: EffortLevel };
 }
 
 export class AgentManager {
@@ -150,8 +157,9 @@ export class AgentManager {
    * The majordomo's queue: messages that came while it was mid-reply, oldest
    * first, the person's and the app's alike. The engine decides whether a
    * message sent mid-reply joins that reply or starts the next one, and the app
-   * can't tell which; queued, each starts a reply of its own, so what that reply
-   * is about (its issue, the plans it compares) is known. The person can still
+   * can't tell which; queued, each of the person's starts a reply of its own, so
+   * what that reply is about is known, and reports waiting together share one
+   * (see releaseHeld). The person can still
    * jump the queue (`now`): the reply under way stops and theirs goes next.
    */
   private held: Array<{
@@ -166,6 +174,10 @@ export class AgentManager {
   private inTerminal = new Set<string>();
   /** The majordomo's tools; set once the lead service exists. */
   private leadTools: (() => AppTool[]) | null = null;
+  /** The majordomo while its old session stops for a fresh one: messages wait in `held`. */
+  private freshening = new Set<string>();
+  /** What's under way, for a majordomo session that starts fresh; set once the lead service exists. */
+  private leadBriefing: (() => string) | null = null;
   private turnListeners: Array<(agentId: string, result: TurnResult) => void> = [];
   private promptListeners: Array<(p: OpenPermission) => void> = [];
   private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
@@ -184,6 +196,43 @@ export class AgentManager {
   /** Gives the majordomo its tools (from its next session on). */
   setLeadTools(tools: () => AppTool[]): void {
     this.leadTools = tools;
+  }
+
+  /** What a fresh majordomo session starts knowing about the work under way. */
+  setLeadBriefing(briefing: () => string): void {
+    this.leadBriefing = briefing;
+  }
+
+  /**
+   * Starts the majordomo on a fresh session next time it's sent something, told
+   * what's under way rather than the whole conversation. The chat stays.
+   */
+  async freshLeadSession(agentId: string): Promise<void> {
+    const agent = this.requireAgent(agentId);
+    if (agent.role !== 'lead') throw new Error('Only the majordomo starts fresh this way.');
+    if (this.running.has(agentId) || this.held.length || this.freshening.has(agentId)) {
+      throw new Error(`${agent.name} is replying. Wait for it to finish, or stop it, first.`);
+    }
+    // While the old session stops, what's sent waits in the queue for the new one.
+    this.freshening.add(agentId);
+    try {
+      const live = this.live.get(agentId);
+      if (live) {
+        await this.stop(agentId);
+        // Its end (status, turn bookkeeping) must be over before the new session begins.
+        await live.pumping;
+      }
+      this.deps.repos.agents.setSessionId(agentId, null);
+      this.setStatus(agentId, 'idle');
+      this.note(
+        agentId,
+        'Started a fresh session. The chat above stays here, but the majordomo no longer has it in mind: it starts with a summary of the work under way.',
+      );
+      this.publishAgents();
+    } finally {
+      this.freshening.delete(agentId);
+      this.releaseHeld(agentId);
+    }
   }
 
   /** Calls `listener` when an engine reports the account's plan or usage limits. */
@@ -402,7 +451,10 @@ export class AgentManager {
    */
   async send(agentId: string, text: string, opts: SendOptions = {}): Promise<void> {
     const agent = this.requireAgent(agentId);
-    if (agent.role === 'lead' && (this.running.has(agentId) || this.held.length)) {
+    if (
+      agent.role === 'lead' &&
+      (this.running.has(agentId) || this.held.length || this.freshening.has(agentId))
+    ) {
       const done = new Promise<void>((resolve, reject) => {
         const entry = { id: randomUUID(), text, opts, queuedAt: Date.now(), resolve, reject };
         // Sent now: first in line, and the reply under way stops for it. (Steering
@@ -429,7 +481,7 @@ export class AgentManager {
       }
       return done;
     }
-    return this.deliver(agent, text, opts);
+    return this.deliver(agent, [{ text, opts }]);
   }
 
   /** What's waiting in the majordomo's queue, oldest first. */
@@ -466,15 +518,21 @@ export class AgentManager {
     return this.closing;
   }
 
-  private async deliver(agent: Agent, text: string, opts: SendOptions): Promise<void> {
+  /**
+   * Sends messages as one turn (several only for the majordomo's held reports).
+   * Each still goes in the transcript as its own message.
+   */
+  private async deliver(agent: Agent, messages: Array<{ text: string; opts: SendOptions }>): Promise<void> {
     const agentId = agent.id;
     const resetting = this.resets.get(agentId);
     if (resetting) {
       await resetting;
       agent = this.requireAgent(agentId);
     }
-    if (opts.newIssue && agent.role !== 'lead' && !this.isBusy(agentId)) {
-      const reset = this.endSessionForIssue(agent, opts.newIssue);
+    // A worker's task comes alone, so its first message says which issue it's for.
+    const newIssue = messages[0]?.opts.newIssue;
+    if (newIssue && agent.role !== 'lead' && !this.isBusy(agentId)) {
+      const reset = this.endSessionForIssue(agent, newIssue);
       this.resets.set(agentId, reset);
       try {
         await reset;
@@ -483,20 +541,21 @@ export class AgentManager {
       }
       agent = this.requireAgent(agentId);
     }
-    const userMsg: MessageBody = {
+    const userMsg = ({ text, opts }: { text: string; opts: SendOptions }): MessageBody => ({
       type: 'user',
       text,
       ...(opts.from ? { from: opts.from } : {}),
       ...(opts.from && opts.fromAgentIds?.length ? { fromAgentIds: opts.fromAgentIds } : {}),
       ...(opts.queuedAt ? { queuedAt: opts.queuedAt } : {}),
-    };
+    });
+    const texts = messages.map((m) => m.text);
     if (this.inTerminal.has(agentId)) {
       throw new Error(`${agent.name} is open in the terminal. Close the terminal to chat here again.`);
     }
     const queued = this.queue.find((q) => q.agentId === agentId);
     if (queued) {
-      queued.texts.push(text);
-      this.addMessage(agentId, userMsg);
+      queued.texts.push(...texts);
+      for (const m of messages) this.addMessage(agentId, userMsg(m));
       return;
     }
     if (
@@ -504,8 +563,8 @@ export class AgentManager {
       !this.running.has(agentId) &&
       this.runningCount(agent.engine) >= this.cap(agent.engine)
     ) {
-      this.queue.push({ agentId, texts: [text] });
-      this.addMessage(agentId, userMsg);
+      this.queue.push({ agentId, texts });
+      for (const m of messages) this.addMessage(agentId, userMsg(m));
       this.setStatus(agentId, 'queued');
       return;
     }
@@ -519,14 +578,39 @@ export class AgentManager {
       if (!steering) this.turnDone(agentId);
       throw err;
     }
-    this.addMessage(agentId, userMsg);
-    opts.onDeliver?.();
+    if (agent.role === 'lead' && !steering) await this.applyLeadConfig(agentId, session);
+    for (const m of messages) {
+      this.addMessage(agentId, userMsg(m));
+      m.opts.onDeliver?.();
+    }
     try {
-      await session.send(text);
+      await session.send(texts.join(TOGETHER));
     } catch (err) {
       // It never went out: its turn isn't running, so it mustn't hold a slot.
       if (!steering) this.turnDone(agentId);
       throw err;
+    }
+  }
+
+  /**
+   * The person changed the majordomo's model or effort since its session
+   * started: its next turn runs on the new ones. If the engine can't switch
+   * mid-session, or fails to, the chat says so: a fresh session picks them up.
+   */
+  private async applyLeadConfig(agentId: string, session: AgentSession): Promise<void> {
+    const live = this.live.get(agentId);
+    const want = this.deps.leadConfig?.() ?? {};
+    const key = JSON.stringify(want);
+    if (!live || live.config === key) return;
+    live.config = key;
+    try {
+      if (!session.configure) throw new Error("its engine can't switch mid-session");
+      await session.configure(want);
+    } catch (err) {
+      this.note(
+        agentId,
+        `Couldn't switch to the model and effort in Settings (${(err as Error).message}): they apply from its next fresh session.`,
+      );
     }
   }
 
@@ -770,33 +854,48 @@ export class AgentManager {
     await Promise.allSettled([...this.pumps]);
   }
 
-  /** The majordomo's reply ended: the next held message starts its own. */
+  /**
+   * The majordomo's reply ended: the next held message starts its own. Reports
+   * and the app's messages waiting together go as one turn, up to the next of
+   * the person's: theirs always go alone and in order, so what each of their
+   * messages answers (a plan's comparison, say) stays clear in the transcript.
+   */
   private releaseHeld(agentId: string): void {
-    if (this.running.has(agentId) || this.deps.repos.agents.get(agentId)?.role !== 'lead') return;
-    const next = this.held.shift();
-    if (!next) return;
+    if (this.running.has(agentId) || this.freshening.has(agentId)) return;
+    if (this.deps.repos.agents.get(agentId)?.role !== 'lead') return;
+    const [first] = this.held;
+    if (!first) return;
+    const fromPerson = !first.opts.from;
+    const end = fromPerson ? 1 : this.held.findIndex((h) => !h.opts.from);
+    const batch = this.held.splice(0, end < 0 ? this.held.length : end);
     this.publishQueue(agentId);
     if (this.closing) {
-      next.reject(new Error('Two Maggots Estate is closing.'));
+      for (const h of batch) h.reject(new Error('Two Maggots Estate is closing.'));
       return this.releaseHeld(agentId);
     }
     let agent: Agent;
     try {
       agent = this.requireAgent(agentId);
     } catch (err) {
-      next.reject(err as Error);
+      for (const h of batch) h.reject(err as Error);
       return;
     }
     // The person's queued message carries when they wrote it: a plan only counts as
     // chosen by a message written after its comparison was shown.
-    const opts = next.opts.from ? next.opts : { ...next.opts, queuedAt: next.queuedAt };
-    this.deliver(agent, next.text, opts).then(next.resolve, (err: Error) => {
-      if (!next.opts.from)
-        this.note(agentId, `Couldn't send your queued message (${err.message}): ${next.text}`);
-      next.reject(err);
-      // Its failure mustn't strand the ones after it.
-      this.releaseHeld(agentId);
-    });
+    const messages = batch.map((h) => ({
+      text: h.text,
+      opts: h.opts.from ? h.opts : { ...h.opts, queuedAt: h.queuedAt },
+    }));
+    this.deliver(agent, messages).then(
+      () => batch.forEach((h) => h.resolve()),
+      (err: Error) => {
+        if (fromPerson)
+          this.note(agentId, `Couldn't send your queued message (${err.message}): ${first.text}`);
+        for (const h of batch) h.reject(err);
+        // Its failure mustn't strand the ones after it.
+        this.releaseHeld(agentId);
+      },
+    );
   }
 
   /** The engine's cap: turns it runs at once, and tasks the majordomo may have out on it. */
@@ -928,12 +1027,14 @@ export class AgentManager {
     let cwd: string;
     let prompt: string;
     let appTools: AppTool[] | undefined;
+    let config: { model?: string; effort?: EffortLevel } = { model: agent.model ?? undefined };
     if (agent.role === 'lead') {
       if (!this.deps.leadDir) return Promise.reject(new Error('The majordomo has no folder to work in.'));
       mkdirSync(this.deps.leadDir, { recursive: true });
       cwd = this.deps.leadDir;
       prompt = MAJORDOMO_PROMPT;
       appTools = this.leadTools?.();
+      config = this.deps.leadConfig?.() ?? {};
     } else {
       const room = this.roomOf(agent);
       if (!room) return Promise.reject(new Error('This agent’s room no longer exists.'));
@@ -943,7 +1044,9 @@ export class AgentManager {
     }
     const recap = this.recaps.get(agent.id);
     this.recaps.delete(agent.id);
-    if (!agent.sessionId) prompt += recap ?? this.recap(agent.id);
+    // A fresh majordomo session starts from what's under way, not from the chat.
+    if (!agent.sessionId)
+      prompt += agent.role === 'lead' ? (this.leadBriefing?.() ?? '') : (recap ?? this.recap(agent.id));
     // If resuming fails, an engine that falls back to a fresh session adds this.
     const recapIfFresh = agent.sessionId ? this.recap(agent.id) || undefined : undefined;
 
@@ -951,10 +1054,11 @@ export class AgentManager {
     this.setStatus(agent.id, 'starting');
     const live: LiveAgent = {
       tools: new Map(),
+      config: JSON.stringify(config),
       session: engine.start({
         agentId: agent.id,
         cwd,
-        model: agent.model ?? undefined,
+        ...config,
         resumeSessionId: agent.sessionId ?? undefined,
         permissionMode: agent.permissionMode,
         systemPromptAppend: prompt,

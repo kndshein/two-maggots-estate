@@ -8,6 +8,7 @@ import type { LoginStatus } from '../../src/core/engines/types';
 import { EventHub } from '../../src/core/events/event-hub';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { AppEvent } from '../../src/shared/ipc';
+import type { EffortLevel } from '../../src/shared/settings';
 import { FAKE_PROMPTS, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
@@ -594,6 +595,122 @@ describe('AgentManager', () => {
     });
     const alsoMsg = users().find((x) => x.body.type === 'user' && x.body.text === 'Also this.')!;
     expect(alsoMsg.body).toMatchObject({ queuedAt: expect.any(Number) });
+    await m.shutdown();
+  });
+
+  it('gives reports that wait together one reply, never ahead of the person’s message before them', async () => {
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    await m.send(lead.id, PROMPTS.long);
+    await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+    const delivered: string[] = [];
+    const report = (text: string, from: string) =>
+      m.send(lead.id, text, { from, fromAgentIds: [], onDeliver: () => delivered.push(text) });
+    const sent = [report('Pip finished.', 'Pip'), report('A slot is free.', 'Two Maggots Estate')];
+    await m.send(lead.id, 'Then this.');
+    sent.push(report('Moss finished.', 'Moss'));
+    await m.interrupt(lead.id);
+    await Promise.all(sent);
+    await until(() => transcript(lead.id).filter((b) => b.type === 'turn_end').length === 4);
+    const order = repos.messages
+      .list(lead.id)
+      .filter((x) => x.body.type === 'turn_end' || (x.body.type === 'user' && x.body.text !== PROMPTS.long))
+      .map((x) => (x.body.type === 'user' ? x.body.text : 'end'));
+    // Each its own card; the two before the person's message share a reply, the one after has its own.
+    expect(order).toEqual([
+      'end',
+      'Pip finished.',
+      'A slot is free.',
+      'end',
+      'Then this.',
+      'end',
+      'Moss finished.',
+      'end',
+    ]);
+    expect(delivered).toEqual(['Pip finished.', 'A slot is free.', 'Moss finished.']);
+    // The engine got them as one message.
+    expect(transcript(lead.id)).toContainEqual({
+      type: 'assistant',
+      text: 'echo: Pip finished.\n\n---\n\nA slot is free.',
+    });
+    await m.shutdown();
+  });
+
+  it('starts the majordomo on a fresh session told what’s under way, keeping the chat', async () => {
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    m.setLeadBriefing(() => '\n\nUnder way: GRN-42 with Pip.');
+    const lead = m.ensureLead();
+    await m.send(lead.id, PROMPTS.long);
+    await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+    await expect(m.freshLeadSession(lead.id)).rejects.toThrow(/is replying/);
+    await m.interrupt(lead.id);
+    await until(() => repos.agents.get(lead.id)?.status === 'idle');
+    const before = repos.messages.list(lead.id).length;
+
+    await m.freshLeadSession(lead.id);
+    expect(repos.agents.get(lead.id)?.sessionId).toBeNull();
+    expect(repos.messages.list(lead.id)).toHaveLength(before + 1);
+    expect(transcript(lead.id).at(-1)).toMatchObject({ type: 'note', text: /fresh session/ });
+    await m.send(lead.id, PROMPTS.hello);
+    await until(() => transcript(lead.id).some((b) => b.type === 'assistant' && b.text === 'pong'));
+    expect(engine.started).toHaveLength(2);
+    expect(engine.started[1]?.resumeSessionId).toBeUndefined();
+    expect(engine.started[1]?.systemPromptAppend).toContain('Under way: GRN-42 with Pip.');
+    // Not the chat: that's what it leaves behind.
+    expect(engine.started[1]?.systemPromptAppend).not.toContain('This is how it ended');
+    // A report sent while the old session stops waits for the new one.
+    await until(() => repos.agents.get(lead.id)?.status === 'idle');
+    const fresh = m.freshLeadSession(lead.id);
+    const report = m.send(lead.id, 'Pip finished.', { from: 'Pip' });
+    await fresh;
+    await report;
+    expect(engine.started).toHaveLength(3);
+    expect(engine.started[2]?.resumeSessionId).toBeUndefined();
+    await until(() =>
+      transcript(lead.id).some((b) => b.type === 'assistant' && b.text === 'echo: Pip finished.'),
+    );
+    const worker = await m.create({ roomId, name: 'Pip' });
+    await expect(m.freshLeadSession(worker.id)).rejects.toThrow(/Only the majordomo/);
+    await m.shutdown();
+  });
+
+  it('runs the majordomo on the model and effort set, switching mid-session from its next turn', async () => {
+    let config: { model?: string; effort?: EffortLevel } = { model: 'sonnet', effort: 'high' };
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+      leadConfig: () => config,
+    });
+    const lead = m.ensureLead();
+    await m.send(lead.id, PROMPTS.hello);
+    await until(() => repos.agents.get(lead.id)?.status === 'idle');
+    expect(engine.started[0]).toMatchObject({ model: 'sonnet', effort: 'high' });
+    await m.send(lead.id, PROMPTS.hello);
+    expect(engine.sessions[0]!.configured).toEqual([]);
+    await until(() => repos.agents.get(lead.id)?.status === 'idle');
+    // Back to the defaults: nothing set.
+    config = {};
+    await m.send(lead.id, PROMPTS.hello);
+    expect(engine.sessions[0]!.configured).toEqual([{}]);
+    expect(engine.started).toHaveLength(1);
     await m.shutdown();
   });
 

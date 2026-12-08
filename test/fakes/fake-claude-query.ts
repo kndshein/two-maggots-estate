@@ -173,6 +173,16 @@ export class FakeQuery implements QueryLike {
 
   /** Permission modes it was switched to, in order. */
   readonly modes: string[] = [];
+  /** Model and flag-settings changes, in order. */
+  readonly configured: Array<{ model?: string } | { effortLevel?: string | null }> = [];
+
+  async setModel(model?: string): Promise<void> {
+    this.configured.push({ model });
+  }
+
+  async applyFlagSettings(settings: { effortLevel?: string | null }): Promise<void> {
+    this.configured.push(settings);
+  }
   /** Per-server mode overrides it was given, in order. */
   readonly serverOverrides: Array<[string, string | null]> = [];
 

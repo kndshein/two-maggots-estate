@@ -453,6 +453,17 @@ describe('LeadService (the majordomo’s tools)', () => {
     });
   });
 
+  it('briefs a fresh majordomo session on the work under way', async () => {
+    expect(lead.briefing()).not.toMatch(/Tasks under way/);
+    const out = await lead.delegate({ direct: true, room: 'Workshop', name: 'Wren', task: PROMPTS.long });
+    const briefing = lead.briefing();
+    expect(briefing).toMatch(/fresh session/);
+    expect(briefing).toMatch(/Rooms: .*Workshop: 0\/2 in flight/);
+    expect(briefing).toContain(`- delegation ${delegationId(out)}: Wren, work on no issue: ${PROMPTS.long}`);
+    expect(briefing).toMatch(/list_rooms, list_agents, list_queue, check, and collect/);
+    await lead.cancel(delegationId(out));
+  });
+
   it('won’t give a busy agent more work, and cancels on request', async () => {
     const out = await lead.delegate({ direct: true, room: 'Workshop', name: 'Wren', task: PROMPTS.long });
     await expect(lead.delegate({ direct: true, agent: 'Wren', task: 'Something else' })).rejects.toThrow(

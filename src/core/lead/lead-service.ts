@@ -651,6 +651,69 @@ export class LeadService {
     });
   }
 
+  /**
+   * What a fresh majordomo session starts with in place of the conversation:
+   * the work under way, short, with where to read more.
+   */
+  briefing(): string {
+    const { agents, repos } = this.deps;
+    const name = (agentId: string) => agents.get(agentId)?.name ?? 'an archived agent';
+    const issue = (i: IssueRef | null) => (i ? `${i.id} "${clip(i.title, 80)}"` : 'no issue');
+    const lines: string[] = [];
+
+    const rooms = this.roomLoad().map((l) => {
+      const room = this.deps.rooms.get(l.roomId);
+      const flying = l.inFlight.map((f) => f.issue.id).join(', ');
+      return `${room?.name ?? '?'}: ${l.inFlight.length}${l.limit === null ? '' : `/${l.limit}`} in flight${flying ? ` (${flying})` : ''}${l.queue.length ? `, ${l.queue.length} queued` : ''}`;
+    });
+    if (rooms.length) lines.push(`Rooms: ${rooms.join('; ')}.`);
+
+    const open = this.deps.time?.list() ?? [];
+    if (open.length) {
+      lines.push(
+        'Open issues:',
+        ...open.map((t) => {
+          const plans = repos.delegations
+            .list()
+            .filter((d) => d.phase === 'plan' && d.status === 'done' && d.issue?.id === t.issue.id)
+            // Newest first: the latest round, and any questions since.
+            .slice(0, 4)
+            .map((d) => `${name(d.workerAgentId)} (delegation ${d.id})`);
+          const state = t.waiting ? 'waits on the person' : t.growing ? 'an agent is on it' : 'idle';
+          return `- ${issue(t.issue)}: ${state}${plans.length ? `; plans from ${plans.join(', ')}` : ''}`;
+        }),
+      );
+    }
+
+    const running = repos.delegations.list({ status: 'running' });
+    if (running.length) {
+      lines.push(
+        'Tasks under way:',
+        ...running.map((d) => {
+          const waiting = this.holding.has(d.workerAgentId) ? ', waiting on its background work' : '';
+          return `- delegation ${d.id}: ${name(d.workerAgentId)}, ${d.phase} on ${issue(d.issue)}${waiting}: ${clip(d.task, 200)}`;
+        }),
+      );
+    }
+
+    const queued = repos.workQueue.list();
+    if (queued.length) {
+      lines.push(
+        'Queued work:',
+        ...queued.map(
+          (q) =>
+            `- ${this.deps.rooms.get(q.roomId)?.name ?? '?'} #${q.position}: ${issue(q.args.issue)}: ${clip(q.args.task, 200)}`,
+        ),
+      );
+    }
+
+    return [
+      "\n\nThis is a fresh session. The person still sees the earlier chat, but you don't have it: if they refer to something in it you can't place, ask them.",
+      lines.length ? `What's under way now:\n${lines.join('\n')}` : 'Nothing is under way now.',
+      'For more, use list_rooms, list_agents, list_queue, check, and collect (with full: true for a plan or answer).',
+    ].join('\n\n');
+  }
+
   delegate(args: DelegateArgs): Promise<string> {
     return this.dispatch(args, {});
   }
@@ -1088,8 +1151,9 @@ export class LeadService {
     if (group.some((g) => g.reportedAt === null)) return false;
     const reached = Math.max(...group.map((g) => g.reportedAt ?? Infinity));
     // In transcript order, not by time: a report can arrive in the same
-    // millisecond the reply before it ends. It always starts a reply of its own
-    // (it waits in the majordomo's queue until it's free).
+    // millisecond the reply before it ends. It starts a reply of its own, or
+    // shares one with reports that waited in the majordomo's queue with it:
+    // either way the next turn end is the reply that showed it.
     const msgs = repos.messages.list(leadId);
     const report = msgs.findLastIndex(
       (m) => m.body.type === 'user' && Boolean(m.body.from) && m.createdAt <= reached,

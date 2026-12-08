@@ -9,6 +9,7 @@ import type {
   SDKUserMessage,
   SettingSource,
 } from '@anthropic-ai/claude-agent-sdk';
+import type { EffortLevel } from '../../../shared/settings';
 import { buildAgentEnv } from '../../env';
 import { AsyncQueue } from '../../util/async-queue';
 import {
@@ -35,6 +36,8 @@ export interface QueryLike extends AsyncIterable<SDKMessage> {
   /** Resolves with the mode now in effect (`{ mode }`), where the CLI says. */
   setPermissionMode(mode: PermissionMode): Promise<{ mode?: string } | undefined | void>;
   setMcpPermissionModeOverride(serverName: string, mode: 'default' | 'auto' | null): Promise<unknown>;
+  setModel(model?: string): Promise<void>;
+  applyFlagSettings(settings: { effortLevel?: EffortLevel | null }): Promise<void>;
   close(): void;
 }
 
@@ -320,6 +323,7 @@ class ClaudeSession implements AgentSession {
         }),
     };
     if (opts.model) options.model = opts.model;
+    if (opts.effort) options.effort = opts.effort;
     if (opts.resumeSessionId) options.resume = opts.resumeSessionId;
     if (cfg.executable) options.pathToClaudeCodeExecutable = cfg.executable;
     if (cfg.mcp) {
@@ -455,6 +459,13 @@ class ClaudeSession implements AgentSession {
   async stopBackground(): Promise<void> {
     if (this.input.isClosed) return;
     await Promise.all(this.mapper.background.map((t) => this.query.stopTask(t.id).catch(() => undefined)));
+  }
+
+  /** Unset goes back to Claude Code's default model, and the model's default effort. */
+  async configure(c: { model?: string; effort?: EffortLevel }): Promise<void> {
+    if (this.input.isClosed) return;
+    await this.query.setModel(c.model);
+    await this.query.applyFlagSettings({ effortLevel: c.effort ?? null });
   }
 
   /** Mode switches run one at a time, so each knows the mode it leaves. */

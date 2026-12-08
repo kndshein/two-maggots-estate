@@ -81,6 +81,14 @@ export function createApp(opts: {
     leadDir: join(dataDir, 'majordomo'),
     cap: (engine) => settings.engineCap(engine),
     newAgentMode: () => settings.get('agents.permissionMode'),
+    leadConfig: () => {
+      const model = settings.get('majordomo.model');
+      const effort = settings.get('majordomo.effort');
+      return {
+        ...(model === 'default' ? {} : { model }),
+        ...(effort === 'default' ? {} : { effort }),
+      };
+    },
   });
   hub.subscribe((e) => {
     if (e.type !== 'settings-changed') return;
@@ -148,6 +156,7 @@ export function createApp(opts: {
       roomsChanged();
   });
   agents.setLeadTools(() => lead.tools());
+  agents.setLeadBriefing(() => lead.briefing());
   agents.ensureLead();
   // Queued work survives a restart: tell the majordomo about any that could start now.
   roomsChanged();
