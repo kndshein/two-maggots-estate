@@ -14,12 +14,15 @@ import {
   type ChatMessage,
   type DayTime,
   type Delegation,
+  type InFlightIssue,
   type IssueEntry,
   type IssueRef,
   type NeedsYouItem,
   type NeedsYouKind,
   type NeedsYouPayload,
   type MessageBody,
+  type QueuedArgs,
+  type QueuedWork,
   type Room,
   type RoomKind,
 } from '../../shared/models';
@@ -83,6 +86,7 @@ interface RoomRow {
   name: string;
   kind: RoomKind;
   path: string;
+  issue_limit: number | null;
   created_at: number;
 }
 
@@ -153,6 +157,7 @@ export class RoomRepo {
       kind: r.kind,
       path: r.path,
       repos: repos.filter((x) => x.room_id === r.id).map((x) => x.repo_path),
+      issueLimit: r.issue_limit,
       createdAt: r.created_at,
     }));
   }
@@ -173,10 +178,12 @@ export class RoomRepo {
     return this.get(id) as Room;
   }
 
-  update(id: string, patch: { name?: string; repos?: string[] }): Room {
+  update(id: string, patch: { name?: string; repos?: string[]; issueLimit?: number | null }): Room {
     this.db.transaction(() => {
       if (patch.name !== undefined)
         this.db.prepare('UPDATE rooms SET name = ? WHERE id = ?').run(patch.name, id);
+      if (patch.issueLimit !== undefined)
+        this.db.prepare('UPDATE rooms SET issue_limit = ? WHERE id = ?').run(patch.issueLimit, id);
       if (patch.repos !== undefined) this.setRepos(id, patch.repos);
     })();
     const room = this.get(id);
@@ -190,9 +197,10 @@ export class RoomRepo {
     for (const repo of repos) insert.run(id, repo);
   }
 
-  /** Deletes the room with its agents and their transcripts. */
+  /** Deletes the room with its agents, their transcripts and the work waiting for it. */
   remove(id: string): void {
     this.db.transaction(() => {
+      this.db.prepare('DELETE FROM work_queue WHERE room_id = ?').run(id);
       this.db
         .prepare('DELETE FROM messages WHERE agent_id IN (SELECT id FROM agents WHERE room_id = ?)')
         .run(id);
@@ -444,6 +452,55 @@ export class DelegationRepo {
     ).map(toDelegation);
   }
 
+  /**
+   * Issues in flight, oldest hand-out first, in one room or all. An issue is in
+   * flight where its latest work delegation that didn't fail went, if that was
+   * handed out after the issue was last done (an issue entry) and after it was
+   * last released ("Stop counting"). Plans and work without an issue never count.
+   */
+  issuesInFlight(roomId?: string): InFlightIssue[] {
+    const rows = this.db
+      .prepare(
+        `WITH work AS (
+           SELECT d.id, d.worker_agent_id, d.issue_json, d.created_at,
+             json_extract(d.issue_json, '$.id') AS issue_id,
+             ROW_NUMBER() OVER (
+               PARTITION BY json_extract(d.issue_json, '$.id') ORDER BY d.created_at DESC, d.rowid DESC
+             ) AS n
+           FROM delegations d
+           WHERE d.phase = 'work' AND d.status <> 'failed' AND d.issue_json IS NOT NULL
+         )
+         SELECT w.id, w.worker_agent_id, w.issue_json, w.created_at, a.room_id
+         FROM work w JOIN agents a ON a.id = w.worker_agent_id
+         WHERE w.n = 1 AND w.issue_id IS NOT NULL AND a.room_id IS NOT NULL
+           AND w.created_at > COALESCE((SELECT MAX(e.completed_at) FROM issue_entries e WHERE e.issue_id = w.issue_id), -1)
+           AND w.created_at > COALESCE((SELECT i.released_at FROM issues i WHERE i.id = w.issue_id), -1)
+           AND (@room IS NULL OR a.room_id = @room)
+         ORDER BY w.created_at, w.id`,
+      )
+      .all({ room: roomId ?? null }) as Array<{
+      id: string;
+      worker_agent_id: string;
+      issue_json: string;
+      created_at: number;
+      room_id: string;
+    }>;
+    return rows.flatMap((r) => {
+      const issue = parseIssue(r.issue_json);
+      return issue
+        ? [
+            {
+              issue,
+              roomId: r.room_id,
+              delegationId: r.id,
+              workerAgentId: r.worker_agent_id,
+              since: r.created_at,
+            },
+          ]
+        : [];
+    });
+  }
+
   finish(id: string, status: Exclude<Delegation['status'], 'running'>, resultText: string | null): void {
     this.db
       .prepare(
@@ -650,6 +707,109 @@ export class IssueTimeRepo {
   markSent(id: string, at: number): void {
     this.db.prepare('UPDATE issue_entries SET sent_at = ? WHERE id = ? AND sent_at IS NULL').run(at, id);
   }
+
+  /** "Stop counting": the issue isn't in flight until it's handed out again. */
+  release(issue: IssueRef, at: number): void {
+    this.upsertIssue(issue);
+    this.db.prepare('UPDATE issues SET released_at = ? WHERE id = ?').run(at, issue.id);
+  }
+}
+
+interface QueueRow {
+  id: string;
+  room_id: string;
+  position: number;
+  args_json: string;
+  queued_at: number;
+}
+
+/** Work waiting for space in its room, in order. Positions are kept 1, 2, 3… per room. */
+export class WorkQueueRepo {
+  constructor(private readonly db: Db) {}
+
+  /** In order, in one room or all (by room, then position). */
+  list(roomId?: string): QueuedWork[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM work_queue WHERE (@room IS NULL OR room_id = @room) ORDER BY room_id, position, rowid',
+      )
+      .all({ room: roomId ?? null }) as QueueRow[];
+    return rows.map((r) => ({
+      id: r.id,
+      roomId: r.room_id,
+      position: r.position,
+      args: JSON.parse(r.args_json) as QueuedArgs,
+      queuedAt: r.queued_at,
+    }));
+  }
+
+  get(id: string): QueuedWork | undefined {
+    const row = this.db.prepare('SELECT room_id FROM work_queue WHERE id = ?').get(id) as
+      { room_id: string } | undefined;
+    return row && this.list(row.room_id).find((q) => q.id === id);
+  }
+
+  /** At the end of the room's queue. */
+  add(roomId: string, args: QueuedArgs): QueuedWork {
+    const id = randomUUID();
+    this.db.transaction(() => {
+      const { n } = this.db
+        .prepare('SELECT COALESCE(MAX(position), 0) AS n FROM work_queue WHERE room_id = ?')
+        .get(roomId) as { n: number };
+      this.db
+        .prepare(
+          'INSERT INTO work_queue (id, room_id, position, args_json, queued_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run(id, roomId, n + 1, JSON.stringify(args), Date.now());
+    })();
+    return this.get(id) as QueuedWork;
+  }
+
+  /** Returns whether it was there. */
+  remove(id: string): boolean {
+    const item = this.get(id);
+    if (!item) return false;
+    this.db.transaction(() => {
+      this.db.prepare('DELETE FROM work_queue WHERE id = ?').run(id);
+      this.renumber(item.roomId);
+    })();
+    return true;
+  }
+
+  /** Puts back work taken out to start that didn't, in its old place. */
+  restore(item: QueuedWork): void {
+    this.db.transaction(() => {
+      const ids = this.list(item.roomId).map((q) => q.id);
+      ids.splice(item.position - 1, 0, item.id);
+      this.db
+        .prepare(
+          'INSERT INTO work_queue (id, room_id, position, args_json, queued_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run(item.id, item.roomId, 0, JSON.stringify(item.args), item.queuedAt);
+      this.write(ids);
+    })();
+  }
+
+  /** Moves it one place up (-1) or down (1) in its room's queue. */
+  move(id: string, by: -1 | 1): void {
+    const item = this.get(id);
+    if (!item) throw new Error('That queued work is gone (started or dropped).');
+    const queue = this.list(item.roomId);
+    const i = queue.findIndex((q) => q.id === id);
+    const j = i + by;
+    if (j < 0 || j >= queue.length) return;
+    [queue[i], queue[j]] = [queue[j]!, queue[i]!];
+    this.db.transaction(() => this.write(queue.map((q) => q.id)))();
+  }
+
+  private renumber(roomId: string): void {
+    this.write(this.list(roomId).map((q) => q.id));
+  }
+
+  private write(ids: string[]): void {
+    const stmt = this.db.prepare('UPDATE work_queue SET position = ? WHERE id = ?');
+    ids.forEach((id, i) => stmt.run(i + 1, id));
+  }
 }
 
 export interface Repos {
@@ -657,6 +817,7 @@ export interface Repos {
   needsYou: NeedsYouRepo;
   delegations: DelegationRepo;
   issueTime: IssueTimeRepo;
+  workQueue: WorkQueueRepo;
   rooms: RoomRepo;
   agents: AgentRepo;
   messages: MessageRepo;
@@ -668,6 +829,7 @@ export function createRepos(db: Db): Repos {
     db,
     delegations: new DelegationRepo(db),
     issueTime: new IssueTimeRepo(db),
+    workQueue: new WorkQueueRepo(db),
     needsYou: new NeedsYouRepo(db),
     rooms: new RoomRepo(db),
     agents: new AgentRepo(db),

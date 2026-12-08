@@ -20,6 +20,30 @@ const engineCap = z
   .min(ENGINE_CAP_MIN, `At least ${ENGINE_CAP_MIN}.`)
   .max(ENGINE_CAP_MAX, `At most ${ENGINE_CAP_MAX}.`);
 
+export const ROOM_LIMIT_MIN = 1;
+export const ROOM_LIMIT_MAX = 20;
+export const DEFAULT_ROOM_LIMIT = 2;
+
+const roomLimit = z
+  .number()
+  .int('Use a whole number.')
+  .min(ROOM_LIMIT_MIN, `At least ${ROOM_LIMIT_MIN}.`)
+  .max(ROOM_LIMIT_MAX, `At most ${ROOM_LIMIT_MAX}.`);
+
+/** A room's own limit: null uses the default, 0 is unlimited. */
+export const roomLimitOverride = z
+  .number()
+  .int('Use a whole number.')
+  .min(0, 'At least 0 (unlimited).')
+  .max(ROOM_LIMIT_MAX, `At most ${ROOM_LIMIT_MAX}.`)
+  .nullable();
+
+/** The limit a room works to: its own, else the default. Null when it has none (0). */
+export function issueLimitOf(room: { issueLimit: number | null }, defaultLimit: number): number | null {
+  const limit = room.issueLimit ?? defaultLimit;
+  return limit === 0 ? null : limit;
+}
+
 const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use a time like 22:00.');
 
 export const DEFAULT_DND: DoNotDisturb = { enabled: false, start: '22:00', end: '08:00' };
@@ -43,6 +67,11 @@ export const SETTINGS = {
     schema: engineCap,
     default: DEFAULT_ENGINE_CAP,
     label: 'Antigravity',
+  }),
+  'rooms.issueLimit': define({
+    schema: roomLimit,
+    default: DEFAULT_ROOM_LIMIT,
+    label: 'Issues in flight per room',
   }),
   'agents.permissionMode': define({
     schema: z.enum(PERMISSION_MODES),

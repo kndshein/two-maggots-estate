@@ -12,6 +12,8 @@ export interface Room {
   path: string;
   /** Repos attached to a workspace room. Empty for repo rooms. */
   repos: string[];
+  /** Issues in flight it allows: null uses the default setting, 0 is unlimited. */
+  issueLimit: number | null;
   createdAt: number;
 }
 
@@ -196,4 +198,48 @@ export interface DoNotDisturb {
   enabled: boolean;
   start: string;
   end: string;
+}
+
+/** What `delegate` was asked, kept while the work waits for space in its room. */
+export interface QueuedArgs {
+  task: string;
+  /** The agent to do it, or none: a new one in the room. */
+  agent?: string;
+  name?: string;
+  engine: EngineId;
+  issue: IssueRef;
+  direct?: boolean;
+  /** The goal it was handed out under (the person's message then). */
+  goalId: string;
+}
+
+/** Work waiting for space in its room's limit on issues in flight. */
+export interface QueuedWork {
+  id: string;
+  roomId: string;
+  /** 1 is next. */
+  position: number;
+  args: QueuedArgs;
+  queuedAt: number;
+}
+
+/** An issue in flight: handed out as work and not yet done or released. */
+export interface InFlightIssue {
+  issue: IssueRef;
+  roomId: string;
+  /** Its latest work delegation, and who has it. */
+  delegationId: string;
+  workerAgentId: string;
+  since: number;
+}
+
+/** A room's issues in flight against its limit, and what waits. */
+export interface RoomLoad {
+  roomId: string;
+  /** Null: unlimited. */
+  limit: number | null;
+  /** At or over its limit. */
+  full: boolean;
+  inFlight: InFlightIssue[];
+  queue: QueuedWork[];
 }

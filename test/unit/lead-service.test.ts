@@ -74,6 +74,11 @@ describe('LeadService (the majordomo’s tools)', () => {
     expect(workerStart?.appTools).toBeUndefined();
     expect(leadStart?.appTools?.map((t) => t.name)).toEqual([
       'list_rooms',
+      'list_queue',
+      'start_queued',
+      'move_queued',
+      'release_issue',
+      'drop_queued',
       'list_agents',
       'plan',
       'delegate',

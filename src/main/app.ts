@@ -100,7 +100,9 @@ export function createApp(opts: {
     agents,
     hub,
     // Its agents can go: the ones that worked on it last and aren't still at it (rework).
-    onDone: (issue) =>
+    // And it's no longer in flight: its room may have space.
+    onDone: (issue) => {
+      roomsChanged();
       needsYou.offerTidy(
         issue,
         agents
@@ -112,7 +114,8 @@ export function createApp(opts: {
               repos.delegations.list({ workerAgentId: a.id })[0]?.issue?.id === issue.id,
           )
           .map((a) => a.id),
-      ),
+      );
+    },
   });
   const lead = new LeadService({
     agents,
@@ -121,9 +124,33 @@ export function createApp(opts: {
     time,
     ask: (id, q, o) => needsYou.ask(id, q, o),
     plansComing: (id, task) => needsYou.plansComing(id, task),
+    issueLimit: () => settings.get('rooms.issueLimit'),
+    changed: () => roomsChanged(),
+  });
+  /**
+   * Issues in flight, a queue, or space for one may have changed: the window
+   * hears, and the majordomo is told about queued work that could start now.
+   */
+  function roomsChanged(): void {
+    if (agents.isClosing()) return;
+    hub.publish({ type: 'room-load-changed', load: lead.roomLoad() });
+    lead.announceFreeSlots();
+  }
+  hub.subscribe((e) => {
+    // A limit, a room, an agent (archived, say), an engine's sign-in (checked after startup) or a terminal (its agent can't take work while open) changed.
+    if (
+      (e.type === 'settings-changed' && e.key === 'rooms.issueLimit') ||
+      e.type === 'rooms-changed' ||
+      e.type === 'agents-changed' ||
+      e.type === 'login-changed' ||
+      e.type === 'terminals-changed'
+    )
+      roomsChanged();
   });
   agents.setLeadTools(() => lead.tools());
   agents.ensureLead();
+  // Queued work survives a restart: tell the majordomo about any that could start now.
+  roomsChanged();
 
   const terminals: TerminalService = new TerminalService({
     agents,
