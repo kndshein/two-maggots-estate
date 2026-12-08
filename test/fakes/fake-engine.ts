@@ -38,7 +38,14 @@ export const FAKE_PROMPTS = {
   leavePlan: 'FAKE: leave plan mode',
   /** Asks permission, then stops waiting on it (as Claude does when it cancels the call). */
   cancelledPrompt: 'FAKE: ask, then give up',
+  /** Starts a reviewer in the background and ends its turn waiting for it. */
+  background: 'FAKE: start a background reviewer',
+  /** Starts a reviewer in the background that ends just before the turn does. */
+  backgroundEndsFirst: 'FAKE: start a quick background reviewer',
 } as const;
+
+/** The background task FAKE_PROMPTS.background starts. */
+export const FAKE_REVIEWER = { id: 'task-reviewer', description: 'Review the change' };
 
 export class FakeEngine implements EngineInfo {
   readonly id = 'claude' as const;
@@ -87,6 +94,8 @@ export class FakeSession implements AgentSession {
   private turn: Promise<void> = Promise.resolve();
   private interrupted = false;
   private ended = false;
+  /** What it runs in the background now. */
+  private background: Array<{ id: string; description: string }> = [];
 
   constructor(
     private readonly opts: StartOptions,
@@ -186,6 +195,24 @@ export class FakeSession implements AgentSession {
       this.emit({ kind: 'permission_cancelled', requestId });
       return this.endTurn('success');
     }
+    if (text.startsWith(FAKE_PROMPTS.backgroundEndsFirst)) {
+      this.emit({ kind: 'background', tasks: [FAKE_REVIEWER] });
+      this.emit({
+        kind: 'background_done',
+        taskId: FAKE_REVIEWER.id,
+        status: 'completed',
+        summary: 'Quick review done',
+      });
+      this.emit({ kind: 'background', tasks: [] });
+      this.emit({ kind: 'assistant_text', text: 'The quick review is done.' });
+      return this.endTurn('success');
+    }
+    if (text.startsWith(FAKE_PROMPTS.background)) {
+      this.background = [FAKE_REVIEWER];
+      this.emit({ kind: 'background', tasks: [...this.background] });
+      this.emit({ kind: 'assistant_text', text: "I'll open the PR once the reviewer reports back." });
+      return this.endTurn('success');
+    }
     if (text.startsWith(FAKE_PROMPTS.fallback)) {
       this.emit({
         kind: 'notice',
@@ -242,8 +269,54 @@ export class FakeSession implements AgentSession {
   }
 
   private endTurn(result: 'success' | 'interrupted'): void {
-    this.emit({ kind: 'turn_end', result });
+    this.emit({
+      kind: 'turn_end',
+      result,
+      ...(result === 'success' && this.background.length ? { background: [...this.background] } : {}),
+    });
     this.setStatus('idle');
+  }
+
+  /**
+   * The background reviewer ends. With `wake`, the session starts a turn of its
+   * own about it, as Claude does; without, it stays quiet.
+   */
+  finishBackground(opts: { wake: boolean; reply?: string }): void {
+    const [task] = this.background;
+    if (!task) return;
+    this.background = [];
+    this.emit({
+      kind: 'background_done',
+      taskId: task.id,
+      status: 'completed',
+      summary: 'No problems found',
+    });
+    this.emit({ kind: 'background', tasks: [] });
+    if (!opts.wake) return;
+    this.turn = this.turn.then(async () => {
+      if (this.ended) return;
+      this.setStatus('thinking');
+      await this.tick();
+      this.emit({
+        kind: 'assistant_text',
+        text: opts.reply ?? 'The reviewer found nothing. PR #12 is open.',
+      });
+      this.endTurn('success');
+    });
+  }
+
+  /** Background tasks it was asked to stop. */
+  readonly stoppedBackground: string[] = [];
+
+  async stopBackground(): Promise<void> {
+    for (const t of this.background) {
+      this.stoppedBackground.push(t.id);
+      this.emit({ kind: 'background_done', taskId: t.id, status: 'stopped', summary: 'Stopped' });
+    }
+    if (this.background.length) {
+      this.background = [];
+      this.emit({ kind: 'background', tasks: [] });
+    }
   }
 
   async interrupt(): Promise<void> {

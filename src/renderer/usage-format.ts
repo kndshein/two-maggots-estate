@@ -38,8 +38,9 @@ export function resetClock(at: number, locale?: string): string {
 }
 
 /**
- * The engine's entry in the bar: "Claude 5h 40% ↻3:40pm"; just "Claude" with no
- * current 5-hour limit (none reported yet, or its window has reset); "Claude: error".
+ * The engine's entry in the bar: "Claude 40% ↻3:40pm", the 5-hour limit (the
+ * tooltip and the label name it); just "Claude" with no current 5-hour limit
+ * (none reported yet, or its window has reset); "Claude: error".
  */
 export function loginEntry(l: EngineLogin, now: number, locale?: string): string {
   const name = ENGINE_LABEL[l.engine];
@@ -47,7 +48,7 @@ export function loginEntry(l: EngineLogin, now: number, locale?: string): string
   const limit = current(l, '5-hour', now);
   if (!limit) return name;
   const reset = limit.resetsAt ? ` ↻${resetClock(limit.resetsAt, locale)}` : '';
-  return `${name} 5h ${limit.leftPercent}%${reset}`;
+  return `${name} ${limit.leftPercent}%${reset}`;
 }
 
 /** The entry spelled out for screen readers, which don't read the tooltip reliably. */

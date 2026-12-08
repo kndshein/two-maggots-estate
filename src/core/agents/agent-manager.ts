@@ -21,6 +21,7 @@ import type {
   AgentEvent,
   AgentSession,
   AgentStatus,
+  BackgroundTask,
   AppTool,
   EngineId,
   EngineUsage,
@@ -53,6 +54,9 @@ interface LiveAgent {
 }
 
 export const MAJORDOMO_NAME = 'Majordomo';
+
+/** Who messages from the app itself are from. */
+export const APP_SENDER = 'Two Maggots Estate';
 
 /** Statuses of an agent in the middle of a turn. */
 const BUSY = new Set<AgentStatus>([
@@ -153,6 +157,12 @@ export class AgentManager {
   private turnListeners: Array<(agentId: string, result: TurnResult) => void> = [];
   private promptListeners: Array<(p: OpenPermission) => void> = [];
   private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
+  private backgroundListeners: Array<(agentId: string) => void> = [];
+  /**
+   * Per agent: the work its session runs in the background, and what of it
+   * ended since its last turn began (the engine may start a turn about that).
+   */
+  private background = new Map<string, { tasks: BackgroundTask[]; ended: string[] }>();
   /** Event pumps still running, so shutdown can wait for their last events. */
   private pumps = new Set<Promise<void>>();
   private closing = false;
@@ -172,6 +182,11 @@ export class AgentManager {
   /** Calls `listener` whenever an agent's turn ends. */
   onTurnEnd(listener: (agentId: string, result: TurnResult) => void): void {
     this.turnListeners.push(listener);
+  }
+
+  /** Calls `listener` whenever an agent's background work changes, or some of it ends. */
+  onBackgroundChange(listener: (agentId: string) => void): void {
+    this.backgroundListeners.push(listener);
   }
 
   /** Calls `listener` whenever an agent's permission prompt opens. */
@@ -249,6 +264,28 @@ export class AgentManager {
   /** It has a turn running or waiting in the queue. */
   isBusy(agentId: string): boolean {
     return this.running.has(agentId) || this.queue.some((q) => q.agentId === agentId);
+  }
+
+  /** What its session runs in the background now. */
+  backgroundTasks(agentId: string): BackgroundTask[] {
+    return this.background.get(agentId)?.tasks ?? [];
+  }
+
+  /** How the background tasks that ended since its last turn began went, as the engine summed them up. */
+  endedBackground(agentId: string): string[] {
+    return this.background.get(agentId)?.ended ?? [];
+  }
+
+  private waitingMessage(agent: Agent, before: string): string {
+    const what = this.backgroundTasks(agent.id)
+      .map((t) => t.description)
+      .join('; ');
+    return `${agent.name} is waiting on work it runs in the background (${what}). Wait for it to finish, or interrupt it, before ${before}.`;
+  }
+
+  /** Between turns, with work still running in the background. */
+  isWaiting(agentId: string): boolean {
+    return !this.isBusy(agentId) && this.backgroundTasks(agentId).length > 0;
   }
 
   /** Its last reply in chat, if any. */
@@ -481,7 +518,20 @@ export class AgentManager {
     }
     const live = this.live.get(agentId);
     if (!live) return;
-    await (await live.session).interrupt();
+    const session = await live.session;
+    // An interrupt, mid-turn or between turns, leaves background work running: it's stopped task by task.
+    const waiting = this.isWaiting(agentId);
+    if (this.backgroundTasks(agentId).length) {
+      await session.stopBackground?.();
+      this.note(agentId, 'Stopped the work it ran in the background.');
+    }
+    if (waiting && !this.running.has(agentId)) {
+      // No turn to interrupt: its task (from the majordomo) ends here, as an interrupted turn would end it.
+      this.emitTurnEnd(agentId, 'interrupted');
+      return;
+    }
+    // A turn is under way (one it started by itself as the work ended, perhaps).
+    await session.interrupt();
     // An interrupt answers open permission prompts; don't leave their cards up
     // until a message sent meanwhile finishes.
     this.cancelPermissions(agentId);
@@ -494,6 +544,8 @@ export class AgentManager {
     }
     const live = this.live.get(agentId);
     if (!live) return;
+    // Stopping the session ends its background work, and with it the task that waited on it.
+    if (this.isWaiting(agentId)) this.emitTurnEnd(agentId, 'interrupted');
     this.cancelPermissions(agentId);
     await (await live.session).stop();
   }
@@ -530,6 +582,7 @@ export class AgentManager {
         `${agent.name} is working. Wait for it to finish, or interrupt it, before archiving it.`,
       );
     }
+    if (this.isWaiting(agentId)) throw new Error(this.waitingMessage(agent, 'archiving it'));
     if (agent.worktreePath && !opts.discardChanges) {
       const files = await uncommittedFiles(agent.worktreePath);
       if (files.length > 0) {
@@ -624,6 +677,8 @@ export class AgentManager {
     if (this.queue.some((q) => q.agentId === agentId)) {
       throw new Error(`${agent.name} has a message waiting in the queue. Interrupt it first.`);
     }
+    // The terminal runs its own process: the chat's background work would end unseen.
+    if (this.isWaiting(agentId)) throw new Error(this.waitingMessage(agent, 'opening its terminal'));
     this.inTerminal.add(agentId);
     try {
       await this.stop(agentId);
@@ -720,6 +775,9 @@ export class AgentManager {
   private takeSlot(agentId: string): void {
     if (this.running.has(agentId)) return;
     this.running.add(agentId);
+    // This turn hears about the background work that ended before it.
+    const bg = this.background.get(agentId);
+    if (bg?.ended.length) bg.ended = [];
   }
 
   /** A turn ended: free its slot and start the next queued agent of that engine. */
@@ -730,6 +788,24 @@ export class AgentManager {
     // Every way a turn ends (or fails to start) comes through here, so nothing held is stranded.
     this.releaseHeld(agentId);
     return true;
+  }
+
+  private emitBackground(agentId: string): void {
+    if (this.closing) return;
+    for (const l of this.backgroundListeners) {
+      try {
+        l(agentId);
+      } catch {
+        // A listener's failure mustn't break the agent's event stream.
+      }
+    }
+  }
+
+  /** Its session ended: whatever it ran in the background ended with it. */
+  private forgetBackground(agentId: string): void {
+    if (!this.background.delete(agentId)) return;
+    if (this.deps.repos.agents.get(agentId)?.status === 'waiting_background') this.setStatus(agentId, 'idle');
+    this.emitBackground(agentId);
   }
 
   private emitTurnEnd(agentId: string, result: TurnResult): void {
@@ -858,6 +934,8 @@ export class AgentManager {
     } finally {
       if (this.live.get(agentId) === live) this.live.delete(agentId);
       this.cancelPermissions(agentId);
+      // Unless a new session has taken over already (its own list starts empty and fills in).
+      if (!this.live.has(agentId)) this.forgetBackground(agentId);
       // The session ended mid-turn (it crashed, or was stopped): that turn is over too,
       // in the transcript as well (a plan's comparison counts as replied only once its turn ends).
       if (this.running.has(agentId)) this.addMessage(agentId, { type: 'turn_end', result: 'error' });
@@ -868,8 +946,13 @@ export class AgentManager {
     }
   }
 
-  private handle(agentId: string, live: LiveAgent, event: AgentEvent): void {
+  private handle(agentId: string, live: LiveAgent, raw: AgentEvent): void {
     const { repos, hub } = this.deps;
+    // Done with its turn, but not with the work it left running in the background.
+    const event: AgentEvent =
+      raw.kind === 'status' && raw.status === 'idle' && this.backgroundTasks(agentId).length
+        ? { kind: 'status', status: 'waiting_background' }
+        : raw;
     hub.publish({ type: 'agent-event', agentId, event });
     switch (event.kind) {
       case 'session':
@@ -914,6 +997,9 @@ export class AgentManager {
         break;
       }
       case 'turn_end':
+        // What still runs in the background as the turn ends, as the engine has it then.
+        if (event.background)
+          this.background.set(agentId, { tasks: event.background, ended: this.endedBackground(agentId) });
         this.cancelPermissions(agentId);
         this.addMessage(agentId, {
           type: 'turn_end',
@@ -929,6 +1015,25 @@ export class AgentManager {
       case 'notice':
         this.note(agentId, event.text);
         break;
+      case 'background': {
+        const bg = this.background.get(agentId) ?? { tasks: [], ended: [] };
+        bg.tasks = event.tasks;
+        this.background.set(agentId, bg);
+        if (!this.running.has(agentId)) {
+          const status = repos.agents.get(agentId)?.status;
+          if (event.tasks.length && status === 'idle') this.setStatus(agentId, 'waiting_background');
+          if (!event.tasks.length && status === 'waiting_background') this.setStatus(agentId, 'idle');
+        }
+        this.emitBackground(agentId);
+        break;
+      }
+      case 'background_done': {
+        const bg = this.background.get(agentId) ?? { tasks: [], ended: [] };
+        bg.ended.push(event.summary);
+        this.background.set(agentId, bg);
+        this.emitBackground(agentId);
+        break;
+      }
       case 'mode':
         repos.agents.setPermissionMode(agentId, event.mode);
         this.publishAgents();

@@ -179,6 +179,89 @@ describe('ClaudeEventMapper', () => {
     expect(next.find((e) => e.kind === 'turn_end')).toMatchObject({ result: 'error' });
   });
 
+  it('tracks background work: the whole list each time, without ambient tasks, on the turn that leaves it running', () => {
+    const mapper = new ClaudeEventMapper();
+    const tasks = (list: Array<Record<string, unknown>>) =>
+      mapper.map(m({ type: 'system', subtype: 'background_tasks_changed', ...base, tasks: list }));
+    expect(
+      tasks([
+        { task_id: 't1', task_type: 'local_agent', description: 'Review the change' },
+        { task_id: 'w1', task_type: 'monitor', description: 'Watch files', ambient: true },
+      ]),
+    ).toEqual([{ kind: 'background', tasks: [{ id: 't1', description: 'Review the change' }] }]);
+    mapper.setStatus('thinking');
+    const end = mapper.map(
+      m({ type: 'result', ...base, subtype: 'success', is_error: false, result: 'Waiting' }),
+    );
+    expect(end).toContainEqual({
+      kind: 'turn_end',
+      result: 'success',
+      text: 'Waiting',
+      background: [{ id: 't1', description: 'Review the change' }],
+    });
+    expect(
+      mapper.map(
+        m({
+          type: 'system',
+          subtype: 'task_notification',
+          ...base,
+          task_id: 't1',
+          status: 'completed',
+          summary: 'pong',
+          output_file: '',
+        }),
+      ),
+    ).toEqual([{ kind: 'background_done', taskId: 't1', status: 'completed', summary: 'pong' }]);
+    expect(tasks([])).toEqual([{ kind: 'background', tasks: [] }]);
+    mapper.setStatus('thinking');
+    const later = mapper.map(
+      m({ type: 'result', ...base, subtype: 'success', is_error: false, result: 'Done' }),
+    );
+    expect(later.find((e) => e.kind === 'turn_end')).not.toHaveProperty('background');
+  });
+
+  it('keeps the background list after an interrupt, which doesn’t stop that work', () => {
+    const mapper = new ClaudeEventMapper();
+    mapper.map(
+      m({
+        type: 'system',
+        subtype: 'background_tasks_changed',
+        ...base,
+        tasks: [{ task_id: 't1', task_type: 'local_bash', description: 'Tests' }],
+      }),
+    );
+    mapper.setStatus('thinking');
+    mapper.markInterrupting();
+    const out = mapper.map(m({ type: 'result', ...base, subtype: 'error_during_execution', is_error: true }));
+    expect(out).toContainEqual({ kind: 'turn_end', result: 'interrupted' });
+    expect(mapper.background).toEqual([{ id: 't1', description: 'Tests' }]);
+  });
+
+  it('counts only background tasks ending, not foreground ones', () => {
+    const mapper = new ClaudeEventMapper();
+    const ended = mapper.map(
+      m({
+        type: 'system',
+        subtype: 'task_notification',
+        ...base,
+        task_id: 'fg1',
+        status: 'stopped',
+        summary: 'node',
+        output_file: '',
+      }),
+    );
+    expect(ended).toEqual([]);
+  });
+
+  it('marks a turn Claude starts by itself as working from its first event, before any text', () => {
+    const mapper = new ClaudeEventMapper();
+    mapper.setStatus('idle');
+    expect(mapper.map(m({ type: 'stream_event', ...base, event: { type: 'message_start' } }))).toEqual([
+      { kind: 'status', status: 'thinking' },
+    ]);
+    expect(mapper.map(m({ type: 'stream_event', ...base, event: { type: 'message_start' } }))).toEqual([]);
+  });
+
   it('goes by why Claude says a turn ended, so a stop that came too late marks nothing', () => {
     const mapper = new ClaudeEventMapper();
     const result = (terminal_reason: string, ok: boolean) =>
@@ -337,6 +420,37 @@ describe('ClaudeEngine options', () => {
     });
     expect(query.calls[0]?.mcpServers).toBeUndefined();
     expect(query.calls[0]?.allowedTools).toBeUndefined();
+    await session.stop();
+  });
+
+  it('stops background work task by task, since an interrupt between turns leaves it running', async () => {
+    const query = fakeClaudeQuery();
+    const session = await new ClaudeEngine({ query }).start({
+      agentId: 'a1',
+      cwd: process.cwd(),
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    const events: AgentEvent[] = [];
+    void (async () => {
+      for await (const e of session.events) events.push(e);
+    })();
+    const q = query.queries[0]!;
+    q.push({
+      type: 'system',
+      subtype: 'background_tasks_changed',
+      tasks: [{ task_id: 'b1', task_type: 'local_bash', description: 'sleep 120' }],
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    await session.stopBackground?.();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(q.stoppedTasks).toEqual(['b1']);
+    expect(events).toContainEqual({ kind: 'background', tasks: [] });
+    expect(events).toContainEqual({
+      kind: 'background_done',
+      taskId: 'b1',
+      status: 'stopped',
+      summary: 'Stopped',
+    });
     await session.stop();
   });
 

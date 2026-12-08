@@ -197,6 +197,22 @@ export class FakeQuery implements QueryLike {
     this.interrupted = true;
   }
 
+  /** Background tasks it was asked to stop, in order. Each stops as the CLI reports it. */
+  readonly stoppedTasks: string[] = [];
+
+  async stopTask(taskId: string): Promise<void> {
+    this.stoppedTasks.push(taskId);
+    this.push({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: taskId,
+      status: 'stopped',
+      summary: 'Stopped',
+      output_file: '',
+    });
+    this.push({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+  }
+
   close(): void {
     this.out.close();
   }

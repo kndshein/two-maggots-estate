@@ -133,6 +133,8 @@ export function ChatView({ agent }: { agent: Agent }) {
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const busy = BUSY_STATUSES.includes(agent.status);
+  // Waiting on background work counts as busy (Interrupt stops it), but a message starts a turn at once.
+  const replying = busy && agent.status !== 'waiting_background';
 
   useEffect(() => {
     void loadTranscript(agent.id);
@@ -447,9 +449,9 @@ ${d}`
           ref={input}
           value={draft}
           placeholder={
-            busy && isLead
+            replying && isLead
               ? 'It’s replying: Enter queues your message, Ctrl+Enter stops the reply and sends it now (Shift+Enter for a new line)'
-              : busy
+              : replying
                 ? 'Steer it while it works… (Enter to send, Shift+Enter for a new line)'
                 : `Message ${agent.name}… (Enter to send, Shift+Enter for a new line)`
           }

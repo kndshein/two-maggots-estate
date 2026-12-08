@@ -6,6 +6,7 @@ import type { ZodRawShape } from 'zod';
 import type {
   AgentEvent,
   AgentStatus,
+  BackgroundTask,
   EngineId,
   EngineUsage,
   PermissionDecision,
@@ -19,6 +20,7 @@ export { DEFAULT_PERMISSION_MODE, PERMISSION_MODES } from '../../shared/agent-ev
 export type {
   AgentEvent,
   AgentStatus,
+  BackgroundTask,
   EngineId,
   EngineUsage,
   PermissionDecision,
@@ -103,6 +105,8 @@ export interface AgentSession {
   /** Changes how it asks before using tools, mid-session. */
   setPermissionMode(mode: PermissionMode): Promise<void>;
   stop(): Promise<void>; // graceful, then kill after timeout
+  /** Stops the work it runs in the background, for engines that run any. */
+  stopBackground?(): Promise<void>;
 }
 
 /**

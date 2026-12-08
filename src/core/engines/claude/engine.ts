@@ -31,6 +31,7 @@ import { ClaudeEventMapper } from './mapper';
 /** The part of the SDK's Query object the adapter uses. */
 export interface QueryLike extends AsyncIterable<SDKMessage> {
   interrupt(): Promise<unknown>;
+  stopTask(taskId: string): Promise<void>;
   /** Resolves with the mode now in effect (`{ mode }`), where the CLI says. */
   setPermissionMode(mode: PermissionMode): Promise<{ mode?: string } | undefined | void>;
   setMcpPermissionModeOverride(serverName: string, mode: 'default' | 'auto' | null): Promise<unknown>;
@@ -438,6 +439,12 @@ class ClaudeSession implements AgentSession {
     if (this.input.isClosed) return;
     this.mapper.markInterrupting();
     await this.query.interrupt();
+  }
+
+  /** An interrupt between turns leaves background work running, so each task is stopped by name. */
+  async stopBackground(): Promise<void> {
+    if (this.input.isClosed) return;
+    await Promise.all(this.mapper.background.map((t) => this.query.stopTask(t.id).catch(() => undefined)));
   }
 
   /** Mode switches run one at a time, so each knows the mode it leaves. */
