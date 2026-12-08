@@ -25,11 +25,18 @@ export type AgentEvent =
   /** With `partial: true`, `text` is a delta to append to the reply being typed. Without it, `text` is a whole text block. */
   | { kind: 'assistant_text'; text: string; partial?: boolean }
   | { kind: 'tool_start'; toolUseId: string; tool: string; input: unknown }
-  | { kind: 'tool_end'; toolUseId: string; ok: boolean; summary?: string }
-  | { kind: 'permission_request'; requestId: string; tool: string; input: unknown }
+  /** `blocked`: auto mode's classifier refused the call, and why. */
+  | { kind: 'tool_end'; toolUseId: string; ok: boolean; summary?: string; blocked?: string }
+  | ({ kind: 'permission_request' } & Omit<PermissionRequest, 'agentId'>)
+  /** The engine stopped waiting on a prompt (say, Claude cancelled the call): it can't be answered any more. */
+  | { kind: 'permission_cancelled'; requestId: string }
   | { kind: 'status'; status: AgentStatus }
   | { kind: 'turn_end'; result: 'success' | 'error' | 'interrupted'; text?: string }
   | { kind: 'error'; message: string }
+  /** Something the person should know that isn't a failure, shown as a note in the chat. */
+  | { kind: 'notice'; text: string }
+  /** The session moved to another mode the person chose (approving a plan leaves plan mode). */
+  | { kind: 'mode'; mode: PermissionMode }
   /** The account's plan or usage limits, as the engine reports them mid-session. */
   | { kind: 'usage'; usage: EngineUsage };
 
@@ -50,17 +57,29 @@ export interface EngineUsage {
 }
 
 /**
- * How an agent asks before using tools. Never 'bypassPermissions': only a
- * click in the UI approves a tool (hard rule).
+ * How an agent asks before using tools. 'auto': a classifier approves or
+ * blocks each call, and asks when it can't tell. Never 'bypassPermissions',
+ * which approves everything unchecked.
  */
-export const PERMISSION_MODES = ['default', 'acceptEdits', 'plan'] as const;
+export const PERMISSION_MODES = ['auto', 'default', 'acceptEdits', 'plan'] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
+
+/** The mode new agents start in. */
+export const DEFAULT_PERMISSION_MODE: PermissionMode = 'auto';
 
 export interface PermissionRequest {
   requestId: string;
   agentId: string;
   tool: string;
   input: unknown;
+  /** The engine's own sentence for the request, when it gives one. */
+  title?: string;
+  /** Why it asks, when the engine says (in auto mode: why the classifier didn't approve it). */
+  reason?: string;
+  /** It asks to approve a plan (leaving plan mode): only the person may answer it. */
+  plan?: boolean;
+  /** Why only the person may answer it (say, one of their own `ask` rules made it ask), if so. */
+  personOnly?: string;
 }
 
 export type PermissionDecision =

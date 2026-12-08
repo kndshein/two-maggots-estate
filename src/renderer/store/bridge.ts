@@ -54,9 +54,8 @@ export function handleEvent(e: AppEvent): void {
       else if (ev.kind === 'assistant_text' && ev.partial)
         useChat.getState().appendStreaming(e.agentId, ev.text);
       else if (ev.kind === 'permission_request') {
-        useChat
-          .getState()
-          .addPermission(e.agentId, { requestId: ev.requestId, tool: ev.tool, input: ev.input });
+        const { kind: _kind, ...request } = ev;
+        useChat.getState().addPermission(e.agentId, request);
       }
       break;
     }

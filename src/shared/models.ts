@@ -1,6 +1,6 @@
 // Records as the UI sees them. Produced by src/core/db repositories.
 
-import type { AgentStatus, EngineId, PermissionMode } from './agent-events';
+import type { AgentStatus, EngineId, PermissionMode, PermissionRequest } from './agent-events';
 
 export type RoomKind = 'repo' | 'workspace';
 
@@ -68,6 +68,8 @@ export type MessageBody =
       input: unknown;
       ok?: boolean;
       summary?: string;
+      /** Auto mode's classifier refused it, and why. */
+      blocked?: string;
       startedAt: number;
       endedAt?: number;
     }
@@ -167,7 +169,10 @@ export interface Delegation {
 
 /** What a Needs-you item is about. */
 export type NeedsYouPayload =
-  | { kind: 'permission'; requestId: string; tool: string; input: unknown }
+  | ({ kind: 'permission' } & Pick<
+      PermissionRequest,
+      'requestId' | 'tool' | 'input' | 'title' | 'reason' | 'plan'
+    >)
   | { kind: 'question'; question: string; options?: string[] }
   | { kind: 'error'; message: string }
   | { kind: 'done'; summary: string }

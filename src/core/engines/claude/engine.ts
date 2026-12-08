@@ -12,6 +12,7 @@ import type {
 import { buildAgentEnv } from '../../env';
 import { AsyncQueue } from '../../util/async-queue';
 import {
+  DEFAULT_PERMISSION_MODE,
   statusForTool,
   type AgentEvent,
   type AgentSession,
@@ -30,7 +31,9 @@ import { ClaudeEventMapper } from './mapper';
 /** The part of the SDK's Query object the adapter uses. */
 export interface QueryLike extends AsyncIterable<SDKMessage> {
   interrupt(): Promise<unknown>;
-  setPermissionMode(mode: PermissionMode): Promise<unknown>;
+  /** Resolves with the mode now in effect (`{ mode }`), where the CLI says. */
+  setPermissionMode(mode: PermissionMode): Promise<{ mode?: string } | undefined | void>;
+  setMcpPermissionModeOverride(serverName: string, mode: 'default' | 'auto' | null): Promise<unknown>;
   close(): void;
 }
 
@@ -51,14 +54,48 @@ const HARVEST = 'mcp__claude_ai_Harvest';
 const LINEAR = 'mcp__claude_ai_Linear';
 
 /**
+ * The claude.ai connectors (by their MCP server names) whose tools never go
+ * to auto mode's classifier: they run as in the ask-first mode, so only the
+ * allow list below runs without asking. Set per session (see ClaudeSession).
+ */
+export const ASK_FIRST_SERVERS = ['claude.ai Linear', 'claude.ai Harvest'];
+
+/** Those connectors' tools, which ask the person (not the majordomo) when not on the allow list. */
+const CONNECTOR_TOOL = /^mcp__claude_ai_(Linear|Harvest)__/;
+
+/**
+ * Fields Claude Code sends with a prompt at runtime that the SDK's public
+ * types leave out (see the SDK's can_use_tool mapping and `requires_user_interaction`).
+ */
+interface PromptDetails {
+  matchedAskRule?: unknown;
+  askRuleSource?: unknown;
+  decisionReasonType?: unknown;
+  requiresUserInteraction?: unknown;
+}
+
+/** Why only the person may answer this prompt (never the majordomo), if so. */
+export function personOnly(tool: string, details: PromptDetails): string | undefined {
+  // The session's own settings only allow, so an ask rule is always the person's.
+  if (details.matchedAskRule || details.askRuleSource || details.decisionReasonType === 'rule') {
+    return 'one of your own ask rules makes it ask you';
+  }
+  // The prompt is the person's answer (a question), or Claude Code says no automatic approval may answer it.
+  if (details.requiresUserInteraction === true) return 'it needs your own answer';
+  if (CONNECTOR_TOOL.test(tool)) return 'Linear and Harvest actions outside the short list ask you';
+  return undefined;
+}
+
+/**
  * The person's claude.ai Linear and Harvest connectors: these tools run
  * without asking, so agents can look things up and update issues on their own
  * (and the majordomo log time: see connectorPermissions). Listed one by one
  * rather than the whole connector, so anything else (deleting, comments and
  * other things that notify people, money, projects, clients, timers, editing
- * entries, sharing, merging) and any tool a connector adds later still asks. The person's own deny and ask rules still
- * win. These go in each session's own settings layer: the person's settings
- * files aren't touched.
+ * entries, sharing, merging) and any tool a connector adds later asks the
+ * person, even in auto mode (ASK_FIRST_SERVERS). The person's own deny and ask
+ * rules still win. These go in each session's own settings layer: the
+ * person's settings files aren't touched.
  */
 export const CONNECTOR_PERMISSIONS = {
   allow: [
@@ -204,7 +241,10 @@ export class ClaudeEngine implements EngineInfo {
   }
 
   terminalCommand(opts: TerminalOptions): { file: string; args: string[] } {
-    return { file: this.resolved ?? 'claude', args: opts.sessionId ? ['--resume', opts.sessionId] : [] };
+    // The agent's own mode: without it the CLI would start in the person's default.
+    const args = ['--permission-mode', opts.permissionMode ?? DEFAULT_PERMISSION_MODE];
+    if (opts.sessionId) args.push('--resume', opts.sessionId);
+    return { file: this.resolved ?? 'claude', args };
   }
 
   async start(opts: StartOptions): Promise<AgentSession> {
@@ -242,6 +282,7 @@ class ClaudeSession implements AgentSession {
     },
   ) {
     this.stopTimeoutMs = cfg.stopTimeoutMs;
+    this.mapper.wantMode = opts.permissionMode ?? DEFAULT_PERMISSION_MODE;
     this.sessionId = new Promise<string>((resolve, reject) => {
       this.resolveSessionId = resolve;
       this.rejectSessionId = reject;
@@ -253,15 +294,19 @@ class ClaudeSession implements AgentSession {
       cwd: opts.cwd,
       env: buildAgentEnv(),
       abortController: this.abort,
-      // Never omit this: without it Claude Code may pick the person's own
-      // default mode. Until auto mode (where a classifier approves tools) is
-      // built, agents ask in the UI; see BUILD_SPEC rule 5.
-      permissionMode: opts.permissionMode ?? 'default',
+      // Never omit this: without it Claude Code would pick the person's own
+      // default mode. The mapper checks the CLI really runs in it.
+      permissionMode: this.mapper.wantMode,
       settingSources: cfg.settingSources,
       systemPrompt: { type: 'preset', preset: 'claude_code', append: opts.systemPromptAppend },
       includePartialMessages: true,
       settings: { permissions: connectorPermissions(Boolean(opts.logsTime)) },
-      canUseTool: (toolName, input, { signal }) => this.askPermission(toolName, input, signal),
+      canUseTool: (toolName, input, ctx) =>
+        this.askPermission(toolName, input, ctx.signal, {
+          title: ctx.title,
+          reason: ctx.decisionReason,
+          personOnly: personOnly(toolName, ctx),
+        }),
     };
     if (opts.model) options.model = opts.model;
     if (opts.resumeSessionId) options.resume = opts.resumeSessionId;
@@ -274,12 +319,32 @@ class ClaudeSession implements AgentSession {
 
     this.events.push({ kind: 'status', status: 'starting' });
     this.query = queryFn({ prompt: this.input, options });
+    // Before any message: the CLI keeps it until those servers connect.
+    this.connectorsAskFirst = Promise.all(
+      ASK_FIRST_SERVERS.map((name) => this.query.setMcpPermissionModeOverride(name, 'default')),
+    ).then(() => undefined);
+    // Without it the classifier could approve any Linear or Harvest action: stop, and say why.
+    this.connectorsAskFirst.catch((err: Error) => {
+      // Already stopping (or ended another way): that's not this failure's doing.
+      if (this.abort.signal.aborted || this.input.isClosed) return;
+      this.emit([
+        {
+          kind: 'error',
+          message: `Claude Code couldn't be set to ask before Linear and Harvest actions (${err.message}), so this session was stopped. Update Claude Code.`,
+        },
+        ...this.mapper.setStatus('error'),
+      ]);
+      this.input.close();
+      this.abort.abort();
+    });
     this.done = this.pump();
     // Streaming input accepts messages straight away; the CLI boots on the first one.
     this.emit(this.mapper.setStatus('idle'));
   }
 
   private readonly stopTimeoutMs: number;
+  /** Linear and Harvest tools outside the allow list ask the person, not the classifier. */
+  private readonly connectorsAskFirst: Promise<void>;
 
   private emit(events: AgentEvent[]): void {
     for (const ev of events) {
@@ -292,7 +357,7 @@ class ClaudeSession implements AgentSession {
     try {
       for await (const msg of this.query) {
         this.emit(this.mapper.map(msg));
-        if (this.mapper.apiKeyDetected) {
+        if (this.mapper.apiKeyDetected || this.mapper.unsafeMode) {
           this.input.close();
           this.abort.abort();
           break;
@@ -314,13 +379,21 @@ class ClaudeSession implements AgentSession {
     tool: string,
     input: Record<string, unknown>,
     signal: AbortSignal,
+    about: { title?: string; reason?: string; personOnly?: string },
   ): Promise<PermissionResult> {
     const requestId = randomUUID();
-    const decision = this.opts.onPermission({ requestId, agentId: this.opts.agentId, tool, input });
-    this.emit([
-      { kind: 'permission_request', requestId, tool, input },
-      ...this.mapper.setStatus('waiting_permission'),
-    ]);
+    const request = {
+      requestId,
+      tool,
+      input,
+      ...(about.title ? { title: about.title } : {}),
+      ...(about.reason ? { reason: about.reason } : {}),
+      // Leaving plan mode is how Claude asks to go ahead with its plan.
+      ...(tool === 'ExitPlanMode' ? { plan: true } : {}),
+      ...(about.personOnly ? { personOnly: about.personOnly } : {}),
+    };
+    const decision = this.opts.onPermission({ ...request, agentId: this.opts.agentId });
+    this.emit([{ kind: 'permission_request', ...request }, ...this.mapper.setStatus('waiting_permission')]);
     const cancelled = new Promise<PermissionDecision>((resolve) => {
       if (signal.aborted) resolve({ behavior: 'deny', message: 'Cancelled' });
       signal.addEventListener('abort', () => resolve({ behavior: 'deny', message: 'Cancelled' }), {
@@ -333,7 +406,11 @@ class ClaudeSession implements AgentSession {
     } catch (err) {
       result = { behavior: 'deny', message: `Permission check failed: ${(err as Error).message}` };
     }
+    // Claude stopped waiting on it: it can't be answered any more.
+    if (signal.aborted) this.emit([{ kind: 'permission_cancelled', requestId }]);
     this.emit(this.mapper.setStatus(result.behavior === 'allow' ? statusForTool(tool) : 'thinking'));
+    // An approved plan leaves plan mode: the mode Claude moves to is the person's choice.
+    if (request.plan && result.behavior === 'allow' && !signal.aborted) this.mapper.expectModeChange();
     if (result.behavior === 'allow') {
       const updated = result.updatedInput;
       return {
@@ -345,6 +422,9 @@ class ClaudeSession implements AgentSession {
   }
 
   async send(text: string): Promise<void> {
+    if (this.input.isClosed) throw new Error('This session has ended');
+    // Nothing goes out before Linear and Harvest ask first; if they can't, the session has ended.
+    await this.connectorsAskFirst.catch(() => undefined);
     if (this.input.isClosed) throw new Error('This session has ended');
     this.input.push({
       type: 'user',
@@ -360,9 +440,32 @@ class ClaudeSession implements AgentSession {
     await this.query.interrupt();
   }
 
-  async setPermissionMode(mode: PermissionMode): Promise<void> {
+  /** Mode switches run one at a time, so each knows the mode it leaves. */
+  private modeSwitch: Promise<unknown> = Promise.resolve();
+
+  /** Throws if Claude refuses the mode, or ends up in another one. */
+  setPermissionMode(mode: PermissionMode): Promise<void> {
+    const next = this.modeSwitch.then(() => this.switchMode(mode));
+    this.modeSwitch = next.catch(() => undefined);
+    return next;
+  }
+
+  private async switchMode(mode: PermissionMode): Promise<void> {
     if (this.input.isClosed) return;
-    await this.query.setPermissionMode(mode);
+    const before = this.mapper.wantMode;
+    // Set first: the CLI may report the change before its answer arrives.
+    this.mapper.setWantMode(mode);
+    let now: string | undefined;
+    try {
+      now = (await this.query.setPermissionMode(mode))?.mode;
+    } catch (err) {
+      this.mapper.wantMode = before;
+      throw new Error(`Claude Code refused the "${mode}" mode: ${(err as Error).message}`, { cause: err });
+    }
+    if (now && now !== mode) {
+      this.mapper.wantMode = before;
+      throw new Error(`Claude Code stayed in the "${now}" mode instead of switching to "${mode}".`);
+    }
   }
 
   async stop(): Promise<void> {

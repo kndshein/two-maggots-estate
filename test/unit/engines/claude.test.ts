@@ -1,9 +1,9 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { describe, expect, it } from 'vitest';
-import { ClaudeEngine, connectorPermissions } from '../../../src/core/engines/claude/engine';
+import { ClaudeEngine, connectorPermissions, personOnly } from '../../../src/core/engines/claude/engine';
 import { parseAuthStatus } from '../../../src/core/engines/claude/login';
 import { ClaudeEventMapper } from '../../../src/core/engines/claude/mapper';
-import type { AgentEvent } from '../../../src/core/engines/types';
+import type { AgentEvent, PermissionRequest } from '../../../src/core/engines/types';
 import { statusForTool } from '../../../src/core/engines/types';
 import { fakeClaudeQuery } from '../../fakes/fake-claude-query';
 import { PROMPTS } from '../../fakes/scripts';
@@ -90,6 +90,67 @@ describe('ClaudeEventMapper', () => {
       }),
     );
     expect(out[0]).toEqual({ kind: 'tool_end', toolUseId: 't1', ok: false, summary: 'boom' });
+  });
+
+  it('marks a call auto mode’s classifier blocked, with its reason, and only those', () => {
+    const mapper = new ClaudeEventMapper();
+    const denied = (id: string, type: string) =>
+      m({
+        type: 'system',
+        subtype: 'permission_denied',
+        ...base,
+        tool_name: 'Bash',
+        tool_use_id: id,
+        decision_reason_type: type,
+        decision_reason: 'Force-pushes to main',
+        message: 'Permission denied',
+      });
+    const result = (id: string) =>
+      m({
+        type: 'user',
+        ...base,
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: id, content: 'Permission denied', is_error: true }],
+        },
+      });
+    expect(mapper.map(denied('t1', 'classifier'))).toEqual([]);
+    expect(mapper.map(denied('t2', 'rule'))).toEqual([]);
+    expect(mapper.map(result('t1'))[0]).toEqual({
+      kind: 'tool_end',
+      toolUseId: 't1',
+      ok: false,
+      summary: 'Permission denied',
+      blocked: 'Force-pushes to main',
+    });
+    expect(mapper.map(result('t2'))[0]).not.toHaveProperty('blocked');
+  });
+
+  it('takes the mode Claude moves to after an approved plan as wanted, not as a fallback', () => {
+    const mapper = new ClaudeEventMapper();
+    mapper.wantMode = 'plan';
+    const status = (mode: string) =>
+      m({ type: 'system', subtype: 'status', ...base, status: null, permissionMode: mode });
+    expect(mapper.map(status('plan'))).toEqual([]);
+    mapper.expectModeChange();
+    // Saved as the agent's mode.
+    expect(mapper.map(status('default'))).toEqual([{ kind: 'mode', mode: 'default' }]);
+    expect(mapper.wantMode).toBe('default');
+    // Only that once.
+    expect(mapper.map(status('acceptEdits'))).toEqual([
+      { kind: 'notice', text: expect.stringMatching(/"acceptEdits" mode, not the "default"/) },
+    ]);
+  });
+
+  it('checks the mode Claude reports in status messages too', () => {
+    const mapper = new ClaudeEventMapper();
+    mapper.wantMode = 'auto';
+    expect(
+      mapper.map(m({ type: 'system', subtype: 'status', ...base, status: null, permissionMode: 'auto' })),
+    ).toEqual([]);
+    expect(
+      mapper.map(m({ type: 'system', subtype: 'status', ...base, status: null, permissionMode: 'default' })),
+    ).toEqual([{ kind: 'notice', text: expect.stringMatching(/"default" mode, not the "auto"/) }]);
   });
 
   it('ignores subagent messages', () => {
@@ -187,7 +248,7 @@ describe('statusForTool', () => {
 });
 
 describe('ClaudeEngine options', () => {
-  it('starts in default permission mode, with API keys stripped, and the person’s settings', async () => {
+  it('starts in auto mode, with API keys stripped, and the person’s settings', async () => {
     process.env.ANTHROPIC_API_KEY = 'sk-should-not-pass';
     try {
       const query = fakeClaudeQuery();
@@ -200,7 +261,7 @@ describe('ClaudeEngine options', () => {
         onPermission: async () => ({ behavior: 'allow' }),
       });
       const opts = query.calls[0]!;
-      expect(opts.permissionMode).toBe('default');
+      expect(opts.permissionMode).toBe('auto');
       expect(opts.env).not.toHaveProperty('ANTHROPIC_API_KEY');
       expect(opts.env?.PATH ?? opts.env?.Path).toBeTruthy();
       expect(opts.settingSources).toEqual(['user', 'project', 'local']);
@@ -233,6 +294,19 @@ describe('ClaudeEngine options', () => {
     }
   });
 
+  it('leaves to the person prompts from their own ask rules, ones only they can answer, and Linear and Harvest', () => {
+    expect(personOnly('Bash', {})).toBeUndefined();
+    expect(personOnly('Bash', { decisionReasonType: 'classifier' })).toBeUndefined();
+    expect(personOnly('Bash', { decisionReasonType: 'rule' })).toMatch(/your own ask rules/);
+    expect(personOnly('Bash', { askRuleSource: 'userSettings' })).toMatch(/your own ask rules/);
+    expect(personOnly('Bash', { matchedAskRule: { source: 'userSettings', toolName: 'Bash' } })).toMatch(
+      /your own ask rules/,
+    );
+    expect(personOnly('AskUserQuestion', { requiresUserInteraction: true })).toMatch(/your own answer/);
+    expect(personOnly('mcp__claude_ai_Linear__save_comment', {})).toMatch(/Linear and Harvest/);
+    expect(personOnly('mcp__estate__list_rooms', {})).toBeUndefined();
+  });
+
   it('lets only the majordomo log time without asking', () => {
     expect(connectorPermissions(true).allow).toContain('mcp__claude_ai_Harvest__log_time');
     expect(connectorPermissions(false).allow).not.toContain('mcp__claude_ai_Harvest__log_time');
@@ -250,7 +324,7 @@ describe('ClaudeEngine options', () => {
     expect(Object.keys(opts.mcpServers ?? {})).toEqual(['estate']);
     expect(opts.mcpServers?.estate).toMatchObject({ type: 'sdk', name: 'estate' });
     expect(opts.allowedTools).toEqual(['mcp__estate__list_rooms']);
-    expect(opts.permissionMode).toBe('default');
+    expect(opts.permissionMode).toBe('auto');
     await session.stop();
   });
 
@@ -308,19 +382,166 @@ describe('ClaudeEngine options', () => {
       signal: ac.signal,
       toolUseID: 't',
     } as never).then((r) => (seen = r));
+    const events: AgentEvent[] = [];
+    void (async () => {
+      for await (const e of session.events) events.push(e);
+    })();
     ac.abort();
     await pending;
     expect(seen).toEqual({ behavior: 'deny', message: 'Cancelled' });
     await session.stop();
+    // The app drops the prompt it can no longer answer.
+    const asked = events.find((e) => e.kind === 'permission_request');
+    expect(events).toContainEqual({
+      kind: 'permission_cancelled',
+      requestId: (asked as { requestId: string }).requestId,
+    });
   });
 
-  it('opens the real TUI with --resume', () => {
-    const engine = new ClaudeEngine();
-    expect(engine.terminalCommand({ cwd: '.', sessionId: 's1' })).toEqual({
-      file: 'claude',
-      args: ['--resume', 's1'],
+  it('keeps Linear and Harvest out of auto mode’s classifier, before anything is sent', async () => {
+    const query = fakeClaudeQuery();
+    const session = await new ClaudeEngine({ query }).start({
+      agentId: 'a1',
+      cwd: process.cwd(),
+      onPermission: async () => ({ behavior: 'allow' }),
     });
-    expect(engine.terminalCommand({ cwd: '.' })).toEqual({ file: 'claude', args: [] });
+    await session.send(PROMPTS.hello);
+    expect(query.queries[0]!.serverOverrides).toEqual([
+      ['claude.ai Linear', 'default'],
+      ['claude.ai Harvest', 'default'],
+    ]);
+    await session.stop();
+  });
+
+  it('sends nothing if Claude can’t keep Linear and Harvest asking first', async () => {
+    const session = await new ClaudeEngine({ query: fakeClaudeQuery({ noServerOverrides: true }) }).start({
+      agentId: 'a1',
+      cwd: process.cwd(),
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    const events: AgentEvent[] = [];
+    const reading = (async () => {
+      for await (const e of session.events) events.push(e);
+    })();
+    await expect(session.send(PROMPTS.hello)).rejects.toThrow(/session has ended/);
+    await session.stop();
+    await reading;
+    // Stopped, saying why.
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        kind: 'error',
+        message: expect.stringMatching(/couldn't be set to ask before Linear and Harvest/),
+      }),
+    );
+  });
+
+  it('opens the real TUI with --resume, in the agent’s permission mode', () => {
+    const engine = new ClaudeEngine();
+    expect(engine.terminalCommand({ cwd: '.', sessionId: 's1', permissionMode: 'plan' })).toEqual({
+      file: 'claude',
+      args: ['--permission-mode', 'plan', '--resume', 's1'],
+    });
+    expect(engine.terminalCommand({ cwd: '.' })).toEqual({
+      file: 'claude',
+      args: ['--permission-mode', 'auto'],
+    });
+  });
+
+  it('passes the classifier’s reason and the title to the permission prompt, and marks a plan’s approval', async () => {
+    const query = fakeClaudeQuery();
+    const asked: PermissionRequest[] = [];
+    const events: AgentEvent[] = [];
+    const session = await new ClaudeEngine({ query }).start({
+      agentId: 'a1',
+      cwd: process.cwd(),
+      onPermission: async (req) => {
+        asked.push(req);
+        return { behavior: 'allow' };
+      },
+    });
+    const canUseTool = query.calls[0]!.canUseTool!;
+    const ask = (tool: string, extra: Record<string, unknown>) =>
+      canUseTool(tool, {}, { signal: new AbortController().signal, toolUseID: 't', ...extra } as never);
+    await ask('Bash', { title: 'Claude wants to run rm -rf build', decisionReason: 'Deletes files' });
+    await ask('ExitPlanMode', {});
+    await ask('mcp__claude_ai_Harvest__delete_time_entry', { decisionReason: 'Asks first' });
+    await ask('Bash', {
+      matchedAskRule: { source: 'userSettings', toolName: 'Bash', ruleContent: 'git push:*' },
+    });
+    expect(asked[0]).toMatchObject({
+      tool: 'Bash',
+      title: 'Claude wants to run rm -rf build',
+      reason: 'Deletes files',
+    });
+    expect(asked[0]!.plan).toBeUndefined();
+    expect(asked[1]).toMatchObject({ tool: 'ExitPlanMode', plan: true });
+    expect(asked[0]!.personOnly).toBeUndefined();
+    expect(asked[2]!.personOnly).toMatch(/Linear and Harvest/);
+    expect(asked[3]!.personOnly).toMatch(/your own ask rules/);
+    void (async () => {
+      for await (const e of session.events) events.push(e);
+    })();
+    await session.stop();
+    expect(events).toContainEqual(
+      expect.objectContaining({ kind: 'permission_request', reason: 'Deletes files' }),
+    );
+  });
+
+  it('notes when Claude runs in another mode than the one set (auto mode unavailable)', async () => {
+    const session = await new ClaudeEngine({ query: fakeClaudeQuery({ initMode: 'default' }) }).start({
+      agentId: 'a1',
+      cwd: process.cwd(),
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    await session.send(PROMPTS.hello);
+    await session.send(PROMPTS.hello);
+    const events: AgentEvent[] = [];
+    for await (const e of session.events) {
+      events.push(e);
+      if (events.filter((x) => x.kind === 'turn_end').length === 2) break;
+    }
+    const notices = events.filter((e) => e.kind === 'notice');
+    // Once, not every turn.
+    expect(notices).toEqual([
+      {
+        kind: 'notice',
+        text: expect.stringMatching(/"default" mode, not the "auto" mode.*may not be available/),
+      },
+    ]);
+    await session.stop();
+  });
+
+  it('stops the session if Claude reports a mode that approves everything', async () => {
+    const session = await new ClaudeEngine({
+      query: fakeClaudeQuery({ initMode: 'bypassPermissions' }),
+    }).start({ agentId: 'a1', cwd: process.cwd(), onPermission: async () => ({ behavior: 'allow' }) });
+    await session.send(PROMPTS.hello);
+    const events: AgentEvent[] = [];
+    for await (const e of session.events) events.push(e);
+    expect(events).toContainEqual(
+      expect.objectContaining({ kind: 'error', message: expect.stringMatching(/"bypassPermissions" mode/) }),
+    );
+    expect(events.some((e) => e.kind === 'assistant_text')).toBe(false);
+  });
+
+  it('says so when Claude refuses a mode, or ends up in another one', async () => {
+    const refusing = await new ClaudeEngine({ query: fakeClaudeQuery({ refuseModes: ['auto'] }) }).start({
+      agentId: 'a1',
+      cwd: process.cwd(),
+      permissionMode: 'default',
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    await expect(refusing.setPermissionMode('auto')).rejects.toThrow(/refused the "auto" mode/);
+    await refusing.stop();
+
+    const other = await new ClaudeEngine({ query: fakeClaudeQuery({ switchesTo: 'default' }) }).start({
+      agentId: 'a1',
+      cwd: process.cwd(),
+      permissionMode: 'plan',
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    await expect(other.setPermissionMode('auto')).rejects.toThrow(/stayed in the "default" mode/);
+    await other.stop();
   });
 });
 

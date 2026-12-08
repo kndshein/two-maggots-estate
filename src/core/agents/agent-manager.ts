@@ -1,5 +1,6 @@
 // Owns agent lifecycles: starts engine sessions on demand, persists the
-// transcript, and routes permission prompts to the UI (only a click approves).
+// transcript, and routes permission prompts to the UI (or the majordomo; never
+// a plan's approval, which only the person gives).
 // Also keeps each engine under its concurrency cap (extra turns queue), gives
 // agents in repo rooms their own git worktree, and hands a session over to
 // the terminal and back. One agent is the majordomo (role 'lead'): it has no
@@ -24,6 +25,7 @@ import type {
   EngineInfo,
   LoginStatus,
   PermissionDecision,
+  PermissionRequest,
   PermissionMode,
 } from '../engines/types';
 import type {
@@ -35,12 +37,12 @@ import type {
   Room,
 } from '../../shared/models';
 
-interface PendingPermission {
-  agentId: string;
-  tool: string;
-  input: unknown;
+interface PendingPermission extends PermissionRequest {
   resolve: (d: PermissionDecision) => void;
 }
+
+/** An open permission prompt, as the majordomo sees it. */
+export type OpenPermission = PermissionRequest & { agentName: string };
 
 interface LiveAgent {
   session: Promise<AgentSession>;
@@ -84,7 +86,7 @@ Agents and rooms:
 - Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. Split big goals across agents when the parts are independent.
 - Agents keep their context in the room they work in, so keep them there. plan picks idle agents in the room for you; for work, use the Claude agent that planned it. Move an agent to another room only when the person asks for it, or when nothing else fits: moving starts it on a fresh session with only a short recap.
 - You don't need to poll. When an agent finishes (or all plans are in), you get a message here. Use collect for a full answer and branch.
-- You can't approve agents' permission prompts: the person does that in each agent's chat. If an agent is waiting on them, say so.
+- Agents run in auto mode: a classifier approves their tool calls and asks only when it can't tell. A prompt it hands over waits in the agent's chat; when one opens on a task you handed out, you get a message (list_agents and check show them too, with the classifier's reason). You may answer it with answer_permission, on the person's behalf: allow it only when it's clearly part of the task the person gave and its effects are what they'd expect; deny it, or leave it to the person (say so in your reply), when it's risky, irreversible or outside the task. Never approve a plan for the person, nor anything a planner wants to do: answer_permission refuses both, and work starts only after the person replies to a plan.
 - Coordinate rather than doing repo work yourself. Your own folder is only a scratch space.
 - If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa: it notifies the person and waits for their answer.`;
 
@@ -144,6 +146,7 @@ export class AgentManager {
   /** The majordomo's tools; set once the lead service exists. */
   private leadTools: (() => AppTool[]) | null = null;
   private turnListeners: Array<(agentId: string, result: TurnResult) => void> = [];
+  private promptListeners: Array<(p: OpenPermission) => void> = [];
   private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
   /** Event pumps still running, so shutdown can wait for their last events. */
   private pumps = new Set<Promise<void>>();
@@ -164,6 +167,11 @@ export class AgentManager {
   /** Calls `listener` whenever an agent's turn ends. */
   onTurnEnd(listener: (agentId: string, result: TurnResult) => void): void {
     this.turnListeners.push(listener);
+  }
+
+  /** Calls `listener` whenever an agent's permission prompt opens. */
+  onPermissionPrompt(listener: (p: OpenPermission) => void): void {
+    this.promptListeners.push(listener);
   }
 
   /** The majordomo, if there is one. */
@@ -246,6 +254,46 @@ export class AgentManager {
       if (b?.type === 'assistant') return b.text;
     }
     return null;
+  }
+
+  /**
+   * The majordomo answers a worker's permission prompt for the person. Never a
+   * plan's approval, nor its own prompt. Says so in the worker's chat.
+   */
+  answerPermissionForPerson(requestId: string, allow: boolean, reason?: string): OpenPermission {
+    const p = this.openPermissions().find((o) => o.requestId === requestId);
+    if (!p) throw new Error('That permission prompt is no longer open. list_agents shows the open ones.');
+    const only = this.onlyThePerson(p);
+    if (only) throw new Error(`${only}: leave it to them.`);
+    const why = reason?.trim();
+    this.respondPermission(
+      requestId,
+      allow
+        ? { behavior: 'allow' }
+        : { behavior: 'deny', message: `The majordomo denied this for the person${why ? `: ${why}` : '.'}` },
+    );
+    this.note(
+      p.agentId,
+      `${MAJORDOMO_NAME} ${allow ? 'allowed' : 'denied'} ${p.tool} for you${why ? `: ${why}` : '.'}`,
+    );
+    return p;
+  }
+
+  /**
+   * Why only the person may answer this prompt, if so: a plan's approval, the
+   * majordomo's own prompt, one the engine says is theirs (their own ask
+   * rules, Linear and Harvest actions), or an agent they set to ask them.
+   */
+  onlyThePerson(p: OpenPermission): string | undefined {
+    if (p.plan)
+      return `${p.agentName} is asking to go ahead with its plan, and only the person can approve a plan`;
+    const agent = this.deps.repos.agents.get(p.agentId);
+    if (agent?.role === 'lead') return 'That prompt is your own, and only the person can answer it';
+    if (p.personOnly) return `Only the person can answer ${p.agentName}'s ${p.tool}: ${p.personOnly}`;
+    if (agent && agent.permissionMode !== 'auto') {
+      return `${p.agentName} is set to ask the person (not auto mode), so only they answer its prompts`;
+    }
+    return undefined;
   }
 
   /** Adds a note from the app to the agent's chat, linking to `linkAgentId` if given. */
@@ -403,7 +451,13 @@ export class AgentManager {
     }
     this.addMessage(agentId, userMsg);
     opts.onDeliver?.();
-    await session.send(text);
+    try {
+      await session.send(text);
+    } catch (err) {
+      // It never went out: its turn isn't running, so it mustn't hold a slot.
+      if (!steering) this.turnDone(agentId);
+      throw err;
+    }
   }
 
   /** Starts (or resumes) the agent's session without sending anything. */
@@ -438,12 +492,15 @@ export class AgentManager {
     await (await live.session).stop();
   }
 
-  /** Changes how the agent asks before using tools; applies at once if it is running. */
+  /**
+   * Changes how the agent asks before using tools, at once if it's running.
+   * The live session switches first: if the engine refuses the mode, nothing is saved.
+   */
   async setPermissionMode(agentId: string, mode: PermissionMode): Promise<void> {
     this.requireAgent(agentId);
-    this.deps.repos.agents.setPermissionMode(agentId, mode);
     const live = this.live.get(agentId);
     if (live) await (await live.session).setPermissionMode(mode);
+    this.deps.repos.agents.setPermissionMode(agentId, mode);
     this.publishAgents();
   }
 
@@ -582,6 +639,16 @@ export class AgentManager {
     const rel = relative(cwd, path);
     const inside = rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
     return { cwd, file: { path, relative: inside ? rel : null, exists: existsSync(path) } };
+  }
+
+  /** Open permission prompts, oldest first: all of them, or one agent's. */
+  openPermissions(agentId?: string): OpenPermission[] {
+    return [...this.pending.values()]
+      .filter((p) => !agentId || p.agentId === agentId)
+      .map(({ resolve: _resolve, ...p }) => ({
+        ...p,
+        agentName: this.deps.repos.agents.get(p.agentId)?.name ?? '(gone)',
+      }));
   }
 
   respondPermission(requestId: string, decision: PermissionDecision): void {
@@ -809,12 +876,7 @@ export class AgentManager {
         logsTime: agent.role === 'lead',
         onPermission: (req) =>
           new Promise<PermissionDecision>((resolve) => {
-            this.pending.set(req.requestId, {
-              agentId: req.agentId,
-              tool: req.tool,
-              input: req.input,
-              resolve,
-            });
+            this.pending.set(req.requestId, { ...req, resolve });
           }),
       }),
     };
@@ -886,7 +948,13 @@ export class AgentManager {
         const msg = live.tools.get(event.toolUseId);
         if (!msg || msg.body.type !== 'tool') break;
         live.tools.delete(event.toolUseId);
-        const body: MessageBody = { ...msg.body, ok: event.ok, summary: event.summary, endedAt: Date.now() };
+        const body: MessageBody = {
+          ...msg.body,
+          ok: event.ok,
+          summary: event.summary,
+          ...(event.blocked !== undefined ? { blocked: event.blocked } : {}),
+          endedAt: Date.now(),
+        };
         repos.messages.updateBody(msg.id, body);
         hub.publish({ type: 'message', message: { ...msg, body } });
         break;
@@ -904,6 +972,13 @@ export class AgentManager {
       case 'error':
         this.addMessage(agentId, { type: 'error', message: event.message });
         break;
+      case 'notice':
+        this.note(agentId, event.text);
+        break;
+      case 'mode':
+        repos.agents.setPermissionMode(agentId, event.mode);
+        this.publishAgents();
+        break;
       case 'usage': {
         const engine = repos.agents.get(agentId)?.engine;
         if (!engine) break;
@@ -916,8 +991,31 @@ export class AgentManager {
         }
         break;
       }
-      case 'permission_request':
+      case 'permission_request': {
+        const open = this.openPermissions(agentId).find((p) => p.requestId === event.requestId);
+        if (!open) break;
+        for (const l of this.promptListeners) {
+          try {
+            l(open);
+          } catch {
+            // A listener's failure mustn't break the agent's event stream.
+          }
+        }
         break;
+      }
+      case 'permission_cancelled': {
+        const p = this.pending.get(event.requestId);
+        if (!p) break;
+        this.pending.delete(event.requestId);
+        p.resolve({ behavior: 'deny', message: 'Cancelled' });
+        hub.publish({
+          type: 'permission-resolved',
+          agentId,
+          requestId: event.requestId,
+          outcome: 'cancelled',
+        });
+        break;
+      }
     }
   }
 

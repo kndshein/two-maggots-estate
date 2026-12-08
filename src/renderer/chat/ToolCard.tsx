@@ -31,6 +31,7 @@ export function DiffView({ parts, file }: { parts: { old: string; new: string }[
 export function ToolCard({ body }: { body: ToolBody }) {
   const [open, setOpen] = useState(false);
   const running = body.ok === undefined;
+  const blocked = body.blocked !== undefined;
   const state = running ? 'running' : body.ok ? 'ok' : 'failed';
   const duration = body.endedAt ? formatDuration(body.endedAt - body.startedAt) : '';
   const diff = open ? editDiff(body.tool, body.input) : null;
@@ -42,9 +43,12 @@ export function ToolCard({ body }: { body: ToolBody }) {
         <span className="tool-name">{body.tool}</span>
         <span className="tool-target">{toolTarget(body.tool, body.input)}</span>
         <span className="tool-meta">
-          {running ? 'running…' : state === 'failed' ? `failed ${duration}` : duration}
+          {running ? 'running…' : blocked ? 'blocked' : state === 'failed' ? `failed ${duration}` : duration}
         </span>
       </button>
+      {blocked && (
+        <div className="tool-blocked">Blocked by auto mode{body.blocked ? `: ${body.blocked}` : ''}</div>
+      )}
       {open && (
         <div className="tool-detail">
           {diff ? (

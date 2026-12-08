@@ -101,15 +101,19 @@ describe('Antigravity sign-in check', () => {
     expect(() => engine.terminalCommand({ cwd: '.' })).toThrow(/always-proceed/);
   });
 
-  it('opens the terminal on the same conversation, in the agent’s mode and model, never auto', () => {
+  it('opens the terminal on the same conversation, in the agent’s mode (auto by default) and model', () => {
     const engine = new AntigravityEngine({ unsafeSettings: () => undefined });
     expect(engine.terminalCommand({ cwd: '.', sessionId: 'abc', model: 'gemini-4-hydrogen' })).toEqual({
       file: 'agy',
-      args: ['--settings', '{"agentMode":""}', '--model', 'gemini-4-hydrogen', '--conversation', 'abc'],
+      args: ['--settings', '{"agentMode":"auto"}', '--model', 'gemini-4-hydrogen', '--conversation', 'abc'],
     });
     expect(engine.terminalCommand({ cwd: '.', permissionMode: 'acceptEdits' }).args).toEqual([
       '--settings',
       '{"agentMode":"accept-edits"}',
+    ]);
+    expect(engine.terminalCommand({ cwd: '.', permissionMode: 'default' }).args).toEqual([
+      '--settings',
+      '{"agentMode":""}',
     ]);
   });
 });
@@ -143,19 +147,19 @@ describe('Antigravity sessions (fake agy)', () => {
   const sent = (method: string) => fake.received.filter((m) => m.method === method).map((m) => m.params);
   const turnEnds = (events: AgentEvent[]) => events.filter((e) => e.kind === 'turn_end');
 
-  it("adds the agent's instructions and always sets the asking mode, whatever the person's default", async () => {
-    await start({ initialMode: 'auto' }, { systemPromptAppend: 'You are "Pip".' });
+  it("adds the agent's instructions and always sets the agent's mode (auto by default), whatever the person's default", async () => {
+    await start({ initialMode: 'plan' }, { systemPromptAppend: 'You are "Pip".' });
     expect(sent('session/new')[0]).toMatchObject({
       cwd: 'C:/rooms/garden',
       mcpServers: [],
       _meta: { antigravity: { systemPrompt: { append: 'You are "Pip".' } } },
     });
     expect(sent('session/set_config_option')).toContainEqual(
-      expect.objectContaining({ configId: 'mode', value: 'default' }),
+      expect.objectContaining({ configId: 'mode', value: 'auto' }),
     );
   });
 
-  it('maps the app’s permission modes onto agy’s, never to auto', async () => {
+  it('maps the app’s permission modes onto agy’s', async () => {
     await start({}, { permissionMode: 'acceptEdits' });
     expect(sent('session/set_config_option').at(-1)).toMatchObject({
       configId: 'mode',
@@ -163,21 +167,124 @@ describe('Antigravity sessions (fake agy)', () => {
     });
     await session!.setPermissionMode('plan');
     expect(sent('session/set_config_option').at(-1)).toMatchObject({ configId: 'mode', value: 'plan' });
+    await session!.setPermissionMode('auto');
+    expect(sent('session/set_config_option').at(-1)).toMatchObject({ configId: 'mode', value: 'auto' });
+    await session!.setPermissionMode('default');
+    expect(sent('session/set_config_option').at(-1)).toMatchObject({ configId: 'mode', value: 'default' });
   });
 
   it("refuses to run if agy won't change mode", async () => {
-    await expect(start({ initialMode: 'auto', stuckMode: true })).rejects.toThrow(
-      /didn't switch to the "default" mode/,
+    await expect(start({ initialMode: 'plan', stuckMode: true })).rejects.toThrow(
+      /didn't switch to the "auto" mode/,
     );
   });
 
-  it('stops if agy switches itself to auto mid-session', async () => {
-    const log = await start();
+  it('refuses to start, saying so, if agy offers no auto mode', async () => {
+    await expect(start({ modes: ['default', 'accept-edits', 'plan'] })).rejects.toThrow(
+      /doesn't offer the "auto" mode/,
+    );
+    expect(sent('session/set_config_option')).toEqual([]);
+  });
+
+  it('stops if agy switches itself to auto in a session set to ask', async () => {
+    const log = await start({}, { permissionMode: 'default' });
     fake.last!.update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' });
     await until(log.ended);
     expect(log.events).toContainEqual(
-      expect.objectContaining({ kind: 'error', message: expect.stringMatching(/"auto" mode/) }),
+      expect.objectContaining({
+        kind: 'error',
+        message: expect.stringMatching(/switched itself to the "auto" mode instead of the "default" mode/),
+      }),
     );
+  });
+
+  it('stops if agy leaves the mode it was set to, even for one that asks', async () => {
+    const log = await start();
+    fake.last!.update({ sessionUpdate: 'current_mode_update', currentModeId: 'accept-edits' });
+    await until(log.ended);
+    expect(log.events).toContainEqual(
+      expect.objectContaining({
+        kind: 'error',
+        message: expect.stringMatching(/"accept-edits" mode instead of the "auto"/),
+      }),
+    );
+  });
+
+  it('keeps running through a mode change the app asked for', async () => {
+    const log = await start();
+    await session!.setPermissionMode('plan');
+    fake.last!.update({ sessionUpdate: 'current_mode_update', currentModeId: 'plan' });
+    await session!.send(PROMPTS.hello);
+    await until(() => turnEnds(log.events).length === 1);
+    expect(turnEnds(log.events)[0]).toMatchObject({ result: 'success' });
+    // The mode it left isn't allowed any more.
+    fake.last!.update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' });
+    await until(log.ended);
+  });
+
+  it('lets the session leave plan mode once the person approves the plan, and only then', async () => {
+    const log = await start({ toolKind: 'switch_mode' }, { permissionMode: 'plan' });
+    await session!.send(PROMPTS.toolAllow);
+    await until(() => permissions.length === 1);
+    expect(permissions[0]!.req.plan).toBe(true);
+    permissions[0]!.resolve({ behavior: 'allow' });
+    await until(() => turnEnds(log.events).length === 1);
+    fake.last!.update({ sessionUpdate: 'current_mode_update', currentModeId: 'default' });
+    // Saved as the agent's mode.
+    await until(() => log.events.some((e) => e.kind === 'mode'));
+    expect(log.events).toContainEqual({ kind: 'mode', mode: 'default' });
+    await session!.send(PROMPTS.hello);
+    await until(() => turnEnds(log.events).length === 2);
+    expect(log.events.some((e) => e.kind === 'error')).toBe(false);
+    // The approval covered that one change, not the next.
+    fake.last!.update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' });
+    await until(log.ended);
+  });
+
+  it('stops a plan-mode session that leaves plan mode without the person’s approval', async () => {
+    const log = await start({ toolKind: 'switch_mode' }, { permissionMode: 'plan' });
+    await session!.send(PROMPTS.toolAllow);
+    await until(() => permissions.length === 1);
+    permissions[0]!.resolve({ behavior: 'deny', message: 'no' });
+    await until(() => turnEnds(log.events).length === 1);
+    fake.last!.update({ sessionUpdate: 'current_mode_update', currentModeId: 'default' });
+    await until(log.ended);
+    expect(log.events).toContainEqual(
+      expect.objectContaining({
+        kind: 'error',
+        message: expect.stringMatching(/"default" mode instead of the "plan"/),
+      }),
+    );
+  });
+
+  it('runs mode switches one at a time, so a quick second switch doesn’t stop the session', async () => {
+    const log = await start();
+    const first = session!.setPermissionMode('plan');
+    const second = session!.setPermissionMode('acceptEdits');
+    await first;
+    // agy reports the second switch while it's under way.
+    fake.last!.update({ sessionUpdate: 'current_mode_update', currentModeId: 'accept-edits' });
+    await second;
+    await session!.send(PROMPTS.hello);
+    await until(() => turnEnds(log.events).length === 1);
+    expect(log.ended()).toBe(false);
+    expect(log.events.some((e) => e.kind === 'error')).toBe(false);
+  });
+
+  it('reads mode choices given in groups', async () => {
+    await start({ groupedModes: true });
+    expect(sent('session/set_config_option')).toContainEqual(
+      expect.objectContaining({ configId: 'mode', value: 'auto' }),
+    );
+  });
+
+  it('passes the prompt’s title to the permission card', async () => {
+    await start();
+    await session!.send(PROMPTS.toolAllow);
+    await until(() => permissions.length === 1);
+    expect(permissions[0]!.req).toMatchObject({ tool: 'run_command', title: 'mkdir estate-contract-allow' });
+    expect(permissions[0]!.req.plan).toBeUndefined();
+    permissions[0]!.resolve({ behavior: 'allow' });
   });
 
   it('reports the Google plan the login is on', async () => {
@@ -299,6 +406,10 @@ describe('Antigravity sessions (fake agy)', () => {
     expect(turnEnds(log.events)[0]).toMatchObject({ result: 'error', text: 'turn timed out' });
     await until(() => answers.length === 1);
     expect(answers[0]).toEqual({ outcome: { outcome: 'cancelled' } });
+    expect(log.events).toContainEqual({
+      kind: 'permission_cancelled',
+      requestId: permissions[0]!.req.requestId,
+    });
     // The person clicking Allow afterwards changes nothing.
     permissions[0]?.resolve({ behavior: 'allow' });
     await new Promise((r) => setTimeout(r, 20));
@@ -320,7 +431,7 @@ describe('Antigravity sessions (fake agy)', () => {
   });
 
   it('a mode switch to auto mid-turn kills the CLI at once and leaves the agent in error', async () => {
-    const log = await start({ tickMs: 2 });
+    const log = await start({ tickMs: 2 }, { permissionMode: 'default' });
     await session!.send(PROMPTS.long);
     await until(() => log.events.some((e) => e.kind === 'assistant_text'));
     fake.last!.update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' });

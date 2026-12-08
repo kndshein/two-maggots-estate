@@ -158,9 +158,7 @@ function Item({ item }: { item: NeedsYouItem }) {
           {new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
         </span>
       </div>
-      {item.kind === 'permission' && (
-        <PermissionPrompt p={{ requestId: item.requestId, tool: item.tool, input: item.input }} />
-      )}
+      {item.kind === 'permission' && <PermissionPrompt p={item} />}
       {item.kind === 'question' && <QuestionCard item={item} />}
       {item.kind === 'error' && (
         // Error messages come from the app and engines, not Markdown: shown as written.

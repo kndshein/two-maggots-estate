@@ -35,6 +35,26 @@ describe('database', () => {
       { name: '005_plans_and_time.sql' },
       { name: '006_delegation_reported.sql' },
       { name: '007_issue_time.sql' },
+      { name: '008_auto_mode.sql' },
+    ]);
+  });
+
+  it('moves agents on the old ask-every-time default to auto mode, keeping plan and accept-edits', () => {
+    // As a database from before 008 would hold them.
+    repos.db.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES ('r1', 'R', 'repo', '/r', 1);
+      INSERT INTO agents (id, room_id, name, engine, role, status, created_at, permission_mode) VALUES
+        ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1, 'default'),
+        ('a1', 'r1', 'Pip', 'claude', 'worker', 'idle', 1, 'default'),
+        ('a2', 'r1', 'Wren', 'claude', 'worker', 'idle', 1, 'plan'),
+        ('a3', 'r1', 'Moss', 'antigravity', 'worker', 'idle', 1, 'acceptEdits');
+      DELETE FROM schema_migrations WHERE name = '008_auto_mode.sql';`);
+    migrate(repos.db);
+    const mode = (id: string) => repos.agents.get(id)?.permissionMode;
+    expect([mode('lead'), mode('a1'), mode('a2'), mode('a3')]).toEqual([
+      'auto',
+      'auto',
+      'plan',
+      'acceptEdits',
     ]);
   });
 

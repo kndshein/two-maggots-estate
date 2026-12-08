@@ -16,6 +16,12 @@ export interface FakeAcpOptions {
   initialMode?: string;
   /** Ignore attempts to change the mode. */
   stuckMode?: boolean;
+  /** The ACP kind of the tool call a tool prompt makes. Default: execute. 'switch_mode' asks to leave plan mode. */
+  toolKind?: string;
+  /** Offer the modes in a group, as ACP allows. */
+  groupedModes?: boolean;
+  /** The modes its `mode` option offers. Default: agy's (default, accept-edits, auto, plan). */
+  modes?: string[];
   /** Offer only an "always allow" option for permission prompts. */
   onlyAllowAlways?: boolean;
   /** End the prompt with an error while its permission prompt is still open (as a timeout would). */
@@ -113,7 +119,13 @@ export class FakeAcpConnection {
         id: 'mode',
         type: 'select',
         currentValue: this.mode,
-        options: ['default', 'accept-edits', 'auto', 'plan'].map((value) => ({ value, name: value })),
+        options: ((list) =>
+          this.agent.options.groupedModes ? [{ group: 'modes', name: 'Modes', options: list }] : list)(
+          (this.agent.options.modes ?? ['default', 'accept-edits', 'auto', 'plan']).map((value) => ({
+            value,
+            name: value,
+          })),
+        ),
       },
     ];
   }
@@ -192,7 +204,7 @@ export class FakeAcpConnection {
       const call = {
         toolCallId,
         name: 'run_command',
-        kind: 'execute',
+        kind: this.agent.options.toolKind ?? 'execute',
         title: command,
         rawInput: { CommandLine: command },
       };

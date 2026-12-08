@@ -30,6 +30,7 @@ const NO_ROOMS: Room[] = [];
 const NEAR_BOTTOM = 40;
 
 const MODE_LABEL: Record<PermissionMode, string> = {
+  auto: 'Auto (a classifier approves)',
   default: 'Ask before every tool',
   acceptEdits: 'Accept file edits',
   plan: 'Plan only (no changes)',
@@ -418,8 +419,10 @@ export function ChatView({ agent }: { agent: Agent }) {
                 <>
                   <p>Say hello to {agent.name}.</p>
                   <p className="hint">
-                    It works in {agent.worktreePath ?? room?.path ?? 'its room'} and asks before running
-                    tools.
+                    It works in {agent.worktreePath ?? room?.path ?? 'its room'}.{' '}
+                    {agent.permissionMode === 'auto'
+                      ? 'Auto mode checks its tool calls and asks you when it can’t tell.'
+                      : 'It asks before running tools.'}
                   </p>
                 </>
               )}

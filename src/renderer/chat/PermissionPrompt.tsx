@@ -44,6 +44,15 @@ export function PermissionPrompt({ p }: { p: PendingPermission }) {
         <strong>{view.summary}</strong>
         <span className="permission-tool">{p.tool}</span>
       </div>
+      {p.title && p.title !== p.tool && <p className="permission-desc">{p.title}</p>}
+      {p.reason && (
+        <p className="permission-desc permission-reason">
+          <span className="muted">Why it asks:</span> {p.reason}
+        </p>
+      )}
+      {p.plan && (
+        <p className="permission-note">It asks to go ahead with its plan. Only you can approve a plan.</p>
+      )}
       {view.flags.length > 0 && (
         <ul className="permission-flags">
           {view.flags.map((f) => (

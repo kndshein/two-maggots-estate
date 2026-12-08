@@ -10,7 +10,7 @@ import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { Agent, MessageBody, Room } from '../../src/shared/models';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
-import { FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
@@ -82,7 +82,88 @@ describe('LeadService (the majordomo’s tools)', () => {
       'about_issue',
       'issue_done',
       'ask_papa',
+      'answer_permission',
     ]);
+  });
+
+  it('shows open tool prompts, and answers them for the person, but never a plan', async () => {
+    const answer = (args: Record<string, unknown>) =>
+      lead
+        .tools()
+        .find((t) => t.name === 'answer_permission')!
+        .run(args);
+    const out = await lead.delegate({ direct: true, room: 'Garden', name: 'Pip', task: PROMPTS.toolAllow });
+    await until(() => lead.listAgents()[0]?.permissionPrompts.length === 1);
+    const [prompt] = lead.listAgents()[0]!.permissionPrompts;
+    expect(prompt).toMatchObject({ tool: 'Bash', reason: 'Creates a folder outside the task' });
+    // The majordomo hears about it, from the agent.
+    await until(() =>
+      repos.messages
+        .list(majordomo.id)
+        .some(
+          (m) =>
+            m.body.type === 'user' &&
+            m.body.from === 'Pip' &&
+            m.body.fromAgentIds?.length === 1 &&
+            m.body.text.includes(prompt!.requestId),
+        ),
+    );
+    expect(lead.check(delegationId(out)).permissionPrompts).toEqual([prompt]);
+    await expect(
+      answer({ requestId: prompt!.requestId, allow: true, reason: 'Part of the task' }),
+    ).resolves.toBe("Allowed Pip's Bash.");
+    await until(() => lead.check(delegationId(out)).status === 'done');
+    const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
+    expect(transcript(pip.id)).toContainEqual({
+      type: 'note',
+      text: 'Majordomo allowed Bash for you: Part of the task',
+    });
+
+    await agents.send(pip.id, FAKE_PROMPTS.planApproval);
+    await until(() => lead.listAgents()[0]?.permissionPrompts.length === 1);
+    const [plan] = lead.listAgents()[0]!.permissionPrompts;
+    expect(plan).toMatchObject({
+      tool: 'ExitPlanMode',
+      onlyThePerson: expect.stringMatching(/only the person can approve a plan/),
+    });
+    await expect(answer({ requestId: plan!.requestId, allow: true })).rejects.toThrow(
+      /only the person can approve a plan/,
+    );
+    expect(agents.openPermissions(pip.id)).toHaveLength(1);
+  });
+
+  it('leaves prompts on agents it didn’t hand work to for the person, without telling the majordomo', async () => {
+    const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
+    await agents.send(pip.id, PROMPTS.toolAllow);
+    await until(() => lead.listAgents()[0]?.permissionPrompts.length === 1);
+    const [prompt] = lead.listAgents()[0]!.permissionPrompts;
+    expect(prompt!.onlyThePerson).toMatch(/isn't on a task you handed out/);
+    await expect(
+      lead
+        .tools()
+        .find((t) => t.name === 'answer_permission')!
+        .run({ requestId: prompt!.requestId, allow: true }),
+    ).rejects.toThrow(/isn't on a task you handed out/);
+    expect(
+      repos.messages.list(majordomo.id).some((m) => m.body.type === 'user' && m.body.from === 'Pip'),
+    ).toBe(false);
+  });
+
+  it('never approves a planner’s tools, and doesn’t ask the majordomo to', async () => {
+    const answer = (args: Record<string, unknown>) =>
+      lead
+        .tools()
+        .find((t) => t.name === 'answer_permission')!
+        .run(args);
+    await lead.delegate({ phase: 'plan', room: 'Garden', name: 'Pip', task: PROMPTS.toolAllow });
+    await until(() => lead.listAgents()[0]?.permissionPrompts.length === 1);
+    const [prompt] = lead.listAgents()[0]!.permissionPrompts;
+    await expect(answer({ requestId: prompt!.requestId, allow: true })).rejects.toThrow(/only planning/);
+    expect(
+      repos.messages.list(majordomo.id).some((m) => m.body.type === 'user' && m.body.from === 'Pip'),
+    ).toBe(false);
+    // Denying stays possible.
+    await expect(answer({ requestId: prompt!.requestId, allow: false })).resolves.toBe("Denied Pip's Bash.");
   });
 
   it('creates an agent for a task, and tells the majordomo when it’s done', async () => {
