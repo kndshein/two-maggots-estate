@@ -63,7 +63,6 @@ export const schemas = {
   'agents.resume': z.object({ id }),
   'agents.archive': z.object({ id, discardChanges: z.boolean().optional() }),
   'agents.uncommitted': z.object({ id }),
-  'agents.move': z.object({ id, roomId: id, discardChanges: z.boolean().optional() }),
   'agents.setPermissionMode': z.object({ id, mode: z.enum(PERMISSION_MODES) }),
   'needsYou.list': z.object({}),
   'needsYou.dismiss': z.object({ id }),
@@ -145,7 +144,6 @@ export interface Outputs {
   'agents.resume': void;
   'agents.archive': void;
   'agents.uncommitted': string[];
-  'agents.move': Agent;
   'agents.setPermissionMode': void;
   'needsYou.list': NeedsYouItem[];
   'needsYou.dismiss': void;

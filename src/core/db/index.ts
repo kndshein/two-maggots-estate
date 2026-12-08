@@ -243,11 +243,6 @@ export class AgentRepo {
     return this.get(id) as Agent;
   }
 
-  /** Moves the agent to another room. Its old session belonged to the old folder, so it's dropped. */
-  setRoom(id: string, roomId: string): void {
-    this.db.prepare('UPDATE agents SET room_id = ?, session_id = NULL WHERE id = ?').run(roomId, id);
-  }
-
   setStatus(id: string, status: AgentStatus): void {
     this.db.prepare('UPDATE agents SET status = ? WHERE id = ?').run(status, id);
   }

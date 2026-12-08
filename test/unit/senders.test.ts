@@ -31,9 +31,9 @@ describe('who a message is from', () => {
     );
   });
 
-  it('uses the room the agent is in now, not when it wrote', () => {
-    const moved = agents.map((a) => (a.id === 'a1' ? { ...a, roomId: 'r2' } : a));
-    expect(senderLabel('Pip', ['a1'], moved, rooms)).toBe('Pip · garden');
+  it('uses the room’s name now, not when the agent wrote', () => {
+    const renamed = rooms.map((r) => (r.id === 'r1' ? { ...r, name: 'estate' } : r));
+    expect(senderLabel('Pip', ['a1'], agents, renamed)).toBe('Pip · estate');
   });
 
   it('shows the stored name alone without ids (the app, the majordomo, older messages)', () => {

@@ -4,8 +4,9 @@
 // Also keeps each engine under its concurrency cap (extra turns queue), gives
 // agents in repo rooms their own git worktree, and hands a session over to
 // the terminal and back. One agent is the majordomo (role 'lead'): it has no
-// room, gets the app's tools, and doesn't count toward the cap. Workers can be
-// moved between rooms.
+// room, gets the app's tools, and doesn't count toward the cap. Workers stay in
+// the room they were created in: an engine session belongs to its folder, so a
+// worker in another room would lose its session anyway.
 
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
@@ -82,7 +83,7 @@ Linear and Harvest (the person's rules are in their CLAUDE.md):
 Agents and rooms:
 - Use list_rooms and list_agents to see what there is.
 - Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. Split big goals across agents when the parts are independent.
-- Agents keep their context in the room they work in, so keep them there. plan picks idle agents in the room for you; for work, use the Claude agent that planned it. Move an agent to another room only when the person asks for it, or when nothing else fits: moving starts it on a fresh session with only a short recap.
+- Agents stay in the room they were created in, where they keep their context. plan picks idle agents in the room for you; for work, use the Claude agent that planned it. Agents can't move between rooms: if the person asks you to move one, say so, then use an agent in the target room or create one there. You can't read an agent's chat, so put what you know of the first agent's work into the task (collect its tasks' answers), and ask the person for anything else it needs.
 - You don't need to poll. When an agent finishes (or all plans are in), you get a message here. Use collect for a full answer and branch.
 - Agents run in auto mode: a classifier approves their tool calls and asks only when it can't tell. A prompt it hands over waits in the agent's chat; when one opens on a task you handed out, you get a message (list_agents and check show them too, with the classifier's reason). You may answer it with answer_permission, on the person's behalf: allow it only when it's clearly part of the task the person gave and its effects are what they'd expect; deny it, or leave it to the person (say so in your reply), when it's risky, irreversible or outside the task. Never approve a plan for the person, nor anything a planner wants to do: answer_permission refuses both, and work starts only after the person replies to a plan.
 - Coordinate rather than doing repo work yourself. Your own folder is only a scratch space.
@@ -548,64 +549,6 @@ export class AgentManager {
   }
 
   /**
-   * Moves a worker to another room. Its worktree in the old repo is removed
-   * (the branch is kept) and it gets a new one if the new room is a repo. Its
-   * engine session belonged to the old folder, so the next message starts a
-   * fresh one with a recap of the chat. Refuses while it's working, or if the
-   * old worktree has uncommitted changes, unless told to discard them.
-   */
-  async move(agentId: string, roomId: string, opts: { discardChanges?: boolean } = {}): Promise<Agent> {
-    const agent = this.requireAgent(agentId);
-    if (agent.role === 'lead') throw new Error('The majordomo isn’t in a room, so it can’t be moved.');
-    if (agent.roomId === roomId) return agent;
-    const to = this.deps.rooms.get(roomId);
-    if (!to) throw new Error('That room no longer exists.');
-    if (this.inTerminal.has(agentId)) throw new Error(`Close ${agent.name}'s terminal first.`);
-    if (this.isBusy(agentId)) {
-      throw new Error(`${agent.name} is working. Wait for it to finish, or interrupt it, before moving it.`);
-    }
-    if (agent.worktreePath && !opts.discardChanges) {
-      const files = await uncommittedFiles(agent.worktreePath);
-      if (files.length > 0) {
-        throw new Error(
-          `${agent.name} has uncommitted changes in ${files.length} file${files.length === 1 ? '' : 's'}. Commit them first, or move it anyway to discard them.`,
-        );
-      }
-    }
-    // Make the new worktree first: if that fails, nothing has changed.
-    const worktree =
-      to.kind === 'repo' && this.deps.worktreesDir
-        ? await addWorktree({
-            repo: to.path,
-            root: this.deps.worktreesDir,
-            roomId: to.id,
-            agentName: agent.name,
-          })
-        : null;
-    // It may have been given work (by the majordomo) while those checks ran.
-    if (this.isBusy(agentId)) {
-      if (worktree) await removeWorktree(to.path, worktree.path).catch(() => undefined);
-      throw new Error(`${agent.name} just started working. Try again when it's done.`);
-    }
-    await this.stop(agentId);
-    const from = this.roomOf(agent);
-    if (agent.worktreePath && from)
-      await removeWorktree(from.path, agent.worktreePath).catch(() => undefined);
-    this.deps.repos.agents.setRoom(agentId, to.id);
-    this.deps.repos.agents.setWorktree(agentId, worktree?.path ?? null, worktree?.branch ?? null);
-    this.deps.repos.agents.setStatus(agentId, 'idle');
-    const kept = agent.branch
-      ? ` Its old branch ${agent.branch} is kept in ${from?.name ?? 'the old repo'}.`
-      : '';
-    this.note(
-      agentId,
-      `Moved from ${from?.name ?? 'another room'} to ${to.name}. It starts a fresh session there${this.recap(agentId) ? ', with a recap of this chat' : ''}.${kept}`,
-    );
-    this.publishAgents();
-    return this.requireAgent(agentId);
-  }
-
-  /**
    * Stops every agent in a room, then deletes the room and its agents. Clean
    * worktrees are removed; any with uncommitted changes stay on disk.
    */
@@ -1030,8 +973,10 @@ export class AgentManager {
   }
 
   /**
-   * When a session can't be resumed (the agent moved, or never had one), the
-   * end of its chat so far, so the new session knows what was going on.
+   * The end of the agent's chat so far, for a session that starts fresh: added
+   * to the prompt when the agent has no session but a chat (an older version
+   * moved it and dropped its session), and handed to engines that start fresh
+   * when resuming fails (`recapIfFresh`).
    */
   private recap(agentId: string): string {
     const msgs = this.deps.repos.messages

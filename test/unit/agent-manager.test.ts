@@ -117,16 +117,31 @@ describe('AgentManager', () => {
     expect(transcript(agent.id).at(-1)).toEqual({ type: 'turn_end', result: 'interrupted' });
   });
 
-  it('resumes the stored session after a stop', async () => {
+  it('resumes the stored session after a stop, with a recap in case resuming fails', async () => {
     const agent = await manager.create({ roomId, name: 'Pip' });
     await manager.send(agent.id, PROMPTS.hello);
-    await until(() => repos.agents.get(agent.id)?.sessionId != null);
+    await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
     const sessionId = repos.agents.get(agent.id)?.sessionId;
+    expect(sessionId).toBeTruthy();
     await manager.stop(agent.id);
     await until(() => repos.agents.get(agent.id)?.status === 'stopped');
     await manager.send(agent.id, PROMPTS.hello);
     expect(engine.started).toHaveLength(2);
     expect(engine.started[1]?.resumeSessionId).toBe(sessionId);
+    expect(engine.started[1]?.recapIfFresh).toContain('You: pong');
+    expect(engine.started[1]?.systemPromptAppend).not.toContain('You: pong');
+  });
+
+  it('recaps the chat in the prompt of an agent an older version moved (no session, but a chat)', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, PROMPTS.hello);
+    await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+    await manager.stop(agent.id);
+    await until(() => repos.agents.get(agent.id)?.status === 'stopped');
+    repos.db.prepare('UPDATE agents SET session_id = NULL WHERE id = ?').run(agent.id);
+    await manager.send(agent.id, PROMPTS.hello);
+    expect(engine.started[1]?.resumeSessionId).toBeUndefined();
+    expect(engine.started[1]?.systemPromptAppend).toContain('You: pong');
   });
 
   it('cancels open permission prompts when stopped', async () => {
@@ -475,7 +490,6 @@ describe('AgentManager', () => {
       expect(engine.started.at(-1)).toMatchObject({ cwd: join(dir, 'majordomo') });
       expect(engine.started.at(-1)?.systemPromptAppend).toContain('majordomo');
       await expect(capped.archive(lead.id)).rejects.toThrow(/stays/);
-      await expect(capped.move(lead.id, roomId)).rejects.toThrow(/isn’t in a room/);
       await capped.interrupt(pip.id);
     } finally {
       await capped.shutdown();
@@ -609,34 +623,6 @@ describe('AgentManager', () => {
     const report = m.send(lead.id, 'Pip finished.', { from: 'Pip' }).catch((err: Error) => err);
     await m.shutdown();
     expect(await report).toMatchObject({ message: expect.stringMatching(/closing/) });
-  });
-
-  it('moves an agent to another room, with a fresh session and a recap', async () => {
-    mkdirSync(join(dir, 'garden'));
-    const garden = new RoomRegistry(repos.rooms).createWorkspaceRoom({
-      path: join(dir, 'garden'),
-      name: 'Garden',
-    });
-    const agent = await manager.create({ roomId, name: 'Pip' });
-    await manager.send(agent.id, PROMPTS.hello);
-    await until(() => transcript(agent.id).some((m) => m.type === 'turn_end'));
-
-    await manager.send(agent.id, PROMPTS.long);
-    await expect(manager.move(agent.id, garden.id)).rejects.toThrow(/is working/);
-    await manager.interrupt(agent.id);
-    await until(() => transcript(agent.id).filter((m) => m.type === 'turn_end').length === 2);
-
-    const moved = await manager.move(agent.id, garden.id);
-    expect(moved).toMatchObject({ roomId: garden.id, sessionId: null });
-    expect(transcript(agent.id).at(-1)).toMatchObject({
-      type: 'note',
-      text: expect.stringContaining('Garden'),
-    });
-    await manager.send(agent.id, 'hi again');
-    const started = engine.started.at(-1);
-    expect(started).toMatchObject({ cwd: join(dir, 'garden'), resumeSessionId: undefined });
-    expect(started?.systemPromptAppend).toContain('"Garden"');
-    expect(started?.systemPromptAppend).toContain('You: pong');
   });
 
   it('won’t archive an agent mid-turn', async () => {
