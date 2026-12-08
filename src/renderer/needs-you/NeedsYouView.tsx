@@ -7,7 +7,6 @@ import { inDoNotDisturb } from '../../shared/settings';
 import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
 import { archiveAgent } from '../chat/agent-actions';
-import { openQueue } from '../rooms/RoomWork';
 import { estate } from '../estate';
 import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
@@ -92,7 +91,7 @@ const KIND_LABEL: Record<NeedsYouItem['kind'], string> = {
   queued: 'Room has space',
 };
 
-/** A room and its engine have space for the head of its queue: start it, later, or see the queue. */
+/** A room and its engine have space for its next queued work: start it now, or later. */
 function QueuedCard({ item }: { item: Extract<NeedsYouItem, { kind: 'queued' }> }) {
   const room = useRooms((s) => s.rooms.find((r) => r.id === item.roomId));
   const [busy, setBusy] = useState(false);
@@ -125,9 +124,6 @@ function QueuedCard({ item }: { item: Extract<NeedsYouItem, { kind: 'queued' }> 
           onClick={() => void run(() => estate.invoke('needsYou.dismiss', { id: item.id }))}
         >
           Later
-        </button>
-        <button className="link" onClick={() => openQueue(item.roomId)}>
-          Open queue
         </button>
       </div>
     </div>

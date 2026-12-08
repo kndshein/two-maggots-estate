@@ -11,10 +11,7 @@ interface ViewState {
   /** The add-room dialog, or the add-agent form for a room. */
   adding: { kind: 'room' } | { kind: 'agent'; roomId: string } | null;
   palette: boolean;
-  /** Rooms whose list of issues in flight and queue is folded away in the sidebar. */
-  workFolded: Record<string, boolean>;
   show(panel: Panel | null): void;
-  foldWork(roomId: string, folded: boolean): void;
   add(adding: ViewState['adding']): void;
   setPalette(open: boolean): void;
 }
@@ -23,9 +20,7 @@ export const useView = create<ViewState>((set) => ({
   panel: null,
   adding: null,
   palette: false,
-  workFolded: {},
   show: (panel) => set({ panel }),
-  foldWork: (roomId, folded) => set((s) => ({ workFolded: { ...s.workFolded, [roomId]: folded } })),
   add: (adding) => set({ adding }),
   setPalette: (palette) => set({ palette }),
 }));

@@ -232,7 +232,7 @@ function Sections({ settings }: { settings: Settings }) {
       </Section>
       <Section
         title="Rooms"
-        intro="How many Linear issues can be in flight in each room: handed out as work by the Majordomo and not yet done. When a room is full, new work waits in its queue (under the room in the sidebar) and Needs you asks you to start it once there's space. Plans, work without an issue and more work on an issue already in flight don't count. Leave a room blank to use the default, or put 0 for no limit. Lowering a limit doesn't stop work under way."
+        intro="How many Linear issues can be in flight in each room: handed out as work by the Majordomo and not yet done. When a room is full, new work waits in its queue (the badge on the room in the sidebar counts it) and Needs you asks you to start it once there's space. Plans, work without an issue and more work on an issue already in flight don't count. Leave a room blank to use the default, or put 0 for no limit. Lowering a limit doesn't stop work under way."
       >
         <RoomLimits fallback={settings['rooms.issueLimit']} />
       </Section>

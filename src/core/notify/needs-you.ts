@@ -48,8 +48,10 @@ export class NeedsYouService {
   /** Agents whose reply under way compares plans, with what for. */
   private comparing = new Map<string, string>();
   private timer: ReturnType<typeof setInterval> | undefined;
-  /** Rooms whose "queued" item the person put off (Later): not asked again until that space is gone. */
-  private later = new Set<string>();
+  /** Rooms whose "queued" item the person put off (Later), with the work it was for. */
+  private later = new Map<string, string>();
+  /** Rooms whose queued work the person was notified about while it's had space. */
+  private notified = new Map<string, string>();
 
   constructor(
     private readonly deps: {
@@ -90,22 +92,28 @@ export class NeedsYouService {
     if (item.kind === 'permission' || item.kind === 'question') {
       throw new Error('That needs an answer, not a dismissal.');
     }
-    if (item.kind === 'queued') this.later.add(item.roomId);
+    if (item.kind === 'queued') this.later.set(item.roomId, item.queuedId);
     this.resolve([id]);
   }
 
   /**
-   * Keeps one "queued" item per room whose queue's head could start now, and
-   * closes the rest. A new one notifies and notes it in the majordomo's chat;
-   * one whose head changed (reordered, say) is replaced quietly.
+   * Keeps one "queued" item per room with queued work that would start now,
+   * and closes the rest. The person is notified (and the majordomo's chat
+   * noted) once per queued work while its room has space: the item closing and
+   * opening again as its engine fills and frees stays quiet. Later holds it
+   * back until the room fills up or other work comes first.
    */
-  syncQueued(ready: ReadyQueue[]): void {
+  syncQueued(ready: ReadyQueue[], fullRooms: string[]): void {
     const lead = this.deps.agents.lead();
+    for (const roomId of fullRooms) {
+      this.later.delete(roomId);
+      this.notified.delete(roomId);
+    }
+    for (const r of ready)
+      if (this.later.has(r.roomId) && this.later.get(r.roomId) !== r.queuedId) this.later.delete(r.roomId);
     const open = this.list().filter(
       (i): i is Extract<NeedsYouItem, { kind: 'queued' }> => i.kind === 'queued',
     );
-    const readyRooms = new Set(ready.map((r) => r.roomId));
-    for (const roomId of this.later) if (!readyRooms.has(roomId)) this.later.delete(roomId);
     const stale = open.filter((i) => {
       const r = ready.find((x) => x.roomId === i.roomId);
       return !r || r.queuedId !== i.queuedId || this.later.has(i.roomId);
@@ -114,14 +122,16 @@ export class NeedsYouService {
     if (!lead) return;
     for (const r of ready) {
       if (this.later.has(r.roomId)) continue;
-      if (open.some((i) => i.roomId === r.roomId && i.queuedId === r.queuedId)) continue;
-      const replacing = stale.some((i) => i.roomId === r.roomId);
+      if (open.some((i) => i.roomId === r.roomId && i.queuedId === r.queuedId && !stale.includes(i)))
+        continue;
+      const first = this.notified.get(r.roomId) !== r.queuedId;
+      this.notified.set(r.roomId, r.queuedId);
       this.add(
         lead.id,
         { kind: 'queued', roomId: r.roomId, queuedId: r.queuedId, issue: r.issue, task: r.task },
-        !replacing,
+        first,
       );
-      if (!replacing) {
+      if (first) {
         this.deps.agents.note(
           lead.id,
           `${r.roomName} has space for its queued work on ${r.issue.id}. The person can start it from Needs you; don't start it unless they ask.`,

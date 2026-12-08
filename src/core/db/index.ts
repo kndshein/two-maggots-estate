@@ -776,6 +776,20 @@ export class WorkQueueRepo {
     return true;
   }
 
+  /** Puts back work taken out to start that didn't, in its old place. */
+  restore(item: QueuedWork): void {
+    this.db.transaction(() => {
+      const ids = this.list(item.roomId).map((q) => q.id);
+      ids.splice(item.position - 1, 0, item.id);
+      this.db
+        .prepare(
+          'INSERT INTO work_queue (id, room_id, position, args_json, queued_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run(item.id, item.roomId, 0, JSON.stringify(item.args), item.queuedAt);
+      this.write(ids);
+    })();
+  }
+
   /** Moves it one place up (-1) or down (1) in its room's queue. */
   move(id: string, by: -1 | 1): void {
     const item = this.get(id);

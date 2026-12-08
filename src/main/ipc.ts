@@ -43,8 +43,12 @@ function handlers(app: App): Handlers {
     'queue.drop': (input: { id: string }) => {
       app.lead.dropQueued(input.id, 'person');
     },
-    'queue.move': (input: { id: string; by: -1 | 1 }) => app.lead.moveQueued(input.id, input.by),
-    'issues.release': (input: { issueId: string }) => app.lead.release(input.issueId),
+    'queue.move': (input: { id: string; by: -1 | 1 }) => {
+      app.lead.moveQueued(input.id, input.by);
+    },
+    'issues.release': (input: { issueId: string }) => {
+      app.lead.release(input.issueId, 'person');
+    },
     'agents.list': () => agents.list(),
     'agents.create': (input: { roomId: string; name: string; model?: string; engine?: EngineId }) =>
       agents.create(input),

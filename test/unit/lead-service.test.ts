@@ -76,6 +76,8 @@ describe('LeadService (the majordomo’s tools)', () => {
       'list_rooms',
       'list_queue',
       'start_queued',
+      'move_queued',
+      'release_issue',
       'drop_queued',
       'list_agents',
       'plan',

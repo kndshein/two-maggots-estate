@@ -240,6 +240,15 @@ export interface RoomLoad {
   roomId: string;
   /** Null: unlimited. */
   limit: number | null;
+  /** At or over its limit. */
+  full: boolean;
   inFlight: InFlightIssue[];
-  queue: QueuedWork[];
+  queue: Array<
+    QueuedWork & {
+      /** Its room is full for it: only Start anyway would start it. */
+      roomFull: boolean;
+      /** What else stops it starting now (the engine full, its agent busy…), as Start would say. */
+      blocked: string | null;
+    }
+  >;
 }
