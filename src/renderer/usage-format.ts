@@ -34,6 +34,7 @@ export function loginTooltip(l: EngineLogin, now: number): string {
   lines.push(...shown);
   if (shown.length && l.limitsAt) lines.push(`As of ${new Date(l.limitsAt).toLocaleString()}.`);
   if (!shown.length) lines.push(`Limits show once ${l.displayName} reports them.`);
+  lines.push(l.usageNote);
   return lines.join('\n');
 }
 

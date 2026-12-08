@@ -124,6 +124,8 @@ export type Input<C extends Channel> = z.input<(typeof schemas)[C]>;
 export interface EngineLogin extends EngineUsage {
   engine: EngineId;
   displayName: string;
+  /** Where its usage comes from: the engine's EngineInfo.usageNote. */
+  usageNote: string;
   ok: boolean;
   detail: string;
   /** When the limits were reported (they may be from an earlier run). */
