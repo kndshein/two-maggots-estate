@@ -33,10 +33,29 @@ export interface Agent {
   archivedAt: number | null;
 }
 
+/**
+ * Where an open permission request would act: the agent's folder, and the file
+ * the tool names, relative to that folder (null when outside it) and whether
+ * it exists yet.
+ */
+export interface PermissionContext {
+  cwd: string | null;
+  file: { path: string; relative: string | null; exists: boolean } | null;
+}
+
+/** A message waiting in the majordomo's queue. `from` is null for the person's own. */
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  from: string | null;
+  queuedAt: number;
+}
+
 /** One entry in an agent's chat transcript. */
 export type MessageBody =
   /** `from`: who sent it when it wasn't the person (the majordomo, or a worker reporting back). */
-  | { type: 'user'; text: string; from?: string }
+  /** `queuedAt`: when the person wrote it, if it waited in the majordomo's queue. */
+  | { type: 'user'; text: string; from?: string; queuedAt?: number }
   | { type: 'assistant'; text: string }
   | {
       type: 'tool';
@@ -117,6 +136,12 @@ export interface IssueEntry {
   sentAt: number | null;
 }
 
+/** What the Time tab shows: today so far, and each entry handed to the majordomo to log. */
+export interface TimeHistory {
+  today: DayTime;
+  entries: Array<IssueEntry & { issue: IssueRef }>;
+}
+
 /** A task the majordomo handed to a worker. */
 export interface Delegation {
   id: string;
@@ -141,7 +166,11 @@ export type NeedsYouPayload =
   | { kind: 'permission'; requestId: string; tool: string; input: unknown }
   | { kind: 'question'; question: string; options?: string[] }
   | { kind: 'error'; message: string }
-  | { kind: 'done'; summary: string };
+  | { kind: 'done'; summary: string }
+  /** The majordomo compared plans and waits for the person to choose. */
+  | { kind: 'plans'; task: string }
+  /** An issue is done: its agents can be archived and their worktrees removed. */
+  | { kind: 'tidy'; issue: IssueRef; agentIds: string[] };
 
 export type NeedsYouKind = NeedsYouPayload['kind'];
 

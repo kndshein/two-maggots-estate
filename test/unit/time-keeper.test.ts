@@ -344,6 +344,40 @@ describe('time kept per issue', () => {
     expect(repos.issueTime.open(ISSUE.id).spans.some(([s]) => s < start + 30 * MIN)).toBe(true);
   });
 
+  it("the Time tab's history: today so far (open and logged), and each entry handed over", async () => {
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    tick(30 * MIN);
+    status(pip, 'idle');
+    await time.done(ISSUE.id, 'majordomo');
+    task(pip, OTHER);
+    status(pip, 'thinking');
+    tick(15 * MIN);
+    const h = time.history();
+    expect(h.today).toEqual({ date: '2026-12-03', hours: 0.75 });
+    expect(h.entries).toEqual([
+      expect.objectContaining({
+        issue: ISSUE,
+        days: [{ date: '2026-12-03', hours: 0.5 }],
+        sentAt: expect.any(Number),
+      }),
+    ]);
+  });
+
+  it('says when an issue is done, so its agents can be tidied away', async () => {
+    const done: string[] = [];
+    const t2 = new TimeKeeper({ repos, agents, hub, now: () => now, onDone: (i) => done.push(i.id) });
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    tick(5 * MIN);
+    status(pip, 'idle');
+    await t2.done(ISSUE.id, 'majordomo');
+    // Done again with nothing open: no second offer.
+    await t2.done(ISSUE.id, 'majordomo');
+    t2.close();
+    expect(done).toEqual(['GRN-42']);
+  });
+
   it('keeps entries the majordomo never got, and hands them over on the next start', async () => {
     task(pip, ISSUE);
     status(pip, 'thinking');

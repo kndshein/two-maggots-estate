@@ -15,8 +15,8 @@ import type { Repos } from '../db';
 import type { AgentManager } from '../agents/agent-manager';
 import type { EventHub } from '../events/event-hub';
 import type { AgentStatus } from '../../shared/agent-events';
-import type { IssueEntry, IssueRef, IssueTime } from '../../shared/models';
-import { byDay, totalMs, type Span } from './spans';
+import type { IssueEntry, IssueRef, IssueTime, TimeHistory } from '../../shared/models';
+import { byDay, dayOf, totalMs, type Span } from './spans';
 
 /** Statuses in which an agent is working: not starting a session, nor waiting on a permission prompt. */
 const WORKING = new Set<AgentStatus>(['thinking', 'reading', 'editing', 'running_command']);
@@ -44,6 +44,8 @@ export class TimeKeeper {
       repos: Repos;
       agents: AgentManager;
       hub: EventHub;
+      /** An issue was marked done. */
+      onDone?: (issue: IssueRef) => void;
       now?: () => number;
     },
   ) {
@@ -91,6 +93,25 @@ export class TimeKeeper {
         waiting: issue.waitingSince !== null,
       };
     });
+  }
+
+  /** Today so far (open time and entries logged), and every entry, newest first. */
+  history(): TimeHistory {
+    const { issueTime } = this.deps.repos;
+    const now = this.now();
+    const date = dayOf(now);
+    let hours = 0;
+    for (const issue of issueTime.openIssues()) {
+      const open = issueTime.open(issue.id);
+      const days = byDay([...open.spans, ...this.liveSpans(issue.id, now)], open.adjustMs, now);
+      hours += days.find((d) => d.date === date)?.hours ?? 0;
+    }
+    const entries = issueTime.entries().flatMap((e) => {
+      const issue = issueTime.issue(e.issueId);
+      return issue ? [{ ...e, issue: { id: issue.id, title: issue.title, url: issue.url } }] : [];
+    });
+    for (const e of entries) hours += e.days.find((d) => d.date === date)?.hours ?? 0;
+    return { today: { date, hours: Math.round(hours * 100) / 100 }, entries };
   }
 
   setViewing(agentId: string | null, focused: boolean): void {
@@ -193,6 +214,7 @@ export class TimeKeeper {
     const days = byDay(open.spans, open.adjustMs, now);
     const entry = repos.issueTime.complete(issueId, now, days);
     repos.issueTime.setWaiting(issueId, null);
+    this.deps.onDone?.({ id: issue.id, title: issue.title, url: issue.url });
     // A worker that keeps going is reworking it. (The majordomo, logging it, isn't.)
     for (const agentId of still) {
       this.working.get(agentId)?.set(issueId, now);

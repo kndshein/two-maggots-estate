@@ -12,7 +12,7 @@ import type { AgentManager } from '../agents/agent-manager';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
 import type { AppEvent } from '../../shared/ipc';
-import type { DoNotDisturb, NeedsYouItem, NeedsYouPayload } from '../../shared/models';
+import type { DoNotDisturb, IssueRef, NeedsYouItem, NeedsYouPayload } from '../../shared/models';
 import { plainText } from './plain-text';
 
 /** What a question gets when its turn ends unanswered. */
@@ -57,6 +57,8 @@ export class NeedsYouService {
   private answers = new Map<string, (answer: string) => void>();
   /** Notifications held back during do-not-disturb. */
   private held = 0;
+  /** Agents whose reply under way compares plans, with what for. */
+  private comparing = new Map<string, string>();
   private timer: ReturnType<typeof setInterval> | undefined;
 
   constructor(
@@ -72,6 +74,9 @@ export class NeedsYouService {
     const stale = deps.repos.needsYou.open().filter((i) => i.kind === 'permission' || i.kind === 'question');
     deps.repos.needsYou.resolve(stale.map((i) => i.id));
     deps.hub.subscribe((e) => this.handle(e));
+    // A reply that ended without a turn_end event (its session crashed or stopped)
+    // wasn't the comparison either: don't let a later reply pass for it.
+    deps.agents.onTurnEnd((agentId) => this.comparing.delete(agentId));
     this.timer = setInterval(() => this.flushHeld(), 60_000);
     this.timer.unref?.();
   }
@@ -86,7 +91,7 @@ export class NeedsYouService {
     if (agentId && focused) this.seen(agentId);
   }
 
-  /** Clears a finished or error item. Prompts and questions need an answer instead. */
+  /** Clears a finished, error or plans item. Prompts and questions need an answer instead. */
   dismiss(id: string): void {
     const item = this.deps.repos.needsYou.get(id);
     if (!item || item.resolvedAt) return;
@@ -138,6 +143,17 @@ export class NeedsYouService {
       );
       return;
     }
+    // Writing to the majordomo answers plans it's waiting on (to choose one, or ask
+    // more); not a message written before they were shown that waited in its queue.
+    if (e.type === 'message' && e.message.body.type === 'user' && !e.message.body.from) {
+      const written = e.message.body.queuedAt ?? e.message.createdAt;
+      this.resolve(
+        this.openFor(e.message.agentId, 'plans')
+          .filter((i) => written >= i.createdAt)
+          .map((i) => i.id),
+      );
+      return;
+    }
     if (e.type !== 'agent-event') return;
     const { agentId, event } = e;
     switch (event.kind) {
@@ -156,14 +172,42 @@ export class NeedsYouService {
         // The session ended (stopped, crashed): so did any question it was waiting on.
         if (event.status === 'stopped' || event.status === 'error') this.dropQuestions(agentId);
         break;
-      case 'turn_end':
+      case 'turn_end': {
         // A question can't outlive the turn that asked it.
         this.dropQuestions(agentId);
+        const plans = this.comparing.get(agentId);
+        this.comparing.delete(agentId);
         if (event.result === 'error')
           this.turnProblem(agentId, event.text ?? 'The turn ended with an error.');
+        else if (event.result === 'success' && plans)
+          this.add(agentId, { kind: 'plans', task: cut(plans, 300) });
         else if (event.result === 'success') this.finished(agentId);
         break;
+      }
     }
+  }
+
+  /**
+   * The majordomo's reply now under way compares plans for the person to
+   * choose from. When it ends, a "plans" item takes the place of "finished",
+   * and stays until they write to it (or dismiss it): looking at the chat
+   * isn't choosing.
+   */
+  plansComing(agentId: string, task: string): void {
+    this.comparing.set(agentId, task);
+  }
+
+  /** An issue is done: offers to archive the agents that worked on it (quietly: nothing is waiting on them). */
+  offerTidy(issue: IssueRef, agentIds: string[]): void {
+    // Done again (after rework): this offer replaces the last one for the issue.
+    const old = this.list().filter((i) => i.kind === 'tidy' && i.issue.id === issue.id);
+    this.resolve(
+      old.map((i) => i.id),
+      false,
+    );
+    const [first] = agentIds;
+    if (first) this.add(first, { kind: 'tidy', issue, agentIds }, false);
+    else if (old.length) this.publish();
   }
 
   /** Closes the agent's open questions, telling whoever waits that no answer came. */
@@ -264,6 +308,10 @@ export class NeedsYouService {
         return { title: `${name} hit an error`, body: oneLine(item.message, 200) };
       case 'done':
         return { title: `${name} finished`, body: plainText(item.summary, 200) };
+      case 'plans':
+        return { title: 'Plans are ready', body: `Choose one for: ${oneLine(item.task, 160)}` };
+      case 'tidy':
+        return { title: `${item.issue.id} is done`, body: 'Archive the agents that worked on it?' };
     }
   }
 

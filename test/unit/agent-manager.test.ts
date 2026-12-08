@@ -264,7 +264,7 @@ describe('AgentManager', () => {
     }
   });
 
-  it("holds the app's messages to the majordomo until its reply ends, then each starts its own", async () => {
+  it("queues every message to the majordomo while it's mid-reply; each then gets its own reply", async () => {
     const m = new AgentManager({
       repos,
       rooms: new RoomRegistry(repos.rooms),
@@ -274,29 +274,86 @@ describe('AgentManager', () => {
       leadDir: join(dir, 'majordomo'),
     });
     const lead = m.ensureLead();
-    const turnEnds = () => repos.messages.list(lead.id).filter((m) => m.body.type === 'turn_end').length;
+    const users = () => repos.messages.list(lead.id).filter((x) => x.body.type === 'user');
+    const turnEnds = () => repos.messages.list(lead.id).filter((x) => x.body.type === 'turn_end').length;
     await m.send(lead.id, PROMPTS.long);
     await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+
     let delivered = false;
     const report = m.send(lead.id, 'Pip finished.', { from: 'Pip' }).then(() => (delivered = true));
+    // The person's message waits too, but their send returns as soon as it's queued.
+    await m.send(lead.id, 'Also this.');
+    await m.send(lead.id, 'Never mind this one.');
     await new Promise((r) => setTimeout(r, 30));
     expect(delivered).toBe(false);
-    expect(repos.messages.list(lead.id).some((m) => m.body.type === 'user' && m.body.from)).toBe(false);
-    // The person's own message still steers it straight away.
-    await m.send(lead.id, 'Also this.');
-    expect(repos.messages.list(lead.id).filter((m) => m.body.type === 'user')).toHaveLength(2);
-
-    await m.interrupt(lead.id);
+    expect(users()).toHaveLength(1);
+    expect(m.queued(lead.id).map((q) => [q.text, q.from])).toEqual([
+      ['Pip finished.', 'Pip'],
+      ['Also this.', null],
+      ['Never mind this one.', null],
+    ]);
+    // Taken back: only the person's own.
+    const mine = m.queued(lead.id)[2]!;
+    expect(m.unqueue(lead.id, mine.id)).toBe('Never mind this one.');
+    expect(() => m.unqueue(lead.id, m.queued(lead.id)[0]!.id)).toThrow(/isn’t yours/);
+    // Ctrl+Enter: the reply under way stops, and this one goes first.
+    await m.send(lead.id, 'Right now.', { now: true });
     await report;
-    await until(() => turnEnds() >= 3);
+    await until(() => turnEnds() >= 4 && m.queued(lead.id).length === 0);
     const order = repos.messages
       .list(lead.id)
-      .filter((m) => m.body.type === 'turn_end' || (m.body.type === 'user' && m.body.from))
-      .map((m) => m.body.type);
-    // The report came after a reply ended, and got a reply of its own.
-    expect(order.indexOf('user')).toBeGreaterThan(0);
-    expect(order.slice(order.indexOf('user'))).toContain('turn_end');
+      .filter((x) => x.body.type === 'turn_end' || (x.body.type === 'user' && x.body.text !== PROMPTS.long))
+      .map((x) => (x.body.type === 'user' ? x.body.text : 'end'));
+    // The long reply ended (stopped), then each in order, each with a reply of its own.
+    expect(order).toEqual(['end', 'Right now.', 'end', 'Pip finished.', 'end', 'Also this.', 'end']);
+    expect(repos.messages.list(lead.id).find((x) => x.body.type === 'turn_end')?.body).toMatchObject({
+      result: 'interrupted',
+    });
+    const alsoMsg = users().find((x) => x.body.type === 'user' && x.body.text === 'Also this.')!;
+    expect(alsoMsg.body).toMatchObject({ queuedAt: expect.any(Number) });
     await m.shutdown();
+  });
+
+  it('keeps two quick Ctrl+Enter messages in the order they were sent', async () => {
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    await m.send(lead.id, PROMPTS.long);
+    await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+    await m.send(lead.id, 'Later.');
+    await Promise.all([m.send(lead.id, 'First.', { now: true }), m.send(lead.id, 'Second.', { now: true })]);
+    const texts = () =>
+      repos.messages
+        .list(lead.id)
+        .flatMap((x) => (x.body.type === 'user' && x.body.text !== PROMPTS.long ? [x.body.text] : []));
+    await until(() => texts().length === 3 && m.queued(lead.id).length === 0, 5000);
+    expect(texts()).toEqual(['First.', 'Second.', 'Later.']);
+    await m.shutdown();
+  });
+
+  it("keeps the person's queued words in the chat if the app closes first", async () => {
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    await m.send(lead.id, PROMPTS.long);
+    await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+    await m.send(lead.id, 'Do this next.');
+    await m.shutdown();
+    expect(repos.messages.list(lead.id).map((x) => x.body)).toContainEqual(
+      expect.objectContaining({ type: 'note', text: expect.stringMatching(/Not sent .*Do this next\./) }),
+    );
   });
 
   it("doesn't strand held messages when the majordomo's session can't start", async () => {

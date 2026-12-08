@@ -620,6 +620,15 @@ export class IssueTimeRepo {
     return toEntry(this.db.prepare('SELECT * FROM issue_entries WHERE id = ?').get(id) as EntryRow);
   }
 
+  /** Every entry, newest first. */
+  entries(limit = 500): IssueEntry[] {
+    return (
+      this.db
+        .prepare('SELECT * FROM issue_entries ORDER BY completed_at DESC, rowid DESC LIMIT ?')
+        .all(limit) as EntryRow[]
+    ).map(toEntry);
+  }
+
   /** Entries the majordomo hasn't been handed yet, oldest first. */
   unsent(): IssueEntry[] {
     return (

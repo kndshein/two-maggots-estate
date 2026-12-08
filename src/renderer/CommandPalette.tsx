@@ -1,0 +1,141 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useAgents } from './store/agents';
+import { useRooms } from './store/rooms';
+import { useView } from './store/view';
+
+interface Command {
+  label: string;
+  hint?: string;
+  run(): void;
+}
+
+/** Every word typed appears somewhere in the label, in any order. */
+export function matches(label: string, query: string): boolean {
+  const l = label.toLowerCase();
+  return query
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .every((w) => l.includes(w));
+}
+
+/** Ctrl+K: jump to an agent or a panel, or add a room or an agent. */
+export function CommandPalette() {
+  const open = useView((s) => s.palette);
+  const setPalette = useView((s) => s.setPalette);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPalette(!useView.getState().palette);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [setPalette]);
+
+  return open ? <Palette onClose={() => setPalette(false)} /> : null;
+}
+
+function Palette({ onClose }: { onClose: () => void }) {
+  const agents = useAgents((s) => s.agents);
+  const select = useAgents((s) => s.select);
+  const rooms = useRooms((s) => s.rooms);
+  const { show, add } = useView.getState();
+  const [query, setQuery] = useState('');
+  const [at, setAt] = useState(0);
+  const list = useRef<HTMLUListElement>(null);
+
+  const commands = useMemo<Command[]>(() => {
+    const roomName = (id: string | null) => rooms.find((r) => r.id === id)?.name;
+    const lead = agents.filter((a) => a.role === 'lead');
+    const workers = agents.filter((a) => a.role !== 'lead');
+    return [
+      ...[...lead, ...workers].map((a) => ({
+        label: a.name,
+        hint: a.role === 'lead' ? 'Majordomo' : roomName(a.roomId),
+        run: () => select(a.id),
+      })),
+      { label: 'Needs you', hint: 'Panel', run: () => show('needs-you') },
+      { label: 'Time', hint: 'Panel', run: () => show('time') },
+      { label: 'Add a room', hint: 'Action', run: () => add({ kind: 'room' }) },
+      ...rooms.map((r) => ({
+        label: `Add an agent to ${r.name}`,
+        hint: 'Action',
+        run: () => {
+          show(null);
+          add({ kind: 'agent', roomId: r.id });
+        },
+      })),
+    ];
+  }, [agents, rooms, select, show, add]);
+
+  const shown = commands.filter((c) => matches(`${c.label} ${c.hint ?? ''}`, query));
+  const current = Math.min(at, Math.max(0, shown.length - 1));
+
+  useEffect(() => {
+    list.current?.children[current]?.scrollIntoView({ block: 'nearest' });
+  }, [current]);
+
+  // Esc closes it wherever focus is, before the chat's Esc-to-interrupt hears it.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      onClose();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [onClose]);
+
+  const run = (c: Command | undefined) => {
+    if (!c) return;
+    onClose();
+    c.run();
+  };
+
+  return (
+    <div className="palette-backdrop" onMouseDown={onClose}>
+      <div
+        className="palette"
+        role="dialog"
+        aria-label="Command palette"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <input
+          autoFocus
+          value={query}
+          placeholder="Jump to an agent, or add a room or agent…"
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setAt(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown') setAt((current + 1) % Math.max(1, shown.length));
+            else if (e.key === 'ArrowUp') setAt((current - 1 + shown.length) % Math.max(1, shown.length));
+            else if (e.key === 'Enter') run(shown[current]);
+            else return;
+            e.preventDefault();
+          }}
+        />
+        <ul ref={list} role="listbox">
+          {shown.length === 0 && <li className="palette-empty">Nothing matches.</li>}
+          {shown.map((c, i) => (
+            <li
+              key={i}
+              role="option"
+              aria-selected={i === current}
+              className={i === current ? 'on' : ''}
+              onMouseEnter={() => setAt(i)}
+              onClick={() => run(c)}
+            >
+              <span>{c.label}</span>
+              {c.hint && <span className="palette-hint">{c.hint}</span>}
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}

@@ -1,12 +1,29 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import type { PermissionContext } from '../../shared/models';
+import { toolFile } from '../../shared/tool-input';
 import { attempt } from '../store/app';
 import type { PendingPermission } from '../store/chat';
 import { estate } from '../estate';
-import { toolTarget } from './tool-format';
+import { describePermission } from './permission-format';
+import { DiffView } from './ToolCard';
 
 export function PermissionPrompt({ p }: { p: PendingPermission }) {
   const [busy, setBusy] = useState(false);
-  const [showInput, setShowInput] = useState(false);
+  const [showRaw, setShowRaw] = useState(false);
+  // Undefined while main is asked; null if it couldn't say.
+  const [ctx, setCtx] = useState<PermissionContext | null | undefined>(undefined);
+
+  // Where it would act: main knows the agent's folder and whether the file exists.
+  useEffect(() => {
+    let current = true;
+    void estate
+      .invoke('permissions.context', { requestId: p.requestId })
+      .then((c) => current && setCtx(c))
+      .catch(() => current && setCtx(null));
+    return () => {
+      current = false;
+    };
+  }, [p.requestId]);
 
   const respond = async (allow: boolean) => {
     setBusy(true);
@@ -19,16 +36,47 @@ export function PermissionPrompt({ p }: { p: PendingPermission }) {
     setBusy(false);
   };
 
+  const view = describePermission(p.tool, p.input, ctx);
+  const body = view.body;
   return (
     <div className="permission" role="group" aria-label={`Permission request for ${p.tool}`}>
       <div className="permission-title">
-        Wants to use <strong>{p.tool}</strong>
-        <span className="permission-target">{toolTarget(p.tool, p.input)}</span>
+        <strong>{view.summary}</strong>
+        <span className="permission-tool">{p.tool}</span>
       </div>
-      <button className="link" onClick={() => setShowInput(!showInput)}>
-        {showInput ? 'Hide details' : 'Show details'}
-      </button>
-      {showInput && <pre>{JSON.stringify(p.input, null, 2)}</pre>}
+      {view.flags.length > 0 && (
+        <ul className="permission-flags">
+          {view.flags.map((f) => (
+            <li key={f}>{f}</li>
+          ))}
+        </ul>
+      )}
+      {body.kind === 'diff' && <DiffView parts={body.parts} file={toolFile(p.input)} />}
+      {body.kind === 'command' && (
+        <>
+          {body.description && (
+            <p className="permission-desc">
+              <span className="muted">The agent says:</span> {body.description}
+            </p>
+          )}
+          <pre className="permission-command">{body.command}</pre>
+          <p className="permission-note">
+            Flags are a quick check that can miss things: no flag doesn&apos;t mean it&apos;s safe. Read the
+            command.
+          </p>
+        </>
+      )}
+      {body.kind === 'text' && (
+        <p className="permission-desc">
+          {body.label}: <code>{body.text}</code>
+        </p>
+      )}
+      {(body.kind === 'raw' || showRaw) && <pre>{JSON.stringify(p.input, null, 2)}</pre>}
+      {body.kind !== 'raw' && (
+        <button className="link" onClick={() => setShowRaw(!showRaw)}>
+          {showRaw ? 'Hide the full request' : 'Show the full request'}
+        </button>
+      )}
       <div className="permission-actions">
         <button className="btn allow" disabled={busy} onClick={() => void respond(true)}>
           Allow

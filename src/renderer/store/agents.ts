@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import type { AgentStatus } from '../../shared/agent-events';
 import type { Agent } from '../../shared/models';
-import { useNeedsYou } from './needs-you';
+import { useView } from './view';
 
 interface AgentsState {
   agents: Agent[];
@@ -25,9 +25,9 @@ export const useAgents = create<AgentsState>((set) => ({
     })),
   setStatus: (agentId, status) =>
     set((s) => ({ agents: s.agents.map((a) => (a.id === agentId ? { ...a, status } : a)) })),
-  // Picking an agent shows its chat, so the Needs-you panel closes.
+  // Picking an agent shows its chat, so any panel closes.
   select: (selectedId) => {
-    useNeedsYou.getState().setOpen(false);
+    useView.getState().show(null);
     set({ selectedId });
   },
 }));

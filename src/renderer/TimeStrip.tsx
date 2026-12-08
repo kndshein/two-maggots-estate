@@ -14,17 +14,22 @@ export function formatMs(ms: number): string {
   return h ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m`;
 }
 
-export function TimeStrip() {
-  const issues = useAppState((s) => s.issueTimes);
-  const [open, setOpen] = useState<string | null>(null);
+/** The clock for showing open time: only an agent at work makes it grow between updates from main. */
+export function useTimeNow(issues: IssueTime[]): number {
   const [now, setNow] = useState(() => Date.now());
   const growing = issues.some((t) => t.growing);
-  // Only an agent at work makes the time grow between updates from main.
   useEffect(() => {
     if (!growing) return;
     const timer = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, [growing]);
+  return now;
+}
+
+export function TimeStrip() {
+  const issues = useAppState((s) => s.issueTimes);
+  const [open, setOpen] = useState<string | null>(null);
+  const now = useTimeNow(issues);
 
   // Gone from the list (done) closes it, so rework later doesn't pop it open again.
   const shown = issues.find((t) => t.issue.id === open);
@@ -48,6 +53,32 @@ export function TimeStrip() {
 }
 
 function TimePanel({ time, now, onClose }: { time: IssueTime; now: number; onClose: () => void }) {
+  return (
+    <div className="time-panel" role="dialog" aria-label={`Time for ${time.issue.id}`}>
+      <div className="time-panel-head">
+        <IssueLink issue={time.issue} />
+        <button className="icon" aria-label="Close" onClick={onClose}>
+          ×
+        </button>
+      </div>
+      <TimeControls time={time} now={now} />
+    </div>
+  );
+}
+
+export function IssueLink({ issue }: { issue: IssueTime['issue'] }) {
+  return (
+    <span>
+      <a href={issue.url} target="_blank" rel="noreferrer">
+        {issue.id}
+      </a>{' '}
+      {issue.title}
+    </span>
+  );
+}
+
+/** An open issue's time, the manual buttons, and Done. */
+export function TimeControls({ time, now }: { time: IssueTime; now: number }) {
   const [busy, setBusy] = useState(false);
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -56,23 +87,10 @@ function TimePanel({ time, now, onClose }: { time: IssueTime; now: number; onClo
   };
   const adjust = (minutes: number) =>
     run(() => estate.invoke('time.adjust', { issueId: time.issue.id, minutes }));
-  const done = () =>
-    run(async () => {
-      await estate.invoke('time.done', { issueId: time.issue.id });
-      onClose();
-    });
+  const done = () => run(() => estate.invoke('time.done', { issueId: time.issue.id }));
 
   return (
-    <div className="time-panel" role="dialog" aria-label={`Time for ${time.issue.id}`}>
-      <div className="time-panel-head">
-        <a href={time.issue.url} target="_blank" rel="noreferrer">
-          {time.issue.id}
-        </a>{' '}
-        {time.issue.title}
-        <button className="icon" aria-label="Close" onClick={onClose}>
-          ×
-        </button>
-      </div>
+    <>
       <p className="time-total">
         {formatMs(issueMs(time, now))}
         {time.adjustMs !== 0 && (
@@ -106,6 +124,6 @@ function TimePanel({ time, now, onClose }: { time: IssueTime; now: number; onClo
         The majordomo marks the issue done in Linear and logs this time, one Harvest entry per day worked.
         Work on it after that is logged separately.
       </p>
-    </div>
+    </>
   );
 }

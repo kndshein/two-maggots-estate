@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.10.0 — Clearer permission prompts
+
+- Permission prompts say in plain words what the agent wants to do: create, overwrite or edit a file (named relative to its own folder), run a command, fetch a site, or use a connector. The change shows up front (the diff, the file's contents, or the full command with the agent's description); the raw request is a click away.
+- Prompts flag what deserves a second look: a file outside the agent's folder (with its full path), replacing a whole file, and commands that delete files, push, force-push, discard work or rewrite git history, change things on GitHub, reach the network, or publish a package. They say the flags are a quick check that can miss things, and label a command's description as the agent's own words. Still Allow or Deny, once per request.
+- Ctrl+Enter to the Majordomo now stops the reply under way (cancelling any prompt or question it was waiting on) and sends yours next, ahead of the queue; two in a row keep their order. Steering it instead left Claude to decide whether the message joined that reply, which could count a queued report toward the wrong one.
+- `npm audit`: the Claude SDK's webhook helper is updated (1.4.2), which drops a vulnerable signing library. The warnings left are in build tools only; see Known issues.
+
+## 0.9.0 — The Majordomo's queue, a command palette, and the Time tab
+
+- **The Majordomo takes one message at a time.** While it's replying, Enter queues your message (agents' reports and the app's messages queue too); each goes in when the reply ends and gets a reply of its own. The queue shows under the chat, and × takes one of yours back to edit. Ctrl+Enter sends now instead, steering the reply under way, as in Claude Code. If the app closes first, your queued words stay in the chat, marked unsent.
+- Because each reply now answers one message, the app knows exactly which reply compared the plans and which issue a reply counts toward. A reply you queued while the comparison was still being written doesn't count as choosing a plan.
+- **Ctrl+K command palette:** jump to an agent, Needs you or Time, or add a room or an agent to a room.
+- **Time tab** in the sidebar: today's total, every issue with open time (with the manual buttons and Done), and what's been handed to the Majordomo to log, one line per day.
+- Each agent's chat shows the Linear issue it's on, linked, with its time so far.
+- **Plans ready** in Needs you (with a notification) when the Majordomo's comparison waits for your choice, until you reply. It replaces that reply's "finished" item.
+- When an issue is done, Needs you offers to archive the agents that worked on it. Their branches, commits and chats are kept.
+- A half-typed message stays in its chat when you switch agents, and across restarts.
+- Diffs in tool cards have syntax colours (highlight.js, through lowlight).
+
 ## 0.8.0 — The app keeps the time per issue
 
 - The app keeps the time per Linear issue, instead of timing each task. It counts an agent working on the issue (not while it waits on a permission prompt), the Majordomo's replies about the issue (not its other replies, even while the issue waits on you), and you while the window is in front with the issue's chat open: an agent's on it, or the Majordomo's while the issue waits on you, from when the Majordomo hears back about it until your next message about it. Your messages about the issue count too; the Majordomo says which issue each is about (a new `about_issue` tool, or `plan` and `delegate` with the issue).

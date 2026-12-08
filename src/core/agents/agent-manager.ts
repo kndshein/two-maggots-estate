@@ -6,7 +6,10 @@
 // room, gets the app's tools, and doesn't count toward the cap. Workers can be
 // moved between rooms.
 
-import { mkdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync } from 'node:fs';
+import { toolFile } from '../../shared/tool-input';
+import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
 import type { RoomRegistry } from '../rooms/room-registry';
@@ -23,10 +26,19 @@ import type {
   PermissionDecision,
   PermissionMode,
 } from '../engines/types';
-import type { Agent, ChatMessage, MessageBody, Room } from '../../shared/models';
+import type {
+  Agent,
+  ChatMessage,
+  MessageBody,
+  PermissionContext,
+  QueuedMessage,
+  Room,
+} from '../../shared/models';
 
 interface PendingPermission {
   agentId: string;
+  tool: string;
+  input: unknown;
   resolve: (d: PermissionDecision) => void;
 }
 
@@ -79,6 +91,10 @@ Agents and rooms:
 export interface SendOptions {
   /** Who sent it when it isn't the person (the majordomo, a worker reporting, the app). */
   from?: string;
+  /** To the majordomo mid-reply: stop that reply and send this straight after, ahead of the queue. */
+  now?: boolean;
+  /** When the person wrote it, if it waited in the majordomo's queue. */
+  queuedAt?: number;
   /** Called once it's in the agent's transcript and on its way: for the majordomo, maybe after a wait. */
   onDeliver?: () => void;
 }
@@ -106,15 +122,18 @@ export class AgentManager {
   /** Agents waiting for a free slot, oldest first, with what they were sent. */
   private queue: Array<{ agentId: string; texts: string[] }> = [];
   /**
-   * Messages to the majordomo from the app or its agents (reports, the Done
-   * button) that came while it was mid-reply, oldest first. The engine decides
-   * whether a message sent mid-reply joins that reply or starts the next one,
-   * and the app can't tell which; held back, each starts a reply of its own, so
-   * what that reply is about (its issue, the plans it compares) is known.
+   * The majordomo's queue: messages that came while it was mid-reply, oldest
+   * first, the person's and the app's alike. The engine decides whether a
+   * message sent mid-reply joins that reply or starts the next one, and the app
+   * can't tell which; queued, each starts a reply of its own, so what that reply
+   * is about (its issue, the plans it compares) is known. The person can still
+   * jump the queue (`now`): the reply under way stops and theirs goes next.
    */
   private held: Array<{
+    id: string;
     text: string;
     opts: SendOptions;
+    queuedAt: number;
     resolve: () => void;
     reject: (err: Error) => void;
   }> = [];
@@ -270,15 +289,70 @@ export class AgentManager {
   }
 
   /**
-   * Sends a message. Mid-turn it steers; otherwise it starts a turn, or waits
-   * in the queue while the engine is at its cap.
+   * Sends a message. Mid-turn it steers (the majordomo queues it instead, or
+   * with `now` stops its reply and takes it next); otherwise it starts a turn,
+   * or waits in the queue while the engine is at its cap. A queued message
+   * from the person resolves once queued; one from the app or an agent once
+   * delivered.
    */
   async send(agentId: string, text: string, opts: SendOptions = {}): Promise<void> {
     const agent = this.requireAgent(agentId);
-    if (agent.role === 'lead' && opts.from && (this.running.has(agentId) || this.held.length)) {
-      return new Promise((resolve, reject) => this.held.push({ text, opts, resolve, reject }));
+    if (agent.role === 'lead' && (this.running.has(agentId) || this.held.length)) {
+      const done = new Promise<void>((resolve, reject) => {
+        const entry = { id: randomUUID(), text, opts, queuedAt: Date.now(), resolve, reject };
+        // Sent now: first in line, and the reply under way stops for it. (Steering
+        // it instead would leave the engine to decide whether it joins that reply
+        // or starts the next, and the app couldn't tell which.)
+        if (opts.now) {
+          // Behind any other sent-now messages, so a quick second one doesn't jump the first.
+          const after = this.held.findIndex((h) => !h.opts.now);
+          this.held.splice(after < 0 ? this.held.length : after, 0, entry);
+        } else this.held.push(entry);
+      });
+      this.publishQueue(agentId);
+      if (opts.now) {
+        if (this.running.has(agentId)) {
+          // It's queued either way: a failed stop mustn't look like a failed send
+          // (the person would send it again). The reply then just ends as usual.
+          await this.interrupt(agentId).catch(() => undefined);
+        } else this.releaseHeld(agentId);
+      }
+      if (!opts.from) {
+        // The person's own message: it's queued, which is all they wait for.
+        done.catch(() => undefined);
+        return;
+      }
+      return done;
     }
     return this.deliver(agent, text, opts);
+  }
+
+  /** What's waiting in the majordomo's queue, oldest first. */
+  queued(agentId: string): QueuedMessage[] {
+    if (this.deps.repos.agents.get(agentId)?.role !== 'lead') return [];
+    return this.held.map((h) => ({
+      id: h.id,
+      text: h.text,
+      from: h.opts.from ?? null,
+      queuedAt: h.queuedAt,
+    }));
+  }
+
+  /** Takes one of the person's queued messages back (to edit it, say). Returns its text. */
+  unqueue(agentId: string, id: string): string {
+    if (this.deps.repos.agents.get(agentId)?.role !== 'lead')
+      throw new Error('Only the majordomo has a queue.');
+    const i = this.held.findIndex((h) => h.id === id);
+    const h = this.held[i];
+    if (!h || h.opts.from) throw new Error('That message has already gone, or isn’t yours to take back.');
+    this.held.splice(i, 1);
+    h.resolve();
+    this.publishQueue(agentId);
+    return h.text;
+  }
+
+  private publishQueue(agentId: string): void {
+    this.deps.hub.publish({ type: 'queue-changed', agentId, queued: this.queued(agentId) });
   }
 
   /** The app is shutting down: messages that fail now are sent again on the next start. */
@@ -288,7 +362,12 @@ export class AgentManager {
 
   private async deliver(agent: Agent, text: string, opts: SendOptions): Promise<void> {
     const agentId = agent.id;
-    const userMsg: MessageBody = opts.from ? { type: 'user', text, from: opts.from } : { type: 'user', text };
+    const userMsg: MessageBody = {
+      type: 'user',
+      text,
+      ...(opts.from ? { from: opts.from } : {}),
+      ...(opts.queuedAt ? { queuedAt: opts.queuedAt } : {}),
+    };
     if (this.inTerminal.has(agentId)) {
       throw new Error(`${agent.name} is open in the terminal. Close the terminal to chat here again.`);
     }
@@ -480,6 +559,27 @@ export class AgentManager {
     this.publishAgents();
   }
 
+  /**
+   * Where an open permission request would act, for the prompt: the agent's
+   * folder, and the file it names, relative to that folder (null if outside it)
+   * and whether it exists yet.
+   */
+  permissionContext(requestId: string): PermissionContext | null {
+    const p = this.pending.get(requestId);
+    const agent = p && this.deps.repos.agents.get(p.agentId);
+    if (!p || !agent) return null;
+    const cwd =
+      agent.role === 'lead'
+        ? (this.deps.leadDir ?? null)
+        : (agent.worktreePath ?? this.roomOf(agent)?.path ?? null);
+    const named = toolFile(p.input);
+    if (!cwd || !named) return { cwd, file: null };
+    const path = resolvePath(cwd, named);
+    const rel = relative(cwd, path);
+    const inside = rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+    return { cwd, file: { path, relative: inside ? rel : null, exists: existsSync(path) } };
+  }
+
   respondPermission(requestId: string, decision: PermissionDecision): void {
     const p = this.pending.get(requestId);
     if (!p) throw new Error('That permission request is no longer open.');
@@ -530,7 +630,13 @@ export class AgentManager {
   async shutdown(): Promise<void> {
     this.closing = true;
     this.queue = [];
-    for (const h of this.held.splice(0)) h.reject(new Error('Two Maggots Estate is closing.'));
+    const lead = this.lead();
+    for (const h of this.held.splice(0)) {
+      // The person's words aren't lost: they stay in the chat, marked unsent.
+      if (!h.opts.from && lead)
+        this.note(lead.id, `Not sent (the app closed while it was queued): ${h.text}`);
+      h.reject(new Error('Two Maggots Estate is closing.'));
+    }
     await Promise.all([...this.live.keys()].map((id) => this.stop(id).catch(() => undefined)));
     await Promise.allSettled([...this.pumps]);
   }
@@ -540,6 +646,7 @@ export class AgentManager {
     if (this.running.has(agentId) || this.deps.repos.agents.get(agentId)?.role !== 'lead') return;
     const next = this.held.shift();
     if (!next) return;
+    this.publishQueue(agentId);
     if (this.closing) {
       next.reject(new Error('Two Maggots Estate is closing.'));
       return this.releaseHeld(agentId);
@@ -551,7 +658,12 @@ export class AgentManager {
       next.reject(err as Error);
       return;
     }
-    this.deliver(agent, next.text, next.opts).then(next.resolve, (err: Error) => {
+    // The person's queued message carries when they wrote it: a plan only counts as
+    // chosen by a message written after its comparison was shown.
+    const opts = next.opts.from ? next.opts : { ...next.opts, queuedAt: next.queuedAt };
+    this.deliver(agent, next.text, opts).then(next.resolve, (err: Error) => {
+      if (!next.opts.from)
+        this.note(agentId, `Couldn't send your queued message (${err.message}): ${next.text}`);
       next.reject(err);
       // Its failure mustn't strand the ones after it.
       this.releaseHeld(agentId);
@@ -693,7 +805,12 @@ export class AgentManager {
         logsTime: agent.role === 'lead',
         onPermission: (req) =>
           new Promise<PermissionDecision>((resolve) => {
-            this.pending.set(req.requestId, { agentId: req.agentId, resolve });
+            this.pending.set(req.requestId, {
+              agentId: req.agentId,
+              tool: req.tool,
+              input: req.input,
+              resolve,
+            });
           }),
       }),
     };

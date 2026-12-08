@@ -1,20 +1,21 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { sendsMessage } from '../../src/renderer/chat/composer-keys';
+import { sendKey } from '../../src/renderer/chat/composer-keys';
 import { Markdown } from '../../src/renderer/chat/Markdown';
 
 const md = (text: string) => renderToStaticMarkup(createElement(Markdown, { text }));
 
 describe('message box keys', () => {
-  it('sends on Enter and leaves Shift+Enter for a new line', () => {
-    expect(sendsMessage({ key: 'Enter', shiftKey: false, isComposing: false })).toBe(true);
-    expect(sendsMessage({ key: 'Enter', shiftKey: true, isComposing: false })).toBe(false);
-    expect(sendsMessage({ key: 'a', shiftKey: false, isComposing: false })).toBe(false);
+  it('sends on Enter, sends now on Ctrl+Enter, and leaves Shift+Enter for a new line', () => {
+    expect(sendKey({ key: 'Enter', shiftKey: false, isComposing: false })).toBe('send');
+    expect(sendKey({ key: 'Enter', shiftKey: false, ctrlKey: true, isComposing: false })).toBe('now');
+    expect(sendKey({ key: 'Enter', shiftKey: true, isComposing: false })).toBeNull();
+    expect(sendKey({ key: 'a', shiftKey: false, isComposing: false })).toBeNull();
   });
 
   it('lets Enter finish a character being composed (IME) instead of sending', () => {
-    expect(sendsMessage({ key: 'Enter', shiftKey: false, isComposing: true })).toBe(false);
+    expect(sendKey({ key: 'Enter', shiftKey: false, isComposing: true })).toBeNull();
   });
 });
 

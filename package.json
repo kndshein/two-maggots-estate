@@ -1,7 +1,7 @@
 {
   "name": "two-maggots-estate",
   "productName": "Two Maggots Estate",
-  "version": "0.8.0",
+  "version": "0.10.0",
   "private": true,
   "description": "Run several coding agents at once in a cozy community hall.",
   "keywords": [],
@@ -59,6 +59,8 @@
     "@xterm/xterm": "6.0.0",
     "better-sqlite3": "13.2.0",
     "electron-squirrel-startup": "^1.0.1",
+    "hast-util-to-jsx-runtime": "2.3.7",
+    "lowlight": "3.3.0",
     "node-pty": "1.1.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",

@@ -163,6 +163,32 @@ describe('plan first, then Claude works', () => {
     );
   });
 
+  it('a reply queued while the comparison was being written doesn’t count, though it arrives after', async () => {
+    const garden = repos.rooms.list()[0]!;
+    const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
+    const d = repos.delegations.create({
+      leadAgentId: majordomo.id,
+      workerAgentId: pip.id,
+      goalId: 'g',
+      task: 'Plan',
+      phase: 'plan',
+    });
+    repos.delegations.finish(d.id, 'done', 'Plan A');
+    repos.messages.add(majordomo.id, { type: 'user', text: 'Pip finished the plan.', from: 'Pip' });
+    repos.delegations.markReported([d.id], Date.now());
+    const typed = Date.now();
+    await new Promise((r) => setTimeout(r, 5));
+    repos.messages.add(majordomo.id, { type: 'turn_end', result: 'success' });
+    // Delivered from the queue after the comparison ended, but written during it.
+    repos.messages.add(majordomo.id, { type: 'user', text: 'Go with Pip.', queuedAt: typed });
+    await expect(lead.delegate({ agent: pip.id, task: 'Build it' })).rejects.toThrow(
+      /seen a plan and replied/,
+    );
+    await new Promise((r) => setTimeout(r, 5));
+    await personSays('Yes, go with Pip.');
+    await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);
+  });
+
   it('lets a short, direct command through, to Claude only', async () => {
     await expect(lead.delegate({ room: 'Garden', task: PROMPTS.hello, direct: true })).resolves.toMatch(
       /Delegated to Pip/,
@@ -228,6 +254,10 @@ describe('plan first, then Claude works', () => {
     );
     await new Promise((r) => setTimeout(r, 5));
     await personSays('Go with Pip.');
+    // It may wait in the majordomo's queue: the majordomo only acts on it once it's in.
+    await until(() =>
+      repos.messages.list(majordomo.id).some((m) => m.body.type === 'user' && m.body.text === 'Go with Pip.'),
+    );
     await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);
   });
 

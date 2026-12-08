@@ -82,8 +82,33 @@ export function createApp(opts: {
 
   // The majordomo is always there, and it alone gets the app's tools.
   const needsYou = new NeedsYouService({ repos, hub, agents, notify: (n) => opts.notify?.(n) });
-  const time = new TimeKeeper({ repos, agents, hub });
-  const lead = new LeadService({ agents, repos, rooms, time, ask: (id, q, o) => needsYou.ask(id, q, o) });
+  const time = new TimeKeeper({
+    repos,
+    agents,
+    hub,
+    // Its agents can go: the ones that worked on it last and aren't still at it (rework).
+    onDone: (issue) =>
+      needsYou.offerTidy(
+        issue,
+        agents
+          .list()
+          .filter(
+            (a) =>
+              a.role !== 'lead' &&
+              !agents.isBusy(a.id) &&
+              repos.delegations.list({ workerAgentId: a.id })[0]?.issue?.id === issue.id,
+          )
+          .map((a) => a.id),
+      ),
+  });
+  const lead = new LeadService({
+    agents,
+    repos,
+    rooms,
+    time,
+    ask: (id, q, o) => needsYou.ask(id, q, o),
+    plansComing: (id, task) => needsYou.plansComing(id, task),
+  });
   agents.setLeadTools(() => lead.tools());
   agents.ensureLead();
 
