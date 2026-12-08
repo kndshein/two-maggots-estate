@@ -18,6 +18,7 @@ import {
   type IssueRef,
   type IssueTime,
   type NeedsYouItem,
+  type PermissionContext,
   type QueuedMessage,
   type TimeHistory,
   type Room,
@@ -98,6 +99,8 @@ export const schemas = {
       z.object({ behavior: z.literal('deny'), message: z.string().max(2000) }),
     ]),
   }),
+  /** Where an open permission request would act (its file, inside the agent's folder or not). */
+  'permissions.context': z.object({ requestId: id }),
   'engines.loginStatus': z.object({ refresh: z.boolean().optional() }),
   'time.list': z.object({}),
   'time.history': z.object({}),
@@ -158,6 +161,7 @@ export interface Outputs {
   'terminal.close': void;
   'terminal.list': OpenTerminal[];
   'permissions.respond': void;
+  'permissions.context': PermissionContext | null;
   'engines.loginStatus': EngineLogin[];
   'time.list': IssueTime[];
   'time.history': TimeHistory;

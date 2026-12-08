@@ -296,28 +296,44 @@ describe('AgentManager', () => {
     const mine = m.queued(lead.id)[2]!;
     expect(m.unqueue(lead.id, mine.id)).toBe('Never mind this one.');
     expect(() => m.unqueue(lead.id, m.queued(lead.id)[0]!.id)).toThrow(/isn’t yours/);
-    // Ctrl+Enter: straight in, steering the reply under way.
-    await m.send(lead.id, 'Steer now.', { now: true });
-    expect(users().map((x) => x.body.type === 'user' && x.body.text)).toContain('Steer now.');
-
-    await m.interrupt(lead.id);
+    // Ctrl+Enter: the reply under way stops, and this one goes first.
+    await m.send(lead.id, 'Right now.', { now: true });
     await report;
     await until(() => turnEnds() >= 4 && m.queued(lead.id).length === 0);
     const order = repos.messages
       .list(lead.id)
       .filter((x) => x.body.type === 'turn_end' || (x.body.type === 'user' && x.body.text !== PROMPTS.long))
       .map((x) => (x.body.type === 'user' ? x.body.text : 'end'));
-    // In order, each queued one only after a reply ended, and each followed by its own.
-    const pip = order.indexOf('Pip finished.');
-    const also = order.indexOf('Also this.');
-    expect(pip).toBeGreaterThan(0);
-    expect(also).toBeGreaterThan(pip + 1);
-    for (const i of [pip, also]) {
-      expect(order[i - 1]).toBe('end');
-      expect(order[i + 1]).toBe('end');
-    }
+    // The long reply ended (stopped), then each in order, each with a reply of its own.
+    expect(order).toEqual(['end', 'Right now.', 'end', 'Pip finished.', 'end', 'Also this.', 'end']);
+    expect(repos.messages.list(lead.id).find((x) => x.body.type === 'turn_end')?.body).toMatchObject({
+      result: 'interrupted',
+    });
     const alsoMsg = users().find((x) => x.body.type === 'user' && x.body.text === 'Also this.')!;
     expect(alsoMsg.body).toMatchObject({ queuedAt: expect.any(Number) });
+    await m.shutdown();
+  });
+
+  it('keeps two quick Ctrl+Enter messages in the order they were sent', async () => {
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    await m.send(lead.id, PROMPTS.long);
+    await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+    await m.send(lead.id, 'Later.');
+    await Promise.all([m.send(lead.id, 'First.', { now: true }), m.send(lead.id, 'Second.', { now: true })]);
+    const texts = () =>
+      repos.messages
+        .list(lead.id)
+        .flatMap((x) => (x.body.type === 'user' && x.body.text !== PROMPTS.long ? [x.body.text] : []));
+    await until(() => texts().length === 3 && m.queued(lead.id).length === 0, 5000);
+    expect(texts()).toEqual(['First.', 'Second.', 'Later.']);
     await m.shutdown();
   });
 

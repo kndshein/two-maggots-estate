@@ -1,5 +1,9 @@
 // Short labels for tool calls: "Edit src/app.ts", "Bash npm test".
 
+import { toolFile } from '../../shared/tool-input';
+
+export { toolFile };
+
 function str(input: unknown, key: string): string | undefined {
   if (!input || typeof input !== 'object') return undefined;
   const v = (input as Record<string, unknown>)[key];
@@ -14,11 +18,6 @@ function shortPath(p: string): string {
 function clip(s: string, max = 80): string {
   const one = s.replace(/\s+/g, ' ').trim();
   return one.length > max ? `${one.slice(0, max)}…` : one;
-}
-
-/** The file a tool call works on: Claude's names, then Antigravity's. */
-export function toolFile(input: unknown): string | undefined {
-  return str(input, 'file_path') ?? str(input, 'notebook_path') ?? str(input, 'Path');
 }
 
 /** The thing a tool call acts on, for the collapsed one-line card. */

@@ -384,7 +384,8 @@ export function ChatView({ agent }: { agent: Agent }) {
       {isLead && queued.length > 0 && tab === 'chat' && (
         <div className="queue" aria-label="Queued for the majordomo">
           <div className="queue-head">
-            Queued: each goes in when the majordomo finishes its reply. Ctrl+Enter sends now instead.
+            Queued: each goes in when the majordomo finishes its reply. Ctrl+Enter stops the reply and sends
+            yours now instead.
           </div>
           {queued.map((q) => (
             <div key={q.id} className="queue-item">
@@ -423,7 +424,7 @@ ${d}`
           value={draft}
           placeholder={
             busy && isLead
-              ? 'It’s replying: Enter queues your message, Ctrl+Enter sends it now (Shift+Enter for a new line)'
+              ? 'It’s replying: Enter queues your message, Ctrl+Enter stops the reply and sends it now (Shift+Enter for a new line)'
               : busy
                 ? 'Steer it while it works… (Enter to send, Shift+Enter for a new line)'
                 : `Message ${agent.name}… (Enter to send, Shift+Enter for a new line)`

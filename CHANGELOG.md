@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.0 — Clearer permission prompts
+
+- Permission prompts say in plain words what the agent wants to do: create, overwrite or edit a file (named relative to its own folder), run a command, fetch a site, or use a connector. The change shows up front (the diff, the file's contents, or the full command with the agent's description); the raw request is a click away.
+- Prompts flag what deserves a second look: a file outside the agent's folder (with its full path), replacing a whole file, and commands that delete files, push, force-push, discard work or rewrite git history, change things on GitHub, reach the network, or publish a package. They say the flags are a quick check that can miss things, and label a command's description as the agent's own words. Still Allow or Deny, once per request.
+- Ctrl+Enter to the Majordomo now stops the reply under way (cancelling any prompt or question it was waiting on) and sends yours next, ahead of the queue; two in a row keep their order. Steering it instead left Claude to decide whether the message joined that reply, which could count a queued report toward the wrong one.
+- `npm audit`: the Claude SDK's webhook helper is updated (1.4.2), which drops a vulnerable signing library. The warnings left are in build tools only; see Known issues.
+
 ## 0.9.0 — The Majordomo's queue, a command palette, and the Time tab
 
 - **The Majordomo takes one message at a time.** While it's replying, Enter queues your message (agents' reports and the app's messages queue too); each goes in when the reply ends and gets a reply of its own. The queue shows under the chat, and × takes one of yours back to edit. Ctrl+Enter sends now instead, steering the reply under way, as in Claude Code. If the app closes first, your queued words stay in the chat, marked unsent.

@@ -33,6 +33,16 @@ export interface Agent {
   archivedAt: number | null;
 }
 
+/**
+ * Where an open permission request would act: the agent's folder, and the file
+ * the tool names, relative to that folder (null when outside it) and whether
+ * it exists yet.
+ */
+export interface PermissionContext {
+  cwd: string | null;
+  file: { path: string; relative: string | null; exists: boolean } | null;
+}
+
 /** A message waiting in the majordomo's queue. `from` is null for the person's own. */
 export interface QueuedMessage {
   id: string;

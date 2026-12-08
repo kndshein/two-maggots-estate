@@ -78,6 +78,7 @@ function handlers(app: App): Handlers {
       requestId: string;
       decision: { behavior: 'allow' } | { behavior: 'deny'; message: string };
     }) => agents.respondPermission(input.requestId, input.decision),
+    'permissions.context': (input: { requestId: string }) => agents.permissionContext(input.requestId),
     'engines.loginStatus': (input: { refresh?: boolean }) =>
       input.refresh ? app.refreshLogins() : app.logins(),
     'time.list': () => app.time.list(),
