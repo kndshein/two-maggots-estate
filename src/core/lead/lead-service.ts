@@ -136,8 +136,12 @@ export class LeadService {
    * take a while, and a second delegate meanwhile mustn't take the same space.
    */
   private reserved = new Map<string, Set<string>>();
-  /** Per room, the queued work the majordomo was last told could start (announceFreeSlots). */
-  private announced = new Map<string, string>();
+  /**
+   * Per room, the queued work the majordomo was told could start
+   * (announceFreeSlots): not again until the room fills up or its queue
+   * changes (work starts, is dropped or moved).
+   */
+  private announced = new Map<string, Set<string>>();
   /** Queued work being started: a second Start mustn't run it twice. */
   private starting = new Set<string>();
 
@@ -417,33 +421,38 @@ export class LeadService {
    * Tells the majordomo when a room's next queued work could start (all of
    * delegate's checks pass, so the room and its engine have space), for it to
    * ask the person: it never starts on its own. Work that can't start (its
-   * agent archived, say) is passed over, and checks stop at the first that
-   * would. One message per work becoming startable: not again for the same
-   * work until it starts, is dropped or moved, or the room fills up and frees.
+   * agent archived or busy, say) is passed over, and checks stop at the first
+   * that would. One message per work becoming startable: not again for the
+   * same work until the room's queue changes (work starts, is dropped or
+   * moved) or the room fills up and frees. After a restart it's told again.
    */
   announceFreeSlots(): void {
     const { agents, repos } = this.deps;
+    for (const room of this.deps.rooms.list()) if (this.full(room)) this.announced.delete(room.id);
     const lead = agents.lead();
     // Not until it can take the message: its engine's sign-in is checked after startup (and re-checks then).
     if (!lead || !agents.engines().find((e) => e.id === lead.engine)?.ready) return;
+    // Still waiting in its queue (it's mid-reply): not again.
+    const held = agents.queued(lead.id).map((m) => m.text);
     for (const room of this.deps.rooms.list()) {
-      if (this.full(room)) {
-        this.announced.delete(room.id);
-        continue;
-      }
+      if (this.full(room)) continue;
       const queue = repos.workQueue.list(room.id);
       const next = queue.find((q) => this.startable(q));
-      if (!next || this.announced.get(room.id) === next.id) continue;
-      this.announced.set(room.id, next.id);
+      const told = this.announced.get(room.id) ?? new Set<string>();
+      if (!next || told.has(next.id)) continue;
+      const id = `(queued id ${next.id})`;
+      told.add(next.id);
+      this.announced.set(room.id, told);
+      if (held.some((t) => t.includes(id))) continue;
       const more = queue.length - 1;
       const text = [
-        `A slot is free in ${room.name}: ${next.args.issue.id} "${clip(next.args.issue.title, 120)}" is next in its queue${next.position > 1 ? ' that can start' : ''} (queued id ${next.id})`,
+        `A slot is free in ${room.name}: ${next.args.issue.id} "${clip(next.args.issue.title, 120)}" is next in its queue${next.position > 1 ? ' that can start' : ''} ${id}`,
         more ? `, and ${more} more ${more === 1 ? 'is' : 'are'} queued` : '',
         '. Ask the person whether to start it, and call start_queued only if they say yes.',
       ].join('');
       agents.send(lead.id, text, { from: 'Two Maggots Estate' }).catch(() => {
         // Not delivered (the app is closing, say): tell it on the next re-check.
-        if (this.announced.get(room.id) === next.id) this.announced.delete(room.id);
+        this.announced.get(room.id)?.delete(next.id);
       });
     }
   }
@@ -487,13 +496,15 @@ export class LeadService {
     let out: string;
     try {
       out = await this.dispatch(this.argsOf(q), { goalId: q.args.goalId, queued: q, anyway: opts.anyway });
+      // Its queue changed: the majordomo hears about what's next now, even if it heard of it before.
+      this.announced.delete(q.roomId);
     } finally {
       this.starting.delete(id);
       this.changed();
     }
     const lead = agents.lead();
     if (opts.by === 'person' && lead) {
-      // Not awaited: it waits while the majordomo is mid-reply, and the button shouldn't.
+      // Not awaited: it waits while the majordomo is mid-reply, and the person's request (from the app) shouldn't.
       agents
         .send(lead.id, `The person started queued work on ${q.args.issue.id} in ${room.name}.\n\n${out}`, {
           from: 'Two Maggots Estate',
@@ -507,6 +518,7 @@ export class LeadService {
     const q = this.deps.repos.workQueue.get(id);
     if (!q || this.starting.has(id)) throw new Error('That queued work is gone: it was started or dropped.');
     this.deps.repos.workQueue.remove(id);
+    this.announced.delete(q.roomId);
     const room = this.deps.rooms.get(q.roomId)?.name ?? 'its room';
     const lead = this.deps.agents.lead();
     if (by === 'person' && lead) {
@@ -520,9 +532,13 @@ export class LeadService {
   moveQueued(id: string, by: -1 | 1): QueuedWork {
     // Its place is kept to put it back if starting fails.
     if (this.starting.has(id)) throw new Error('That queued work is starting.');
+    const was = this.deps.repos.workQueue.get(id)?.position;
     this.deps.repos.workQueue.move(id, by);
+    const moved = this.deps.repos.workQueue.get(id) as QueuedWork;
+    // Moved (not already at that end): its queue changed.
+    if (moved.position !== was) this.announced.delete(moved.roomId);
     this.changed();
-    return this.deps.repos.workQueue.get(id) as QueuedWork;
+    return moved;
   }
 
   /** "Stop counting": an abandoned issue leaves its room's count until it's handed out again. */

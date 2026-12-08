@@ -63,13 +63,26 @@ describe('issues in flight per room', () => {
   const work = (agent: Agent, n: number, task: string = PROMPTS.hello) =>
     app.lead.delegate({ direct: true, agent: agent.id, task, issue: issue(n) });
   const finished = (out: string) => until(() => app.lead.check(delegationId(out)).status !== 'running');
-  /** The app's messages to the majordomo that a slot is free, as delivered (one waiting in its queue isn't yet). */
-  const slots = () =>
+  /** The app's messages to the majordomo that a slot is free, as delivered. */
+  const delivered = () =>
     app.repos.messages
       .list(app.agents.lead()!.id)
       .flatMap((m) =>
         m.body.type === 'user' && m.body.text.startsWith('A slot is free') ? [m.body.text] : [],
       );
+  /** The same, with any still waiting in its queue (it's mid-reply): a duplicate would show here. */
+  const slots = () => [
+    ...delivered(),
+    ...app.agents
+      .queued(app.agents.lead()!.id)
+      .flatMap((q) => (q.text.startsWith('A slot is free') ? [q.text] : [])),
+  ];
+  /** The majordomo has nothing under way or waiting: what it was sent is delivered. */
+  const settled = () =>
+    until(() => {
+      const lead = app.agents.lead()!.id;
+      return !app.agents.isBusy(lead) && app.agents.queued(lead).length === 0;
+    });
   const slotText = (q: string, n: number, extra = '') =>
     `A slot is free in Garden: ME-${n} "Issue ${n}" is next in its queue${extra} (queued id ${q})`;
   const startedFor = (n: number) => app.repos.delegations.list().filter((d) => d.issue?.id === `ME-${n}`);
@@ -225,10 +238,12 @@ describe('issues in flight per room', () => {
     const b = queuedId(await work(moss, 3));
     await app.time.done('ME-1', 'majordomo');
     await until(() => slots().length === 1);
+    await settled();
     await tool('move_queued', { queuedId: b, direction: 'up' });
     await until(() => slots().length === 2);
     expect(slots()[1]).toContain(`(queued id ${b})`);
-    // Moved within the queue without changing what's next: nothing new.
+    await settled();
+    // Already at the end: its queue didn't change, so nothing new.
     await tool('move_queued', { queuedId: a, direction: 'down' });
     await tool('drop_queued', { queuedId: b });
     await until(() => slots().length === 3);
@@ -320,11 +335,11 @@ describe('issues in flight per room', () => {
     await finished(await work(pip, 1));
     const q = queuedId(await work(moss, 2));
     await app.time.done('ME-1', 'majordomo');
-    await until(() => slots().length === 1);
+    await until(() => delivered().length === 1);
     await app.close();
     await start();
-    await until(() => slots().length === 2);
-    expect(slots()[1]).toContain(`(queued id ${q})`);
+    await until(() => delivered().length === 2);
+    expect(delivered()[1]).toContain(`(queued id ${q})`);
     expect(startedFor(2)).toEqual([]);
   });
 
@@ -397,12 +412,12 @@ describe('issues in flight per room', () => {
       await app.lead.delegate({ direct: true, room: garden, task: PROMPTS.hello, issue: issue(2) }),
     );
     await app.time.done('ME-1', 'majordomo');
-    await until(() => slots().length === 1);
+    await until(() => delivered().length === 1);
     await app.close();
     // start() waits for the sign-in check, as the app does in the background.
     await start();
-    await until(() => slots().length === 2);
-    expect(slots()[1]).toContain(`(queued id ${q})`);
+    await until(() => delivered().length === 2);
+    expect(delivered()[1]).toContain(`(queued id ${q})`);
   });
 
   it('won’t ask an agent with queued work to plan something else', async () => {
@@ -416,5 +431,31 @@ describe('issues in flight per room', () => {
     await finished(
       await app.lead.delegate({ phase: 'plan', agent: moss.id, task: PROMPTS.hello, issue: issue(2) }),
     );
+  });
+
+  it('doesn’t tell the majordomo again as an agent with queued work gets busy and free', async () => {
+    app.settings.set('rooms.issueLimit', 2);
+    await finished(await work(pip, 1));
+    await finished(await work(pip, 9));
+    const a = queuedId(await work(moss, 2));
+    const b = queuedId(
+      await app.lead.delegate({ direct: true, room: garden, task: PROMPTS.hello, issue: issue(3) }),
+    );
+    await app.time.done('ME-9', 'majordomo');
+    await until(() => slots().length === 1);
+    expect(slots()[0]).toContain(`(queued id ${a})`);
+    for (let i = 0; i < 2; i++) {
+      // Moss gets busy (the person writes to it): what's next that can start is the other one.
+      await app.agents.send(moss.id, PROMPTS.long);
+      app.settings.set('rooms.issueLimit', 2);
+      await app.agents.interrupt(moss.id);
+      await until(() => !app.agents.isBusy(moss.id));
+      app.settings.set('rooms.issueLimit', 2);
+    }
+    await new Promise((r) => setTimeout(r, 100));
+    // Each was told about once, however often Moss got busy.
+    expect(slots()).toHaveLength(2);
+    expect(slots()[1]).toContain(`(queued id ${b})`);
+    expect([...startedFor(2), ...startedFor(3)]).toEqual([]);
   });
 });

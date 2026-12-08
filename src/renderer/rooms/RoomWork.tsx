@@ -1,6 +1,6 @@
 // A room's issues in flight against its limit, as a badge on its sign in the
-// sidebar. Acting on them (Start anyway, reordering, Stop counting) goes through
-// the Majordomo until the room pages exist; Start and Later are in Needs you.
+// sidebar. Acting on them (starting queued work, reordering, Stop counting) goes
+// through the Majordomo until the room pages exist; Done is in the Time tab.
 
 import type { RoomLoad } from '../../shared/models';
 import { useRooms } from '../store/rooms';
