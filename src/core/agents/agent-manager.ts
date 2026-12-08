@@ -48,8 +48,8 @@ interface LiveAgent {
   tools: Map<string, ChatMessage>;
 }
 
-/** Default number of turns one engine runs at once (BUILD_SPEC phase 3). */
-export const DEFAULT_CONCURRENCY = 3;
+/** Default number of turns one engine runs at once; the `engines.<id>.concurrency` setting overrides it. */
+export const DEFAULT_CONCURRENCY = 5;
 
 export const MAJORDOMO_NAME = 'Majordomo';
 

@@ -251,8 +251,9 @@ class ClaudeSession implements AgentSession {
       cwd: opts.cwd,
       env: buildAgentEnv(),
       abortController: this.abort,
-      // Never omit this: without it Claude Code may pick 'auto', where a
-      // classifier approves tools. Only a click in the UI approves (rule 5).
+      // Never omit this: without it Claude Code may pick the person's own
+      // default mode. Until auto mode (where a classifier approves tools) is
+      // built, agents ask in the UI; see BUILD_SPEC rule 5.
       permissionMode: opts.permissionMode ?? 'default',
       settingSources: cfg.settingSources,
       systemPrompt: { type: 'preset', preset: 'claude_code', append: opts.systemPromptAppend },

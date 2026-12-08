@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Up to 5 turns per engine run together (was 3). The `engines.claude.concurrency` and `engines.antigravity.concurrency` settings still change it.
+- The Majordomo can have 5 tasks out per engine (was 5 in all), so a busy Claude no longer stops Antigravity planning. When an engine is full, it's told which one.
+
 ## 0.11.0 — Install from GitHub, and automatic updates
 
 - Install from the latest GitHub release instead of building the installer yourself.

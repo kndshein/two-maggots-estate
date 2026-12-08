@@ -5,7 +5,7 @@
 //
 // Guardrails: only the majordomo gets these tools (one level deep); nothing
 // here can answer a permission prompt; at most 5 agents per goal and 5 tasks
-// out at once; an agent that fails 3 tasks in a row needs the person.
+// out at once per engine; an agent that fails 3 tasks in a row needs the person.
 //
 // Plan first, then work (the person's way of working): `plan` asks a Claude
 // and an Antigravity agent for a plan each; the majordomo compares them for the
@@ -24,7 +24,8 @@ import { uncommittedFiles } from '../rooms/worktrees';
 import type { Agent, Delegation, IssueRef, Room } from '../../shared/models';
 import type { TimeKeeper } from '../time/time-keeper';
 
-export const MAX_OUT = 5;
+/** Running delegations per engine: a full Claude doesn't stop Antigravity planning. */
+export const MAX_OUT_PER_ENGINE = 5;
 export const MAX_AGENTS_PER_GOAL = 5;
 export const MAX_FAILURES_IN_A_ROW = 3;
 /** Tasks per goal before the majordomo has to check with the person: stops hand-off loops. */
@@ -256,11 +257,6 @@ export class LeadService {
     const phase = args.phase ?? 'work';
     const lead = agents.lead();
     if (!lead) throw new Error('There is no majordomo.');
-    if (repos.delegations.list({ status: 'running' }).length >= MAX_OUT) {
-      throw new Error(
-        `${MAX_OUT} tasks are already out. Wait for one to finish (you'll get a message), or cancel one.`,
-      );
-    }
     const room = args.room ? this.findRoom(args.room) : undefined;
     const existing = args.agent ? this.findWorker(args.agent) : undefined;
     if (!existing && !room) {
@@ -290,6 +286,17 @@ export class LeadService {
           'Work starts only once the person has seen a plan and replied: use plan first, report back, then hand the work to the Claude agent that planned it after they answer. For a short, direct command from the person, pass direct: true.',
         );
       }
+    }
+
+    // Work runs on Claude only (checked above), so a new worker for it is Claude.
+    const engine = existing?.engine ?? (phase === 'work' ? 'claude' : (args.engine ?? 'claude'));
+    const out = repos.delegations
+      .list({ status: 'running' })
+      .filter((d) => repos.agents.get(d.workerAgentId)?.engine === engine).length;
+    if (out >= MAX_OUT_PER_ENGINE) {
+      throw new Error(
+        `${MAX_OUT_PER_ENGINE} ${this.engineName(engine)} tasks are already out. Wait for one to finish (you'll get a message), or cancel one.`,
+      );
     }
 
     if (existing && room && existing.roomId !== room.id && !args.move) {
@@ -327,7 +334,7 @@ export class LeadService {
     if (args.issue) this.deps.time?.about(args.issue);
     if (existing) this.claimed.add(existing.id);
     try {
-      return await this.handOver(args, { phase, lead, room, existing, goalId });
+      return await this.handOver(args, { phase, engine, lead, room, existing, goalId });
     } finally {
       if (existing) this.claimed.delete(existing.id);
     }
@@ -335,10 +342,17 @@ export class LeadService {
 
   private async handOver(
     args: Parameters<LeadService['delegate']>[0],
-    ctx: { phase: Delegation['phase']; lead: Agent; room?: Room; existing?: Agent; goalId: string },
+    ctx: {
+      phase: Delegation['phase'];
+      engine: EngineId;
+      lead: Agent;
+      room?: Room;
+      existing?: Agent;
+      goalId: string;
+    },
   ): Promise<string> {
     const { agents, repos } = this.deps;
-    const { phase, lead, room, existing, goalId } = ctx;
+    const { phase, engine, lead, room, existing, goalId } = ctx;
     let worker: Agent;
     if (existing) {
       worker = room && existing.roomId !== room.id ? await agents.move(existing.id, room.id) : existing;
@@ -346,7 +360,7 @@ export class LeadService {
       worker = await agents.create({
         roomId: (room as Room).id,
         name: args.name?.trim() || this.freeName(),
-        engine: phase === 'work' ? 'claude' : args.engine,
+        engine,
       });
     }
     // Work on an issue happens on Linear's branch for it.
