@@ -729,6 +729,8 @@ code {
 
 .statusbar .recheck[aria-busy='true'] {
   animation: spin 1s linear infinite;
+  opacity: 0.45;
+  cursor: progress;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -778,17 +780,6 @@ code {
 }
 
 /* Time per issue */
-
-.time-card-head {
-  display: flex;
-  gap: 6px;
-  align-items: baseline;
-  font-weight: 600;
-}
-
-.time-card-head a {
-  color: var(--sky);
-}
 
 .time-total {
   font-size: 18px;
@@ -1403,6 +1394,17 @@ code.branch {
 
 .time-card p {
   margin: 0;
+}
+
+.time-card-head {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  font-weight: 600;
+}
+
+.time-card-head a {
+  color: var(--sky);
 }
 
 .time-live {

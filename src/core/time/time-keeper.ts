@@ -78,7 +78,7 @@ export class TimeKeeper {
     }
   }
 
-  /** Open issues and their time so far, for the status bar. */
+  /** Open issues and their time so far, for the Time tab and the chat header. */
   list(): IssueTime[] {
     const now = this.now();
     return this.deps.repos.issueTime.openIssues().map((issue) => {

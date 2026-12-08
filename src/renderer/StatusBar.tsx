@@ -21,6 +21,7 @@ export function StatusBar() {
   }, [logins, now]);
 
   const refresh = async () => {
+    if (checking) return;
     setChecking(true);
     const res = await attempt(() => estate.invoke('engines.loginStatus', { refresh: true }));
     if (res) setLogins(res);
@@ -43,12 +44,13 @@ export function StatusBar() {
           {loginEntry(l, now)}
         </span>
       ))}
+      {/* aria-disabled, not disabled: a disabled button drops keyboard focus, and its new label wouldn't be read. */}
       <button
         className="icon recheck"
-        title="Recheck"
-        aria-label="Recheck sign-in and usage"
+        title={checking ? 'Checking…' : 'Recheck'}
+        aria-label={checking ? 'Checking sign-in and usage…' : 'Recheck sign-in and usage'}
         aria-busy={checking}
-        disabled={checking}
+        aria-disabled={checking}
         onClick={() => void refresh()}
       >
         ⟳

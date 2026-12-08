@@ -33,6 +33,16 @@ describe('the reset clock', () => {
     expect(resetClock(at(15, 40), 'en-GB')).toBe('15:40');
     expect(resetClock(at(9), 'en-GB')).toBe('9:00');
   });
+
+  it('keeps a period the locale writes first where it is', () => {
+    expect(resetClock(at(15, 40), 'zh-TW')).toBe('下午3:40');
+    expect(resetClock(at(9), 'zh-TW')).toBe('上午9');
+  });
+
+  it('drops :00 whatever digits the locale uses', () => {
+    expect(resetClock(at(9), 'ar-EG')).toBe('٩ص');
+    expect(resetClock(at(15, 40), 'ar-EG')).toBe('٣:٤٠م');
+  });
 });
 
 describe("an engine's entry in the status bar", () => {
@@ -75,9 +85,12 @@ describe("an engine's entry in the status bar", () => {
 
   it('spells the entry out for screen readers', () => {
     expect(loginLabel(login(), NOW, 'en-US')).toBe('Claude: 40% of the 5-hour limit left, resets at 3:40pm');
-    expect(loginLabel(login({ limits: undefined }), NOW)).toBe(
-      'Claude: Signed in, no 5-hour limit reported yet',
+    expect(loginLabel(login({ limits: [{ window: '5-hour', leftPercent: 40 }] }), NOW)).toBe(
+      'Claude: 40% of the 5-hour limit left',
     );
+    // Not reported yet and reset since read the same: there's no current one either way.
+    expect(loginLabel(login({ limits: undefined }), NOW)).toBe('Claude: Signed in, no current 5-hour limit');
+    expect(loginLabel(login(), at(15, 40))).toBe('Claude: Signed in, no current 5-hour limit');
   });
 });
 

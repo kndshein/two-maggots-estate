@@ -15,27 +15,32 @@ function current(l: EngineLogin, w: UsageLimit['window'], now: number): UsageLim
 }
 
 /**
- * A time of day in the locale's own 12- or 24-hour style, as short as it
- * reads: "3:40pm", "9am", "15:40". No day: a 5-hour reset is never more than
- * 5 hours off.
+ * A time of day in the locale's own 12- or 24-hour style and order, as short as
+ * it reads: "3:40pm", "9am", "15:40", "下午3:40". No day: a 5-hour reset is
+ * never more than 5 hours off.
  */
 export function resetClock(at: number, locale?: string): string {
   const parts = new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit' }).formatToParts(at);
-  const period = parts.find((p) => p.type === 'dayPeriod');
-  if (!period) return parts.map((p) => p.value).join('');
-  const hour = parts.findIndex((p) => p.type === 'hour');
-  const minute = parts.findIndex((p) => p.type === 'minute');
-  const time =
-    parts[minute]!.value === '00'
-      ? parts[hour]!.value
-      : parts
-          .slice(Math.min(hour, minute), Math.max(hour, minute) + 1)
-          .map((p) => p.value)
-          .join('');
-  return `${time}${period.value.toLowerCase()}`;
+  const p = parts.findIndex((x) => x.type === 'dayPeriod');
+  if (p < 0) return parts.map((x) => x.value).join('');
+  // Checked on the date, not the digits, which needn't be Latin.
+  const onTheHour = new Date(at).getMinutes() === 0;
+  const hour = parts.findIndex((x) => x.type === 'hour');
+  const kept = parts.filter((x, i) => {
+    // On the hour, drop the minutes and the separator before them: "9am", not "9:00am".
+    if (onTheHour && (x.type === 'minute' || (x.type === 'literal' && parts[i + 1]?.type === 'minute'))) {
+      return false;
+    }
+    // A period after the time joins it ("3:40pm"); one written first keeps its spacing.
+    return !(p > hour && i === p - 1 && x.type === 'literal' && !x.value.trim());
+  });
+  return kept.map((x) => (x.type === 'dayPeriod' ? x.value.toLocaleLowerCase(locale) : x.value)).join('');
 }
 
-/** The engine's entry in the bar: "Claude 5h 40% ↻3:40pm", "Claude" before any 5-hour limit, "Claude: error". */
+/**
+ * The engine's entry in the bar: "Claude 5h 40% ↻3:40pm"; just "Claude" with no
+ * current 5-hour limit (none reported yet, or its window has reset); "Claude: error".
+ */
 export function loginEntry(l: EngineLogin, now: number, locale?: string): string {
   const name = ENGINE_LABEL[l.engine];
   if (!l.ok) return `${name}: error`;
@@ -50,7 +55,7 @@ export function loginLabel(l: EngineLogin, now: number, locale?: string): string
   const name = ENGINE_LABEL[l.engine];
   if (!l.ok) return `${name}: error. ${l.detail}`;
   const limit = current(l, '5-hour', now);
-  if (!limit) return `${name}: ${l.detail}, no 5-hour limit reported yet`;
+  if (!limit) return `${name}: ${l.detail}, no current 5-hour limit`;
   const reset = limit.resetsAt ? `, resets at ${resetClock(limit.resetsAt, locale)}` : '';
   return `${name}: ${limit.leftPercent}% of the 5-hour limit left${reset}`;
 }
