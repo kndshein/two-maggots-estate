@@ -162,7 +162,7 @@ export interface TokenTotals extends TokenCounts {
 export interface TokenReport {
   today: TokenTotals;
   week: TokenTotals;
-  /** The majordomo first, then the most used. `name` is null for an agent whose room was removed. */
+  /** The majordomo first, then the most used in the 7 days. `name` is null for an agent whose room was removed. */
   agents: Array<{
     agentId: string;
     name: string | null;

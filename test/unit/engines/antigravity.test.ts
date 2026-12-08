@@ -347,7 +347,7 @@ describe('Antigravity sessions (fake agy)', () => {
     ]);
   });
 
-  it('reports the tokens each turn used, its prompts added up, under the session’s model', async () => {
+  it('reports the tokens each turn used, once, under the session’s model', async () => {
     const log = await start({ tickMs: 2 }, { model: 'Gemini 4 Hydrogen' });
     await session!.send(PROMPTS.hello);
     await until(() => turnEnds(log.events).length === 1);
@@ -363,13 +363,13 @@ describe('Antigravity sessions (fake agy)', () => {
     expect(log.events.findIndex((e) => e.kind === 'tokens')).toBeLessThan(
       log.events.findIndex((e) => e.kind === 'turn_end'),
     );
-    // A message sent mid-turn is a second prompt in the same turn.
+    // A message sent mid-turn is a second prompt in the same turn: its answer reports the whole turn.
     await session!.send(PROMPTS.long);
     await until(() => log.events.filter((e) => e.kind === 'assistant_text' && e.partial).length > 1);
     await session!.send(PROMPTS.hello);
     await until(() => turnEnds(log.events).length === 2);
     expect(tokens()[1]).toMatchObject({
-      models: [{ input: 200, cacheRead: 1800, cacheWrite: 40, output: 14 }],
+      models: [{ input: 100, cacheRead: 900, cacheWrite: 20, output: 7 }],
     });
   });
 

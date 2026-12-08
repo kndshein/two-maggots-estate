@@ -5,7 +5,7 @@ import { BrowserWindow, dialog, ipcMain } from 'electron';
 import { INVOKE_CHANNEL } from '../shared/channels';
 import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/ipc';
 import type { EngineId, PermissionMode } from '../shared/agent-events';
-import { midnight } from '../core/time/spans';
+import { midnight } from '../shared/days';
 import { setBadge } from './notifier';
 import { restartToUpdate, updateReady } from './updates';
 import type { App } from './app';

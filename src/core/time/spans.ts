@@ -5,6 +5,7 @@
 // the last activity. Overlapping work on one issue counts once.
 
 import type { DayTime } from '../../shared/models';
+import { midnight } from '../../shared/days';
 
 export const IDLE_MS = 10 * 60_000;
 
@@ -30,12 +31,6 @@ export function totalMs(spans: readonly Span[], idleMs = IDLE_MS): number {
 export function dayOf(at: number): string {
   const d = new Date(at);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
-/** Local midnight starting the day `days` from the one `at` falls on (-1: yesterday's, 1: tomorrow's). */
-export function midnight(at: number, days = 0): number {
-  const d = new Date(at);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + days).getTime();
 }
 
 /** Harvest stores hundredths of an hour. */

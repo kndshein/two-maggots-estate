@@ -410,6 +410,9 @@ export class AcpSession implements AgentSession {
   /**
    * A prompt's token use, from its answer (ACP's `usage`, still marked unstable,
    * so read with care). Like Claude's, input doesn't count cache reads and writes.
+   * agy reports a turn taken over mid-turn in the last prompt's answer only, so
+   * adding the answers up counts it once (and would still be right for a CLI
+   * that reports each prompt).
    */
   private addTokens(usage: unknown): void {
     if (!usage || typeof usage !== 'object') return;

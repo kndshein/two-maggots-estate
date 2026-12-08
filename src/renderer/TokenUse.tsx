@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { midnight } from '../shared/days';
 import { TOKEN_USE_KEEP_DAYS, type TokenReport, type TokenTotals } from '../shared/models';
 import { attempt } from './store/app';
 import { estate } from './estate';
@@ -28,9 +29,11 @@ function Row({ label, t, strong }: { label: string; t: TokenTotals; strong?: boo
 }
 
 function Period({ title, report, when }: { title: string; report: TokenReport; when: 'today' | 'week' }) {
-  const agents = report.agents.filter(
-    (a) => a[when].input + a[when].cacheRead + a[when].cacheWrite + a[when].output + a[when].compactions,
-  );
+  const used = (t: TokenTotals) => t.input + t.cacheRead + t.cacheWrite + t.output;
+  const agents = report.agents
+    .filter((a) => used(a[when]) + a[when].compactions)
+    // The majordomo first, then the most used in this stretch.
+    .sort((a, b) => Number(b.role === 'lead') - Number(a.role === 'lead') || used(b[when]) - used(a[when]));
   return (
     <>
       <h4>{title}</h4>
@@ -72,13 +75,26 @@ export function TokenUse() {
     const load = () =>
       void attempt(() => estate.invoke('tokens.report', {})).then((r) => r && current && setReport(r));
     load();
-    // Each turn that ends adds to it.
+    // Each turn that ends adds to it, and at midnight today starts again.
     const off = estate.onEvent((e) => {
       if (e.type === 'agent-event' && e.event.kind === 'tokens') load();
     });
+    let timer: ReturnType<typeof setTimeout>;
+    const atMidnight = () => {
+      const now = Date.now();
+      timer = setTimeout(
+        () => {
+          load();
+          atMidnight();
+        },
+        midnight(now, 1) - now,
+      );
+    };
+    atMidnight();
     return () => {
       current = false;
       off();
+      clearTimeout(timer);
     };
   }, []);
 
@@ -92,8 +108,10 @@ export function TokenUse() {
         </>
       )}
       <p className="muted">
-        As each engine reports them, per turn. Claude&rsquo;s include its subagents and compaction; input
-        doesn&rsquo;t include what was read from or written to the cache. Kept for {TOKEN_USE_KEEP_DAYS} days.
+        As each engine reports them, per turn; input doesn&rsquo;t include what was read from or written to
+        the cache. Claude&rsquo;s include its subagents and compaction, except on the first turn after a
+        session resumes (after a restart, say), which counts the main agent only. Antigravity doesn&rsquo;t
+        say when it compacts. Kept for {TOKEN_USE_KEEP_DAYS} days.
       </p>
     </>
   );

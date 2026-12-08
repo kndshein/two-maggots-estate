@@ -42,7 +42,11 @@ export interface FakeAcp {
   options: FakeAcpOptions;
 }
 
-/** What each prompt's answer reports it used, as agy does (input doesn't include cache reads). */
+/**
+ * What a turn used, in its last prompt's answer, as agy reports it: input
+ * doesn't include cache reads, and a prompt taken over mid-turn reports nothing
+ * (the later one reports the whole turn).
+ */
 export const FAKE_PROMPT_USAGE = {
   inputTokens: 100,
   outputTokens: 7,
@@ -198,7 +202,7 @@ export class FakeAcpConnection {
       this.out({
         jsonrpc: '2.0',
         id: this.running.id,
-        result: { stopReason: 'end_turn', usage: FAKE_PROMPT_USAGE },
+        result: { stopReason: 'end_turn' },
       });
     }
     const run = { id, cancelled: false, superseded: false };
