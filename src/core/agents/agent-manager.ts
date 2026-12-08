@@ -91,6 +91,8 @@ Agents and rooms:
 export interface SendOptions {
   /** Who sent it when it isn't the person (the majordomo, a worker reporting, the app). */
   from?: string;
+  /** The agents it's from, when it's from agents: the chat labels it with their rooms. */
+  fromAgentIds?: string[];
   /** To the majordomo mid-reply: stop that reply and send this straight after, ahead of the queue. */
   now?: boolean;
   /** When the person wrote it, if it waited in the majordomo's queue. */
@@ -334,6 +336,7 @@ export class AgentManager {
       id: h.id,
       text: h.text,
       from: h.opts.from ?? null,
+      ...(h.opts.fromAgentIds?.length ? { fromAgentIds: h.opts.fromAgentIds } : {}),
       queuedAt: h.queuedAt,
     }));
   }
@@ -366,6 +369,7 @@ export class AgentManager {
       type: 'user',
       text,
       ...(opts.from ? { from: opts.from } : {}),
+      ...(opts.from && opts.fromAgentIds?.length ? { fromAgentIds: opts.fromAgentIds } : {}),
       ...(opts.queuedAt ? { queuedAt: opts.queuedAt } : {}),
     };
     if (this.inTerminal.has(agentId)) {

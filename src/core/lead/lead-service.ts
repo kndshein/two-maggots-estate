@@ -22,6 +22,7 @@ import { AVAILABLE_ENGINES } from '../../shared/agent-events';
 import type { RoomRegistry } from '../rooms/room-registry';
 import { uncommittedFiles } from '../rooms/worktrees';
 import type { Agent, Delegation, IssueRef, Room } from '../../shared/models';
+import { senders } from '../../shared/senders';
 import type { TimeKeeper } from '../time/time-keeper';
 
 /** Running delegations per engine: a full Claude doesn't stop Antigravity planning. */
@@ -602,6 +603,8 @@ export class LeadService {
 
     let parts: string[] = [];
     let ended: Delegation[];
+    // A group's report holds every plan, so it's from all of them, not just the last to finish.
+    let sender = from;
     if (d.planGroup) {
       if (this.openGroups.has(d.planGroup) || this.reportedGroups.has(d.planGroup)) return;
       ended = repos.delegations.group(d.planGroup);
@@ -611,6 +614,7 @@ export class LeadService {
         return;
       }
       this.reportedGroups.add(d.planGroup);
+      sender = senders(ended.flatMap((g) => agents.get(g.workerAgentId)?.name ?? []));
       parts = [
         `The plans are in for: ${clip(d.task, 300)}`,
         ...ended.map((g) => {
@@ -639,7 +643,9 @@ export class LeadService {
     }
     agents
       .send(lead.id, parts.join('\n\n'), {
-        from,
+        from: sender,
+        // The chat adds each one's room from these, as it is when shown.
+        fromAgentIds: [...new Set(ended.map((e) => e.workerAgentId))],
         // When it's delivered (not when it's queued): the person reads about these
         // issues next, and the majordomo's reply to it is about them.
         onDeliver: () => {
@@ -655,7 +661,9 @@ export class LeadService {
         if (agents.isClosing()) return;
         agents.note(
           lead.id,
-          `${from} ${what(d.status)} its task, but the majordomo couldn't be told: ${err.message}`,
+          d.planGroup
+            ? `The plans from ${sender} are in, but the majordomo couldn't be told: ${err.message}`
+            : `${from} ${what(d.status)} its task, but the majordomo couldn't be told: ${err.message}`,
           d.workerAgentId,
         );
       });
