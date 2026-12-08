@@ -7,6 +7,7 @@ import { attempt, useAppState } from './app';
 import { useChat } from './chat';
 import { useNeedsYou } from './needs-you';
 import { useRooms } from './rooms';
+import { useSettings } from './settings';
 import { useView } from './view';
 
 export function handleEvent(e: AppEvent): void {
@@ -16,6 +17,9 @@ export function handleEvent(e: AppEvent): void {
       break;
     case 'agents-changed':
       useAgents.getState().setAgents(e.agents);
+      break;
+    case 'settings-changed':
+      useSettings.getState().setSettings(e.settings);
       break;
     case 'login-changed':
       useAppState.getState().setLogins(e.logins);
@@ -83,6 +87,12 @@ export function connect(): () => void {
     useRooms.getState().setRooms(rooms);
     useAgents.getState().setAgents(agents);
     if (logins.length > 0) useAppState.getState().setLogins(logins);
+  });
+  // On its own, so Settings and the do-not-disturb note don't wait on (or fail with) the rest.
+  void attempt(async () => {
+    const settings = await estate.invoke('settings.list', {});
+    // A change may have come in first: keep the newer.
+    if (!useSettings.getState().settings) useSettings.getState().setSettings(settings);
   });
   return off;
 }

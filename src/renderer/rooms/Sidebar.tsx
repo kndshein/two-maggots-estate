@@ -187,14 +187,27 @@ export function Sidebar() {
   const rooms = useRooms((s) => s.rooms);
   const dialog = useView((s) => s.adding?.kind === 'room');
   const add = useView((s) => s.add);
+  const settingsOpen = useView((s) => s.panel === 'settings');
+  const show = useView((s) => s.show);
 
   return (
     <nav className="sidebar" aria-label="Rooms">
       <div className="sidebar-head">
         <h1>Two Maggots Estate</h1>
-        <button className="btn small" onClick={() => add({ kind: 'room' })} title="Add a room (Ctrl+K)">
-          + Room
-        </button>
+        <div className="sidebar-head-actions">
+          <button className="btn small" onClick={() => add({ kind: 'room' })} title="Add a room (Ctrl+K)">
+            + Room
+          </button>
+          <button
+            className={`icon settings-btn ${settingsOpen ? 'on' : ''}`}
+            onClick={() => show('settings')}
+            title="Settings (Ctrl+,)"
+            aria-label="Settings"
+            aria-pressed={settingsOpen}
+          >
+            ⚙
+          </button>
+        </div>
       </div>
       <MajordomoItem />
       <PanelButtons />

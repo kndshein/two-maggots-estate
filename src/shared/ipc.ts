@@ -14,7 +14,6 @@ import {
   ADJUST_STEPS,
   type Agent,
   type ChatMessage,
-  type DoNotDisturb,
   type IssueRef,
   type IssueTime,
   type NeedsYouItem,
@@ -23,6 +22,7 @@ import {
   type TimeHistory,
   type Room,
 } from './models';
+import { SETTING_KEYS, type SettingKey, type Settings } from './settings';
 
 const id = z.string().min(1).max(100);
 const path = z.string().min(1).max(4096);
@@ -68,12 +68,6 @@ export const schemas = {
   'needsYou.list': z.object({}),
   'needsYou.dismiss': z.object({ id }),
   'needsYou.answer': z.object({ id, answer: z.string().trim().min(1).max(20_000) }),
-  'notify.getDnd': z.object({}),
-  'notify.setDnd': z.object({
-    enabled: z.boolean(),
-    start: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
-    end: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
-  }),
   /** Which agent's chat the person has open, and whether the window has focus. */
   'ui.viewing': z.object({ agentId: id.nullable(), focused: z.boolean() }),
   /** The person used the window (sent at most every so often while they do). */
@@ -110,8 +104,9 @@ export const schemas = {
     minutes: z.number().refine((m) => ADJUST_STEPS.includes(Math.abs(m)), 'Adjust by 5, 10 or 15 minutes.'),
   }),
   'time.done': z.object({ issueId: id }),
-  'settings.get': z.object({ key: z.string().min(1).max(200) }),
-  'settings.set': z.object({ key: z.string().min(1).max(200), value: z.unknown() }),
+  'settings.list': z.object({}),
+  /** Only the person's settings: the value is checked against the setting's own type in main. */
+  'settings.set': z.object({ key: z.enum(SETTING_KEYS), value: z.unknown() }),
   'system.pickFolder': z.object({ title: z.string().max(200).optional() }),
   /** Whether a new version is downloaded and waiting for a restart. */
   'updates.ready': z.object({}),
@@ -155,8 +150,6 @@ export interface Outputs {
   'needsYou.list': NeedsYouItem[];
   'needsYou.dismiss': void;
   'needsYou.answer': void;
-  'notify.getDnd': DoNotDisturb;
-  'notify.setDnd': void;
   'ui.viewing': void;
   'ui.activity': void;
   'ui.setBadge': void;
@@ -172,7 +165,7 @@ export interface Outputs {
   'time.history': TimeHistory;
   'time.adjust': void;
   'time.done': void;
-  'settings.get': unknown;
+  'settings.list': Settings;
   'settings.set': void;
   'system.pickFolder': string | null;
   'updates.ready': boolean;
@@ -195,6 +188,8 @@ export type AppEvent =
   /** The majordomo's queue changed. */
   | { type: 'queue-changed'; agentId: string; queued: QueuedMessage[] }
   | { type: 'login-changed'; logins: EngineLogin[] }
+  /** A setting changed (`key`); `settings` has them all. */
+  | { type: 'settings-changed'; key: SettingKey; settings: Settings }
   /** Time kept per open issue changed. */
   | { type: 'time-changed'; issues: IssueTime[] }
   /** Which agents have their terminal open. */

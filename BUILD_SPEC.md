@@ -268,7 +268,7 @@ Use WAL mode. All writes go through `src/core/db` repositories; nothing else run
 
 One typed API exposed by preload as `window.estate`. Requests are `invoke`/`handle`; streams are a single `estate:event` channel carrying `{ agentId, event: AgentEvent }` plus app-level events (room changed, login changed, needs-you changed). Define every payload in `src/shared/ipc.ts` and validate inputs in main with zod.
 
-Minimum surface: `rooms.list/create/update/remove`, `agents.list/create/send/interrupt/stop/resume/archive/setPermissionMode`, `permissions.respond(requestId, decision)`, `terminal.open/write/resize/close` (data streamed on `estate:pty:<id>`), `engines.loginStatus`, `settings.get/set`.
+Minimum surface: `rooms.list/create/update/remove`, `agents.list/create/send/interrupt/stop/resume/archive/setPermissionMode`, `permissions.respond(requestId, decision)`, `terminal.open/write/resize/close` (data streamed on `estate:pty:<id>`), `engines.loginStatus`, `settings.list/set` (only the settings in `src/shared/settings.ts`, each checked against its own type).
 
 ## 8. Phases
 
@@ -359,7 +359,7 @@ Tools:
 Guardrails:
 - Workers don't get these tools: delegation is one level deep.
 - Workers' tool prompts go to the person; the lead hears about those on its work delegations and may answer them for the person with `answer_permission`, never a plan's approval (an agent asking to leave plan mode), a planner's prompt, its own, the person's own ask rules, one Claude Code says needs the person, Linear and Harvest actions, or an agent not in auto mode.
-- Caps: per-engine concurrency cap applies; max 5 delegations running per engine; max 5 workers per goal; loop breaker pauses the lead and asks the person if the same worker is re-delegated 3 times without a `done` result.
+- Caps: per-engine concurrency cap applies; as many delegations running per engine as its concurrency cap (default 5); max 5 workers per goal; loop breaker pauses the lead and asks the person if the same worker is re-delegated 3 times without a `done` result.
 - Every delegation is logged in `delegations` and shown in the Lead chat as a thread linking to the worker's chat.
 
 UI: a **Lead chat** panel. In the office, the lead walks to the worker's desk and drops a note when delegating, then walks back.

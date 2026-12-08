@@ -9,6 +9,7 @@ import { connect } from './store/bridge';
 import { useRooms } from './store/rooms';
 import { estate } from './estate';
 import { NeedsYouView } from './needs-you/NeedsYouView';
+import { SettingsView } from './settings/SettingsView';
 import { useNeedsYou } from './store/needs-you';
 import { useView } from './store/view';
 import { TimeView } from './TimeView';
@@ -83,6 +84,20 @@ function useNeedsYouSync() {
   }, [count]);
 }
 
+/** Ctrl+, opens Settings, as in most apps. */
+function useSettingsShortcut() {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key === ',') {
+        e.preventDefault();
+        useView.getState().show('settings');
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+}
+
 function Toast() {
   const error = useAppState((s) => s.error);
   const showError = useAppState((s) => s.showError);
@@ -110,6 +125,7 @@ function Main() {
 
   if (panel === 'needs-you') return <NeedsYouView />;
   if (panel === 'time') return <TimeView />;
+  if (panel === 'settings') return <SettingsView />;
   if (agent) return <ChatView key={agent.id} agent={agent} />;
   return (
     <section className="main-empty">
@@ -126,6 +142,7 @@ export function App() {
   useEffect(() => connect(), []);
   useNeedsYouSync();
   useActivity();
+  useSettingsShortcut();
 
   return (
     <div className="app">

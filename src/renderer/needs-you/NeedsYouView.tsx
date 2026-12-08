@@ -2,7 +2,8 @@
 // Permission prompts here work the same as in chat.
 
 import { useEffect, useState } from 'react';
-import type { DoNotDisturb, NeedsYouItem } from '../../shared/models';
+import type { NeedsYouItem } from '../../shared/models';
+import { inDoNotDisturb } from '../../shared/settings';
 import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
 import { archiveAgent } from '../chat/agent-actions';
@@ -11,6 +12,8 @@ import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
 import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
+import { useSettings } from '../store/settings';
+import { useView } from '../store/view';
 
 /** A question from an agent (the majordomo's ask_papa), answered with an option or free text. */
 export function QuestionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'question' }> }) {
@@ -57,38 +60,24 @@ export function QuestionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'qu
   );
 }
 
-function DoNotDisturbSettings() {
-  const [dnd, setDnd] = useState<DoNotDisturb | null>(null);
+/** Do-not-disturb is set in Settings: here it only says whether it's on, and links there. */
+function DoNotDisturbStatus() {
+  const dnd = useSettings((s) => s.settings?.['notify.dnd']);
+  const show = useView((s) => s.show);
+  // Checked again each minute, so "on now" follows the clock.
+  const [now, setNow] = useState(() => new Date());
   useEffect(() => {
-    void attempt(() => estate.invoke('notify.getDnd', {})).then((v) => v && setDnd(v));
+    const t = setInterval(() => setNow(new Date()), 60_000);
+    return () => clearInterval(t);
   }, []);
   if (!dnd) return null;
-  const save = (next: DoNotDisturb) => {
-    setDnd(next);
-    void attempt(() => estate.invoke('notify.setDnd', next));
-  };
+  const text = dnd.enabled
+    ? `Do not disturb ${dnd.start}–${dnd.end}${inDoNotDisturb(dnd, now) ? ' (on now)' : ''}`
+    : 'Do not disturb: off';
   return (
-    <label className="dnd">
-      <input
-        type="checkbox"
-        checked={dnd.enabled}
-        onChange={(e) => save({ ...dnd, enabled: e.target.checked })}
-      />
-      Do not disturb from
-      <input
-        type="time"
-        value={dnd.start}
-        aria-label="Do not disturb from"
-        onChange={(e) => e.target.value && save({ ...dnd, start: e.target.value })}
-      />
-      to
-      <input
-        type="time"
-        value={dnd.end}
-        aria-label="Do not disturb until"
-        onChange={(e) => e.target.value && save({ ...dnd, end: e.target.value })}
-      />
-    </label>
+    <button className="link dnd-status" title="Change it in Settings" onClick={() => show('settings')}>
+      {text}
+    </button>
   );
 }
 
@@ -206,7 +195,7 @@ export function NeedsYouView() {
             Prompts, questions, plans to choose from, errors, finished work and done issues, oldest first
           </div>
         </div>
-        <DoNotDisturbSettings />
+        <DoNotDisturbStatus />
       </header>
       {items.length === 0 ? (
         <div className="empty">

@@ -3,7 +3,7 @@
 
 import { create } from 'zustand';
 
-export type Panel = 'needs-you' | 'time';
+export type Panel = 'needs-you' | 'time' | 'settings';
 
 interface ViewState {
   /** A panel showing in place of the selected agent's chat, if any. */

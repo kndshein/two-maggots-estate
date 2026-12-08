@@ -159,7 +159,7 @@ describe('AgentManager', () => {
       hub,
       engines: { claude: engine },
       loginStatus: () => login,
-      concurrency: () => 1,
+      cap: () => 1,
     });
     try {
       const a = await capped.create({ roomId, name: 'Pip' });
@@ -184,6 +184,55 @@ describe('AgentManager', () => {
     }
   });
 
+  it('starts queued turns at once when the cap goes up, and stops nothing when it goes down', async () => {
+    let cap = 1;
+    const capped = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      cap: () => cap,
+    });
+    try {
+      const a = await capped.create({ roomId, name: 'Pip' });
+      const b = await capped.create({ roomId, name: 'Moss' });
+      const c = await capped.create({ roomId, name: 'Fern' });
+      await capped.send(a.id, PROMPTS.long);
+      await capped.send(b.id, PROMPTS.long);
+      expect(repos.agents.get(b.id)?.status).toBe('queued');
+      cap = 2;
+      capped.capChanged('claude');
+      await until(() => engine.started.length === 2);
+      expect(repos.agents.get(b.id)?.status).not.toBe('queued');
+      // Down again: both keep working, and the next one waits.
+      cap = 1;
+      capped.capChanged('claude');
+      await capped.send(c.id, PROMPTS.hello);
+      expect(repos.agents.get(c.id)?.status).toBe('queued');
+      expect(capped.isBusy(a.id) && capped.isBusy(b.id)).toBe(true);
+      expect(engine.started).toHaveLength(2);
+    } finally {
+      await capped.shutdown();
+    }
+  });
+
+  it('starts new agents in the permission mode set for them', async () => {
+    const m2 = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      newAgentMode: () => 'acceptEdits',
+    });
+    try {
+      expect((await m2.create({ roomId, name: 'Pip' })).permissionMode).toBe('acceptEdits');
+    } finally {
+      await m2.shutdown();
+    }
+  });
+
   it('drops a queued message when interrupted', async () => {
     const capped = new AgentManager({
       repos,
@@ -191,7 +240,7 @@ describe('AgentManager', () => {
       hub,
       engines: { claude: engine },
       loginStatus: () => login,
-      concurrency: () => 1,
+      cap: () => 1,
     });
     try {
       const a = await capped.create({ roomId, name: 'Pip' });
@@ -344,7 +393,7 @@ describe('AgentManager', () => {
       hub,
       engines: { claude: failing },
       loginStatus: () => login,
-      concurrency: () => 1,
+      cap: () => 1,
     });
     try {
       const a = await m2.create({ roomId, name: 'Ash' });
@@ -411,7 +460,7 @@ describe('AgentManager', () => {
       hub,
       engines: { claude: engine },
       loginStatus: () => login,
-      concurrency: () => 1,
+      cap: () => 1,
       leadDir: join(dir, 'majordomo'),
     });
     try {
@@ -612,7 +661,7 @@ describe('AgentManager', () => {
       hub,
       engines: { claude: engine },
       loginStatus: () => login,
-      concurrency: () => 1,
+      cap: () => 1,
     });
     try {
       const a = await capped.create({ roomId, name: 'Pip' });

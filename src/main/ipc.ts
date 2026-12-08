@@ -5,7 +5,6 @@ import { BrowserWindow, dialog, ipcMain } from 'electron';
 import { INVOKE_CHANNEL } from '../shared/channels';
 import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/ipc';
 import type { EngineId, PermissionMode } from '../shared/agent-events';
-import type { DoNotDisturb } from '../shared/models';
 import { setBadge } from './notifier';
 import { restartToUpdate, updateReady } from './updates';
 import type { App } from './app';
@@ -60,8 +59,6 @@ function handlers(app: App): Handlers {
     'needsYou.list': () => app.needsYou.list(),
     'needsYou.dismiss': (input: { id: string }) => app.needsYou.dismiss(input.id),
     'needsYou.answer': (input: { id: string; answer: string }) => app.needsYou.answer(input.id, input.answer),
-    'notify.getDnd': () => app.needsYou.getDnd(),
-    'notify.setDnd': (input: DoNotDisturb) => app.needsYou.setDnd(input),
     'ui.viewing': (input: { agentId: string | null; focused: boolean }) => {
       app.needsYou.setViewing(input.agentId, input.focused);
       app.time.setViewing(input.agentId, input.focused);
@@ -89,8 +86,8 @@ function handlers(app: App): Handlers {
     'time.done': async (input: { issueId: string }) => {
       await app.time.done(input.issueId, 'person');
     },
-    'settings.get': (input: { key: string }) => repos.settings.get(input.key),
-    'settings.set': (input: { key: string; value: unknown }) => repos.settings.set(input.key, input.value),
+    'settings.list': () => app.settings.all(),
+    'settings.set': (input: { key: string; value: unknown }) => app.settings.set(input.key, input.value),
     'system.pickFolder': async (input: { title?: string }) => {
       const win = BrowserWindow.getFocusedWindow();
       const opts = { title: input.title, properties: ['openDirectory' as const] };

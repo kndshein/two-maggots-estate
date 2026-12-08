@@ -2,10 +2,11 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AgentManager, DEFAULT_CONCURRENCY } from '../../src/core/agents/agent-manager';
+import { AgentManager } from '../../src/core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
-import { LeadService, MAX_OUT_PER_ENGINE } from '../../src/core/lead/lead-service';
+import { LeadService } from '../../src/core/lead/lead-service';
+import { DEFAULT_ENGINE_CAP } from '../../src/shared/settings';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { Agent, MessageBody, Room } from '../../src/shared/models';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
@@ -266,7 +267,7 @@ describe('LeadService (the majordomo’s tools)', () => {
   /** Fills the engine's turn cap with work the person started, so a delegated agent waits. */
   async function fillTurnCap(): Promise<Agent[]> {
     const busy: Agent[] = [];
-    for (let i = 0; i < DEFAULT_CONCURRENCY; i++) {
+    for (let i = 0; i < DEFAULT_ENGINE_CAP; i++) {
       const a = await agents.create({ roomId: workshop.id, name: `Busy ${i}` });
       await agents.send(a.id, PROMPTS.long);
       busy.push(a);
@@ -306,8 +307,10 @@ describe('LeadService with more than one engine', () => {
   let agents: AgentManager;
   let lead: LeadService;
   let agyReady: boolean;
+  let claudeCap: number;
 
   beforeEach(() => {
+    claudeCap = DEFAULT_ENGINE_CAP;
     dir = mkdtempSync(join(tmpdir(), 'estate-lead-engines-'));
     mkdirSync(join(dir, 'garden'));
     repos = createRepos(openDatabase(':memory:'));
@@ -327,6 +330,7 @@ describe('LeadService with more than one engine', () => {
           ? { ok: false, detail: 'Not signed in.' }
           : { ok: true, detail: 'ok' },
       leadDir: join(dir, 'majordomo'),
+      cap: (engine) => (engine === 'claude' ? claudeCap : DEFAULT_ENGINE_CAP),
     });
     lead = new LeadService({ agents, repos, rooms });
     agents.setLeadTools(() => lead.tools());
@@ -377,14 +381,30 @@ describe('LeadService with more than one engine', () => {
     ).toEqual(['Moss']);
   });
 
+  it('takes the tasks out per engine from its cap setting', async () => {
+    const garden = repos.rooms.list()[0]!;
+    const lead_ = agents.lead()!;
+    claudeCap = 1;
+    const a = await agents.create({ roomId: garden.id, name: 'Pip' });
+    repos.delegations.create({ leadAgentId: lead_.id, workerAgentId: a.id, goalId: 'earlier', task: 't' });
+    await expect(lead.delegate({ direct: true, room: 'Garden', task: 'x' })).rejects.toThrow(
+      /^1 Fake engine task is already out/,
+    );
+    // Raised: there's room again, with nothing else changed.
+    claudeCap = 2;
+    await expect(lead.delegate({ direct: true, room: 'Garden', task: PROMPTS.hello })).resolves.toContain(
+      'Delegated',
+    );
+  });
+
   it('caps the tasks out per engine: a full Claude still lets Antigravity plan', async () => {
     const garden = repos.rooms.list()[0]!;
     const lead_ = agents.lead()!;
-    for (let i = 0; i < MAX_OUT_PER_ENGINE; i++) {
+    for (let i = 0; i < DEFAULT_ENGINE_CAP; i++) {
       const a = await agents.create({ roomId: garden.id, name: `Claude ${i}` });
       repos.delegations.create({ leadAgentId: lead_.id, workerAgentId: a.id, goalId: 'earlier', task: 't' });
     }
-    const full = new RegExp(`${MAX_OUT_PER_ENGINE} Fake engine tasks are already out`);
+    const full = new RegExp(`${DEFAULT_ENGINE_CAP} Fake engine tasks are already out`);
     await expect(lead.delegate({ room: 'Garden', task: 'x', phase: 'plan' })).rejects.toThrow(full);
     await expect(lead.delegate({ direct: true, room: 'Garden', task: 'x' })).rejects.toThrow(full);
 
