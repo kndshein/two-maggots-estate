@@ -9,6 +9,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
+import { DEFAULT_ENGINE_CAP } from '../../shared/settings';
 import { toolFile } from '../../shared/tool-input';
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
@@ -49,9 +50,6 @@ interface LiveAgent {
   /** Open tool cards by toolUseId, so tool_end can update them. */
   tools: Map<string, ChatMessage>;
 }
-
-/** Default number of turns one engine runs at once; the `engines.<id>.concurrency` setting overrides it. */
-export const DEFAULT_CONCURRENCY = 5;
 
 export const MAJORDOMO_NAME = 'Majordomo';
 
@@ -112,8 +110,13 @@ export interface AgentManagerDeps {
   loginStatus: (engine: EngineId) => LoginStatus | undefined;
   /** Where agents' git worktrees go. Without it, agents work in the room folder itself. */
   worktreesDir?: string;
-  /** Turns each engine may run at once; more wait in a queue. */
-  concurrency?: (engine: EngineId) => number;
+  /**
+   * Each engine's cap (the person's setting): turns it runs at once, while more
+   * wait in a queue. The majordomo's tasks out per engine use it too.
+   */
+  cap?: (engine: EngineId) => number;
+  /** The permission mode new agents start in (the person's setting). */
+  newAgentMode?: () => PermissionMode;
   /** The majordomo's own folder (it has no room). */
   leadDir?: string;
 }
@@ -332,6 +335,7 @@ export class AgentManager {
       name: input.name,
       engine,
       model: input.model || null,
+      permissionMode: this.deps.newAgentMode?.(),
     });
     if (worktree) this.deps.repos.agents.setWorktree(agent.id, worktree.path, worktree.branch);
     this.publishAgents();
@@ -741,8 +745,14 @@ export class AgentManager {
     });
   }
 
-  private cap(engine: EngineId): number {
-    return Math.max(1, this.deps.concurrency?.(engine) ?? DEFAULT_CONCURRENCY);
+  /** The engine's cap: turns it runs at once, and tasks the majordomo may have out on it. */
+  cap(engine: EngineId): number {
+    return Math.max(1, this.deps.cap?.(engine) ?? DEFAULT_ENGINE_CAP);
+  }
+
+  /** An engine's cap changed: if it went up, queued turns start now. Lowering it stops nothing. */
+  capChanged(engine: EngineId): void {
+    this.drain(engine);
   }
 
   /** Turns under way for an engine. The majordomo doesn't count: it only hands out work. */

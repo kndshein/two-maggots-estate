@@ -13,13 +13,11 @@ import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
 import type { AppEvent } from '../../shared/ipc';
 import type { DoNotDisturb, IssueRef, NeedsYouItem, NeedsYouPayload } from '../../shared/models';
+import { inDoNotDisturb } from '../../shared/settings';
 import { plainText } from './plain-text';
 
 /** What a question gets when its turn ends unanswered. */
 const NO_ANSWER = "The person didn't answer before the turn ended.";
-
-export const DND_SETTING = 'notify.dnd';
-export const DEFAULT_DND: DoNotDisturb = { enabled: false, start: '22:00', end: '08:00' };
 
 /** A notification to show. Clicking it should open `agentId`, if set. */
 export interface Notice {
@@ -37,21 +35,6 @@ const cut = (t: string, n: number) => {
   return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 };
 
-function minutes(hhmm: string): number {
-  const [h, m] = hhmm.split(':').map(Number);
-  return (h ?? 0) * 60 + (m ?? 0);
-}
-
-/** Whether `now` falls in the do-not-disturb window (which may cross midnight). */
-export function inDoNotDisturb(dnd: DoNotDisturb, now: Date): boolean {
-  if (!dnd.enabled) return false;
-  const t = now.getHours() * 60 + now.getMinutes();
-  const start = minutes(dnd.start);
-  const end = minutes(dnd.end);
-  if (start === end) return true;
-  return start < end ? t >= start && t < end : t >= start || t < end;
-}
-
 export class NeedsYouService {
   private viewing: { agentId: string | null; focused: boolean } = { agentId: null, focused: false };
   private answers = new Map<string, (answer: string) => void>();
@@ -67,6 +50,8 @@ export class NeedsYouService {
       hub: EventHub;
       agents: AgentManager;
       notify: (notice: Notice) => void;
+      /** Do-not-disturb hours, from the person's settings. */
+      dnd: () => DoNotDisturb;
       now?: () => Date;
     },
   ) {
@@ -120,21 +105,16 @@ export class NeedsYouService {
     resolve(answer);
   }
 
-  getDnd(): DoNotDisturb {
-    const v = this.deps.repos.settings.get(DND_SETTING) as Partial<DoNotDisturb> | undefined;
-    return { ...DEFAULT_DND, ...(v ?? {}) };
-  }
-
-  setDnd(dnd: DoNotDisturb): void {
-    this.deps.repos.settings.set(DND_SETTING, dnd);
-    this.flushHeld();
-  }
-
   close(): void {
     if (this.timer) clearInterval(this.timer);
   }
 
   private handle(e: AppEvent): void {
+    // Hours that ended early (or were turned off): the summary of what was held goes now.
+    if (e.type === 'settings-changed') {
+      if (e.key === 'notify.dnd') this.flushHeld();
+      return;
+    }
     if (e.type === 'permission-resolved') {
       this.resolve(
         this.openFor(e.agentId, 'permission')
@@ -290,7 +270,7 @@ export class NeedsYouService {
   private ping(item: NeedsYouItem): void {
     // Looking right at it: the chat shows it already.
     if (this.isLookingAt(item.agentId)) return;
-    if (inDoNotDisturb(this.getDnd(), this.now())) {
+    if (inDoNotDisturb(this.deps.dnd(), this.now())) {
       this.held++;
       return;
     }
@@ -320,7 +300,7 @@ export class NeedsYouService {
 
   /** Do-not-disturb ended: one summary for everything held back. */
   private flushHeld(): void {
-    if (this.held === 0 || inDoNotDisturb(this.getDnd(), this.now())) return;
+    if (this.held === 0 || inDoNotDisturb(this.deps.dnd(), this.now())) return;
     const open = this.list().length;
     this.held = 0;
     if (open === 0) return;

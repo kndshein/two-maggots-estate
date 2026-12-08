@@ -6,8 +6,10 @@ import { AgentManager } from '../../src/core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
 import { LeadService } from '../../src/core/lead/lead-service';
-import { inDoNotDisturb, NeedsYouService, type Notice } from '../../src/core/notify/needs-you';
+import { NeedsYouService, type Notice } from '../../src/core/notify/needs-you';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
+import { SettingsService } from '../../src/core/settings/settings-service';
+import { inDoNotDisturb } from '../../src/shared/settings';
 import type { AppEvent } from '../../src/shared/ipc';
 import { FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
@@ -42,6 +44,7 @@ describe('NeedsYouService', () => {
   let hub: EventHub;
   let agents: AgentManager;
   let needsYou: NeedsYouService;
+  let settings: SettingsService;
   let notices: Notice[];
   let events: AppEvent[];
   let now: Date;
@@ -52,6 +55,7 @@ describe('NeedsYouService', () => {
     mkdirSync(join(dir, 'garden'));
     repos = createRepos(openDatabase(':memory:'));
     hub = new EventHub();
+    settings = new SettingsService({ store: repos.settings, hub });
     events = [];
     hub.subscribe((e) => events.push(e));
     const rooms = new RoomRegistry(repos.rooms);
@@ -66,7 +70,14 @@ describe('NeedsYouService', () => {
     });
     notices = [];
     now = at(12);
-    needsYou = new NeedsYouService({ repos, hub, agents, notify: (n) => notices.push(n), now: () => now });
+    needsYou = new NeedsYouService({
+      repos,
+      hub,
+      agents,
+      notify: (n) => notices.push(n),
+      dnd: () => settings.get('notify.dnd'),
+      now: () => now,
+    });
   });
 
   afterEach(async () => {
@@ -141,14 +152,17 @@ describe('NeedsYouService', () => {
   });
 
   it('holds notifications during do-not-disturb, then sends one summary', async () => {
-    needsYou.setDnd({ enabled: true, start: '22:00', end: '08:00' });
+    settings.set('notify.dnd', { enabled: true, start: '22:00', end: '08:00' });
     now = at(23);
     const pip = await agents.create({ roomId, name: 'Pip' });
     await agents.send(pip.id, PROMPTS.hello);
     await until(() => kinds().includes('done'));
     expect(notices).toEqual([]);
-    now = at(9);
-    needsYou.setDnd({ enabled: true, start: '22:00', end: '08:00' }); // re-checks, like the minute timer
+    // Still in the hours: changing them to others that hold doesn't send it.
+    settings.set('notify.dnd', { enabled: true, start: '21:00', end: '08:00' });
+    expect(notices).toEqual([]);
+    // Turned off in Settings: the summary goes at once, not at the next minute's check.
+    settings.set('notify.dnd', { enabled: false, start: '21:00', end: '08:00' });
     expect(notices).toEqual([{ title: 'Two Maggots Estate', body: '1 thing needs you.' }]);
   });
 
@@ -235,7 +249,13 @@ describe('NeedsYouService', () => {
     const pip = repos.agents.create({ roomId, name: 'Pip', engine: 'claude' });
     repos.needsYou.add(pip.id, { kind: 'question', question: 'Still there?' });
     repos.needsYou.add(pip.id, { kind: 'done', summary: 'Did it.' });
-    const after = new NeedsYouService({ repos, hub, agents, notify: () => undefined });
+    const after = new NeedsYouService({
+      repos,
+      hub,
+      agents,
+      notify: () => undefined,
+      dnd: () => settings.get('notify.dnd'),
+    });
     expect(after.list().map((i) => i.kind)).toEqual(['done']);
     after.close();
   });

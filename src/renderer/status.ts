@@ -1,9 +1,17 @@
-import type { AgentStatus, EngineId } from '../shared/agent-events';
+import type { AgentStatus, EngineId, PermissionMode } from '../shared/agent-events';
 
 export const ENGINE_LABEL: Record<EngineId, string> = {
   claude: 'Claude',
   codex: 'Codex',
   antigravity: 'Antigravity',
+};
+
+/** Each permission mode, for the chat's mode menu and Settings. */
+export const PERMISSION_LABEL: Record<PermissionMode, string> = {
+  auto: 'Auto (a classifier approves)',
+  default: 'Ask before every tool',
+  acceptEdits: 'Accept file edits',
+  plan: 'Plan only (no changes)',
 };
 
 export const STATUS_LABEL: Record<AgentStatus, string> = {

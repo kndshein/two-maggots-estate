@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Settings page.** Open it with the ⚙ next to **+ Room**, from the command palette (**Ctrl+K**, "Settings"), or with **Ctrl+,**. Changes save as you make them, and values that don't fit (like a cap of 0) say why and aren't saved.
+- **One cap per engine** (1–20, default 5) sets both how many of its turns run at once and how many tasks the Majordomo can have out on it. Raising it starts queued turns straight away; lowering it doesn't stop work under way. Caps you set before with the `engines.<engine>.concurrency` settings carry over.
+- **Permission mode for new agents** (default **Auto**). Each agent's own mode stays in its chat header.
+- **Do-not-disturb hours** moved from the top of **Needs you** to Settings. Needs you now says whether they're set (and on now), and clicking that opens Settings. Turning them off sends the summary of what was held at once.
+
 ## 0.12.0 — Auto mode, and reports apart in chat
 
 - **Agents run in auto mode.** A classifier approves each tool call, blocks what looks risky, and asks you only when it can't tell. New agents start in it, and agents on the old **Ask before every tool** default (the Majordomo too) switch to it; ones set to **Accept file edits** or **Plan only** stay as they are. **Ask before every tool** is still in each chat's mode menu. Antigravity agents use `agy`'s own auto mode, and won't start (saying why) if `agy` doesn't offer it.

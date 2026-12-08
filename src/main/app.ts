@@ -3,7 +3,7 @@
 
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { AgentManager, DEFAULT_CONCURRENCY } from '../core/agents/agent-manager';
+import { AgentManager } from '../core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../core/db';
 import { AntigravityEngine } from '../core/engines/antigravity/engine';
 import { ClaudeEngine } from '../core/engines/claude/engine';
@@ -13,8 +13,11 @@ import { LeadService } from '../core/lead/lead-service';
 import { NeedsYouService, type Notice } from '../core/notify/needs-you';
 import { TimeKeeper } from '../core/time/time-keeper';
 import { realFolder, RoomRegistry } from '../core/rooms/room-registry';
+import { SettingsService } from '../core/settings/settings-service';
 import { TerminalService, type SpawnPty, type TerminalEvents } from '../core/terminal/terminal-service';
 import type { EngineLogin } from '../shared/ipc';
+import { AVAILABLE_ENGINES } from '../shared/agent-events';
+import { engineCapKey } from '../shared/settings';
 import { DB_FILE } from './legacy-data';
 import { Logins } from './logins';
 
@@ -26,6 +29,7 @@ export interface App {
   rooms: RoomRegistry;
   agents: AgentManager;
   lead: LeadService;
+  settings: SettingsService;
   needsYou: NeedsYouService;
   time: TimeKeeper;
   terminals: TerminalService;
@@ -55,6 +59,7 @@ export function createApp(opts: {
   repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK);
 
   const hub = new EventHub();
+  const settings = new SettingsService({ store: repos.settings, hub });
   const rooms = new RoomRegistry(repos.rooms);
   const engines: Partial<Record<EngineId, EngineInfo>> = opts.engines ?? {
     claude: new ClaudeEngine(),
@@ -74,14 +79,22 @@ export function createApp(opts: {
     loginStatus: (engine): LoginStatus | undefined => loginBoard.get(engine),
     worktreesDir: join(dataDir, 'worktrees'),
     leadDir: join(dataDir, 'majordomo'),
-    concurrency: (engine) => {
-      const v = repos.settings.get(`engines.${engine}.concurrency`);
-      return typeof v === 'number' && v >= 1 ? v : DEFAULT_CONCURRENCY;
-    },
+    cap: (engine) => settings.engineCap(engine),
+    newAgentMode: () => settings.get('agents.permissionMode'),
+  });
+  hub.subscribe((e) => {
+    if (e.type !== 'settings-changed') return;
+    for (const engine of AVAILABLE_ENGINES) if (e.key === engineCapKey(engine)) agents.capChanged(engine);
   });
 
   // The majordomo is always there, and it alone gets the app's tools.
-  const needsYou = new NeedsYouService({ repos, hub, agents, notify: (n) => opts.notify?.(n) });
+  const needsYou = new NeedsYouService({
+    repos,
+    hub,
+    agents,
+    notify: (n) => opts.notify?.(n),
+    dnd: () => settings.get('notify.dnd'),
+  });
   const time = new TimeKeeper({
     repos,
     agents,
@@ -138,6 +151,7 @@ export function createApp(opts: {
     rooms,
     agents,
     lead,
+    settings,
     needsYou,
     time,
     terminals,

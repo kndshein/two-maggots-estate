@@ -59,6 +59,7 @@ function Palette({ onClose }: { onClose: () => void }) {
       })),
       { label: 'Needs you', hint: 'Panel', run: () => show('needs-you') },
       { label: 'Time', hint: 'Panel', run: () => show('time') },
+      { label: 'Settings', hint: 'Panel · Ctrl+,', run: () => show('settings') },
       { label: 'Add a room', hint: 'Action', run: () => add({ kind: 'room' }) },
       ...rooms.map((r) => ({
         label: `Add an agent to ${r.name}`,

@@ -1,0 +1,85 @@
+// The person's settings: every one the app has, with its type, default and
+// label. Main's SettingsService is the only thing that reads or writes them (in
+// the `settings` table, under these keys); the Settings page shows them. The
+// table holds main's own caches too (like each engine's usage), under other
+// keys, which nothing outside main can reach.
+
+import { z } from 'zod';
+import { AVAILABLE_ENGINES, DEFAULT_PERMISSION_MODE, PERMISSION_MODES } from './agent-events';
+import type { DoNotDisturb } from './models';
+
+export type AvailableEngine = (typeof AVAILABLE_ENGINES)[number];
+
+export const ENGINE_CAP_MIN = 1;
+export const ENGINE_CAP_MAX = 20;
+export const DEFAULT_ENGINE_CAP = 5;
+
+const engineCap = z
+  .number()
+  .int('Use a whole number.')
+  .min(ENGINE_CAP_MIN, `At least ${ENGINE_CAP_MIN}.`)
+  .max(ENGINE_CAP_MAX, `At most ${ENGINE_CAP_MAX}.`);
+
+const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use a time like 22:00.');
+
+export const DEFAULT_DND: DoNotDisturb = { enabled: false, start: '22:00', end: '08:00' };
+
+interface Definition<T> {
+  schema: z.ZodType<T>;
+  default: T;
+  label: string;
+}
+
+const define = <T>(d: Definition<T>) => d;
+
+/** Each engine's cap: turns it runs at once, and tasks the majordomo has out on it. */
+export const engineCapKey = <E extends AvailableEngine>(engine: E) =>
+  `engines.${engine}.concurrency` as const;
+
+export const SETTINGS = {
+  // Stored under the keys the app used before the Settings page, so earlier values carry over.
+  [engineCapKey('claude')]: define({ schema: engineCap, default: DEFAULT_ENGINE_CAP, label: 'Claude' }),
+  [engineCapKey('antigravity')]: define({
+    schema: engineCap,
+    default: DEFAULT_ENGINE_CAP,
+    label: 'Antigravity',
+  }),
+  'agents.permissionMode': define({
+    schema: z.enum(PERMISSION_MODES),
+    default: DEFAULT_PERMISSION_MODE,
+    label: 'Permission mode for new agents',
+  }),
+  'notify.dnd': define<DoNotDisturb>({
+    schema: z.object({ enabled: z.boolean(), start: hhmm, end: hhmm }),
+    default: DEFAULT_DND,
+    label: 'Do not disturb',
+  }),
+};
+
+// Every engine the app runs has a cap: adding an engine without one fails to compile.
+SETTINGS satisfies Record<ReturnType<typeof engineCapKey<AvailableEngine>>, Definition<number>>;
+
+export type SettingKey = keyof typeof SETTINGS;
+export type SettingValue<K extends SettingKey> = (typeof SETTINGS)[K]['default'];
+export type Settings = { [K in SettingKey]: SettingValue<K> };
+
+export const SETTING_KEYS = Object.keys(SETTINGS) as [SettingKey, ...SettingKey[]];
+
+export function isSettingKey(key: string): key is SettingKey {
+  return Object.hasOwn(SETTINGS, key);
+}
+
+function minutes(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  return (h ?? 0) * 60 + (m ?? 0);
+}
+
+/** Whether `now` falls in the do-not-disturb window (which may cross midnight). */
+export function inDoNotDisturb(dnd: DoNotDisturb, now: Date): boolean {
+  if (!dnd.enabled) return false;
+  const t = now.getHours() * 60 + now.getMinutes();
+  const start = minutes(dnd.start);
+  const end = minutes(dnd.end);
+  if (start === end) return true;
+  return start < end ? t >= start && t < end : t >= start || t < end;
+}

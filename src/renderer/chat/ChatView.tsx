@@ -20,7 +20,7 @@ import { senderLabel } from '../../shared/senders';
 import { useShallow } from 'zustand/react/shallow';
 import { sendKey } from './composer-keys';
 import { useDrafts } from '../store/drafts';
-import { BUSY_STATUSES, ENGINE_LABEL, STATUS_LABEL } from '../status';
+import { BUSY_STATUSES, ENGINE_LABEL, PERMISSION_LABEL, STATUS_LABEL } from '../status';
 
 const NO_MESSAGES: ChatMessage[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
@@ -28,13 +28,6 @@ const NO_ROOMS: Room[] = [];
 
 /** Within this many pixels of the end, the transcript counts as at the bottom and follows new output. */
 const NEAR_BOTTOM = 40;
-
-const MODE_LABEL: Record<PermissionMode, string> = {
-  auto: 'Auto (a classifier approves)',
-  default: 'Ask before every tool',
-  acceptEdits: 'Accept file edits',
-  plan: 'Plan only (no changes)',
-};
 
 /** Git doesn't list ignored files as changes, but removing the worktree deletes them too. */
 /** Moves the agent to another room, asking first (and again if its worktree has uncommitted changes). */
@@ -325,9 +318,9 @@ export function ChatView({ agent }: { agent: Agent }) {
               )
             }
           >
-            {(Object.keys(MODE_LABEL) as PermissionMode[]).map((m) => (
+            {(Object.keys(PERMISSION_LABEL) as PermissionMode[]).map((m) => (
               <option key={m} value={m}>
-                {MODE_LABEL[m]}
+                {PERMISSION_LABEL[m]}
               </option>
             ))}
           </select>

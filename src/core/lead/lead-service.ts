@@ -6,8 +6,9 @@
 // Guardrails: only the majordomo gets these tools (one level deep); it may
 // answer a worker's tool prompt for the person, but never approve a plan (an
 // agent asking to leave plan mode, a planner's tools, or work after a plan the
-// person hasn't replied to); at most 5 agents per goal and 5 tasks
-// out at once per engine; an agent that fails 3 tasks in a row needs the person.
+// person hasn't replied to); at most 5 agents per goal, and as many tasks
+// out at once per engine as its cap (the person's setting); an agent that
+// fails 3 tasks in a row needs the person.
 //
 // Plan first, then work (the person's way of working): `plan` asks a Claude
 // and an Antigravity agent for a plan each; the majordomo compares them for the
@@ -32,8 +33,6 @@ import type { Agent, Delegation, IssueRef, Room } from '../../shared/models';
 import { senders } from '../../shared/senders';
 import type { TimeKeeper } from '../time/time-keeper';
 
-/** Running delegations per engine: a full Claude doesn't stop Antigravity planning. */
-export const MAX_OUT_PER_ENGINE = 5;
 export const MAX_AGENTS_PER_GOAL = 5;
 export const MAX_FAILURES_IN_A_ROW = 3;
 /** Tasks per goal before the majordomo has to check with the person: stops hand-off loops. */
@@ -362,9 +361,11 @@ export class LeadService {
     const out = repos.delegations
       .list({ status: 'running' })
       .filter((d) => repos.agents.get(d.workerAgentId)?.engine === engine).length;
-    if (out >= MAX_OUT_PER_ENGINE) {
+    // Running delegations per engine, up to its cap: a full Claude doesn't stop Antigravity planning.
+    const cap = agents.cap(engine);
+    if (out >= cap) {
       throw new Error(
-        `${MAX_OUT_PER_ENGINE} ${this.engineName(engine)} tasks are already out. Wait for one to finish (you'll get a message), or cancel one.`,
+        `${cap} ${this.engineName(engine)} task${cap === 1 ? ' is' : 's are'} already out. Wait for one to finish (you'll get a message), or cancel one.`,
       );
     }
 
