@@ -1,0 +1,53 @@
+// Messages from someone other than the person (an agent's report, the
+// majordomo's task, the app's note): long ones are collapsed to one line, since
+// a report of plans runs to thousands of characters.
+
+import { useState } from 'react';
+import { Markdown } from './Markdown';
+
+/** From this many characters on, a report starts collapsed. */
+export const COLLAPSE_AT = 600;
+
+export function isLong(text: string): boolean {
+  return text.length >= COLLAPSE_AT;
+}
+
+/** Its first line with text, without Markdown's heading, list and emphasis marks, for a one-line preview. */
+export function summaryLine(text: string, max = 200): string {
+  const line =
+    text
+      .split(/\r?\n/)
+      // A code fence's opening line (```ts) says nothing about the message.
+      .filter((l) => !/^\s*(```|~~~)/.test(l))
+      .map((l) =>
+        l
+          .replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, '')
+          // Not underscores: they're in names like snake_case far more often than emphasis.
+          .replace(/[*`]+/g, '')
+          .trim(),
+      )
+      .find(Boolean) ?? '';
+  return line.length > max ? `${line.slice(0, max).trimEnd()}…` : line;
+}
+
+export function Report({ from, text }: { from: string; text: string }) {
+  const [open, setOpen] = useState(false);
+  if (!isLong(text)) {
+    return (
+      <div className="msg msg-report">
+        <div className="from">{from}</div>
+        <Markdown text={text} />
+      </div>
+    );
+  }
+  return (
+    <details className="msg msg-report" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>
+        <span className="from">{from}</span>
+        {!open && <span className="report-summary">{summaryLine(text)}</span>}
+      </summary>
+      {/* Rendered only when opened: a report of plans can be thousands of characters of Markdown. */}
+      {open && <Markdown text={text} />}
+    </details>
+  );
+}

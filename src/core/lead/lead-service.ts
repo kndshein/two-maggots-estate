@@ -51,6 +51,13 @@ const NAMES = [
 
 const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…` : t);
 
+/** Who a report is from, as the chat labels it: "Pip", "Pip & Moss", "Pip, Moss & Wren". */
+export function senders(names: string[]): string {
+  const unique = [...new Set(names)];
+  if (unique.length <= 1) return unique[0] ?? 'An agent';
+  return `${unique.slice(0, -1).join(', ')} & ${unique.at(-1)}`;
+}
+
 /** A git branch name that can't be read as an option or escape the refs. */
 const BRANCH = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,200}$/;
 
@@ -588,6 +595,8 @@ export class LeadService {
 
     let parts: string[] = [];
     let ended: Delegation[];
+    // A group's report holds every plan, so it's from all of them, not just the last to finish.
+    let sender = from;
     if (d.planGroup) {
       if (this.openGroups.has(d.planGroup) || this.reportedGroups.has(d.planGroup)) return;
       ended = repos.delegations.group(d.planGroup);
@@ -597,6 +606,7 @@ export class LeadService {
         return;
       }
       this.reportedGroups.add(d.planGroup);
+      sender = senders(ended.flatMap((g) => agents.get(g.workerAgentId)?.name ?? []));
       parts = [
         `The plans are in for: ${clip(d.task, 300)}`,
         ...ended.map((g) => {
@@ -625,7 +635,7 @@ export class LeadService {
     }
     agents
       .send(lead.id, parts.join('\n\n'), {
-        from,
+        from: sender,
         // When it's delivered (not when it's queued): the person reads about these
         // issues next, and the majordomo's reply to it is about them.
         onDeliver: () => {
@@ -641,7 +651,9 @@ export class LeadService {
         if (agents.isClosing()) return;
         agents.note(
           lead.id,
-          `${from} ${what(d.status)} its task, but the majordomo couldn't be told: ${err.message}`,
+          d.planGroup
+            ? `The plans from ${sender} are in, but the majordomo couldn't be told: ${err.message}`
+            : `${from} ${what(d.status)} its task, but the majordomo couldn't be told: ${err.message}`,
           d.workerAgentId,
         );
       });

@@ -101,6 +101,8 @@ describe('plan first, then Claude works', () => {
     const [report] = fromWorkers();
     expect(fromWorkers()).toHaveLength(1);
     expect(report?.text).toMatch(/The plans are in for: Add a footer/);
+    // From both, not just the last to finish.
+    expect(report?.from).toBe('Pip & Moss');
     expect(report?.text).toMatch(/## Fake engine: Pip/);
     expect(report?.text).toMatch(/## Antigravity: Moss/);
   });
