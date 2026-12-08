@@ -16,12 +16,15 @@ import { ToolCard } from './ToolCard';
 import { Markdown } from './Markdown';
 import { archiveAgent, IGNORED_NOTE } from './agent-actions';
 import { Report, summaryLine } from './report';
+import { senderLabel } from '../../shared/senders';
+import { useShallow } from 'zustand/react/shallow';
 import { sendKey } from './composer-keys';
 import { useDrafts } from '../store/drafts';
 import { BUSY_STATUSES, ENGINE_LABEL, STATUS_LABEL } from '../status';
 
 const NO_MESSAGES: ChatMessage[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
+const NO_ROOMS: Room[] = [];
 
 /** Within this many pixels of the end, the transcript counts as at the bottom and follows new output. */
 const NEAR_BOTTOM = 40;
@@ -64,9 +67,15 @@ const Message = memo(function Message({ m }: { m: ChatMessage }) {
   const linked = useAgents((s) =>
     b.type === 'note' && b.agentId ? s.agents.find((a) => a.id === b.agentId) : undefined,
   );
+  // Only messages labelled with rooms follow them, so a room change doesn't re-render every message.
+  const rooms = useRooms((s) => (b.type === 'user' && b.fromAgentIds?.length ? s.rooms : NO_ROOMS));
+  // A string, so a message re-renders only when its own label changes, not on every agent's status.
+  const label = useAgents((s) =>
+    b.type === 'user' && b.from ? senderLabel(b.from, b.fromAgentIds, s.agents, rooms) : '',
+  );
   switch (b.type) {
     case 'user':
-      if (b.from) return <Report from={b.from} text={b.text} />;
+      if (b.from) return <Report from={label} text={b.text} />;
       return (
         <div className="msg msg-user">
           <Markdown text={b.text} />
@@ -141,6 +150,12 @@ export function ChatView({ agent }: { agent: Agent }) {
       typeof next === 'function' ? next(useDrafts.getState().drafts[agent.id] ?? '') : next,
     );
   const queued = useChat((s) => s.queued[agent.id] ?? NO_QUEUE);
+  // Compared item by item, so agents' status changes don't re-render the chat.
+  const queueLabels = useAgents(
+    useShallow((s) =>
+      queued.map((q) => (q.from ? senderLabel(q.from, q.fromAgentIds, s.agents, rooms) : 'You')),
+    ),
+  );
   const issue = useAgentIssue(agent);
   const issueTimes = useAppState((s) => s.issueTimes);
   const issueTime = issue ? issueTimes.find((t) => t.issue.id === issue.id) : undefined;
@@ -438,9 +453,9 @@ export function ChatView({ agent }: { agent: Agent }) {
             Queued: each goes in when the majordomo finishes its reply. Ctrl+Enter stops the reply and sends
             yours now instead.
           </div>
-          {queued.map((q) => (
+          {queued.map((q, i) => (
             <div key={q.id} className="queue-item">
-              <span className="queue-from">{q.from ?? 'You'}</span>
+              <span className="queue-from">{queueLabels[i]}</span>
               {q.from ? (
                 <span className="queue-text queue-preview" title={summaryLine(q.text, 1000)}>
                   {summaryLine(q.text)}

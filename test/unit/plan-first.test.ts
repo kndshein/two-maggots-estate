@@ -103,6 +103,8 @@ describe('plan first, then Claude works', () => {
     expect(report?.text).toMatch(/The plans are in for: Add a footer/);
     // From both, not just the last to finish.
     expect(report?.from).toBe('Pip & Moss');
+    // And which agents, so the chat can add their rooms.
+    expect(report?.fromAgentIds).toEqual([worker('claude').id, worker('antigravity').id]);
     expect(report?.text).toMatch(/## Fake engine: Pip/);
     expect(report?.text).toMatch(/## Antigravity: Moss/);
   });

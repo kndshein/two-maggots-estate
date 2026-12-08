@@ -22,6 +22,7 @@ import { AVAILABLE_ENGINES } from '../../shared/agent-events';
 import type { RoomRegistry } from '../rooms/room-registry';
 import { uncommittedFiles } from '../rooms/worktrees';
 import type { Agent, Delegation, IssueRef, Room } from '../../shared/models';
+import { senders } from '../../shared/senders';
 import type { TimeKeeper } from '../time/time-keeper';
 
 export const MAX_OUT = 5;
@@ -50,13 +51,6 @@ const NAMES = [
 ];
 
 const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…` : t);
-
-/** Who a report is from, as the chat labels it: "Pip", "Pip & Moss", "Pip, Moss & Wren". */
-export function senders(names: string[]): string {
-  const unique = [...new Set(names)];
-  if (unique.length <= 1) return unique[0] ?? 'An agent';
-  return `${unique.slice(0, -1).join(', ')} & ${unique.at(-1)}`;
-}
 
 /** A git branch name that can't be read as an option or escape the refs. */
 const BRANCH = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,200}$/;
@@ -636,6 +630,8 @@ export class LeadService {
     agents
       .send(lead.id, parts.join('\n\n'), {
         from: sender,
+        // The chat adds each one's room from these, as it is when shown.
+        fromAgentIds: [...new Set(ended.map((e) => e.workerAgentId))],
         // When it's delivered (not when it's queued): the person reads about these
         // issues next, and the majordomo's reply to it is about them.
         onDeliver: () => {

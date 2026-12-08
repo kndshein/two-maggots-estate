@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AgentManager } from '../../src/core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
-import { LeadService, senders } from '../../src/core/lead/lead-service';
+import { LeadService } from '../../src/core/lead/lead-service';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { Agent, MessageBody, Room } from '../../src/shared/models';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
@@ -20,16 +20,6 @@ async function until(pred: () => boolean, ms = 2000): Promise<void> {
     await new Promise((r) => setTimeout(r, 5));
   }
 }
-
-describe('who a report is from', () => {
-  it('labels a report with everyone it is from', () => {
-    expect(senders(['Pip'])).toBe('Pip');
-    expect(senders(['Pip', 'Moss'])).toBe('Pip & Moss');
-    expect(senders(['Pip', 'Moss', 'Wren'])).toBe('Pip, Moss & Wren');
-    expect(senders(['Pip', 'Pip'])).toBe('Pip');
-    expect(senders([])).toBe('An agent');
-  });
-});
 
 describe('LeadService (the majordomo’s tools)', () => {
   let dir: string;
@@ -109,7 +99,12 @@ describe('LeadService (the majordomo’s tools)', () => {
     // The worker's reply comes back to the majordomo as a message from it.
     await until(() => transcript(majordomo.id).some((b) => b.type === 'user' && b.from === 'Pip'));
     const report = transcript(majordomo.id).find((b) => b.type === 'user' && b.from === 'Pip');
-    expect(report).toMatchObject({ text: expect.stringContaining('Pip finished the task') });
+    expect(report).toMatchObject({
+      text: expect.stringContaining('Pip finished the task'),
+      fromAgentIds: [pip.id],
+    });
+    // The majordomo's own task to it names no agent: its card says just "Majordomo".
+    expect(transcript(pip.id)[0]).not.toHaveProperty('fromAgentIds');
     expect(transcript(majordomo.id)).toContainEqual(
       expect.objectContaining({ type: 'note', agentId: pip.id }),
     );
