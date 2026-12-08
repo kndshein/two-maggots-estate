@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **The Majordomo reads each plan once.** Plans reach it whole (only one over 40,000 characters is cut, and the report says so), where before each was cut to 6,000 characters and its instructions had it fetch the whole plan again with `collect`, so most plans were in its context twice. A task's report now names the agent's branch too, and one cut at 3,000 characters says so. What an agent says after its task was reported at the 30-minute cap also arrives whole (it was cut to 3,000 characters without saying so).
+  - `collect` on a task that's been reported gives the branch, worktree and uncommitted files, not the answer again, unless asked for it with `full: true` (for an answer the report says was cut). For a task not reported yet, it still gives the answer.
+  - When the person picks the Claude agent's plan, the Majordomo tells that agent to go ahead with its plan and the changes chosen, instead of sending the plan back to it.
+
 ## 0.13.1 — Tasks that wait for background work, and a tighter status bar
 
 - The status bar drops the "5h" from each engine, as the 5-hour limit is the only one it shows: `● Claude 66% ↻5:20pm`. The tooltip, and what screen readers hear, still say it's the 5-hour limit.
