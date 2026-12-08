@@ -1,9 +1,7 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 — Auto mode, and reports apart in chat
 
-- Up to 5 turns per engine run together (was 3). The `engines.claude.concurrency` and `engines.antigravity.concurrency` settings still change it.
-- The Majordomo can have 5 tasks out per engine (was 5 in all), so a busy Claude no longer stops Antigravity planning. When an engine is full, it's told which one.
 - **Agents run in auto mode.** A classifier approves each tool call, blocks what looks risky, and asks you only when it can't tell. New agents start in it, and agents on the old **Ask before every tool** default (the Majordomo too) switch to it; ones set to **Accept file edits** or **Plan only** stay as they are. **Ask before every tool** is still in each chat's mode menu. Antigravity agents use `agy`'s own auto mode, and won't start (saying why) if `agy` doesn't offer it.
 - A call auto mode blocked says so on its tool card, with the reason. A prompt it hands over to you says why it asked.
 - If Claude runs in another mode than the one set (say, auto mode isn't available on your plan or model), the chat says so. A mode Claude refuses when you switch isn't saved, and a session that reports a mode approving everything is stopped.
@@ -13,6 +11,12 @@
 - A permission prompt Claude stops waiting on (say, it cancelled the call) leaves the chat and Needs-you straight away, instead of staying until the reply ends.
 - A message that couldn't go out (say, the session had just ended) no longer keeps holding one of its engine's running slots. A Claude session that can't keep Linear and Harvest asking first stops and says so.
 - The Terminal tab starts Claude in the agent's permission mode too. Before, it started in your own default mode.
+- Messages from an agent, the Majordomo or the app show as a card on the left with the sender's name, apart from your own messages. Long ones (600 characters or more) are folded to the sender and first line. A combined plan report names every sender ("Pip & Moss").
+- Report cards and the Majordomo's queue name each agent with its room, as it is now ("Pip · garden", or "Pip · garden & Moss · shed"), so a move or rename shows at once. Messages from the app, the Majordomo's tasks, older messages and archived agents show the name as stored.
+- The Majordomo's queue has a height limit and scrolls, and shows queued reports as a one-line preview. Nothing spills over the status bar any more, and its time panel still opens upwards.
+- The chat follows a reply as it streams only while you're at the bottom. Scroll up and it stays put, with **Jump to latest**; opening a chat, sending, and coming back from the terminal jump to the latest.
+- Up to 5 turns per engine run together (was 3). The `engines.claude.concurrency` and `engines.antigravity.concurrency` settings still change it.
+- The Majordomo can have 5 tasks out per engine (was 5 in all), so a busy Claude no longer stops Antigravity planning. When an engine is full, it's told which one.
 - Hovering an engine in the status bar says where its usage comes from: Claude Code's updates when a Claude agent replies (Recheck only checks the sign-in), Antigravity's on Recheck.
 
 ## 0.11.0 — Install from GitHub, and automatic updates
