@@ -19,6 +19,7 @@ describe('SettingsService', () => {
     expect(settings.all()).toEqual({
       'engines.claude.concurrency': DEFAULT_ENGINE_CAP,
       'engines.antigravity.concurrency': DEFAULT_ENGINE_CAP,
+      'rooms.issueLimit': 2,
       'agents.permissionMode': 'auto',
       'notify.dnd': DEFAULT_DND,
     });

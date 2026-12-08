@@ -1,18 +1,25 @@
 import { useState, type ReactNode } from 'react';
 import { AVAILABLE_ENGINES, PERMISSION_MODES, type PermissionMode } from '../../shared/agent-events';
-import type { DoNotDisturb } from '../../shared/models';
+import type { z } from 'zod';
+import type { DoNotDisturb, Room } from '../../shared/models';
 import {
   ENGINE_CAP_MAX,
   ENGINE_CAP_MIN,
+  ROOM_LIMIT_MAX,
+  ROOM_LIMIT_MIN,
   SETTINGS,
   engineCapKey,
+  roomLimitOverride,
   type AvailableEngine,
   type Settings,
 } from '../../shared/settings';
+import { estate } from '../estate';
 import { PERMISSION_LABEL } from '../status';
+import { attempt } from '../store/app';
+import { useRooms } from '../store/rooms';
 import { saveSetting, useSettings } from '../store/settings';
 
-// One section per area. Later ones (theme, Lobby retention, room limits) go in the same list.
+// One section per area. Later ones (theme, Lobby retention) go in the same list.
 function Section({ title, intro, children }: { title: string; intro?: ReactNode; children: ReactNode }) {
   return (
     <section className="settings-section">
@@ -24,47 +31,142 @@ function Section({ title, intro, children }: { title: string; intro?: ReactNode;
 }
 
 /**
- * A cap is saved when you leave the box or press Enter, so typing "12" doesn't
- * save 1 on the way. Keyed by its value, so a change from elsewhere starts a fresh draft.
+ * A number saved when you leave the box or press Enter, so typing "12" doesn't
+ * save 1 on the way. Key it by its value, so a change from elsewhere starts a
+ * fresh draft. With `blank`, an empty box saves that (a room's "use the default").
  */
-function EngineCap({ engine, value }: { engine: AvailableEngine; value: number }) {
-  const key = engineCapKey(engine);
-  const def = SETTINGS[key];
-  const [draft, setDraft] = useState(String(value));
+function NumberField<T extends number | null>({
+  id,
+  label,
+  value,
+  min,
+  max,
+  schema,
+  blank,
+  note,
+  save,
+}: {
+  id: string;
+  label: string;
+  value: T;
+  min: number;
+  max: number;
+  schema: z.ZodType<T>;
+  blank?: { value: T; placeholder: string };
+  note: string;
+  /** Resolves to whether it was saved (the toast says why not). */
+  save: (value: T) => Promise<boolean>;
+}) {
+  const [draft, setDraft] = useState(value === null ? '' : String(value));
   const [error, setError] = useState<string | null>(null);
 
   const commit = () => {
-    const parsed = def.schema.safeParse(draft.trim() === '' ? NaN : Number(draft));
+    const empty = draft.trim() === '';
+    const parsed =
+      empty && blank
+        ? { success: true as const, data: blank.value }
+        : schema.safeParse(empty ? NaN : Number(draft));
     if (!parsed.success) {
       setError(parsed.error.issues[0]?.message ?? 'Not a valid number.');
       return;
     }
     setError(null);
-    // Not saved (the toast says why): show the cap that's in force again.
+    // Not saved: show the value that's in force again.
     if (parsed.data !== value)
-      void saveSetting(key, parsed.data).then((saved) => saved || setDraft(String(value)));
+      void save(parsed.data).then((saved) => saved || setDraft(value === null ? '' : String(value)));
   };
 
   return (
     <div className="settings-row">
-      <label htmlFor={key}>{def.label}</label>
+      <label htmlFor={id}>{label}</label>
       <input
-        id={key}
+        id={id}
         className="settings-number"
         type="number"
-        min={ENGINE_CAP_MIN}
-        max={ENGINE_CAP_MAX}
+        min={min}
+        max={max}
         step={1}
         value={draft}
+        placeholder={blank?.placeholder}
         aria-invalid={error ? true : undefined}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}
         onKeyDown={(e) => e.key === 'Enter' && commit()}
       />
       <span className={`settings-note ${error ? 'error' : ''}`} role={error ? 'alert' : undefined}>
-        {error ?? `${ENGINE_CAP_MIN}–${ENGINE_CAP_MAX}, default ${def.default}`}
+        {error ?? note}
       </span>
     </div>
+  );
+}
+
+function EngineCap({ engine, value }: { engine: AvailableEngine; value: number }) {
+  const key = engineCapKey(engine);
+  const def = SETTINGS[key];
+  return (
+    <NumberField
+      id={key}
+      label={def.label}
+      value={value}
+      min={ENGINE_CAP_MIN}
+      max={ENGINE_CAP_MAX}
+      schema={def.schema}
+      note={`${ENGINE_CAP_MIN}–${ENGINE_CAP_MAX}, default ${def.default}`}
+      save={(v) => saveSetting(key, v)}
+    />
+  );
+}
+
+function DefaultRoomLimit({ value }: { value: number }) {
+  const def = SETTINGS['rooms.issueLimit'];
+  return (
+    <NumberField
+      id="rooms.issueLimit"
+      label="Every room"
+      value={value}
+      min={ROOM_LIMIT_MIN}
+      max={ROOM_LIMIT_MAX}
+      schema={def.schema}
+      note={`${ROOM_LIMIT_MIN}–${ROOM_LIMIT_MAX}, default ${def.default}`}
+      save={(v) => saveSetting('rooms.issueLimit', v)}
+    />
+  );
+}
+
+function RoomLimit({ room, fallback }: { room: Room; fallback: number }) {
+  return (
+    <NumberField<number | null>
+      id={`room-limit-${room.id}`}
+      label={room.name}
+      value={room.issueLimit}
+      min={0}
+      max={ROOM_LIMIT_MAX}
+      schema={roomLimitOverride}
+      blank={{ value: null, placeholder: String(fallback) }}
+      note={
+        room.issueLimit === null ? 'Uses the default' : room.issueLimit === 0 ? 'No limit' : 'Its own limit'
+      }
+      save={async (issueLimit) =>
+        Boolean(
+          await attempt(async () => {
+            await estate.invoke('rooms.update', { id: room.id, issueLimit });
+            return true;
+          }),
+        )
+      }
+    />
+  );
+}
+
+function RoomLimits({ fallback }: { fallback: number }) {
+  const rooms = useRooms((s) => s.rooms);
+  return (
+    <>
+      <DefaultRoomLimit key={fallback} value={fallback} />
+      {rooms.map((r) => (
+        <RoomLimit key={`${r.id}:${r.issueLimit}`} room={r} fallback={fallback} />
+      ))}
+    </>
   );
 }
 
@@ -127,6 +229,12 @@ function Sections({ settings }: { settings: Settings }) {
         {AVAILABLE_ENGINES.map((e) => (
           <EngineCap key={`${e}:${settings[engineCapKey(e)]}`} engine={e} value={settings[engineCapKey(e)]} />
         ))}
+      </Section>
+      <Section
+        title="Rooms"
+        intro="How many Linear issues can be in flight in each room: handed out as work by the Majordomo and not yet done. When a room is full, new work waits in its queue (the badge on the room in the sidebar counts it) and once there's space the Majordomo asks you in chat whether to start it. Plans, work without an issue and more work on an issue already in flight don't count. Leave a room blank to use the default, or put 0 for no limit. Lowering a limit doesn't stop work under way."
+      >
+        <RoomLimits fallback={settings['rooms.issueLimit']} />
       </Section>
       <Section
         title="New agents"

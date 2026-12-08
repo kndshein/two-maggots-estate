@@ -207,9 +207,15 @@ export class TimeKeeper {
     this.leadTurn.delete(issueId);
     this.leadNext.delete(issueId);
     const open = repos.issueTime.open(issueId);
-    // Already done (say, the Done button, then the majordomo closing it in Linear): not a second entry.
-    if (!open.spans.length && !open.adjustMs) {
-      return `${issueId} has no time open (it was already logged when it was done), so there's nothing to log.`;
+    // No time open and not in flight (say, the Done button, then the majordomo closing it in
+    // Linear): nothing to record. In flight, it's recorded even with no time: the entry is
+    // what ends its time in flight in its room.
+    if (
+      !open.spans.length &&
+      !open.adjustMs &&
+      !repos.delegations.issuesInFlight().some((f) => f.issue.id === issueId)
+    ) {
+      return `${issueId} has no time open (it was already logged when it was done, or none was kept), so there's nothing to log.`;
     }
     const days = byDay(open.spans, open.adjustMs, now);
     const entry = repos.issueTime.complete(issueId, now, days);

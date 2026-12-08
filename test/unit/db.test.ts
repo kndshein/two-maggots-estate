@@ -36,6 +36,7 @@ describe('database', () => {
       { name: '006_delegation_reported.sql' },
       { name: '007_issue_time.sql' },
       { name: '008_auto_mode.sql' },
+      { name: '009_room_limits.sql' },
     ]);
   });
 

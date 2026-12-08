@@ -2,6 +2,7 @@ import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import type { RoomRepo } from '../db';
 import type { Room } from '../../shared/models';
+import { roomLimitOverride } from '../../shared/settings';
 
 /** A git repo root has `.git` (a folder, or a file in a worktree). */
 export function isRepoRoot(folder: string): boolean {
@@ -57,14 +58,19 @@ export class RoomRegistry {
     return this.repo.create({ kind: 'workspace', path, name: input.name ?? basename(path), repos });
   }
 
-  update(id: string, patch: { name?: string; repos?: string[] }): Room {
+  update(id: string, patch: { name?: string; repos?: string[]; issueLimit?: number | null }): Room {
     const room = this.repo.get(id);
     if (!room) throw new Error('That room no longer exists.');
     if (patch.repos && room.kind !== 'workspace') {
       throw new Error('Only workspace rooms have attached repos.');
     }
+    if (patch.issueLimit !== undefined) {
+      const parsed = roomLimitOverride.safeParse(patch.issueLimit);
+      if (!parsed.success) throw new Error(`${room.name}'s limit: ${parsed.error.issues[0]?.message}`);
+    }
     return this.repo.update(id, {
       name: patch.name,
+      issueLimit: patch.issueLimit,
       repos: patch.repos && this.validateRepos(patch.repos),
     });
   }
