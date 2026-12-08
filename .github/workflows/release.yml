@@ -1,0 +1,56 @@
+name: Release
+
+# Pushing a version tag (v0.11.0) builds the Windows installer and publishes it
+# as a GitHub release. Installed copies update from the newest release.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The publish steps get the token from their env; npm install
+          # scripts shouldn't find a write token in .git/config.
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      # Forge names the release after package.json's version, so a mismatched
+      # tag would publish under a different name than the one pushed.
+      - name: Tag matches package.json version
+        shell: bash
+        run: |
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "$version" ]; then
+            echo "Tag $GITHUB_REF_NAME doesn't match package.json ($version)."
+            exit 1
+          fi
+      - name: Tagged commit is on main
+        shell: bash
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "Tag $GITHUB_REF_NAME isn't on main: merge first, then tag."
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm run check:native
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npx electron-forge publish
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Forge uploaded every file to a draft; now installed copies can see it.
+      - name: Publish the release
+        shell: bash
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

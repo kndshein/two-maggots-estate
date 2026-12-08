@@ -653,6 +653,16 @@ code {
   color: var(--paper-dim);
 }
 
+.statusbar .update-ready {
+  font: inherit;
+  color: var(--wood-dark);
+  background: var(--honey);
+  border: none;
+  padding: 2px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
 .login {
   display: flex;
   align-items: center;

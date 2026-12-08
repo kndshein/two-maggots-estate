@@ -8,6 +8,7 @@ import { registerIpc } from './ipc';
 import { showNotice } from './notifier';
 import { carryOverLegacyData, LEGACY_DIR_NAME } from './legacy-data';
 import { appUserModelId } from './app-id';
+import { startUpdates } from './updates';
 
 app.setAppUserModelId(appUserModelId(app.isPackaged));
 
@@ -98,6 +99,7 @@ function run(): void {
       .catch((err) => console.error('[estate] could not resend to the majordomo', err));
 
     createWindow();
+    startUpdates(() => core?.hub.publish({ type: 'update-ready' }));
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
@@ -107,14 +109,20 @@ function run(): void {
     if (process.platform !== 'darwin') app.quit();
   });
 
-  // Graceful shutdown: interrupt and close every session before exiting.
-  let quitting = false;
+  // Graceful shutdown: interrupt and close every session before exiting. A
+  // second quit while that runs (closing the window again, restarting to
+  // update) waits for the same close instead of cutting it short.
+  let closing: Promise<unknown> | undefined;
+  let closed = false;
   app.on('before-quit', (e) => {
-    if (quitting || !core) return;
+    if (closed || !core) return;
     e.preventDefault();
-    quitting = true;
+    if (closing) return;
     const done = core.close().catch((err) => console.error('[estate] shutdown failed', err));
     const timeout = new Promise((r) => setTimeout(r, 8_000));
-    void Promise.race([done, timeout]).finally(() => app.quit());
+    closing = Promise.race([done, timeout]).finally(() => {
+      closed = true;
+      app.quit();
+    });
   });
 }

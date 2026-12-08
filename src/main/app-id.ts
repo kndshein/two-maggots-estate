@@ -1,10 +1,13 @@
-// The app's identity on Windows. Shared by forge.config.mts (installer) and
-// main (notifications), because they must agree.
+// The app's identity on Windows and on GitHub. Shared by forge.config.mts
+// (installer, releases) and main (notifications, updates), because they must agree.
 
 /** Squirrel installs to %LOCALAPPDATA%\<this>. */
 export const SQUIRREL_NAME = 'two_maggots_estate';
 /** The packaged executable, without `.exe`. */
 export const EXE_NAME = 'two-maggots-estate';
+
+/** Releases are published here, and installed copies update from here. */
+export const GITHUB_REPO = { owner: 'kndshein', name: 'two-maggots-estate' };
 
 /**
  * The Application User Model ID Windows ties notifications to. Installed, it

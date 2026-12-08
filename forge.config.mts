@@ -3,13 +3,14 @@ import { MakerSquirrel } from '@electron-forge/maker-squirrel';
 import { MakerZIP } from '@electron-forge/maker-zip';
 import { MakerDeb } from '@electron-forge/maker-deb';
 import { MakerRpm } from '@electron-forge/maker-rpm';
+import { PublisherGitHub } from '@electron-forge/publisher-github';
 import { VitePlugin } from '@electron-forge/plugin-vite';
 import { AutoUnpackNativesPlugin } from '@electron-forge/plugin-auto-unpack-natives';
 import { FusesPlugin } from '@electron-forge/plugin-fuses';
 import { FuseV1Options, FuseVersion } from '@electron/fuses';
 import { RUNTIME_MODULES } from './runtime-modules.mjs';
 import { copyRuntimeModules } from './scripts/copy-runtime-modules.mjs';
-import { EXE_NAME, SQUIRREL_NAME } from './src/main/app-id';
+import { EXE_NAME, GITHUB_REPO, SQUIRREL_NAME } from './src/main/app-id';
 
 const config: ForgeConfig = {
   packagerConfig: {
@@ -36,6 +37,18 @@ const config: ForgeConfig = {
     new MakerZIP({}, ['darwin']),
     new MakerRpm({}),
     new MakerDeb({}),
+  ],
+  // Run by the release workflow, with the run's own GITHUB_TOKEN. The release
+  // is tagged v<package.json version>. It starts as a draft, which Electron's
+  // update service ignores, and the workflow publishes it once every file is
+  // up: a half-uploaded release would stall updates while the service caches it.
+  publishers: [
+    new PublisherGitHub({
+      repository: GITHUB_REPO,
+      draft: true,
+      prerelease: false,
+      generateReleaseNotes: true,
+    }),
   ],
   plugins: [
     new AutoUnpackNativesPlugin({}),
