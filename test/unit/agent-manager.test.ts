@@ -117,16 +117,31 @@ describe('AgentManager', () => {
     expect(transcript(agent.id).at(-1)).toEqual({ type: 'turn_end', result: 'interrupted' });
   });
 
-  it('resumes the stored session after a stop', async () => {
+  it('resumes the stored session after a stop, with a recap in case resuming fails', async () => {
     const agent = await manager.create({ roomId, name: 'Pip' });
     await manager.send(agent.id, PROMPTS.hello);
-    await until(() => repos.agents.get(agent.id)?.sessionId != null);
+    await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
     const sessionId = repos.agents.get(agent.id)?.sessionId;
+    expect(sessionId).toBeTruthy();
     await manager.stop(agent.id);
     await until(() => repos.agents.get(agent.id)?.status === 'stopped');
     await manager.send(agent.id, PROMPTS.hello);
     expect(engine.started).toHaveLength(2);
     expect(engine.started[1]?.resumeSessionId).toBe(sessionId);
+    expect(engine.started[1]?.recapIfFresh).toContain('You: pong');
+    expect(engine.started[1]?.systemPromptAppend).not.toContain('You: pong');
+  });
+
+  it('recaps the chat in the prompt of an agent an older version moved (no session, but a chat)', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, PROMPTS.hello);
+    await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+    await manager.stop(agent.id);
+    await until(() => repos.agents.get(agent.id)?.status === 'stopped');
+    repos.db.prepare('UPDATE agents SET session_id = NULL WHERE id = ?').run(agent.id);
+    await manager.send(agent.id, PROMPTS.hello);
+    expect(engine.started[1]?.resumeSessionId).toBeUndefined();
+    expect(engine.started[1]?.systemPromptAppend).toContain('You: pong');
   });
 
   it('cancels open permission prompts when stopped', async () => {

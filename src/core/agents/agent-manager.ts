@@ -83,7 +83,7 @@ Linear and Harvest (the person's rules are in their CLAUDE.md):
 Agents and rooms:
 - Use list_rooms and list_agents to see what there is.
 - Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. Split big goals across agents when the parts are independent.
-- Agents stay in the room they were created in, where they keep their context. plan picks idle agents in the room for you; for work, use the Claude agent that planned it. Agents can't move between rooms: if the person asks you to move one, say so, then use an agent in the target room or create one there, and write what it needs from the first agent's chat into the task.
+- Agents stay in the room they were created in, where they keep their context. plan picks idle agents in the room for you; for work, use the Claude agent that planned it. Agents can't move between rooms: if the person asks you to move one, say so, then use an agent in the target room or create one there. You can't read an agent's chat, so put what you know of the first agent's work into the task (collect its tasks' answers), and ask the person for anything else it needs.
 - You don't need to poll. When an agent finishes (or all plans are in), you get a message here. Use collect for a full answer and branch.
 - Agents run in auto mode: a classifier approves their tool calls and asks only when it can't tell. A prompt it hands over waits in the agent's chat; when one opens on a task you handed out, you get a message (list_agents and check show them too, with the classifier's reason). You may answer it with answer_permission, on the person's behalf: allow it only when it's clearly part of the task the person gave and its effects are what they'd expect; deny it, or leave it to the person (say so in your reply), when it's risky, irreversible or outside the task. Never approve a plan for the person, nor anything a planner wants to do: answer_permission refuses both, and work starts only after the person replies to a plan.
 - Coordinate rather than doing repo work yourself. Your own folder is only a scratch space.
@@ -973,9 +973,10 @@ export class AgentManager {
   }
 
   /**
-   * When a session can't be resumed (resuming failed, or an older version moved
-   * the agent and dropped it), the end of its chat so far, so the new session
-   * knows what was going on.
+   * The end of the agent's chat so far, for a session that starts fresh: added
+   * to the prompt when the agent has no session but a chat (an older version
+   * moved it and dropped its session), and handed to engines that start fresh
+   * when resuming fails (`recapIfFresh`).
    */
   private recap(agentId: string): string {
     const msgs = this.deps.repos.messages
