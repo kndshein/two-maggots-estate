@@ -42,6 +42,8 @@ export const FAKE_PROMPTS = {
   background: 'FAKE: start a background reviewer',
   /** Starts a reviewer in the background that ends just before the turn does. */
   backgroundEndsFirst: 'FAKE: start a quick background reviewer',
+  /** Reports the tokens its turn used (with a subagent's model) and a compaction. */
+  tokens: 'FAKE: use some tokens',
 } as const;
 
 /** The background task FAKE_PROMPTS.background starts. */
@@ -211,6 +213,17 @@ export class FakeSession implements AgentSession {
       this.background = [FAKE_REVIEWER];
       this.emit({ kind: 'background', tasks: [...this.background] });
       this.emit({ kind: 'assistant_text', text: "I'll open the PR once the reviewer reports back." });
+      return this.endTurn('success');
+    }
+    if (text.startsWith(FAKE_PROMPTS.tokens)) {
+      this.emit({
+        kind: 'tokens',
+        models: [
+          { model: 'opus', input: 10, cacheRead: 5000, cacheWrite: 300, output: 40 },
+          { model: 'haiku', input: 2, cacheRead: 0, cacheWrite: 50, output: 3 },
+        ],
+        compactions: 1,
+      });
       return this.endTurn('success');
     }
     if (text.startsWith(FAKE_PROMPTS.fallback)) {

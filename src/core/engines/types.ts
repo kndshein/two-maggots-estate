@@ -9,9 +9,11 @@ import type {
   BackgroundTask,
   EngineId,
   EngineUsage,
+  ModelTokens,
   PermissionDecision,
   PermissionMode,
   PermissionRequest,
+  TokenCounts,
   UsageLimit,
 } from '../../shared/agent-events';
 
@@ -23,9 +25,11 @@ export type {
   BackgroundTask,
   EngineId,
   EngineUsage,
+  ModelTokens,
   PermissionDecision,
   PermissionMode,
   PermissionRequest,
+  TokenCounts,
   UsageLimit,
 };
 

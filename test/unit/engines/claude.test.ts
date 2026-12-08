@@ -253,6 +253,110 @@ describe('ClaudeEventMapper', () => {
     expect(ended).toEqual([]);
   });
 
+  describe('tokens per turn', () => {
+    const totals = (input: number, cacheRead: number, cacheWrite: number, output: number) => ({
+      inputTokens: input,
+      cacheReadInputTokens: cacheRead,
+      cacheCreationInputTokens: cacheWrite,
+      outputTokens: output,
+      webSearchRequests: 0,
+      costUSD: 0,
+      contextWindow: 1_000_000,
+      maxOutputTokens: 64_000,
+    });
+    const result = (modelUsage: Record<string, unknown>, usage?: Record<string, number>) =>
+      m({ type: 'result', ...base, subtype: 'success', is_error: false, result: 'done', modelUsage, usage });
+    const tokensOf = (events: AgentEvent[]) => events.find((e) => e.kind === 'tokens');
+
+    it('counts each turn’s share of the running totals, subagents’ models included, and its compactions', () => {
+      const mapper = new ClaudeEventMapper();
+      expect(tokensOf(mapper.map(result({ 'claude-opus-5-5': totals(10, 1000, 500, 50) })))).toEqual({
+        kind: 'tokens',
+        models: [{ model: 'claude-opus-5-5', input: 10, cacheRead: 1000, cacheWrite: 500, output: 50 }],
+        compactions: 0,
+      });
+      mapper.map(
+        m({
+          type: 'system',
+          subtype: 'compact_boundary',
+          ...base,
+          compact_metadata: { trigger: 'auto', pre_tokens: 200_000 },
+        }),
+      );
+      const second = mapper.map(
+        result({ 'claude-opus-5-5': totals(15, 3000, 600, 80), 'claude-haiku-5-5': totals(4, 0, 100, 9) }),
+      );
+      expect(tokensOf(second)).toEqual({
+        kind: 'tokens',
+        models: [
+          { model: 'claude-opus-5-5', input: 5, cacheRead: 2000, cacheWrite: 100, output: 30 },
+          { model: 'claude-haiku-5-5', input: 4, cacheRead: 0, cacheWrite: 100, output: 9 },
+        ],
+        compactions: 1,
+      });
+      // The tokens come before the turn ends, so they're kept with it.
+      expect(second.findIndex((e) => e.kind === 'tokens')).toBeLessThan(
+        second.findIndex((e) => e.kind === 'turn_end'),
+      );
+      // A model that did nothing this turn, and a turn without compactions, add nothing.
+      expect(
+        tokensOf(
+          mapper.map(
+            result({
+              'claude-opus-5-5': totals(16, 3500, 600, 90),
+              'claude-haiku-5-5': totals(4, 0, 100, 9),
+            }),
+          ),
+        ),
+      ).toEqual({
+        kind: 'tokens',
+        models: [{ model: 'claude-opus-5-5', input: 1, cacheRead: 500, cacheWrite: 0, output: 10 }],
+        compactions: 0,
+      });
+    });
+
+    it('goes by the last real totals after a zeroed result, and from zero after a reset', () => {
+      const mapper = new ClaudeEventMapper();
+      mapper.map(result({ opus: totals(10, 100, 10, 10) }));
+      expect(tokensOf(mapper.map(result({ opus: totals(0, 0, 0, 0) })))).toBeUndefined();
+      expect(tokensOf(mapper.map(result({ opus: totals(12, 150, 10, 15) })))).toMatchObject({
+        models: [{ model: 'opus', input: 2, cacheRead: 50, cacheWrite: 0, output: 5 }],
+      });
+      // Lower than before: the running total started again.
+      expect(tokensOf(mapper.map(result({ opus: totals(3, 40, 0, 2) })))).toMatchObject({
+        models: [{ model: 'opus', input: 3, cacheRead: 40, cacheWrite: 0, output: 2 }],
+      });
+    });
+
+    it('counts only the main loop on the first turn after a resume, whose totals carry earlier turns', () => {
+      const mapper = new ClaudeEventMapper();
+      mapper.resumed = true;
+      mapper.map(
+        m({ type: 'system', subtype: 'init', ...base, apiKeySource: 'oauth', model: 'claude-opus-5-5' }),
+      );
+      const first = result(
+        { 'claude-opus-5-5': totals(900, 90_000, 9000, 900) },
+        {
+          input_tokens: 3,
+          cache_read_input_tokens: 2000,
+          cache_creation_input_tokens: 40,
+          output_tokens: 20,
+        },
+      );
+      expect(tokensOf(mapper.map(first))).toEqual({
+        kind: 'tokens',
+        models: [{ model: 'claude-opus-5-5', input: 3, cacheRead: 2000, cacheWrite: 40, output: 20 }],
+        compactions: 0,
+      });
+      // From then on, the change in the running totals.
+      expect(
+        tokensOf(mapper.map(result({ 'claude-opus-5-5': totals(905, 93_000, 9100, 950) }))),
+      ).toMatchObject({
+        models: [{ model: 'claude-opus-5-5', input: 5, cacheRead: 3000, cacheWrite: 100, output: 50 }],
+      });
+    });
+  });
+
   it('lets a compaction pass without ending the turn or adding to the chat', () => {
     const mapper = new ClaudeEventMapper();
     mapper.setStatus('thinking');

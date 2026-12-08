@@ -42,6 +42,16 @@ export interface FakeAcp {
   options: FakeAcpOptions;
 }
 
+/** What each prompt's answer reports it used, as agy does (input doesn't include cache reads). */
+export const FAKE_PROMPT_USAGE = {
+  inputTokens: 100,
+  outputTokens: 7,
+  cachedReadTokens: 900,
+  cachedWriteTokens: 20,
+  thoughtTokens: 5,
+  totalTokens: 1027,
+};
+
 const MODELS = [
   { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
   { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
@@ -185,14 +195,18 @@ export class FakeAcpConnection {
     // Like agy: a prompt sent mid-turn takes the turn over; the earlier one ends straight away.
     if (this.running) {
       this.running.superseded = true;
-      this.out({ jsonrpc: '2.0', id: this.running.id, result: { stopReason: 'end_turn' } });
+      this.out({
+        jsonrpc: '2.0',
+        id: this.running.id,
+        result: { stopReason: 'end_turn', usage: FAKE_PROMPT_USAGE },
+      });
     }
     const run = { id, cancelled: false, superseded: false };
     this.running = run;
     const finish = (stopReason: string) => {
       if (run.superseded) return;
       this.running = null;
-      this.out({ jsonrpc: '2.0', id, result: { stopReason } });
+      this.out({ jsonrpc: '2.0', id, result: { stopReason, usage: FAKE_PROMPT_USAGE } });
     };
     const chunk = (t: string) =>
       this.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t } });

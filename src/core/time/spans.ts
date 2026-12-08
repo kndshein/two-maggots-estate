@@ -32,9 +32,10 @@ export function dayOf(at: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-function nextMidnight(at: number): number {
+/** Local midnight starting the day `days` from the one `at` falls on (-1: yesterday's, 1: tomorrow's). */
+export function midnight(at: number, days = 0): number {
   const d = new Date(at);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + days).getTime();
 }
 
 /** Harvest stores hundredths of an hour. */
@@ -51,7 +52,7 @@ export function byDay(spans: readonly Span[], adjustMs: number, now: number, idl
   const add = (date: string, v: number) => ms.set(date, (ms.get(date) ?? 0) + v);
   for (const [s, e] of stretches(spans, idleMs)) {
     for (let from = s; from < e;) {
-      const to = Math.min(e, nextMidnight(from));
+      const to = Math.min(e, midnight(from, 1));
       add(dayOf(from), to - from);
       from = to;
     }

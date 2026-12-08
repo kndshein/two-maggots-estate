@@ -3,6 +3,7 @@ import type { TimeHistory } from '../shared/models';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
 import { IssueLink, TimeControls, useTimeNow } from './issue-time';
+import { TokenUse } from './TokenUse';
 
 const hours = (h: number) => `${h.toFixed(2)} h`;
 
@@ -82,6 +83,8 @@ export function TimeView() {
         This is what the app handed the majordomo to log. Harvest itself has the final say: check it there if
         a line looks off.
       </p>
+
+      <TokenUse />
     </section>
   );
 }

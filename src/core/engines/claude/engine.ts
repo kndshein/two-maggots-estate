@@ -291,6 +291,7 @@ class ClaudeSession implements AgentSession {
   ) {
     this.stopTimeoutMs = cfg.stopTimeoutMs;
     this.mapper.wantMode = opts.permissionMode ?? DEFAULT_PERMISSION_MODE;
+    this.mapper.resumed = Boolean(opts.resumeSessionId);
     this.sessionId = new Promise<string>((resolve, reject) => {
       this.resolveSessionId = resolve;
       this.rejectSessionId = reject;

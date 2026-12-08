@@ -5,6 +5,7 @@ import { BrowserWindow, dialog, ipcMain } from 'electron';
 import { INVOKE_CHANNEL } from '../shared/channels';
 import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/ipc';
 import type { EngineId, PermissionMode } from '../shared/agent-events';
+import { midnight } from '../core/time/spans';
 import { setBadge } from './notifier';
 import { restartToUpdate, updateReady } from './updates';
 import type { App } from './app';
@@ -92,6 +93,10 @@ function handlers(app: App): Handlers {
       input.refresh ? app.refreshLogins() : app.logins(),
     'time.list': () => app.time.list(),
     'time.history': () => app.time.history(),
+    'tokens.report': () => {
+      const now = Date.now();
+      return repos.tokenUse.report(midnight(now), midnight(now, -6));
+    },
     'time.adjust': (input: { issueId: string; minutes: number }) =>
       app.time.adjust(input.issueId, input.minutes),
     'time.done': async (input: { issueId: string }) => {

@@ -37,6 +37,7 @@ describe('database', () => {
       { name: '007_issue_time.sql' },
       { name: '008_auto_mode.sql' },
       { name: '009_room_limits.sql' },
+      { name: '010_token_use.sql' },
     ]);
   });
 
@@ -179,5 +180,118 @@ describe('database', () => {
     repos.db.close();
     repos = createRepos(openDatabase(join(dir, 'test.sqlite')));
     expect(repos.rooms.list()).toHaveLength(1);
+  });
+
+  describe('tokens used', () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const today = new Date(2026, 11, 8).getTime();
+    const weekStart = today - 6 * DAY;
+    const t = (input: number, cacheRead = 0, cacheWrite = 0, output = 0) => ({
+      input,
+      cacheRead,
+      cacheWrite,
+      output,
+    });
+
+    it('sums today and the last 7 days, in all and per agent, the majordomo first', () => {
+      const room = repos.rooms.create({ name: 'R', kind: 'repo', path: '/r' });
+      const pip = repos.agents.create({ roomId: room.id, name: 'Pip', engine: 'claude' });
+      const moss = repos.agents.create({ roomId: room.id, name: 'Moss', engine: 'antigravity' });
+      const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
+      const record = (
+        agentId: string,
+        engine: 'claude' | 'antigravity',
+        at: number,
+        models: Array<ReturnType<typeof t> & { model: string }>,
+        compactions = 0,
+      ) => repos.tokenUse.record({ agentId, engine, at, models, compactions });
+      // A subagent's model in the same turn: the compaction goes on the main model's row only.
+      record(
+        pip.id,
+        'claude',
+        today + 1000,
+        [
+          { model: 'haiku', ...t(1, 0, 0, 1) },
+          { model: 'opus', ...t(10, 500, 100, 20) },
+        ],
+        1,
+      );
+      record(pip.id, 'claude', today - 3 * DAY, [{ model: 'opus', ...t(5, 200, 0, 5) }]);
+      record(moss.id, 'antigravity', today + 2000, [{ model: 'gemini', ...t(2000, 8000, 0, 14) }]);
+      record(lead.id, 'claude', today - DAY, [{ model: 'opus', ...t(1, 100, 0, 1) }]);
+      // Before the 7 days: not counted.
+      record(pip.id, 'claude', weekStart - 1, [{ model: 'opus', ...t(99, 99, 99, 99) }], 5);
+
+      const report = repos.tokenUse.report(today, weekStart);
+      expect(report.today).toEqual({
+        input: 2011,
+        cacheRead: 8500,
+        cacheWrite: 100,
+        output: 35,
+        compactions: 1,
+      });
+      expect(report.week).toEqual({
+        input: 2017,
+        cacheRead: 8800,
+        cacheWrite: 100,
+        output: 41,
+        compactions: 1,
+      });
+      expect(report.agents.map((a) => [a.name, a.role, a.engine])).toEqual([
+        ['Majordomo', 'lead', 'claude'],
+        ['Moss', 'worker', 'antigravity'],
+        ['Pip', 'worker', 'claude'],
+      ]);
+      expect(report.agents[0]?.today).toEqual({
+        input: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        output: 0,
+        compactions: 0,
+      });
+      expect(report.agents[2]).toMatchObject({
+        today: { input: 11, cacheRead: 500, cacheWrite: 100, output: 21, compactions: 1 },
+        week: { input: 16, cacheRead: 700, cacheWrite: 100, output: 26, compactions: 1 },
+      });
+      const rows = repos.db
+        .prepare('SELECT model, compactions FROM token_use WHERE at = ?')
+        .all(today + 1000);
+      expect(rows).toEqual(
+        expect.arrayContaining([
+          { model: 'opus', compactions: 1 },
+          { model: 'haiku', compactions: 0 },
+        ]),
+      );
+
+      // An agent whose room was removed still counts, without its name.
+      repos.rooms.remove(room.id);
+      const after = repos.tokenUse.report(today, weekStart);
+      expect(after.week).toEqual(report.week);
+      expect(after.agents.filter((a) => a.name === null)).toHaveLength(2);
+    });
+
+    it('keeps 90 days, pruning at most once a day as turns are recorded', () => {
+      const agent = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
+      const record = (at: number) =>
+        repos.tokenUse.record({
+          agentId: agent.id,
+          engine: 'claude',
+          at,
+          models: [{ model: 'opus', ...t(1) }],
+          compactions: 0,
+        });
+      const count = () => (repos.db.prepare('SELECT COUNT(*) AS n FROM token_use').get() as { n: number }).n;
+      record(today - 91 * DAY);
+      record(today - 89 * DAY);
+      record(today);
+      expect(count()).toBe(2);
+      // The next prune is a day later.
+      record(today + DAY - 1);
+      repos.db.prepare('UPDATE token_use SET at = ? WHERE at = ?').run(today - 100 * DAY, today - 89 * DAY);
+      record(today + 1000);
+      expect(count()).toBe(4);
+      record(today + DAY);
+      expect(count()).toBe(4);
+    });
   });
 });
