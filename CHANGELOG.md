@@ -7,6 +7,9 @@
 - **Permission mode for new agents** (default **Auto**). Each agent's own mode stays in its chat header.
 - **Do-not-disturb hours** moved from the top of **Needs you** to Settings. Needs you now says whether they're set (and on now), and clicking that opens Settings. Turning them off sends the summary of what was held at once.
 - **Agents stay in the room they were created in.** The room menu in the chat header is gone, and the Majordomo no longer moves agents: asked to, it says so and uses or adds an agent in the other room, passing on what it knows of the work in its task. Moving never kept an agent's memory (it started a fresh session with a short recap), and agents moved before keep the room they're in now.
+- **A shorter status bar.** Each engine shows its 5-hour limit left and when it resets, like `● Claude 5h 40% ↻3:40pm` (the time in your locale's 12- or 24-hour style), or just its name before it reports one and once the window has reset. The plan, the weekly limit and when it resets moved to the tooltip, which keeps everything it showed before. A failed login reads `● Claude: error`, with what's wrong in the tooltip.
+- **Recheck** is a ⟳ button after the engines; it spins while checking (not if you've asked Windows for less motion). **Update ready: restart** is now **↑ Restart to update**, on the right.
+- Issue times left the status bar: the **Time** tab has every open issue with its time, the buttons to adjust it and **Done**, and the chat header still shows the time of the issue its agent is on.
 
 ## 0.12.0 — Auto mode, and reports apart in chat
 

@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { PermissionMode } from '../../shared/agent-events';
 import type { Agent, ChatMessage, IssueRef, QueuedMessage, Room } from '../../shared/models';
-import { formatMs, IssueLink, issueMs, useTimeNow } from '../TimeStrip';
+import { formatMs, IssueLink, issueMs, useTimeNow } from '../issue-time';
 import { useAgents } from '../store/agents';
 import { QuestionCard } from '../needs-you/NeedsYouView';
 import { useNeedsYou } from '../store/needs-you';

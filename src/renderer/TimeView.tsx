@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { TimeHistory } from '../shared/models';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
-import { IssueLink, TimeControls, useTimeNow } from './TimeStrip';
+import { IssueLink, TimeControls, useTimeNow } from './issue-time';
 
 const hours = (h: number) => `${h.toFixed(2)} h`;
 
@@ -38,7 +38,7 @@ export function TimeView() {
         <div className="time-cards">
           {issues.map((t) => (
             <div key={t.issue.id} className="time-card">
-              <div className="time-panel-head">
+              <div className="time-card-head">
                 <IssueLink issue={t.issue} />
                 {t.growing && <span className="time-live">● an agent is on it</span>}
                 {t.waiting && !t.growing && <span className="muted">waiting on you</span>}
