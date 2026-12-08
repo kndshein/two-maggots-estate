@@ -65,6 +65,8 @@ export const ANTIGRAVITY_FLAVOUR: Omit<AcpFlavour, 'handshakeTimeoutMs'> = {
 export class AntigravityEngine implements EngineInfo {
   readonly id = 'antigravity' as const;
   readonly displayName = 'Antigravity';
+  // The check runs `agy usage`, which tells the limits.
+  readonly usageNote = 'Recheck updates usage.';
   readonly capabilities = {
     structuredChat: true,
     permissionRequests: true,

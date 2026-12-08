@@ -101,7 +101,11 @@ describe('LeadService (the majordomo’s tools)', () => {
       repos.messages
         .list(majordomo.id)
         .some(
-          (m) => m.body.type === 'user' && m.body.from === 'Pip' && m.body.text.includes(prompt!.requestId),
+          (m) =>
+            m.body.type === 'user' &&
+            m.body.from === 'Pip' &&
+            m.body.fromAgentIds?.length === 1 &&
+            m.body.text.includes(prompt!.requestId),
         ),
     );
     expect(lead.check(delegationId(out)).permissionPrompts).toEqual([prompt]);
@@ -176,7 +180,12 @@ describe('LeadService (the majordomo’s tools)', () => {
     // The worker's reply comes back to the majordomo as a message from it.
     await until(() => transcript(majordomo.id).some((b) => b.type === 'user' && b.from === 'Pip'));
     const report = transcript(majordomo.id).find((b) => b.type === 'user' && b.from === 'Pip');
-    expect(report).toMatchObject({ text: expect.stringContaining('Pip finished the task') });
+    expect(report).toMatchObject({
+      text: expect.stringContaining('Pip finished the task'),
+      fromAgentIds: [pip.id],
+    });
+    // The majordomo's own task to it names no agent: its card says just "Majordomo".
+    expect(transcript(pip.id)[0]).not.toHaveProperty('fromAgentIds');
     expect(transcript(majordomo.id)).toContainEqual(
       expect.objectContaining({ type: 'note', agentId: pip.id }),
     );

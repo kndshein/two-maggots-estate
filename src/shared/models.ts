@@ -48,6 +48,8 @@ export interface QueuedMessage {
   id: string;
   text: string;
   from: string | null;
+  /** The agents it's from, when it's from agents (see the message body's `fromAgentIds`). */
+  fromAgentIds?: string[];
   queuedAt: number;
 }
 
@@ -55,7 +57,9 @@ export interface QueuedMessage {
 export type MessageBody =
   /** `from`: who sent it when it wasn't the person (the majordomo, or a worker reporting back). */
   /** `queuedAt`: when the person wrote it, if it waited in the majordomo's queue. */
-  | { type: 'user'; text: string; from?: string; queuedAt?: number }
+  /** `fromAgentIds`: the agents a report is from. The chat adds their rooms as they are when shown,
+      so nothing stored goes stale; messages without it (older ones, the app's) show `from` alone. */
+  | { type: 'user'; text: string; from?: string; fromAgentIds?: string[]; queuedAt?: number }
   | { type: 'assistant'; text: string }
   | {
       type: 'tool';

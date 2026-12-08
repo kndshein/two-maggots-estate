@@ -201,6 +201,8 @@ async function sdkQuery(): Promise<QueryFn> {
 export class ClaudeEngine implements EngineInfo {
   readonly id = 'claude' as const;
   readonly displayName = 'Claude Code';
+  // `claude auth status` doesn't tell the limits; they come with agents' replies (mapper.ts).
+  readonly usageNote = 'Usage updates when a Claude agent replies; Recheck checks the sign-in.';
   readonly capabilities = {
     structuredChat: true,
     permissionRequests: true,

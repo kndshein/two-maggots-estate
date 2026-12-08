@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { PermissionMode } from '../../shared/agent-events';
 import type { Agent, ChatMessage, IssueRef, QueuedMessage, Room } from '../../shared/models';
 import { formatMs, IssueLink, issueMs, useTimeNow } from '../TimeStrip';
@@ -15,12 +15,19 @@ import { TerminalView } from './TerminalView';
 import { ToolCard } from './ToolCard';
 import { Markdown } from './Markdown';
 import { archiveAgent, IGNORED_NOTE } from './agent-actions';
+import { Report, summaryLine } from './report';
+import { senderLabel } from '../../shared/senders';
+import { useShallow } from 'zustand/react/shallow';
 import { sendKey } from './composer-keys';
 import { useDrafts } from '../store/drafts';
 import { BUSY_STATUSES, ENGINE_LABEL, STATUS_LABEL } from '../status';
 
 const NO_MESSAGES: ChatMessage[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
+const NO_ROOMS: Room[] = [];
+
+/** Within this many pixels of the end, the transcript counts as at the bottom and follows new output. */
+const NEAR_BOTTOM = 40;
 
 const MODE_LABEL: Record<PermissionMode, string> = {
   auto: 'Auto (a classifier approves)',
@@ -61,16 +68,15 @@ const Message = memo(function Message({ m }: { m: ChatMessage }) {
   const linked = useAgents((s) =>
     b.type === 'note' && b.agentId ? s.agents.find((a) => a.id === b.agentId) : undefined,
   );
+  // Only messages labelled with rooms follow them, so a room change doesn't re-render every message.
+  const rooms = useRooms((s) => (b.type === 'user' && b.fromAgentIds?.length ? s.rooms : NO_ROOMS));
+  // A string, so a message re-renders only when its own label changes, not on every agent's status.
+  const label = useAgents((s) =>
+    b.type === 'user' && b.from ? senderLabel(b.from, b.fromAgentIds, s.agents, rooms) : '',
+  );
   switch (b.type) {
     case 'user':
-      if (b.from) {
-        return (
-          <div className="msg msg-user msg-from">
-            <div className="from">{b.from}</div>
-            <Markdown text={b.text} />
-          </div>
-        );
-      }
+      if (b.from) return <Report from={label} text={b.text} />;
       return (
         <div className="msg msg-user">
           <Markdown text={b.text} />
@@ -145,6 +151,12 @@ export function ChatView({ agent }: { agent: Agent }) {
       typeof next === 'function' ? next(useDrafts.getState().drafts[agent.id] ?? '') : next,
     );
   const queued = useChat((s) => s.queued[agent.id] ?? NO_QUEUE);
+  // Compared item by item, so agents' status changes don't re-render the chat.
+  const queueLabels = useAgents(
+    useShallow((s) =>
+      queued.map((q) => (q.from ? senderLabel(q.from, q.fromAgentIds, s.agents, rooms) : 'You')),
+    ),
+  );
   const issue = useAgentIssue(agent);
   const issueTimes = useAppState((s) => s.issueTimes);
   const issueTime = issue ? issueTimes.find((t) => t.issue.id === issue.id) : undefined;
@@ -166,11 +178,55 @@ export function ChatView({ agent }: { agent: Agent }) {
     }
   }, [agent.id, isLead]);
 
-  // Stick to the bottom as new output arrives.
-  useEffect(() => {
+  // Follows new output only while the person is at the bottom: scrolled up, they stay where they are.
+  // The ref decides (scroll handlers read it at once); the state only shows the jump button.
+  const atBottomRef = useRef(true);
+  const [atBottom, setAtBottom] = useState(true);
+  const pin = useCallback((value: boolean) => {
+    if (atBottomRef.current === value) return;
+    atBottomRef.current = value;
+    setAtBottom(value);
+  }, []);
+  /** Where the transcript was last scrolled to, to tell which way the next scroll went. */
+  const lastTop = useRef(0);
+  const toBottom = useCallback(() => {
     const el = scroller.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, streaming, permissions?.length, questions.length]);
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+      lastTop.current = el.scrollTop;
+    }
+    pin(true);
+  }, [pin]);
+  // By direction, not just distance: a smooth scroll's first frame upwards can still be within
+  // NEAR_BOTTOM, and counting that as the bottom would let the next streamed chunk pull them back.
+  // Content shrinking clamps the scroll up too, but always to the very end, which still counts.
+  const onScroll = () => {
+    const el = scroller.current;
+    if (!el) return;
+    const up = el.scrollTop < lastTop.current;
+    lastTop.current = el.scrollTop;
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (gap <= 1) pin(true);
+    else if (up) pin(false);
+    else if (gap <= NEAR_BOTTOM) pin(true);
+  };
+
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!atBottomRef.current || !el) return;
+    // Scrolled up since, though its scroll event hasn't come yet: leave them there.
+    if (el.scrollTop < lastTop.current && el.scrollHeight - el.scrollTop - el.clientHeight > 1) {
+      lastTop.current = el.scrollTop;
+      pin(false);
+      return;
+    }
+    toBottom();
+  }, [pin, toBottom, messages.length, streaming, permissions?.length, questions.length]);
+
+  // Opening the chat (it mounts per agent) and coming back from the terminal tab start at the latest.
+  useLayoutEffect(() => {
+    if (tab === 'chat') toBottom();
+  }, [toBottom, tab]);
 
   // Esc interrupts, after a second press to confirm.
   useEffect(() => {
@@ -197,6 +253,8 @@ export function ChatView({ agent }: { agent: Agent }) {
     const text = draft.trim();
     if (!text) return;
     setDraft('');
+    // Their own message is what they want to see next.
+    toBottom();
     // agents.send returns nothing, so success is marked explicitly.
     const sent = await attempt(async () => {
       await estate.invoke('agents.send', { id: agent.id, text, now });
@@ -345,44 +403,51 @@ export function ChatView({ agent }: { agent: Agent }) {
         </div>
       )}
 
-      <div className="transcript" ref={scroller} hidden={tab !== 'chat'}>
-        {messages.length === 0 && !streaming && (
-          <div className="empty">
-            {isLead ? (
-              <>
-                <p>Give the majordomo a goal.</p>
-                <p className="hint">
-                  It hands the work to your agents, moving or adding them as needed, and reports back. You can
-                  still message any agent directly.
-                </p>
-              </>
-            ) : (
-              <>
-                <p>Say hello to {agent.name}.</p>
-                <p className="hint">
-                  It works in {agent.worktreePath ?? room?.path ?? 'its room'}.{' '}
-                  {agent.permissionMode === 'auto'
-                    ? 'Auto mode checks its tool calls and asks you when it can’t tell.'
-                    : 'It asks before running tools.'}
-                </p>
-              </>
-            )}
-          </div>
+      <div className="transcript-wrap" hidden={tab !== 'chat'}>
+        <div className="transcript" ref={scroller} onScroll={onScroll}>
+          {messages.length === 0 && !streaming && (
+            <div className="empty">
+              {isLead ? (
+                <>
+                  <p>Give the majordomo a goal.</p>
+                  <p className="hint">
+                    It hands the work to your agents, moving or adding them as needed, and reports back. You
+                    can still message any agent directly.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p>Say hello to {agent.name}.</p>
+                  <p className="hint">
+                    It works in {agent.worktreePath ?? room?.path ?? 'its room'}.{' '}
+                    {agent.permissionMode === 'auto'
+                      ? 'Auto mode checks its tool calls and asks you when it can’t tell.'
+                      : 'It asks before running tools.'}
+                  </p>
+                </>
+              )}
+            </div>
+          )}
+          {messages.map((m) => (
+            <Message key={m.id} m={m} />
+          ))}
+          {streaming && (
+            <div className="msg msg-assistant msg-streaming">
+              <Markdown text={streaming} />
+            </div>
+          )}
+          {permissions?.map((p) => (
+            <PermissionPrompt key={p.requestId} p={p} />
+          ))}
+          {questions.map((q) => (
+            <QuestionCard key={q.id} item={q} />
+          ))}
+        </div>
+        {!atBottom && (
+          <button className="btn small jump-latest" onClick={toBottom}>
+            Jump to latest ↓
+          </button>
         )}
-        {messages.map((m) => (
-          <Message key={m.id} m={m} />
-        ))}
-        {streaming && (
-          <div className="msg msg-assistant msg-streaming">
-            <Markdown text={streaming} />
-          </div>
-        )}
-        {permissions?.map((p) => (
-          <PermissionPrompt key={p.requestId} p={p} />
-        ))}
-        {questions.map((q) => (
-          <QuestionCard key={q.id} item={q} />
-        ))}
       </div>
 
       {isLead && queued.length > 0 && tab === 'chat' && (
@@ -391,10 +456,16 @@ export function ChatView({ agent }: { agent: Agent }) {
             Queued: each goes in when the majordomo finishes its reply. Ctrl+Enter stops the reply and sends
             yours now instead.
           </div>
-          {queued.map((q) => (
+          {queued.map((q, i) => (
             <div key={q.id} className="queue-item">
-              <span className="queue-from">{q.from ?? 'You'}</span>
-              <span className="queue-text">{q.text}</span>
+              <span className="queue-from">{queueLabels[i]}</span>
+              {q.from ? (
+                <span className="queue-text queue-preview" title={summaryLine(q.text, 1000)}>
+                  {summaryLine(q.text)}
+                </span>
+              ) : (
+                <span className="queue-text">{q.text}</span>
+              )}
               {!q.from && (
                 <button
                   className="icon"

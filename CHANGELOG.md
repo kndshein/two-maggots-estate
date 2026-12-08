@@ -13,6 +13,7 @@
 - A permission prompt Claude stops waiting on (say, it cancelled the call) leaves the chat and Needs-you straight away, instead of staying until the reply ends.
 - A message that couldn't go out (say, the session had just ended) no longer keeps holding one of its engine's running slots. A Claude session that can't keep Linear and Harvest asking first stops and says so.
 - The Terminal tab starts Claude in the agent's permission mode too. Before, it started in your own default mode.
+- Hovering an engine in the status bar says where its usage comes from: Claude Code's updates when a Claude agent replies (Recheck only checks the sign-in), Antigravity's on Recheck.
 
 ## 0.11.0 — Install from GitHub, and automatic updates
 

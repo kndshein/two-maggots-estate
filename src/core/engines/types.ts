@@ -42,6 +42,11 @@ export interface EngineInfo {
   displayName: string;
   /** Checks the CLI is installed and logged in with a subscription account. */
   checkLogin(): Promise<LoginStatus>;
+  /**
+   * Where its usage limits come from, for the status bar's tooltip: engines
+   * differ in whether Recheck (checkLogin) brings them.
+   */
+  usageNote: string;
   capabilities: {
     structuredChat: boolean; // false => terminal-only
     permissionRequests: boolean;

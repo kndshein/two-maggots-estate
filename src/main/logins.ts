@@ -105,6 +105,7 @@ export class Logins {
     this.state.set(engine.id, {
       engine: engine.id,
       displayName: engine.displayName,
+      usageNote: engine.usageNote,
       ok: status.ok,
       detail: status.detail,
       ...shown(usage, this.now()),
