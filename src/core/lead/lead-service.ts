@@ -414,15 +414,7 @@ export class LeadService {
         limit: this.limitOf(r),
         full,
         inFlight: here,
-        queue: queue
-          .filter((q) => q.roomId === r.id)
-          .map((q) => ({
-            ...q,
-            // More work on an issue already in flight there isn't held back.
-            roomFull: full && !here.some((f) => f.issue.id === q.args.issue.id),
-            // Anything else in the way, as Start would say it.
-            blocked: this.blockedBy(q, { anyway: true }),
-          })),
+        queue: queue.filter((q) => q.roomId === r.id),
       };
     });
   }
@@ -430,12 +422,14 @@ export class LeadService {
   /**
    * Per room, the first queued work that would start now (all of delegate's
    * checks pass, so the room and its engine have space): the person is asked
-   * about it. Work that can't start (its agent archived, say) is passed over.
+   * about it. Work that can't start (its agent archived, say), and work `skip`
+   * says to pass over (put off with Later), is passed over; checks stop at the
+   * first that would start.
    */
-  readyQueues(): ReadyQueue[] {
+  readyQueues(skip: (queuedId: string) => boolean = () => false): ReadyQueue[] {
     const ready: ReadyQueue[] = [];
     for (const room of this.deps.rooms.list()) {
-      const next = this.deps.repos.workQueue.list(room.id).find((q) => this.startable(q));
+      const next = this.deps.repos.workQueue.list(room.id).find((q) => !skip(q.id) && this.startable(q));
       if (!next) continue;
       ready.push({
         roomId: room.id,
@@ -458,6 +452,7 @@ export class LeadService {
 
   /** For list_queue: rooms with anything queued. */
   private listQueue() {
+    // Only here, not in roomLoad (published on every change): it runs every check per item.
     const rooms = this.roomLoad().filter((l) => l.queue.length);
     if (!rooms.length) return 'Nothing is queued.';
     return rooms.map((l) => ({
@@ -473,7 +468,7 @@ export class LeadService {
         task: clip(q.args.task, 300),
         queuedAt: new Date(q.queuedAt).toISOString(),
         // Why it wouldn't start now besides a full room (start_queued says the same), if anything.
-        ...(q.blocked ? { blocked: q.blocked } : {}),
+        ...((b) => (b ? { blocked: b } : {}))(this.blockedBy(q, { anyway: true })),
       })),
     }));
   }
@@ -525,6 +520,8 @@ export class LeadService {
 
   /** Moves queued work one place up (-1) or down (1); returns it, in its new place. */
   moveQueued(id: string, by: -1 | 1): QueuedWork {
+    // Its place is kept to put it back if starting fails.
+    if (this.starting.has(id)) throw new Error('That queued work is starting.');
     this.deps.repos.workQueue.move(id, by);
     this.changed();
     return this.deps.repos.workQueue.get(id) as QueuedWork;
@@ -712,6 +709,18 @@ export class LeadService {
           `${existing.name}'s session is open in the terminal. Wait until the person closes it.`,
         );
       }
+      // A plan for another issue would become its latest plan, so its queued work couldn't
+      // start (planChosen). Questions about the queued issue's own plan are fine.
+      const waiting =
+        phase === 'plan' &&
+        repos.workQueue
+          .list()
+          .find((q) => q.args.agent === existing.id && q.args.issue.id !== args.issue?.id);
+      if (waiting) {
+        throw new Error(
+          `${existing.name} has queued work on ${waiting.args.issue.id}: ask another agent, or drop that first (drop_queued).`,
+        );
+      }
       if (this.struggling(existing.id)) {
         throw new Error(
           `${existing.name} hasn't finished any of its last ${MAX_FAILURES_IN_A_ROW} tasks. Stop and ask the person how to go on.`,
@@ -881,8 +890,16 @@ export class LeadService {
       // It never got going: the majordomo hears from this throw.
       repos.delegations.finish(d.id, 'failed', (err as Error).message);
       repos.delegations.markReported([d.id], Date.now());
-      // It never started: back in its place in the queue.
-      if (ctx.queued) repos.workQueue.restore(ctx.queued);
+      // It never started: back in its place in the queue, for the agent just made for it
+      // (a retry mustn't make another). Not if its room went meanwhile: the send error is what counts.
+      if (ctx.queued) {
+        const args = existing ? ctx.queued.args : { ...ctx.queued.args, agent: worker.id };
+        try {
+          repos.workQueue.restore({ ...ctx.queued, args });
+        } catch {
+          // Its room was removed.
+        }
+      }
       this.changed();
       throw err;
     }

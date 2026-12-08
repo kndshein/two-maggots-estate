@@ -161,7 +161,7 @@ describe('issues in flight per room', () => {
     await finished(await work(pip, 1));
     await finished(await app.lead.delegate({ direct: true, agent: pip.id, task: PROMPTS.hello }));
     await finished(
-      await app.lead.delegate({ phase: 'plan', agent: moss.id, task: PROMPTS.hello, issue: issue(9) }),
+      await app.lead.delegate({ phase: 'plan', agent: pip.id, task: PROMPTS.hello, issue: issue(9) }),
     );
     // Another room has its own space.
     await finished(
@@ -344,11 +344,19 @@ describe('issues in flight per room', () => {
       await app.lead.delegate({ direct: true, room: garden, task: PROMPTS.hello, issue: issue(3) }),
     );
     await app.agents.archive(moss.id);
-    expect(load(garden).queue.find((q) => q.id === stuck)?.blocked).toMatch(/agent it was for was archived/);
+    const listed = async () =>
+      (
+        JSON.parse(String(await tool('list_queue'))) as Array<{
+          queue: Array<{ queuedId: string; blocked?: string }>;
+        }>
+      )[0]!.queue;
+    expect((await listed()).find((q) => q.queuedId === stuck)?.blocked).toMatch(
+      /agent it was for was archived/,
+    );
     await app.time.done('ME-1', 'majordomo');
     // Asked about the work that can start, not the head that can't.
     expect(queuedItems()).toMatchObject([{ queuedId: next }]);
-    expect(load(garden).queue.find((q) => q.id === next)).toMatchObject({ roomFull: false, blocked: null });
+    expect((await listed()).find((q) => q.queuedId === next)?.blocked).toBeUndefined();
     await expect(app.lead.startQueued(stuck, { by: 'person' })).rejects.toThrow(/archived/);
     await finished(await app.lead.startQueued(next, { by: 'person' }));
     // Only the stuck one is left, and it doesn't make new work wait behind it.
@@ -387,5 +395,39 @@ describe('issues in flight per room', () => {
     // start() waits for the sign-in check, as the app does in the background.
     await start();
     expect(queuedItems()).toMatchObject([{ queuedId: q }]);
+  });
+
+  it('asks about the next queued work when the first is put off, and once per item', async () => {
+    app.settings.set('rooms.issueLimit', 1);
+    await finished(await work(pip, 1));
+    const a = queuedId(await work(moss, 2));
+    await app.time.done('ME-1', 'majordomo');
+    app.needsYou.dismiss(queuedItems()[0]!.id);
+    // Put off, it doesn't hold the room: work queued behind it is asked about.
+    const b = queuedId(
+      await app.lead.delegate({ direct: true, room: garden, task: PROMPTS.hello, issue: issue(3) }),
+    );
+    expect(queuedItems()).toMatchObject([{ queuedId: b }]);
+    const asked = (id: string) => notices.filter((n) => n.body.startsWith(`Start ${id} `)).length;
+    expect([asked('ME-2'), asked('ME-3')]).toEqual([1, 1]);
+    // The room fills up and empties again: asked again, from the top.
+    await finished(await app.lead.startQueued(b, { by: 'person' }));
+    expect(queuedItems()).toEqual([]);
+    await app.time.done('ME-3', 'majordomo');
+    expect(queuedItems()).toMatchObject([{ queuedId: a }]);
+    expect(asked('ME-2')).toBe(2);
+  });
+
+  it('won’t ask an agent with queued work to plan something else', async () => {
+    app.settings.set('rooms.issueLimit', 1);
+    await finished(await work(pip, 1));
+    await work(moss, 2);
+    await expect(
+      app.lead.delegate({ phase: 'plan', agent: moss.id, task: PROMPTS.hello, issue: issue(7) }),
+    ).rejects.toThrow(/Moss has queued work on ME-2/);
+    // Questions about the queued issue's own plan are fine.
+    await finished(
+      await app.lead.delegate({ phase: 'plan', agent: moss.id, task: PROMPTS.hello, issue: issue(2) }),
+    );
   });
 });

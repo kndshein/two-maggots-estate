@@ -134,15 +134,16 @@ export function createApp(opts: {
   function roomsChanged(): void {
     if (agents.isClosing()) return;
     hub.publish({ type: 'room-load-changed', load: lead.roomLoad() });
-    needsYou.syncQueued(lead.readyQueues(), lead.fullRooms());
+    needsYou.syncQueued(lead.fullRooms(), (skip) => lead.readyQueues(skip));
   }
   hub.subscribe((e) => {
-    // A limit, a room, an agent (archived, say) or an engine's sign-in (checked after startup) changed.
+    // A limit, a room, an agent (archived, say), an engine's sign-in (checked after startup) or a terminal (its agent can't take work while open) changed.
     if (
       (e.type === 'settings-changed' && e.key === 'rooms.issueLimit') ||
       e.type === 'rooms-changed' ||
       e.type === 'agents-changed' ||
-      e.type === 'login-changed'
+      e.type === 'login-changed' ||
+      e.type === 'terminals-changed'
     )
       roomsChanged();
   });
