@@ -6,6 +6,14 @@ import type { EngineLogin } from '../../src/shared/ipc';
 
 const HOUR = 3_600_000;
 
+async function until(pred: () => boolean, ms = 2000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error('condition not met in time');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
 function fakeEngine(id: EngineId, name: string, statuses: LoginStatus[]) {
   let calls = 0;
   const engine = {
@@ -133,7 +141,7 @@ describe('engine logins in the status bar', () => {
     expect(agy.calls()).toBe(1);
   });
 
-  it("checks again after an agent's turn only when the limits are over a minute old", async () => {
+  it("checks again after an agent's turn only when the last check is over a minute old", async () => {
     const agy = fakeEngine('antigravity', 'Antigravity', [
       { ok: true, detail: 'Signed in', limits: limits(97, 1_000 * HOUR + 10 * HOUR) },
     ]);
@@ -145,6 +153,25 @@ describe('engine logins in the status bar', () => {
     b.logins.turnEnded('antigravity');
     await Promise.resolve();
     expect(agy.calls()).toBe(2);
+  });
+
+  it('notices a switch to another Claude account within a minute, though limits arrive with every reply', async () => {
+    const claude = fakeEngine('claude', 'Claude Code', [
+      { ok: true, detail: 'Signed in', plan: 'Max', account: 'aaa' },
+      { ok: true, detail: 'Signed in', plan: 'Pro', account: 'bbb' },
+    ]);
+    const b = board({ claude: claude.engine });
+    await b.logins.refresh('claude');
+    // Replies keep bringing fresh limits...
+    for (let i = 0; i < 3; i++) {
+      b.tick(30_000);
+      b.logins.reported('claude', { limits: limits(90, b.now() + HOUR) });
+      b.logins.turnEnded('claude');
+    }
+    // ...but the sign-in is still checked once it's a minute old.
+    await until(() => b.logins.get('claude')?.plan === 'Pro');
+    expect(claude.calls()).toBe(2);
+    expect(b.logins.get('claude')?.limits).toBeUndefined();
   });
 
   it('a check that brings no limits (or fails) still counts as recent', async () => {

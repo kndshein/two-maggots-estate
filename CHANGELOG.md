@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.1 — Fixes
+
+- Switching Claude accounts while the app runs now shows within a minute: the sign-in is checked again at most once a minute while agents work. Before, the limits that come with every reply kept the check from ever running, so the old account's plan and limits stayed until a Recheck.
+- A reply is marked stopped only when Claude says it was cut short. A stop (Interrupt, Esc or Ctrl+Enter) that arrived just as a reply finished used to mark the next reply as stopped, which also hid its Needs-you item.
+
 ## 0.10.0 — Clearer permission prompts
 
 - Permission prompts say in plain words what the agent wants to do: create, overwrite or edit a file (named relative to its own folder), run a command, fetch a site, or use a connector. The change shows up front (the diff, the file's contents, or the full command with the agent's description); the raw request is a click away.
