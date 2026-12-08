@@ -253,6 +253,30 @@ describe('ClaudeEventMapper', () => {
     expect(ended).toEqual([]);
   });
 
+  it('lets a compaction pass without ending the turn or adding to the chat', () => {
+    const mapper = new ClaudeEventMapper();
+    mapper.setStatus('thinking');
+    const events = [
+      m({ type: 'system', subtype: 'status', ...base, status: 'compacting' }),
+      m({
+        type: 'system',
+        subtype: 'compact_boundary',
+        ...base,
+        compact_metadata: { trigger: 'auto', pre_tokens: 201_000 },
+      }),
+      m({ type: 'system', subtype: 'status', ...base, status: null }),
+      // The summary Claude Code puts in place of the conversation.
+      m({
+        type: 'user',
+        ...base,
+        isSynthetic: true,
+        message: { role: 'user', content: 'This session is being continued…' },
+      }),
+    ].flatMap((msg) => mapper.map(msg));
+    expect(events).toEqual([]);
+    expect(mapper.status).toBe('thinking');
+  });
+
   it('marks a turn Claude starts by itself as working from its first event, before any text', () => {
     const mapper = new ClaudeEventMapper();
     mapper.setStatus('idle');
@@ -354,6 +378,8 @@ describe('ClaudeEngine options', () => {
       expect(opts.cwd).toBe(process.cwd());
       expect(opts.abortController).toBeInstanceOf(AbortController);
       expect(opts.resume).toBeUndefined();
+      // Compacts well before a 1M-token window fills.
+      expect((opts.settings as { autoCompactWindow: number }).autoCompactWindow).toBe(200_000);
       // Only listed Linear and Harvest tools run on their own; anything else (or added later) asks.
       const allow = (opts.settings as { permissions: { allow: string[] } }).permissions.allow;
       expect(allow).toEqual(

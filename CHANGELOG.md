@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Long sessions compact at 200K tokens.** Every Claude session in chat, the Majordomo's included, summarises its conversation once it reaches 200K tokens. Before, on a 1M-token model like Opus 5.5 it almost never did, and sessions grew past 500K, all of it read again (from cache) on every call. An agent may now lose some earlier detail and read a file again. The Terminal tab follows your own Claude settings.
+- **A fresh session for a new issue.** When the Majordomo hands an agent work or a plan on another Linear issue than the one it last handed it, the agent starts a fresh session, with the end of its chat so far as a recap, instead of carrying the old issue's context. More work on the same issue, and work with no issue, carry on in the same session.
+
 ## 0.13.1 — Tasks that wait for background work, and a tighter status bar
 
 - The status bar drops the "5h" from each engine, as the 5-hour limit is the only one it shows: `● Claude 66% ↻5:20pm`. The tooltip, and what screen readers hear, still say it's the 5-hour limit.

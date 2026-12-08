@@ -107,6 +107,48 @@ describe('LeadService (the majordomo’s tools)', () => {
     ]);
   });
 
+  it('starts an agent on a fresh session, with a recap, for another issue, and resumes otherwise', async () => {
+    const issue = (n: number) => ({
+      id: `ME-${n}`,
+      title: `Issue ${n}`,
+      url: `https://linear.app/x/issue/ME-${n}`,
+    });
+    let pip: Agent | undefined;
+    const run = async (issueN?: number) => {
+      const who = pip ? { agent: pip.id } : { room: 'Garden', name: 'Pip' };
+      const out = await lead.delegate({
+        direct: true,
+        ...who,
+        task: PROMPTS.hello,
+        issue: issueN ? issue(issueN) : undefined,
+      });
+      pip = agents.list().find((a) => a.name === 'Pip');
+      await until(() => lead.check(delegationId(out)).status === 'done');
+      return engine.started.filter((s) => s.agentId === pip!.id).at(-1)!;
+    };
+    await run(1);
+    const first = repos.agents.get(pip!.id)!.sessionId;
+
+    // More work on the same issue, then work with no issue: the same session.
+    await agents.stop(pip!.id);
+    expect((await run(1)).resumeSessionId).toBe(first);
+    await agents.stop(pip!.id);
+    expect((await run()).resumeSessionId).toBe(first);
+
+    // Another issue, with the session still running: it's stopped, and a fresh one starts.
+    const starts = engine.started.length;
+    const fresh = await run(2);
+    expect(engine.started).toHaveLength(starts + 1);
+    expect(fresh.resumeSessionId).toBeUndefined();
+    expect(fresh.systemPromptAppend).toContain(
+      'You worked on ME-1 in an earlier session. This task is for ME-2, so it starts a fresh session.',
+    );
+    expect(fresh.systemPromptAppend).toContain('You: pong');
+    // The recap is what came before: the new task is its first message, not part of the recap.
+    expect(fresh.systemPromptAppend?.split('Majordomo: ')).toHaveLength(4);
+    expect(repos.agents.get(pip!.id)!.sessionId).not.toBe(first);
+  });
+
   it('shows open tool prompts, and answers them for the person, but never a plan', async () => {
     const answer = (args: Record<string, unknown>) =>
       lead
