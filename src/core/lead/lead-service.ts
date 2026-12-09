@@ -69,6 +69,9 @@ export const BACKGROUND_WAIT_CAP_MS = 30 * 60_000;
 /** Once its background work has ended, how long an agent has to pick up again on its own. */
 export const BACKGROUND_WAKE_MS = 5_000;
 
+/** How a task ended. */
+type EndedStatus = Exclude<Delegation['status'], 'running'>;
+
 const NAMES = [
   'Pip',
   'Moss',
@@ -231,8 +234,13 @@ export class LeadService {
       wake?: ReturnType<typeof setTimeout>;
     }
   >();
-  /** Agents whose task was reported at the cap with work still running: what they do next is reported too. */
-  private late = new Set<string>();
+  /**
+   * Workers whose task ended (done, at the cap, failed or cancelled), with when
+   * and how. Until the person writes to one or it's handed new work, what it
+   * does next (a turn it starts by itself, an error) is still that task's, and
+   * goes to the majordomo: see hears.
+   */
+  private ended = new Map<string, { at: number; status: EndedStatus }>();
 
   constructor(
     private readonly deps: {
@@ -266,6 +274,7 @@ export class LeadService {
       this.changed();
     });
     deps.agents.onBackgroundChange((agentId) => this.backgroundChanged(agentId));
+    deps.agents.onSessionError((agentId, message) => this.sessionFailed(agentId, message));
     deps.agents.onPermissionPrompt((p) => this.promptOpened(p));
   }
 
@@ -1274,8 +1283,8 @@ export class LeadService {
       }
     }
 
-    // A new task: what it says from here belongs to that, not to one reported at the cap.
-    this.late.delete(worker.id);
+    // A new task: what it says from here belongs to that, not to the one before.
+    this.ended.delete(worker.id);
     // Its session is taken to be for the issue it was last handed work on; another issue starts afresh.
     const sessionIssue = repos.delegations.list({ workerAgentId: worker.id }).find((x) => x.issue)?.issue;
     // A plan with no issue it follows (linked here) is what its session is on, whatever came before.
@@ -1310,6 +1319,8 @@ export class LeadService {
       // It never got going: the majordomo hears from this throw.
       repos.delegations.finish(d.id, 'failed', (err as Error).message);
       repos.delegations.markReported([d.id], Date.now());
+      // Its session may still report why (an error the send raced): that's this task's too.
+      this.endedTask(worker.id, 'failed');
       // It never started: back in its place in the queue, as it was. Only an agent made by
       // name for it is kept for it (a retry mustn't make another of that name); one picked
       // from the crew isn't: another may be free first. Not if its room went meanwhile:
@@ -1695,6 +1706,7 @@ export class LeadService {
     if (d.status !== 'running') return `That delegation already ended (${d.status}).`;
     this.letGo(d.workerAgentId);
     this.deps.repos.delegations.finish(d.id, 'cancelled', null);
+    this.endedTask(d.workerAgentId, 'cancelled');
     this.changed();
     // A plan group may have been waiting on it. Before the interrupt is awaited,
     // so another plan ending meanwhile can't report too.
@@ -1733,7 +1745,7 @@ export class LeadService {
     ]
       .filter(Boolean)
       .join('\n');
-    agents.send(lead.id, text, { from: p.agentName, fromAgentIds: [p.agentId] }).catch(() => undefined);
+    this.tellLead({ id: p.agentId, name: p.agentName }, text, lead.id);
   }
 
   /** A worker's turn ended: close its delegation and tell the majordomo. */
@@ -1758,10 +1770,11 @@ export class LeadService {
     this.close(d, status);
   }
 
-  private close(d: Delegation, status: Exclude<Delegation['status'], 'running'>, after = ''): void {
+  private close(d: Delegation, status: EndedStatus, after = ''): void {
     this.letGo(d.workerAgentId);
     const reply = this.deps.agents.lastReply(d.workerAgentId);
     this.deps.repos.delegations.finish(d.id, status, reply || after ? `${reply ?? ''}${after}` : null);
+    this.endedTask(d.workerAgentId, status);
     this.report(d.id);
     this.deps.closed?.(d.workerAgentId);
   }
@@ -1870,7 +1883,6 @@ export class LeadService {
       return;
     }
     const still = this.deps.agents.backgroundTasks(agentId).map((t) => t.description);
-    if (still.length) this.late.add(agentId);
     const minutes = Math.round((this.deps.waitCapMs ?? BACKGROUND_WAIT_CAP_MS) / 60_000);
     this.close(
       d,
@@ -1881,23 +1893,82 @@ export class LeadService {
     );
   }
 
-  /** A turn of an agent whose task was reported at the cap: the majordomo hears what it said. */
+  /**
+   * Whether the majordomo hears how the agent's turn under way ends (or of an
+   * error now): it's on a task handed out, or still on one that ended (see
+   * ended). Needs-you leaves those to the majordomo.
+   */
+  hears(agentId: string): boolean {
+    return (
+      this.deps.repos.delegations.list({ workerAgentId: agentId, status: 'running' }).length > 0 ||
+      this.endedFor(agentId) !== undefined
+    );
+  }
+
+  private endedTask(agentId: string, status: EndedStatus): void {
+    this.ended.set(agentId, { at: Date.now(), status });
+  }
+
+  /** Its ended task, unless the person has written to it since: what follows is theirs. */
+  private endedFor(agentId: string) {
+    const e = this.ended.get(agentId);
+    if (!e) return undefined;
+    const wrote = this.deps.agents.lastFromPerson(agentId);
+    return wrote === null || wrote < e.at ? e : undefined;
+  }
+
+  /** How its task ended, for a message about what came after. */
+  private endedAs(status: EndedStatus): string {
+    return status === 'cancelled' ? 'was cancelled' : status === 'failed' ? 'failed' : 'was reported';
+  }
+
+  /** A turn of an agent whose task ended (with no new one): the majordomo hears how it went. */
   private followedUp(worker: Agent, result: TurnResult): void {
-    if (!this.late.has(worker.id)) return;
+    const e = this.endedFor(worker.id);
+    if (!e) {
+      this.ended.delete(worker.id);
+      return;
+    }
     const { agents } = this.deps;
+    // Interrupted: nothing to pass on. Background work still running: what it says once that ends.
+    if (result === 'interrupted') return;
     if (result === 'success' && agents.backgroundTasks(worker.id).length) return;
-    this.late.delete(worker.id);
-    // Interrupted or failed: nothing to pass on.
-    if (result !== 'success') return;
-    const lead = agents.lead();
-    if (!lead) return;
-    agents
-      .send(
-        lead.id,
-        `${worker.name} picked up again after its task was reported:\n\n${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it said before')}`,
-        { from: worker.name, fromAgentIds: [worker.id] },
-      )
+    // Not a new turn, always: a cancel's interrupt can come too late, and this is the turn it cancelled.
+    const text =
+      result === 'success'
+        ? `${worker.name} said more after its task ${this.endedAs(e.status)}:
+
+${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it said before')}`
+        : `${worker.name} hit an error after its task ${this.endedAs(e.status)}: ${agents.turnError(worker.id) ?? 'The turn ended with an error.'}`;
+    this.tellLead(worker, text);
+  }
+
+  /** Tells the majordomo something about a worker, as from that worker. */
+  private tellLead(
+    worker: Pick<Agent, 'id' | 'name'>,
+    text: string,
+    leadId = this.deps.agents.lead()?.id,
+  ): void {
+    if (!leadId) return;
+    this.deps.agents
+      .send(leadId, text, { from: worker.name, fromAgentIds: [worker.id] })
       .catch(() => undefined);
+  }
+
+  /**
+   * Its session failed outside a turn. On a task that ended, the majordomo
+   * hears; one still open ends as it would have (its turn's end, or its
+   * background work's).
+   */
+  private sessionFailed(agentId: string, message: string): void {
+    const worker = this.deps.agents.get(agentId);
+    // On a task still open, endedFor has nothing: a hand-out clears it before its delegation exists.
+    const e = this.endedFor(agentId);
+    if (!worker || worker.role === 'lead' || !e) return;
+    this.tellLead(
+      worker,
+      `${worker.name}'s session failed after its task ${this.endedAs(e.status)}: ${message}`,
+    );
   }
 
   /**

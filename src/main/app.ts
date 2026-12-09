@@ -152,7 +152,11 @@ export function createApp(opts: {
   agents.ensureLead();
   // Queued work survives a restart: tell the majordomo about any that could start now.
   roomsChanged();
-  void needsYou.watchCrew({ rooms: () => rooms.list(), spare: (id) => lead.spareIn(id) });
+  void needsYou.watchLead({
+    rooms: () => rooms.list(),
+    spare: (id) => lead.spareIn(id),
+    hears: (id) => lead.hears(id),
+  });
 
   const terminals: TerminalService = new TerminalService({
     agents,

@@ -10,9 +10,10 @@ import { NeedsYouService, type Notice } from '../../src/core/notify/needs-you';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import { SettingsService } from '../../src/core/settings/settings-service';
 import { inDoNotDisturb } from '../../src/shared/settings';
+import type { AgentEvent } from '../../src/core/engines/types';
 import type { AppEvent } from '../../src/shared/ipc';
 import type { Agent } from '../../src/shared/models';
-import { FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FakeEngine, type FakeSession } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
@@ -50,6 +51,7 @@ describe('NeedsYouService', () => {
   let events: AppEvent[];
   let now: Date;
   let roomId: string;
+  let engine: FakeEngine;
 
   beforeEach(() => {
     dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'estate-ny-')));
@@ -65,7 +67,7 @@ describe('NeedsYouService', () => {
       repos,
       rooms,
       hub,
-      engines: { claude: new FakeEngine() },
+      engines: { claude: (engine = new FakeEngine()) },
       loginStatus: () => ({ ok: true, detail: 'ok' }),
       leadDir: join(dir, 'majordomo'),
     });
@@ -144,12 +146,213 @@ describe('NeedsYouService', () => {
 
   it('leaves work handed out by the majordomo to the majordomo', async () => {
     const lead = new LeadService({ agents, repos, rooms: new RoomRegistry(repos.rooms) });
+    await needsYou.watchLead({ rooms: () => [], spare: () => [], hears: (id) => lead.hears(id) });
     agents.ensureLead();
     await lead.delegate({ room: 'Garden', task: PROMPTS.hello, direct: true });
     const majordomo = agents.lead();
     // The worker's finish goes to the majordomo, whose own finished turn is what the person hears about.
     await until(() => needsYou.list().some((i) => i.agentId === majordomo?.id && i.kind === 'done'));
     expect(needsYou.list().map((i) => i.agentId)).toEqual([majordomo?.id]);
+  });
+
+  describe('what a worker does after a task the majordomo handed out', () => {
+    let lead: LeadService;
+    let waitCapMs: number;
+    let majordomoId: string;
+    const settle = () => new Promise((r) => setTimeout(r, 60));
+    const itemsFor = (id: string) => needsYou.list().filter((i) => i.agentId === id);
+    const toMajordomo = (name: string) =>
+      repos.messages
+        .list(majordomoId)
+        .map((m) => m.body)
+        .flatMap((b) => (b.type === 'user' && b.from === name ? [b.text] : []));
+    const transcriptOf = (id: string) => repos.messages.list(id).map((m) => m.body);
+    const taskOf = (id: string) => repos.delegations.list({ workerAgentId: id })[0];
+    /** Hands Pip a task and waits for it to end (closed, at the cap or not). */
+    const handOut = async (task: string, phase: 'work' | 'plan' | 'ask' = 'work') => {
+      await lead.delegate({ room: 'Garden', name: 'Pip', task, direct: true, phase });
+      const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
+      const session = engine.sessions.at(-1)!;
+      return { pip, session };
+    };
+    const ended = async (id: string) => {
+      await until(() => taskOf(id)?.status !== 'running');
+      await until(() => toMajordomo('Pip').length === 1);
+    };
+    /** A turn Claude starts by itself, as it does when background work ends. */
+    const ownTurn = (session: FakeSession, end: AgentEvent) => {
+      session.events.push({ kind: 'status', status: 'thinking' });
+      session.events.push({ kind: 'assistant_text', text: 'Also opened PR #12.' });
+      session.events.push(end);
+    };
+
+    beforeEach(async () => {
+      waitCapMs = 60_000;
+      lead = new LeadService({
+        agents,
+        repos,
+        rooms: new RoomRegistry(repos.rooms),
+        get waitCapMs() {
+          return waitCapMs;
+        },
+        wakeMs: 30,
+      });
+      majordomoId = agents.ensureLead().id;
+      await needsYou.watchLead({ rooms: () => [], spare: () => [], hears: (id) => lead.hears(id) });
+    });
+
+    it('a turn after the cap: no item, and the majordomo hears what it said', async () => {
+      waitCapMs = 40;
+      const { pip, session } = await handOut(FAKE_PROMPTS.background);
+      await ended(pip.id);
+      session.finishBackground({ wake: true });
+      await until(() => toMajordomo('Pip').length === 2);
+      expect(toMajordomo('Pip')[1]).toContain('PR #12 is open');
+      await settle();
+      expect(itemsFor(pip.id)).toEqual([]);
+    });
+
+    it('a failed turn after the cap: no item, and the majordomo hears the error', async () => {
+      waitCapMs = 40;
+      const { pip, session } = await handOut(FAKE_PROMPTS.background);
+      await ended(pip.id);
+      ownTurn(session, { kind: 'turn_end', result: 'error', text: 'API overloaded' });
+      await until(() => toMajordomo('Pip').length === 2);
+      expect(toMajordomo('Pip')[1]).toContain('hit an error after its task was reported: API overloaded');
+      await settle();
+      expect(itemsFor(pip.id)).toEqual([]);
+    });
+
+    for (const phase of ['work', 'plan', 'ask'] as const) {
+      it(`a turn it starts by itself after a ${phase} task: no item, and the majordomo hears`, async () => {
+        const { pip, session } = await handOut(PROMPTS.hello, phase);
+        await ended(pip.id);
+        ownTurn(session, { kind: 'turn_end', result: 'success' });
+        await until(() => toMajordomo('Pip').length === 2);
+        expect(toMajordomo('Pip')[1]).toContain('said more after its task was reported');
+        expect(toMajordomo('Pip')[1]).toContain('Also opened PR #12.');
+        await settle();
+        expect(itemsFor(pip.id)).toEqual([]);
+      });
+    }
+
+    it('a cancelled task: no item for the turn it ends, nor for one after', async () => {
+      const { pip, session } = await handOut(PROMPTS.long);
+      await until(() => agents.isBusy(pip.id));
+      const d = taskOf(pip.id)!;
+      await lead.cancel(d.id);
+      await until(() => !agents.isBusy(pip.id));
+      ownTurn(session, { kind: 'turn_end', result: 'success' });
+      await until(() => toMajordomo('Pip').some((t) => t.includes('after its task was cancelled')));
+      await settle();
+      expect(itemsFor(pip.id)).toEqual([]);
+    });
+
+    it('a turn that ends well just after its task was cancelled: no item, the majordomo hears', async () => {
+      const { pip, session } = await handOut(PROMPTS.long);
+      await until(() => agents.isBusy(pip.id));
+      // The interrupt comes too late: the turn ends as if it hadn't.
+      const interrupt = session.interrupt.bind(session);
+      session.interrupt = async () => undefined;
+      await lead.cancel(taskOf(pip.id)!.id);
+      session.events.push({ kind: 'assistant_text', text: 'Counted.' });
+      session.events.push({ kind: 'turn_end', result: 'success' });
+      await until(() => toMajordomo('Pip').some((t) => t.includes('after its task was cancelled')));
+      await interrupt();
+      await settle();
+      expect(itemsFor(pip.id)).toEqual([]);
+    });
+
+    it('a turn the person starts in a running task is still the task’s', async () => {
+      const { pip } = await handOut(PROMPTS.long);
+      await until(() => agents.isBusy(pip.id));
+      await agents.send(pip.id, PROMPTS.hello);
+      await until(() => transcriptOf(pip.id).filter((b) => b.type === 'turn_end').length === 2, 10_000);
+      await settle();
+      expect(itemsFor(pip.id)).toEqual([]);
+    }, 15_000);
+
+    it('once the person writes to it after the cap, it’s theirs: an item, and the majordomo isn’t told', async () => {
+      waitCapMs = 40;
+      const { pip, session } = await handOut(FAKE_PROMPTS.background);
+      await ended(pip.id);
+      await agents.send(pip.id, PROMPTS.hello);
+      await until(() => itemsFor(pip.id).some((i) => i.kind === 'done'));
+      needsYou.dismiss(itemsFor(pip.id)[0]!.id);
+      session.finishBackground({ wake: true });
+      await until(() => itemsFor(pip.id).some((i) => i.kind === 'done'));
+      await settle();
+      expect(toMajordomo('Pip')).toHaveLength(1);
+    });
+
+    it('the person’s own chat with an agent that had tasks before raises items as usual', async () => {
+      const { pip } = await handOut(PROMPTS.hello);
+      await ended(pip.id);
+      await agents.send(pip.id, PROMPTS.hello);
+      await until(() => itemsFor(pip.id).some((i) => i.kind === 'done'));
+      expect(toMajordomo('Pip')).toHaveLength(1);
+    });
+
+    it('its session failing after its task: no item, and the majordomo hears', async () => {
+      const { pip, session } = await handOut(PROMPTS.hello);
+      await ended(pip.id);
+      session.events.push({ kind: 'error', message: 'Claude Code exited with code 1' });
+      await until(() => toMajordomo('Pip').length === 2);
+      expect(toMajordomo('Pip')[1]).toBe(
+        "Pip's session failed after its task was reported: Claude Code exited with code 1",
+      );
+      expect(itemsFor(pip.id)).toEqual([]);
+    });
+
+    it('a session failing for an agent the majordomo never used raises an item', async () => {
+      const moss = await agents.create({ roomId, name: 'Moss' });
+      await agents.send(moss.id, PROMPTS.hello);
+      await until(() => itemsFor(moss.id).some((i) => i.kind === 'done'));
+      engine.sessions.at(-1)!.events.push({ kind: 'error', message: 'Claude Code exited with code 1' });
+      await until(() => itemsFor(moss.id).some((i) => i.kind === 'error'));
+      expect(toMajordomo('Moss')).toEqual([]);
+    });
+
+    it('a hand-off that fails: the error its session reports is the majordomo’s', async () => {
+      const moss = await agents.create({ roomId, name: 'Moss' });
+      await agents.send(moss.id, PROMPTS.hello);
+      await until(() => !agents.isBusy(moss.id));
+      const session = engine.sessions.at(-1)!;
+      (session as unknown as { failSends: boolean }).failSends = true;
+      await lead.delegate({ agent: 'Moss', task: PROMPTS.hello, direct: true }).catch(() => undefined);
+      await until(() => taskOf(moss.id)?.status === 'failed');
+      session.events.push({ kind: 'error', message: 'This session has ended' });
+      await until(() => toMajordomo('Moss').length === 1);
+      expect(toMajordomo('Moss')[0]).toBe(
+        "Moss's session failed after its task failed: This session has ended",
+      );
+      expect(itemsFor(moss.id).filter((i) => i.kind === 'error')).toEqual([]);
+    });
+
+    it('hears a worker the same way just before its task closes as just after', async () => {
+      // As Needs you sees it: the hub has the turn's end before LeadService closes the task.
+      let before: boolean | undefined;
+      hub.subscribe((e) => {
+        if (e.type === 'agent-event' && e.event.kind === 'turn_end' && before === undefined) {
+          before = lead.hears(e.agentId);
+          expect(taskOf(e.agentId)?.status).toBe('running');
+        }
+      });
+      const { pip } = await handOut(PROMPTS.hello);
+      await ended(pip.id);
+      expect(before).toBe(true);
+      expect(lead.hears(pip.id)).toBe(true);
+    });
+  });
+
+  it('stops listening once closed, as the app quits', async () => {
+    const pip = await agents.create({ roomId, name: 'Pip' });
+    needsYou.close();
+    hub.publish({ type: 'agent-event', agentId: pip.id, event: { kind: 'error', message: 'Stopped' } });
+    hub.publish({ type: 'agent-event', agentId: pip.id, event: { kind: 'turn_end', result: 'success' } });
+    await agents.send(pip.id, PROMPTS.hello);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(needsYou.list()).toEqual([]);
   });
 
   it('holds notifications during do-not-disturb, then sends one summary', async () => {
@@ -243,9 +446,10 @@ describe('NeedsYouService', () => {
     let surplus: number;
     const crewCards = () => needsYou.list().filter((i) => i.kind === 'crew');
     const watch = () =>
-      needsYou.watchCrew({
+      needsYou.watchLead({
         rooms: () => repos.rooms.list(),
         spare: (id) => (id === roomId && spare.length ? [{ surplus, agents: spare }] : []),
+        hears: () => false,
       });
 
     beforeEach(() => {
