@@ -1,7 +1,8 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { AVAILABLE_ENGINES, PERMISSION_MODES, type PermissionMode } from '../../shared/agent-events';
 import type { z } from 'zod';
-import type { DoNotDisturb, Room } from '../../shared/models';
+import { devPort, nodePin, type DevSetupInfo } from '../../shared/dev-servers';
+import type { DoNotDisturb, Room, RoomDevConfig } from '../../shared/models';
 import {
   EFFORT_LEVELS,
   ENGINE_CAP_MAX,
@@ -171,6 +172,138 @@ function RoomLimits({ fallback }: { fallback: number }) {
       <DefaultRoomLimit key={fallback} value={fallback} />
       {rooms.map((r) => (
         <RoomLimit key={`${r.id}:${r.issueLimit}`} room={r} fallback={fallback} />
+      ))}
+    </>
+  );
+}
+
+/** Saves a room's dev-server change; resolves to whether it was saved (the toast says why not). */
+async function saveDev(room: Room, dev: Partial<RoomDevConfig>): Promise<boolean> {
+  return Boolean(
+    await attempt(async () => {
+      await estate.invoke('rooms.update', { id: room.id, dev });
+      return true;
+    }),
+  );
+}
+
+/** Text saved when you leave the box or press Enter; empty saves null (work it out). */
+function TextField({
+  id,
+  label,
+  value,
+  placeholder,
+  check,
+  note,
+  save,
+  wide,
+}: {
+  id: string;
+  label: string;
+  value: string | null;
+  placeholder: string;
+  check?: (v: string) => string | null;
+  note: string;
+  save: (value: string | null) => Promise<boolean>;
+  wide?: boolean;
+}) {
+  const [draft, setDraft] = useState(value ?? '');
+  const [error, setError] = useState<string | null>(null);
+
+  const commit = () => {
+    const next = draft.trim() || null;
+    const problem = next === null ? null : (check?.(next) ?? null);
+    setError(problem);
+    if (problem || next === value) return;
+    void save(next).then((saved) => saved || setDraft(value ?? ''));
+  };
+
+  return (
+    <div className="settings-row">
+      <label htmlFor={id}>{label}</label>
+      <input
+        id={id}
+        className={wide ? 'settings-text wide' : 'settings-text'}
+        value={draft}
+        placeholder={placeholder}
+        aria-invalid={error ? true : undefined}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => e.key === 'Enter' && commit()}
+      />
+      <span className={`settings-note ${error ? 'error' : ''}`} role={error ? 'alert' : undefined}>
+        {error ?? note}
+      </span>
+    </div>
+  );
+}
+
+function RoomDevServer({ room }: { room: Room }) {
+  const [setup, setSetup] = useState<DevSetupInfo | null>(null);
+  const { command, node, port } = room.dev;
+  // Worked out again whenever its settings change: the command shows the port, and Node may follow it.
+  useEffect(() => {
+    let live = true;
+    void attempt(() => estate.invoke('devServers.setup', { roomId: room.id })).then(
+      (s) => live && s && setSetup(s),
+    );
+    return () => {
+      live = false;
+    };
+  }, [room.id, command, node, port]);
+
+  // Per field: unset fields share a value (null), and siblings' keys must differ.
+  const key = (field: string, v: unknown) => `${room.id}:${field}:${String(v)}`;
+  return (
+    <div className="settings-dev-room">
+      <h4>{room.name}</h4>
+      {setup?.reason && <p className="settings-note">{setup.reason}</p>}
+      <TextField
+        key={key('command', command)}
+        id={`room-dev-command-${room.id}`}
+        label="Command"
+        value={command}
+        placeholder={setup?.command ?? ''}
+        note={command === null ? 'Worked out from its package.json' : 'Its own command'}
+        save={(v) => saveDev(room, { command: v })}
+        wide
+      />
+      <NumberField<number | null>
+        key={key('port', port)}
+        id={`room-dev-port-${room.id}`}
+        label="Port"
+        value={port}
+        min={1024}
+        max={65_535}
+        schema={devPort}
+        blank={{ value: null, placeholder: setup ? String(setup.port) : '' }}
+        note={port === null ? 'Its framework’s usual one, kept once used' : 'Its own port'}
+        save={(v) => saveDev(room, { port: v })}
+      />
+      <TextField
+        key={key('node', node)}
+        id={`room-dev-node-${room.id}`}
+        label="Node"
+        value={node}
+        placeholder={setup?.node ?? ''}
+        check={(v) => {
+          const r = nodePin.safeParse(v);
+          return r.success ? null : (r.error.issues[0]?.message ?? 'Not a Node version.');
+        }}
+        note={setup?.nodeWhy ?? ''}
+        save={(v) => saveDev(room, { node: v })}
+      />
+    </div>
+  );
+}
+
+function RoomDevServers() {
+  const rooms = useRooms((s) => s.rooms);
+  if (rooms.length === 0) return <p className="settings-note">No rooms yet.</p>;
+  return (
+    <>
+      {rooms.map((r) => (
+        <RoomDevServer key={r.id} room={r} />
       ))}
     </>
   );
@@ -381,6 +514,12 @@ function Sections({ settings }: { settings: Settings }) {
       >
         <RoomLimits fallback={settings['rooms.issueLimit']} />
         <AutoStartQueued value={settings['rooms.autoStartQueued']} />
+      </Section>
+      <Section
+        title="Dev servers"
+        intro="How each room's dev server runs when you, the Majordomo or one of its workers start one for an agent: from that agent's worktree, listed under Running in the sidebar. Starting it from the sidebar or chat puts it on the room's port, stopping the one there; a worker's own goes beside it on the next free port. Leave a box blank to have it worked out. In a command of your own, {port} becomes the port."
+      >
+        <RoomDevServers />
       </Section>
       <Section
         title="Majordomo"

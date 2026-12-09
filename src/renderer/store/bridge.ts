@@ -33,6 +33,9 @@ export function handleEvent(e: AppEvent): void {
     case 'terminals-changed':
       useAppState.getState().setTerminals(e.terminals);
       break;
+    case 'dev-servers-changed':
+      useAppState.getState().setDevServers(e.servers);
+      break;
     case 'needs-you-changed':
       useNeedsYou.getState().setItems(e.items);
       break;
@@ -73,21 +76,24 @@ export function handleEvent(e: AppEvent): void {
 export function connect(): () => void {
   const off = estate.onEvent(handleEvent);
   void attempt(async () => {
-    const [rooms, load, agents, logins, terminals, needsYou, issueTimes, update] = await Promise.all([
-      estate.invoke('rooms.list', {}),
-      estate.invoke('rooms.load', {}),
-      estate.invoke('agents.list', {}),
-      estate.invoke('engines.loginStatus', {}),
-      estate.invoke('terminal.list', {}),
-      estate.invoke('needsYou.list', {}),
-      estate.invoke('time.list', {}),
-      estate.invoke('updates.status', {}),
-    ]);
+    const [rooms, load, agents, logins, terminals, devServers, needsYou, issueTimes, update] =
+      await Promise.all([
+        estate.invoke('rooms.list', {}),
+        estate.invoke('rooms.load', {}),
+        estate.invoke('agents.list', {}),
+        estate.invoke('engines.loginStatus', {}),
+        estate.invoke('terminal.list', {}),
+        estate.invoke('devServers.list', {}),
+        estate.invoke('needsYou.list', {}),
+        estate.invoke('time.list', {}),
+        estate.invoke('updates.status', {}),
+      ]);
     // A change may have come in first: keep the newer.
     if (!useAppState.getState().update) useAppState.getState().setUpdate(update);
     useAppState.getState().setIssueTimes(issueTimes);
     useNeedsYou.getState().setItems(needsYou);
     useAppState.getState().setTerminals(terminals);
+    useAppState.getState().setDevServers(devServers);
     useRooms.getState().setRooms(rooms);
     useRooms.getState().setLoad(load);
     useAgents.getState().setAgents(agents);

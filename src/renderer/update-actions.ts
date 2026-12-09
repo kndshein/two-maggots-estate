@@ -1,6 +1,7 @@
 // Update actions used from more than one place: Settings, the status bar and
 // the command palette.
 
+import type { DevServerInfo } from '../shared/dev-servers';
 import type { UpdateStatus } from '../shared/ipc';
 import type { Agent } from '../shared/models';
 import { estate } from './estate';
@@ -18,12 +19,20 @@ export async function checkForUpdate(): Promise<void> {
   await attempt(() => estate.invoke('updates.check', {}));
 }
 
-/** What the restart asks first when agents are working, or null to restart straight away. */
-export function restartQuestion(agents: Agent[]): string | null {
+/**
+ * What the restart asks first when agents are working or dev servers are up,
+ * or null to restart straight away.
+ */
+export function restartQuestion(agents: Agent[], servers: DevServerInfo[] = []): string | null {
   const n = agents.filter((a) => BUSY_STATUSES.includes(a.status)).length;
-  if (n === 0) return null;
-  const who = n === 1 ? '1 agent is' : `${n} agents are`;
-  return `${who} mid-task. Restarting to update stops ${n === 1 ? 'it' : 'them'}, as quitting does. Restart anyway?`;
+  const s = servers.filter((d) => d.status !== 'crashed').length;
+  if (n === 0 && s === 0) return null;
+  const parts = [
+    ...(n ? [n === 1 ? '1 agent is mid-task' : `${n} agents are mid-task`] : []),
+    ...(s ? [s === 1 ? '1 dev server is running' : `${s} dev servers are running`] : []),
+  ];
+  const what = parts.join(' and ');
+  return `${what[0]!.toUpperCase()}${what.slice(1)}. Restarting to update stops ${n + s === 1 ? 'it' : 'them'}, as quitting does. Restart anyway?`;
 }
 
 /**
@@ -34,7 +43,7 @@ export function restartQuestion(agents: Agent[]): string | null {
 export async function restartToUpdate(): Promise<void> {
   const app = useAppState.getState();
   if (app.restarting) return;
-  const question = restartQuestion(useAgents.getState().agents);
+  const question = restartQuestion(useAgents.getState().agents, app.devServers);
   if (question && !window.confirm(question)) return;
   app.setRestarting(true);
   const started = await attempt(async () => {

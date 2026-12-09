@@ -25,6 +25,7 @@ import {
   type RoomLoad,
 } from './models';
 import { SETTING_KEYS, roomLimitOverride, type SettingKey, type Settings } from './settings';
+import { roomDevPatch, type DevServerInfo, type DevSetupInfo } from './dev-servers';
 
 const id = z.string().min(1).max(100);
 const path = z.string().min(1).max(4096);
@@ -49,6 +50,8 @@ export const schemas = {
     name: name.optional(),
     repos: z.array(path).max(50).optional(),
     issueLimit: roomLimitOverride.optional(),
+    /** Its dev server's command, Node and port; null: what the room's files say. */
+    dev: roomDevPatch.optional(),
   }),
   /** Each room's issues in flight against its limit, and its queue. */
   'rooms.load': z.object({}),
@@ -85,6 +88,15 @@ export const schemas = {
   'agents.archive': z.object({ id, discardChanges: z.boolean().optional() }),
   'agents.uncommitted': z.object({ id }),
   'agents.setPermissionMode': z.object({ id, mode: z.enum(PERMISSION_MODES) }),
+  'devServers.list': z.object({}),
+  /** Starts the agent's server on its room's port, replacing the one there. */
+  'devServers.start': z.object({ agentId: id }),
+  'devServers.stop': z.object({ agentId: id }),
+  'devServers.logs': z.object({ agentId: id }),
+  /** Opens a server the app runs in the browser. */
+  'devServers.open': z.object({ agentId: id }),
+  /** How the room's server would start, for its settings. */
+  'devServers.setup': z.object({ roomId: id }),
   'needsYou.list': z.object({}),
   'needsYou.dismiss': z.object({ id }),
   'needsYou.answer': z.object({ id, answer: z.string().trim().min(1).max(20_000) }),
@@ -175,6 +187,12 @@ export interface Outputs {
   'agents.archive': void;
   'agents.uncommitted': string[];
   'agents.setPermissionMode': void;
+  'devServers.list': DevServerInfo[];
+  'devServers.start': DevServerInfo;
+  'devServers.stop': void;
+  'devServers.logs': string;
+  'devServers.open': void;
+  'devServers.setup': DevSetupInfo;
   'needsYou.list': NeedsYouItem[];
   'needsYou.dismiss': void;
   'needsYou.answer': void;
@@ -226,6 +244,8 @@ export type AppEvent =
   | { type: 'time-changed'; issues: IssueTime[] }
   /** Which agents have their terminal open. */
   | { type: 'terminals-changed'; terminals: OpenTerminal[] }
+  /** The dev servers the app runs changed. */
+  | { type: 'dev-servers-changed'; servers: DevServerInfo[] }
   /** The open Needs-you items changed. */
   | { type: 'needs-you-changed'; items: NeedsYouItem[] }
   /** Show this agent (a notification was clicked). */

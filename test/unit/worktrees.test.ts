@@ -3,15 +3,24 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AgentManager } from '../../src/core/agents/agent-manager';
+import { AgentManager, type WorkerHooks } from '../../src/core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import { slug } from '../../src/core/rooms/worktrees';
-import { FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FAKE_REVIEWER, FakeEngine } from '../fakes/fake-engine';
+import { PROMPTS } from '../fakes/scripts';
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', windowsHide: true });
+
+async function until(pred: () => boolean, ms = 2000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error('condition not met in time');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
 
 let hasGit = true;
 try {
@@ -154,6 +163,95 @@ describe.skipIf(!hasGit)('worktrees', () => {
       await expect(manager.useBranch(a.id, 'papa/grn-9')).rejects.toThrow(
         /Moss already works on papa\/grn-9/,
       );
+    });
+  });
+
+  describe('worker hooks (dev servers and leftovers)', () => {
+    let calls: string[];
+    let engine: FakeEngine;
+
+    const hooks = (): WorkerHooks => ({
+      session: (agent) => ({
+        appTools: [{ name: 'dev_server', description: 'Runs it.', input: {}, run: async () => '' }],
+        shellGuard: () => 'Use dev_server.',
+        prompt: ` Hello ${agent.name}.`,
+      }),
+      leftovers: (id, text) => calls.push(`leftovers ${id} ${text}`),
+      aroundBranch: async (id, fn) => {
+        calls.push(`stop ${id}`);
+        try {
+          return await fn();
+        } finally {
+          calls.push(`restart ${id}`);
+        }
+      },
+      releaseWorktree: async (id) => {
+        calls.push(`release ${id}`);
+      },
+      roomRemoved: async (id) => {
+        calls.push(`room ${id}`);
+      },
+      ended: (id) => calls.push(`ended ${id}`),
+    });
+
+    beforeEach(async () => {
+      await manager.shutdown();
+      calls = [];
+      engine = new FakeEngine({ mcpTools: true });
+      const rooms = new RoomRegistry(repos.rooms);
+      manager = new AgentManager({
+        repos,
+        rooms,
+        hub: new EventHub(),
+        engines: { claude: engine },
+        loginStatus: () => ({ ok: true, detail: 'ok' }),
+        worktreesDir: join(dir, 'worktrees'),
+      });
+      manager.setWorkerHooks(hooks());
+    });
+
+    it('gives a worker its tools, shell guard and prompt line, and passes on what its session left running', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await manager.send(a.id, PROMPTS.hello);
+      await until(() => engine.started.length === 1);
+      const opts = engine.started[0]!;
+      expect(opts.appTools?.map((t) => t.name)).toEqual(['dev_server']);
+      expect(opts.shellGuard?.('npm run dev')).toBe('Use dev_server.');
+      expect(opts.systemPromptAppend).toContain(' Hello Pip.');
+      opts.onLeftovers?.('Stopped PID 9.');
+      expect(calls).toContain(`leftovers ${a.id} Stopped PID 9.`);
+    });
+
+    it('stops the dev server around a branch switch, and starts it again even if the switch fails', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await manager.useBranch(a.id, 'papa/grn-1-x');
+      expect(calls).toEqual([`stop ${a.id}`, `restart ${a.id}`]);
+      writeFileSync(join(a.worktreePath!, 'wip.txt'), 'x');
+      calls = [];
+      await expect(manager.useBranch(a.id, 'papa/grn-2-y')).rejects.toThrow(/uncommitted/);
+      expect(calls).toEqual([`stop ${a.id}`, `restart ${a.id}`]);
+    });
+
+    it('releases the worktree before removing it on archive', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await manager.archive(a.id);
+      expect(calls).toEqual([`release ${a.id}`]);
+      expect(existsSync(a.worktreePath!)).toBe(false);
+    });
+
+    it('tells the hooks a room is going once its agents have stopped', async () => {
+      await manager.create({ roomId, name: 'Pip' });
+      await manager.removeRoom(roomId);
+      expect(calls).toEqual([`room ${roomId}`]);
+    });
+
+    it('a failed turn stops its background work, and its ending is passed on', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await manager.send(a.id, FAKE_PROMPTS.backgroundThenError);
+      await until(() => engine.sessions[0]?.stoppedBackground.length === 1);
+      expect(engine.sessions[0]!.stoppedBackground).toEqual([FAKE_REVIEWER.id]);
+      await until(() => calls.includes(`ended ${a.id}`));
+      expect(manager.backgroundTasks(a.id)).toEqual([]);
     });
   });
 });

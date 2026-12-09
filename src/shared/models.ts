@@ -14,7 +14,18 @@ export interface Room {
   repos: string[];
   /** Issues in flight it allows: null uses the default setting, 0 is unlimited. */
   issueLimit: number | null;
+  /** How its dev server runs: the person's overrides, null where worked out from the worktree. */
+  dev: RoomDevConfig;
   createdAt: number;
+}
+
+export interface RoomDevConfig {
+  /** Replaces `npm run dev`; may contain {port}. */
+  command: string | null;
+  /** A Node version, like "22" or "24.13". */
+  node: string | null;
+  /** The room's fixed port, stored when first given out. */
+  port: number | null;
 }
 
 export interface Agent {

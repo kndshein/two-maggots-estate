@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp, type App } from '../../src/main/app';
 import type { Agent, IssueRef } from '../../src/shared/models';
 import { FakeEngine } from '../fakes/fake-engine';
+import { noProcesses } from '../fakes/fake-processes';
 import { PROMPTS } from '../fakes/scripts';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
@@ -38,6 +39,7 @@ describe('issues in flight per room', () => {
     app = createApp({
       dataDir: join(dir, 'data'),
       engines: { claude: new FakeEngine() },
+      processes: noProcesses,
     });
     await app.refreshLogins();
   };

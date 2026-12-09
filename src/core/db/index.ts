@@ -26,6 +26,7 @@ import {
   type QueuedArgs,
   type QueuedWork,
   type Room,
+  type RoomDevConfig,
   type RoomKind,
   type TokenReport,
   type TokenTotals,
@@ -92,6 +93,9 @@ interface RoomRow {
   kind: RoomKind;
   path: string;
   issue_limit: number | null;
+  dev_command: string | null;
+  dev_node: string | null;
+  dev_port: number | null;
   created_at: number;
 }
 
@@ -163,6 +167,7 @@ export class RoomRepo {
       path: r.path,
       repos: repos.filter((x) => x.room_id === r.id).map((x) => x.repo_path),
       issueLimit: r.issue_limit,
+      dev: { command: r.dev_command, node: r.dev_node, port: r.dev_port },
       createdAt: r.created_at,
     }));
   }
@@ -183,12 +188,21 @@ export class RoomRepo {
     return this.get(id) as Room;
   }
 
-  update(id: string, patch: { name?: string; repos?: string[]; issueLimit?: number | null }): Room {
+  update(
+    id: string,
+    patch: { name?: string; repos?: string[]; issueLimit?: number | null; dev?: Partial<RoomDevConfig> },
+  ): Room {
     this.db.transaction(() => {
       if (patch.name !== undefined)
         this.db.prepare('UPDATE rooms SET name = ? WHERE id = ?').run(patch.name, id);
       if (patch.issueLimit !== undefined)
         this.db.prepare('UPDATE rooms SET issue_limit = ? WHERE id = ?').run(patch.issueLimit, id);
+      if (patch.dev?.command !== undefined)
+        this.db.prepare('UPDATE rooms SET dev_command = ? WHERE id = ?').run(patch.dev.command, id);
+      if (patch.dev?.node !== undefined)
+        this.db.prepare('UPDATE rooms SET dev_node = ? WHERE id = ?').run(patch.dev.node, id);
+      if (patch.dev?.port !== undefined)
+        this.db.prepare('UPDATE rooms SET dev_port = ? WHERE id = ?').run(patch.dev.port, id);
       if (patch.repos !== undefined) this.setRepos(id, patch.repos);
     })();
     const room = this.get(id);
@@ -973,8 +987,49 @@ export class TokenUseRepo {
   }
 }
 
+export interface DevServerRow {
+  agentId: string;
+  roomId: string;
+  pid: number;
+  port: number;
+  cwd: string;
+  startedAt: number;
+}
+
+/** Servers running now: what a crash would leave behind for the next start to stop. */
+export class DevServerRepo {
+  constructor(private readonly db: Db) {}
+
+  list(): DevServerRow[] {
+    return this.db
+      .prepare(
+        'SELECT agent_id AS agentId, room_id AS roomId, pid, port, cwd, started_at AS startedAt FROM dev_servers',
+      )
+      .all() as DevServerRow[];
+  }
+
+  put(r: DevServerRow): void {
+    this.db
+      .prepare(
+        'INSERT OR REPLACE INTO dev_servers (agent_id, room_id, pid, port, cwd, started_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(r.agentId, r.roomId, r.pid, r.port, r.cwd, r.startedAt);
+  }
+
+  /** The agent's row; with `pid`, only if it's still that process's. */
+  remove(agentId: string, pid?: number): void {
+    if (pid === undefined) this.db.prepare('DELETE FROM dev_servers WHERE agent_id = ?').run(agentId);
+    else this.db.prepare('DELETE FROM dev_servers WHERE agent_id = ? AND pid = ?').run(agentId, pid);
+  }
+
+  clear(): void {
+    this.db.prepare('DELETE FROM dev_servers').run();
+  }
+}
+
 export interface Repos {
   db: Db;
+  devServers: DevServerRepo;
   needsYou: NeedsYouRepo;
   delegations: DelegationRepo;
   issueTime: IssueTimeRepo;
@@ -989,6 +1044,7 @@ export interface Repos {
 export function createRepos(db: Db): Repos {
   return {
     db,
+    devServers: new DevServerRepo(db),
     delegations: new DelegationRepo(db),
     issueTime: new IssueTimeRepo(db),
     workQueue: new WorkQueueRepo(db),

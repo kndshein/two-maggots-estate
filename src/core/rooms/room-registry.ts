@@ -1,7 +1,8 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import type { RoomRepo } from '../db';
-import type { Room } from '../../shared/models';
+import type { Room, RoomDevConfig } from '../../shared/models';
+import { roomDevPatch } from '../../shared/dev-servers';
 import { roomLimitOverride } from '../../shared/settings';
 
 /** A git repo root has `.git` (a folder, or a file in a worktree). */
@@ -58,7 +59,10 @@ export class RoomRegistry {
     return this.repo.create({ kind: 'workspace', path, name: input.name ?? basename(path), repos });
   }
 
-  update(id: string, patch: { name?: string; repos?: string[]; issueLimit?: number | null }): Room {
+  update(
+    id: string,
+    patch: { name?: string; repos?: string[]; issueLimit?: number | null; dev?: Partial<RoomDevConfig> },
+  ): Room {
     const room = this.repo.get(id);
     if (!room) throw new Error('That room no longer exists.');
     if (patch.repos && room.kind !== 'workspace') {
@@ -72,7 +76,27 @@ export class RoomRegistry {
       name: patch.name,
       issueLimit: patch.issueLimit,
       repos: patch.repos && this.validateRepos(patch.repos),
+      dev: patch.dev && this.validateDev(room, patch.dev),
     });
+  }
+
+  /** Gives the room the port its first dev server took, so it keeps it. */
+  setDevPort(id: string, port: number): void {
+    this.update(id, { dev: { port } });
+  }
+
+  private validateDev(room: Room, dev: Partial<RoomDevConfig>): Partial<RoomDevConfig> {
+    const parsed = roomDevPatch.safeParse(dev);
+    if (!parsed.success) throw new Error(`${room.name}'s dev server: ${parsed.error.issues[0]?.message}`);
+    const out = { ...parsed.data };
+    // Cleared fields go back to what the room's files say.
+    if (out.command === '') out.command = null;
+    if (out.node) out.node = out.node.replace(/^v/, '');
+    if (out.port != null) {
+      const other = this.repo.list().find((r) => r.id !== room.id && r.dev.port === out.port);
+      if (other) throw new Error(`"${other.name}" already uses port ${out.port} for its dev server.`);
+    }
+    return out;
   }
 
   remove(id: string): void {

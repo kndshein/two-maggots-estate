@@ -9,6 +9,7 @@ import {
   newestRelease,
   type UpdaterDeps,
 } from '../../src/main/updater';
+import type { DevServerInfo } from '../../src/shared/dev-servers';
 import type { UpdateStatus } from '../../src/shared/ipc';
 import type { Agent } from '../../src/shared/models';
 
@@ -307,6 +308,18 @@ describe('restarting to update', () => {
     expect(
       restartQuestion([agent('editing'), agent('waiting_background'), agent('waiting_permission')]),
     ).toMatch(/^3 agents are mid-task\. Restarting to update stops them/);
+  });
+
+  it('names the dev servers it would stop, with or without busy agents', async () => {
+    const { restartQuestion } = await load();
+    const server = (status: DevServerInfo['status']) => ({ status }) as DevServerInfo;
+    expect(restartQuestion([agent('idle')], [server('crashed')])).toBeNull();
+    expect(restartQuestion([agent('idle')], [server('running')])).toBe(
+      '1 dev server is running. Restarting to update stops it, as quitting does. Restart anyway?',
+    );
+    expect(restartQuestion([agent('thinking')], [server('running'), server('starting')])).toBe(
+      '1 agent is mid-task and 2 dev servers are running. Restarting to update stops them, as quitting does. Restart anyway?',
+    );
   });
 
   it('restarts straight away with no agent working', async () => {

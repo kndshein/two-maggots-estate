@@ -41,6 +41,7 @@ import {
   type TurnResult,
 } from '../agents/agent-manager';
 import type { Repos } from '../db';
+import type { DevServerService } from '../dev/dev-servers';
 import type { AppTool, EngineId } from '../engines/types';
 import { AVAILABLE_ENGINES } from '../../shared/agent-events';
 import type { RoomRegistry } from '../rooms/room-registry';
@@ -263,6 +264,8 @@ export class LeadService {
       closed?: (agentId: string) => void;
       /** Queued work starts by itself once it can (the person's setting), instead of the majordomo asking. */
       autoStart?: () => boolean;
+      /** Agents' dev servers, for the majordomo's dev-server tools. */
+      devServers?: DevServerService;
       /** Tests shorten these. */
       waitCapMs?: number;
       wakeMs?: number;
@@ -346,7 +349,7 @@ export class LeadService {
       {
         name: 'list_agents',
         description:
-          'Lists the agents (not you) with their room, engine, status, git branch, the start of the last task you gave them (task), its delegation id while it runs (runningDelegationId, for check and collect) and any tool permission prompts waiting on an answer (permissionPrompts). Also lists the engines agents can run on and whether each is ready.',
+          'Lists the agents (not you) with their room, engine, status, git branch, the start of the last task you gave them (task), its delegation id while it runs (runningDelegationId, for check and collect), what it runs in the background (background: while its status is waiting_background, it waits on that; stop_background stops it) and any tool permission prompts waiting on an answer (permissionPrompts). Also lists the engines agents can run on and whether each is ready.',
         input: {},
         run: async () => json({ agents: this.listAgents(), engines: this.deps.agents.engines() }),
       },
@@ -405,10 +408,32 @@ export class LeadService {
       },
       {
         name: 'cancel',
-        description: 'Interrupts the agent working on a delegation and marks it cancelled.',
-        input: { delegationId: z.string().min(1).max(100) },
-        run: async (a) => this.cancel(String(a.delegationId)),
+        description:
+          "Interrupts the agent working on a delegation and marks it cancelled, stopping its background work too. Give delegationId, or agent for that agent's running task.",
+        input: {
+          delegationId: z.string().min(1).max(100).optional(),
+          agent: z.string().max(200).optional().describe('Agent id or name.'),
+        },
+        run: async (a) => {
+          if (a.delegationId) return this.cancel(String(a.delegationId));
+          if (!a.agent) throw new Error('Give delegationId, or agent.');
+          return this.cancel(this.runningTaskOf(this.findWorker(String(a.agent))).id);
+        },
       },
+      {
+        name: 'stop_background',
+        description:
+          'Stops the work an agent runs in the background (a long command, a watcher), with or without a task running. A task waiting on that work then ends as the agent picks up, or as it is.',
+        input: { agent: z.string().max(200).describe('Agent id or name.') },
+        run: async (a) => {
+          const worker = this.findWorker(String(a.agent));
+          const stopped = await this.deps.agents.stopBackground(worker.id);
+          return stopped.length
+            ? `Stopped ${worker.name}'s background work: ${stopped.join('; ')}.`
+            : `${worker.name} runs nothing in the background.`;
+        },
+      },
+      ...this.devServerTools(),
       {
         name: 'about_issue',
         description:
@@ -472,6 +497,62 @@ export class LeadService {
         },
       },
     ];
+  }
+
+  /** For the majordomo: agents' dev servers, each in its agent's worktree, on its room's port. */
+  private devServerTools(): AppTool[] {
+    const dev = this.deps.devServers;
+    if (!dev) return [];
+    return [
+      {
+        name: 'list_dev_servers',
+        description:
+          "Lists the dev servers the app runs for agents: whose, which room, its URL and port, and whether it's starting, running or crashed (with why).",
+        input: {},
+        run: async () => json(dev.list()),
+      },
+      {
+        name: 'start_dev_server',
+        description:
+          "Starts an agent's dev server (its worktree, so its branch) on its room's port, replacing the server that had that port, so the person sees that agent's work there. Waits until it answers and gives its URL. Use when the person asks to see an agent's work running.",
+        input: { agent: z.string().max(200).describe('Agent id or name.') },
+        run: async (a) => {
+          const s = await dev.start(this.findWorker(String(a.agent)).id, 'switch');
+          return `${s.agentName}'s dev server answers at ${s.url}.`;
+        },
+      },
+      {
+        name: 'stop_dev_server',
+        description: "Stops an agent's dev server, or every one in a room. Give agent or room.",
+        input: {
+          agent: z.string().max(200).optional().describe('Agent id or name.'),
+          room: z.string().max(200).optional().describe('Room id or name.'),
+        },
+        run: async (a) => {
+          if (a.agent) {
+            const worker = this.findWorker(String(a.agent));
+            if (!dev.get(worker.id)) return `${worker.name} has no dev server.`;
+            await dev.stop(worker.id);
+            return `Stopped ${worker.name}'s dev server.`;
+          }
+          if (!a.room) throw new Error('Give agent or room.');
+          const room = this.findRoom(String(a.room));
+          await dev.stopRoom(room.id);
+          return `Stopped the dev servers in ${room.name}.`;
+        },
+      },
+    ];
+  }
+
+  /** The agent's task under way, for cancelling it by the agent's name. */
+  private runningTaskOf(worker: Agent): Delegation {
+    const d = this.deps.repos.delegations.list({ workerAgentId: worker.id, status: 'running' })[0];
+    if (!d) {
+      throw new Error(
+        `${worker.name} has no task running.${this.deps.agents.backgroundTasks(worker.id).length ? ' To stop its background work, use stop_background.' : ''}`,
+      );
+    }
+    return d;
   }
 
   /** An agent's open permission prompts, for the majordomo to see or answer. */
@@ -820,6 +901,7 @@ export class LeadService {
         branch: a.branch,
         task: last ? gist(last.task) : null,
         runningDelegationId: last?.status === 'running' ? last.id : null,
+        background: this.deps.agents.backgroundTasks(a.id).map((t) => t.description),
         permissionPrompts: this.openPrompts(a.id),
       };
     });
@@ -1941,6 +2023,18 @@ export class LeadService {
 ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it said before')}`
         : `${worker.name} hit an error after its task ${this.endedAs(e.status)}: ${agents.turnError(worker.id) ?? 'The turn ended with an error.'}`;
     this.tellLead(worker, text);
+  }
+
+  /**
+   * Tells the majordomo what the app did about an agent's work (a process it
+   * stopped, say), as from that agent; null: from the app.
+   */
+  tellAbout(agentId: string | null, text: string): void {
+    const agent = agentId ? this.deps.repos.agents.get(agentId) : undefined;
+    if (agent?.role === 'lead') return;
+    if (agent) return this.tellLead(agent, text);
+    const lead = this.deps.agents.lead();
+    if (lead) this.deps.agents.send(lead.id, text, { from: APP_SENDER }).catch(() => undefined);
   }
 
   /** Tells the majordomo something about a worker, as from that worker. */
