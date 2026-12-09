@@ -716,7 +716,8 @@ export class AgentManager {
     if (agent.role === 'lead') throw new Error('The majordomo stays: it can’t be archived.');
     if (this.inTerminal.has(agentId)) throw new Error(`Close ${agent.name}'s terminal first.`);
     // Checking for changes while it still works could miss a file it writes as it stops.
-    if (this.isBusy(agentId)) {
+    // (Being reset for a task on another issue counts: the task comes next.)
+    if (this.isBusy(agentId) || this.resets.has(agentId)) {
       throw new Error(
         `${agent.name} is working. Wait for it to finish, or interrupt it, before archiving it.`,
       );
@@ -731,7 +732,7 @@ export class AgentManager {
       }
     }
     // It may have been given work (by the majordomo) while that check ran.
-    if (this.isBusy(agentId))
+    if (this.isBusy(agentId) || this.resets.has(agentId))
       throw new Error(`${agent.name} just started working. Try again when it's done.`);
     await this.stop(agentId);
     const room = this.roomOf(agent);

@@ -8,7 +8,7 @@
 // at, and none (nor errors) for work the majordomo handed out: it hears about
 // those itself and reports back.
 
-import type { AgentManager } from '../agents/agent-manager';
+import { APP_SENDER, type AgentManager } from '../agents/agent-manager';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
 import type { AppEvent } from '../../shared/ipc';
@@ -128,8 +128,9 @@ export class NeedsYouService {
       return;
     }
     // New work for an agent (a task handed out, or the person writing to it): archiving it
-    // would cut that off, so it leaves the offers to archive it.
-    if (e.type === 'message' && e.message.body.type === 'user') {
+    // would cut that off, so it leaves the offers to archive it. Not the app's nudge to
+    // carry on after background work: that's still the old task.
+    if (e.type === 'message' && e.message.body.type === 'user' && e.message.body.from !== APP_SENDER) {
       const { agentId } = e.message;
       for (const item of this.list()) {
         if (item.kind === 'tidy') this.keepInTidy(item, (id) => id !== agentId);

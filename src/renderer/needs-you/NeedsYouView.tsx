@@ -124,11 +124,13 @@ function TidyCard({ item }: { item: Extract<NeedsYouItem, { kind: 'tidy' }> }) {
   const archiveAll = async () => {
     setBusy(true);
     // One by one: an agent with uncommitted changes still asks on its own. Any not
-    // archived (declined, or working again) keep the offer open.
-    let all = true;
-    for (const a of agents) all = (await archiveAgent(a, { confirmed: true })) && all;
+    // archived (declined, or working again), and any left off the card for now
+    // (working), keep the offer open.
+    const hidden = all.some((a) => item.agentIds.includes(a.id) && !agents.includes(a));
+    let done = true;
+    for (const a of agents) done = (await archiveAgent(a, { confirmed: true })) && done;
     setBusy(false);
-    if (all) await dismiss();
+    if (done && !hidden) await dismiss();
   };
   // Not looked up yet: saying none are free would be wrong a moment later.
   if (!issues) return null;

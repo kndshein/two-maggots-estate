@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AgentManager } from '../../src/core/agents/agent-manager';
+import { AgentManager, APP_SENDER } from '../../src/core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
 import { LeadService } from '../../src/core/lead/lead-service';
@@ -281,6 +281,10 @@ describe('NeedsYouService', () => {
     // Shown under the agent still in it.
     expect(tidies()).toEqual([expect.objectContaining({ agentId: moss.id, agentIds: [moss.id] })]);
     expect(events.some((e) => e.type === 'needs-you-changed')).toBe(true);
+
+    // The app's nudge to carry on after background work is still the old task.
+    await agents.send(moss.id, PROMPTS.hello, { from: APP_SENDER });
+    expect(tidies()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
 
     // The person writes to Moss directly: that's new work too.
     await agents.send(moss.id, PROMPTS.hello);
