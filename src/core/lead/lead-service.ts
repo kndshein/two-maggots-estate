@@ -6,7 +6,7 @@
 // Guardrails: only the majordomo gets these tools (one level deep); it may
 // answer a worker's tool prompt for the person, but never approve a plan (an
 // agent asking to leave plan mode, a planner's tools, or work after a plan the
-// person hasn't replied to); at most 5 agents per goal, and as many tasks
+// person hasn't replied to) or a question's tools; at most 5 agents per goal, and as many tasks
 // out at once per engine as its cap (the person's setting); an agent that
 // fails 3 tasks in a row needs the person.
 //
@@ -94,6 +94,13 @@ const agentOf = (q: QueuedWork): string | undefined => (q.args.tool === 'plan' ?
 const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…` : t);
 
 /**
+ * How much of a task the majordomo sees again (it wrote the whole task): enough
+ * to tell tasks apart.
+ */
+const TASK_GIST = 200;
+const gist = (task: string) => clip(task, TASK_GIST);
+
+/**
  * A reply as it goes into a report: whole up to `n` characters, else cut with a
  * line saying so, since `collect` leaves out answers already reported.
  */
@@ -114,16 +121,29 @@ const issueInput = z
     id: z.string().min(1).max(40).describe('Like GRN-42.'),
     title: z.string().min(1).max(500),
     url: z.string().url().max(500),
-    branch: z.string().regex(BRANCH).optional().describe("Linear's git branch name for the issue."),
+    branch: z
+      .string()
+      .regex(BRANCH)
+      .optional()
+      .describe("Linear's git branch name for the issue (gitBranchName): work on it happens on that branch."),
   })
   .optional()
   .describe('The Linear issue this is for, from get_issue. The app keeps its time.');
 
-const PLAN_NOTE =
-  "Plan only, don't do it yet: don't edit files, run commands that change anything, or create or change anything in Linear, Harvest or GitHub. Reading code, searching and research are fine. Lay out the options, check whether each is viable and what it affects downstream, and recommend one. End with your recommended plan as a numbered list. (From the majordomo: the person chooses before any work starts.)";
+const READ_ONLY =
+  "don't edit files, run commands that change anything, or create or change anything in Linear or GitHub. Reading code, searching and research are fine.";
+const PLAN_NOTE = `Plan only, don't do it yet: ${READ_ONLY} Lay out the options, check whether each is viable and what it affects downstream, and recommend one. End with your recommended plan as a numbered list. (From the majordomo: the person chooses before any work starts.)`;
+const ASK_NOTE = `Answer only: ${READ_ONLY} Keep the answer short and point to file:line. (From the majordomo.)`;
 const WORK_NOTE =
   "(From the majordomo. When you're done, end with a short summary of what you did and anything left open. Work you start in the background (a command, a subagent) keeps your task open until it ends, but nothing watches an outside check like CI: don't end a reply waiting on one; wait for it in your turn, or watch it in the background.)";
+const NOTE: Record<Delegation['phase'], string> = { plan: PLAN_NOTE, ask: ASK_NOTE, work: WORK_NOTE };
+/** What a hand-out of each phase is called. */
+const NOUN: Record<Delegation['phase'], string> = { plan: 'plan', ask: 'question', work: 'task' };
 const json = (v: unknown) => JSON.stringify(v, null, 2);
+// Linear is only reachable through the majordomo's connector, so the app can only tell it.
+// Only if it hasn't started: rework after issue_done, or the person's own status, mustn't go back.
+const startsNow = (issue: IssueRef) =>
+  `${issue.id} starts now: if it hasn't started in Linear (unstarted or backlog), set it to its team's started status.`;
 
 interface DelegateArgs {
   task: string;
@@ -164,6 +184,8 @@ interface Checked {
   counted: { room: Room; key: string; draft?: string; link?: string } | null;
   /** Queue it instead: the room is full, or other queued work there could start first. */
   wait: 'full' | 'behind' | null;
+  /** It puts its issue in flight in the room, so the issue starts in Linear. */
+  starts: boolean;
 }
 
 export class LeadService {
@@ -252,7 +274,7 @@ export class LeadService {
       {
         name: 'list_rooms',
         description:
-          'Lists the rooms: each is a git repo or a workspace folder, with the agents in it, the issues in flight there (inFlight: planned or worked on, and plans with no issue yet), its limit on them (limit, null for none) and how many wait in its queue (queued).',
+          'Lists the rooms: each is a git repo or a workspace folder, with the agents in it, the issues in flight there (inFlight: each from its first plan or work there until issue_done or release_issue, and plans with no issue yet), its limit on them (limit, null for none) and how many wait in its queue (queued).',
         input: {},
         run: async () => json(this.listRooms()),
       },
@@ -315,7 +337,7 @@ export class LeadService {
       {
         name: 'list_agents',
         description:
-          'Lists the agents (not you) with their room, engine, status, git branch, the task they are on (currentTask), the last task you gave them (lastTask) and any tool permission prompts waiting on an answer (permissionPrompts). Also lists the engines agents can run on and whether each is ready.',
+          'Lists the agents (not you) with their room, engine, status, git branch, the start of the last task you gave them (task), its delegation id while it runs (runningDelegationId, for check and collect) and any tool permission prompts waiting on an answer (permissionPrompts). Also lists the engines agents can run on and whether each is ready.',
         input: {},
         run: async () => json({ agents: this.listAgents(), engines: this.deps.agents.engines() }),
       },
@@ -333,7 +355,7 @@ export class LeadService {
       {
         name: 'delegate',
         description:
-          "Hands a task to an agent. `phase: 'plan'` asks it to plan (any engine; use it for follow-up questions to the agent that planned). `phase: 'work'` (the default) has it do the work: Claude agents only, and only after the person has replied to a plan from that agent, or with `direct: true` for a short, direct command from the person. Give `agent` to use an existing one in its own room, or just `room` to have the app pick a free agent of that room's crew: one already on the issue's branch or that worked on the issue first. Each room keeps a crew of a Claude agent per issue it may have in flight and one Antigravity agent; the app makes a new one only while the crew is short, and refuses if none is free. Pass `name` (with `room`) to make a new agent anyway: only when the person asks for one. Agents stay in the room they were created in and never move: for another room, use an agent there or create one, and put what it needs to know in `task`. Returns a delegation id. You get a message when the agent finishes. A plan or work on a new issue (or a plan with no issue) for a room that's full (its limit on issues in flight) is queued instead: the reply says so. A plan with no issue to an agent whose last plan had none counts as that plan.",
+          "Hands a task to an agent. `phase: 'ask'` asks it a question about its room, to answer without changing anything (any engine, no issue; never counted toward a room's limit or queued). `phase: 'plan'` asks it to plan (any engine), or asks the agent that planned a question about its plan: it joins that plan. `phase: 'work'` (the default) has it do the work: Claude agents only, and only after the person has replied to a plan from that agent, or with `direct: true` for a short, direct command from the person. Give `agent` to use an existing one in its own room, or just `room` to have the app pick a free agent of that room's crew: one already on the issue's branch or that worked on the issue first. Each room keeps a crew of a Claude agent per issue it may have in flight and one Antigravity agent; the app makes a new one only while the crew is short, and refuses if none is free: wait, or ask the person whether to add one. Pass `name` (with `room`) to make a new agent anyway: only when the person asks for one. Agents stay in the room they were created in and never move: for another room, use an agent there or create one, and put what it needs to know in `task` (you can't read another agent's chat: collect its answers with full: true, and ask the person for the rest). Returns a delegation id. You get a message when the agent finishes. A plan or work on a new issue (or a plan with no issue) for a room that's full (its limit on issues in flight) is queued instead: the reply says so. A plan with no issue to an agent whose last plan had none counts as that plan; once the person replied to it, name the issue on the follow-up plan or work, and it counts as that issue from then.",
         input: {
           task: z.string().min(1).max(20_000).describe('What to do, with enough context to do it alone.'),
           room: z.string().max(200).optional().describe('Room id or name.'),
@@ -349,7 +371,7 @@ export class LeadService {
             .describe(
               'Engine for a new agent. Default claude. Pick another only when the person asks for it.',
             ),
-          phase: z.enum(['plan', 'work']).optional().describe("Default 'work'."),
+          phase: z.enum(['ask', 'plan', 'work']).optional().describe("Default 'work'."),
           issue: issueInput,
           direct: z
             .boolean()
@@ -415,7 +437,7 @@ export class LeadService {
       {
         name: 'answer_permission',
         description:
-          "Answers a tool permission prompt for the person, on work you handed out to an agent in auto mode (list_agents and check show open prompts, with the auto-mode classifier's reason; onlyThePerson says why one isn't yours to answer). Allow only what is clearly part of the task the person gave; deny, or leave it to the person, when it's risky, irreversible or outside it. It refuses plans (an agent asking to go ahead with its plan, or a planner's tools), the person's own ask rules, Linear and Harvest actions, and agents set to ask the person. The agent's chat notes that you answered.",
+          "Answers a tool permission prompt for the person, on work you handed out to an agent in auto mode (list_agents and check show open prompts, with the auto-mode classifier's reason; onlyThePerson says why one isn't yours to answer). Allow only what is clearly part of the task the person gave; deny, or leave it to the person, when it's risky, irreversible or outside it. It refuses plans (an agent asking to go ahead with its plan, or a planner's tools), questions (phase: 'ask'), the person's own ask rules, Linear and Harvest actions, and agents set to ask the person. The agent's chat notes that you answered.",
         input: {
           requestId: z.string().min(1).max(100).describe('From the prompt in list_agents or check.'),
           allow: z.boolean(),
@@ -425,10 +447,10 @@ export class LeadService {
           const requestId = String(a.requestId);
           const open = this.deps.agents.openPermissions().find((p) => p.requestId === requestId);
           const notYours = open && this.notYours(open);
-          // Denying a planner's tool keeps it planning; anything else not yours is the person's call.
+          // Denying a planner's (or answerer's) tool keeps it read-only; anything else not yours is the person's call.
           if (
             notYours &&
-            !(a.allow === false && this.planning(open.agentId) && !this.deps.agents.onlyThePerson(open))
+            !(a.allow === false && this.readOnly(open.agentId) && !this.deps.agents.onlyThePerson(open))
           ) {
             throw new Error(`${notYours}: leave it to them.`);
           }
@@ -458,13 +480,18 @@ export class LeadService {
   /**
    * Why the majordomo may not answer this prompt, if so: the person's own
    * (AgentManager.onlyThePerson), a planner's (approving its tools could start
-   * work before the person chose), or not on work the majordomo handed out.
+   * work before the person chose), one answering a question (it's only to read),
+   * or not on work the majordomo handed out.
    */
   private notYours(p: OpenPermission): string | undefined {
     const only = this.deps.agents.onlyThePerson(p);
     if (only) return only;
-    if (this.planning(p.agentId)) {
+    const reading = this.readOnly(p.agentId);
+    if (reading === 'plan') {
       return `${p.agentName} is only planning, and the person hasn't chosen a plan yet, so only they answer its prompts`;
+    }
+    if (reading === 'ask') {
+      return `${p.agentName} is only answering a question, which changes nothing, so only the person answers its prompts`;
     }
     const work = this.deps.repos.delegations
       .list({ workerAgentId: p.agentId, status: 'running' })
@@ -594,7 +621,7 @@ export class LeadService {
               : q.args.name
                 ? `(a new agent, ${q.args.name})`
                 : '(a crew agent)',
-        task: clip(q.args.task, 300),
+        task: gist(q.args.task),
         queuedAt: new Date(q.queuedAt).toISOString(),
         // Why it wouldn't start now besides a full room (start_queued says the same), if anything.
         ...((b) => (b ? { blocked: b } : {}))(this.blockedBy(q, { anyway: true })),
@@ -723,7 +750,7 @@ export class LeadService {
     const named = issue && `${issue.id}${title ? ` "${clip(issue.title, 120)}"` : ''}`;
     const plan = q.args.tool === 'plan' || q.args.phase === 'plan';
     if (!plan) return `${work}${named}`;
-    return named ? `a queued plan for ${named}` : `a queued plan with no issue ("${clip(task, 80)}")`;
+    return named ? `a queued plan for ${named}` : `a queued plan with no issue ("${gist(task)}")`;
   }
 
   private changed(): void {
@@ -782,8 +809,8 @@ export class LeadService {
         engine: a.engine,
         status: a.status,
         branch: a.branch,
-        currentTask: last?.status === 'running' ? last.task : null,
-        lastTask: last ? clip(last.task, 300) : null,
+        task: last ? gist(last.task) : null,
+        runningDelegationId: last?.status === 'running' ? last.id : null,
         permissionPrompts: this.openPrompts(a.id),
       };
     });
@@ -829,7 +856,7 @@ export class LeadService {
         'Tasks under way:',
         ...running.map((d) => {
           const waiting = this.holding.has(d.workerAgentId) ? ', waiting on its background work' : '';
-          return `- delegation ${d.id}: ${name(d.workerAgentId)}, ${d.phase} on ${issue(d.issue)}${waiting}: ${clip(d.task, 200)}`;
+          return `- delegation ${d.id}: ${name(d.workerAgentId)}, ${d.phase} on ${issue(d.issue)}${waiting}: ${gist(d.task)}`;
         }),
       );
     }
@@ -840,7 +867,7 @@ export class LeadService {
         'Queued work:',
         ...queued.map(
           (q) =>
-            `- ${this.deps.rooms.get(q.roomId)?.name ?? '?'} #${q.position}: ${q.args.tool === 'plan' || q.args.phase === 'plan' ? (q.args.issue ? `a plan on ${issue(q.args.issue)}` : 'a plan with no issue') : issue(q.args.issue ?? null)}: ${clip(q.args.task, 200)}`,
+            `- ${this.deps.rooms.get(q.roomId)?.name ?? '?'} #${q.position}: ${q.args.tool === 'plan' || q.args.phase === 'plan' ? (q.args.issue ? `a plan on ${issue(q.args.issue)}` : 'a plan with no issue') : issue(q.args.issue ?? null)}: ${gist(q.args.task)}`,
         ),
       );
     }
@@ -985,6 +1012,11 @@ export class LeadService {
       if (!engine.ready) throw new Error(`${engine.name} isn't ready: ${engine.detail}`);
     }
 
+    if (phase === 'ask' && args.issue) {
+      throw new Error(
+        "A question isn't on an issue: leave out issue. To plan or work on one, use plan or delegate.",
+      );
+    }
     if (phase === 'work') {
       // Antigravity plans and researches; only Claude does the work.
       if (existing ? existing.engine !== 'claude' : args.engine && args.engine !== 'claude') {
@@ -1059,7 +1091,22 @@ export class LeadService {
     // The limit on issues in flight in the room, last.
     const counted = this.countedAs(args, phase, existing ? agents.roomOf(existing) : room, existing, lead);
     const wait = counted ? this.roomWait(counted, args.issue, opts) : null;
-    return { phase, engine, lead, room, existing, goalId, counted, wait };
+    const starts = this.starts(counted?.room, args.issue);
+    return { phase, engine, lead, room, existing, goalId, counted, wait, starts };
+  }
+
+  /**
+   * Whether handing out something on `issue` in `room` puts the issue in flight
+   * there. By what's handed out already, not reservations: two hand-outs of a
+   * new issue at once may both say so (startsNow is harmless twice), but one
+   * that fails can't leave the other silent.
+   */
+  private starts(room: Room | undefined, issue: IssueRef | undefined): boolean {
+    return Boolean(
+      room &&
+      issue &&
+      !this.deps.repos.delegations.issuesInFlight(room.id).some((f) => f.issue?.id === issue.id),
+    );
   }
 
   /**
@@ -1194,7 +1241,7 @@ export class LeadService {
     const q = repos.workQueue.add(room.id, args);
     const lead = agents.lead();
     if (lead) {
-      agents.note(lead.id, `Queued in ${room.name} (#${q.position}) for ${who}: ${clip(args.task, 200)}`);
+      agents.note(lead.id, `Queued in ${room.name} (#${q.position}) for ${who}: ${gist(args.task)}`);
     }
     this.changed();
     return [
@@ -1203,7 +1250,6 @@ export class LeadService {
         : `Work is already waiting in ${room.name}'s queue, so this is queued behind it (#${q.position}).`,
       `Queued id: ${q.id}`,
       `Tell the person it's queued. Don't hand it to another room or try again: you'll get a message when a slot is free for it, saying what to do then.`,
-      args.issue ? `Don't set ${args.issue.id} to In Progress in Linear until it starts.` : '',
     ]
       .filter(Boolean)
       .join('\n');
@@ -1256,11 +1302,10 @@ export class LeadService {
     })();
     this.changed();
     try {
-      await agents.send(
-        worker.id,
-        `${args.task}${branchNote}\n\n${phase === 'plan' ? PLAN_NOTE : WORK_NOTE}`,
-        { from: MAJORDOMO_NAME, newIssue },
-      );
+      await agents.send(worker.id, `${args.task}${branchNote}\n\n${NOTE[phase]}`, {
+        from: MAJORDOMO_NAME,
+        newIssue,
+      });
     } catch (err) {
       // It never got going: the majordomo hears from this throw.
       repos.delegations.finish(d.id, 'failed', (err as Error).message);
@@ -1285,18 +1330,17 @@ export class LeadService {
     }
     if (args.planGroup) this.sentGroups.add(args.planGroup);
     const roomName = this.roomName(worker);
+    const asked = { plan: 'Asked for a plan from', ask: 'Asked', work: 'Delegated to' }[phase];
     agents.note(
       lead.id,
-      `${phase === 'plan' ? 'Asked for a plan from' : 'Handed to'} ${worker.name} in ${roomName}: ${clip(args.task, 200)}`,
+      `${phase === 'work' ? 'Handed to' : asked} ${worker.name} in ${roomName}: ${gist(args.task)}`,
       worker.id,
     );
     return [
-      `${phase === 'plan' ? 'Asked for a plan from' : 'Delegated to'} ${worker.name} (${this.engineName(worker.engine)}) in ${roomName}${worker.branch ? ` (branch ${worker.branch})` : ''}.`,
+      `${asked} ${worker.name} (${this.engineName(worker.engine)}) in ${roomName}${worker.branch ? ` (branch ${worker.branch})` : ''}.`,
       `Delegation id: ${d.id}`,
-      // Linear is only reachable through the majordomo's connector, so the app can only remind it.
-      phase === 'work' && args.issue
-        ? `If ${args.issue.id} hasn't started in Linear yet, set it to its team's in-progress status now.`
-        : '',
+      // A plan round says it once, for all its planners (plan).
+      ctx.starts && args.issue && !args.planGroup ? startsNow(args.issue) : '',
       "You'll get a message here when it's done.",
     ]
       .filter(Boolean)
@@ -1338,6 +1382,7 @@ export class LeadService {
         { room, who: 'planners', full: wait === 'full' },
       );
     }
+    const starts = this.starts(room, args.issue);
     const out: string[] = [];
     let asked = 0;
     // Until every agent is asked, a fast (or failed) first plan mustn't look like the whole group.
@@ -1355,6 +1400,7 @@ export class LeadService {
     if (!asked) throw new Error(out.join('\n'));
     const group = this.deps.repos.delegations.group(planGroup);
     if (group.length && group.every((g) => g.status !== 'running')) this.report(group.at(-1)!.id);
+    if (starts && args.issue) out.push(startsNow(args.issue));
     out.push(asked > 1 ? "You'll get one message when all the plans are in." : '');
     return out.filter(Boolean).join('\n\n');
   }
@@ -1614,7 +1660,7 @@ export class LeadService {
     const latest = worker ? this.deps.agents.lastReply(worker.id) : null;
     return {
       status: d.status,
-      task: d.task,
+      task: gist(d.task),
       agent: worker?.name ?? '(archived)',
       agentStatus: worker?.status ?? null,
       latestReply: latest ? clip(latest, 2000) : null,
@@ -1658,11 +1704,15 @@ export class LeadService {
     return `Cancelled. ${worker?.name ?? 'The agent'} was interrupted.`;
   }
 
-  /** The agent is on a plan you handed it: approving its tools could start work before the person chose. */
-  private planning(agentId: string): boolean {
-    return this.deps.repos.delegations
-      .list({ workerAgentId: agentId, status: 'running' })
-      .some((d) => d.phase === 'plan');
+  /**
+   * The plan or question you handed the agent, which should change nothing:
+   * approving a planner's tools could start work before the person chose, and
+   * an agent answering a question needs only to read.
+   */
+  private readOnly(agentId: string): Exclude<Delegation['phase'], 'work'> | undefined {
+    const running = this.deps.repos.delegations.list({ workerAgentId: agentId, status: 'running' });
+    const d = running.find((x) => x.phase !== 'work');
+    return d && d.phase !== 'work' ? d.phase : undefined;
   }
 
   /**
@@ -1881,7 +1931,7 @@ export class LeadService {
       this.reportedGroups.add(d.planGroup);
       sender = senders(ended.flatMap((g) => agents.get(g.workerAgentId)?.name ?? []));
       parts = [
-        `The plans are in for: ${clip(d.task, 300)}`,
+        `The plans are in for: ${gist(d.task)}`,
         ...ended.map((g) => {
           const who = agents.get(g.workerAgentId);
           const name = who ? `${this.engineName(who.engine)}: ${who.name}` : 'An archived agent';
@@ -1895,7 +1945,7 @@ export class LeadService {
       ended = [d];
       if (!opts.quiet) {
         parts = [
-          `${from} ${what(d.status)} the ${d.phase === 'plan' ? 'plan' : 'task'} (delegation ${d.id}).`,
+          `${from} ${what(d.status)} the ${NOUN[d.phase]} (delegation ${d.id}).`,
           d.resultText ? reported(d.resultText, TASK_REPORT_MAX) : '(No reply.)',
           ...(worker?.branch ? [`Branch: ${worker.branch}`] : []),
         ];
@@ -1929,7 +1979,7 @@ export class LeadService {
           lead.id,
           d.planGroup
             ? `The plans from ${sender} are in, but the majordomo couldn't be told: ${err.message}`
-            : `${from} ${what(d.status)} its task, but the majordomo couldn't be told: ${err.message}`,
+            : `${from} ${what(d.status)} its ${NOUN[d.phase]}, but the majordomo couldn't be told: ${err.message}`,
           d.workerAgentId,
         );
       });

@@ -1,6 +1,6 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { describe, expect, it } from 'vitest';
-import { ClaudeEngine, connectorPermissions, personOnly } from '../../../src/core/engines/claude/engine';
+import { ClaudeEngine, connectorSettings, personOnly } from '../../../src/core/engines/claude/engine';
 import { parseAuthStatus } from '../../../src/core/engines/claude/login';
 import { ClaudeEventMapper } from '../../../src/core/engines/claude/mapper';
 import type { AgentEvent, PermissionRequest } from '../../../src/core/engines/types';
@@ -484,23 +484,23 @@ describe('ClaudeEngine options', () => {
       expect(opts.resume).toBeUndefined();
       // Compacts well before a 1M-token window fills.
       expect((opts.settings as { autoCompactWindow: number }).autoCompactWindow).toBe(200_000);
-      // Only listed Linear and Harvest tools run on their own; anything else (or added later) asks.
-      const allow = (opts.settings as { permissions: { allow: string[] } }).permissions.allow;
-      expect(allow).toEqual(
-        expect.arrayContaining(['mcp__claude_ai_Linear__get_issue', 'mcp__claude_ai_Harvest__list_projects']),
-      );
+      // Only listed Linear tools run on their own; anything else (or added later) asks.
+      const settings = opts.settings as {
+        permissions: { allow: string[] };
+        deniedMcpServers?: { serverName: string }[];
+      };
+      const allow = settings.permissions.allow;
+      expect(allow).toContain('mcp__claude_ai_Linear__get_issue');
       for (const asks of [
-        // Only the majordomo logs time.
-        'mcp__claude_ai_Harvest__log_time',
         'mcp__claude_ai_Linear',
-        'mcp__claude_ai_Harvest',
-        'mcp__claude_ai_Harvest__delete_time_entry',
-        'mcp__claude_ai_Harvest__start_timer',
         'mcp__claude_ai_Linear__save_comment',
         'mcp__claude_ai_Linear__merge_diff',
       ]) {
         expect(allow).not.toContain(asks);
       }
+      // Only the majordomo has Harvest: an agent doesn't load it.
+      expect(allow.filter((t) => t.includes('Harvest'))).toEqual([]);
+      expect(settings.deniedMcpServers).toEqual([{ serverName: 'claude.ai Harvest' }]);
       await session.stop();
     } finally {
       delete process.env.ANTHROPIC_API_KEY;
@@ -520,9 +520,26 @@ describe('ClaudeEngine options', () => {
     expect(personOnly('mcp__estate__list_rooms', {})).toBeUndefined();
   });
 
-  it('lets only the majordomo log time without asking', () => {
-    expect(connectorPermissions(true).allow).toContain('mcp__claude_ai_Harvest__log_time');
-    expect(connectorPermissions(false).allow).not.toContain('mcp__claude_ai_Harvest__log_time');
+  it('gives only the majordomo Harvest, where it reads and logs time without asking', () => {
+    const majordomo = connectorSettings(true);
+    expect(majordomo.deniedMcpServers).toBeUndefined();
+    expect(majordomo.permissions?.allow).toEqual(
+      expect.arrayContaining([
+        'mcp__claude_ai_Harvest__log_time',
+        'mcp__claude_ai_Harvest__list_projects',
+        'mcp__claude_ai_Linear__get_issue',
+      ]),
+    );
+    for (const asks of [
+      'mcp__claude_ai_Harvest',
+      'mcp__claude_ai_Harvest__delete_time_entry',
+      'mcp__claude_ai_Harvest__start_timer',
+    ]) {
+      expect(majordomo.permissions?.allow).not.toContain(asks);
+    }
+    const agent = connectorSettings(false);
+    expect(agent.deniedMcpServers).toEqual([{ serverName: 'claude.ai Harvest' }]);
+    expect(agent.permissions?.allow?.filter((t) => t.includes('Harvest'))).toEqual([]);
   });
 
   it('serves app tools from an in-process MCP server, allowing only those', async () => {
@@ -665,20 +682,29 @@ describe('ClaudeEngine options', () => {
 
   it('keeps Linear and Harvest out of auto mode’s classifier, before anything is sent', async () => {
     const query = fakeClaudeQuery();
-    const session = await new ClaudeEngine({ query }).start({
-      agentId: 'a1',
-      cwd: process.cwd(),
-      onPermission: async () => ({ behavior: 'allow' }),
-    });
-    await session.send(PROMPTS.hello);
-    expect(query.queries[0]!.serverOverrides).toEqual([
+    const engine = new ClaudeEngine({ query });
+    const start = (harvest: boolean) =>
+      engine.start({
+        agentId: 'a1',
+        cwd: process.cwd(),
+        harvest,
+        onPermission: async () => ({ behavior: 'allow' }),
+      });
+    const agent = await start(false);
+    await agent.send(PROMPTS.hello);
+    // An agent has no Harvest to set.
+    expect(query.queries[0]!.serverOverrides).toEqual([['claude.ai Linear', 'default']]);
+    await agent.stop();
+    const majordomo = await start(true);
+    await majordomo.send(PROMPTS.hello);
+    expect(query.queries[1]!.serverOverrides).toEqual([
       ['claude.ai Linear', 'default'],
       ['claude.ai Harvest', 'default'],
     ]);
-    await session.stop();
+    await majordomo.stop();
   });
 
-  it('sends nothing if Claude can’t keep Linear and Harvest asking first', async () => {
+  it('sends nothing if Claude can’t keep its connectors asking first', async () => {
     const session = await new ClaudeEngine({ query: fakeClaudeQuery({ noServerOverrides: true }) }).start({
       agentId: 'a1',
       cwd: process.cwd(),
@@ -695,7 +721,7 @@ describe('ClaudeEngine options', () => {
     expect(events).toContainEqual(
       expect.objectContaining({
         kind: 'error',
-        message: expect.stringMatching(/couldn't be set to ask before Linear and Harvest/),
+        message: expect.stringMatching(/couldn't be set to ask before Linear actions/),
       }),
     );
   });
