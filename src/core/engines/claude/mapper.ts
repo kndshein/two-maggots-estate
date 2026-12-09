@@ -81,6 +81,12 @@ export class ClaudeEventMapper {
    */
   background: BackgroundTask[] = [];
   /**
+   * Background tasks listed at some point whose end hasn't been reported. The
+   * CLI may drop a task from its list before its task_notification comes, so
+   * the list alone can't say that notification is for background work.
+   */
+  private unreported = new Set<string>();
+  /**
    * The session was resumed: Claude Code's first result then carries the totals
    * of the turns before (when the transcript saved them), so its per-model
    * totals can't tell this turn's share.
@@ -125,11 +131,12 @@ export class ClaudeEventMapper {
           this.background = msg.tasks
             .filter((t) => !t.ambient)
             .map((t) => ({ id: t.task_id, description: t.description }));
+          for (const t of this.background) this.unreported.add(t.id);
           return [{ kind: 'background', tasks: [...this.background] }];
         }
         if (msg.subtype === 'task_notification') {
           // Foreground commands and subagents report their end too: only background work counts.
-          if (!this.background.some((t) => t.id === msg.task_id)) return [];
+          if (!this.unreported.delete(msg.task_id)) return [];
           return [{ kind: 'background_done', taskId: msg.task_id, status: msg.status, summary: msg.summary }];
         }
         return [];
@@ -270,7 +277,9 @@ export class ClaudeEventMapper {
   private mapAssistant(msg: Extract<SDKMessage, { type: 'assistant' }>): AgentEvent[] {
     // Subagent (Task tool) chatter stays inside the Task tool card.
     if (msg.parent_tool_use_id !== null) return [];
-    const out: AgentEvent[] = [];
+    // A turn Claude starts by itself may open with this (an API error, with no
+    // stream event before it): it's working, so an error here is the turn's.
+    const out: AgentEvent[] = this.status === 'idle' ? this.setStatus('thinking') : [];
     for (const block of msg.message.content) {
       if (block.type === 'text') {
         if (block.text.length > 0) out.push({ kind: 'assistant_text', text: block.text });

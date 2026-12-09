@@ -390,7 +390,9 @@ describe('LeadService (the majordomo’s tools)', () => {
 
       session.finishBackground({ wake: true });
       await until(() => reportsFrom('Pip').length === 2);
-      expect(reportsFrom('Pip')[1]).toMatchObject({ text: expect.stringContaining('picked up again') });
+      expect(reportsFrom('Pip')[1]).toMatchObject({
+        text: expect.stringContaining('said more after its task was reported'),
+      });
     });
 
     it('interrupting it stops the background work and ends the task', async () => {

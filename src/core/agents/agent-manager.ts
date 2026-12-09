@@ -181,6 +181,7 @@ export class AgentManager {
   private promptListeners: Array<(p: OpenPermission) => void> = [];
   private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
   private backgroundListeners: Array<(agentId: string) => void> = [];
+  private sessionErrorListeners: Array<(agentId: string, message: string) => void> = [];
   /**
    * Per agent: the work its session runs in the background, and what of it
    * ended since its last turn began (the engine may start a turn about that).
@@ -242,6 +243,15 @@ export class AgentManager {
   /** Calls `listener` whenever an agent's turn ends. */
   onTurnEnd(listener: (agentId: string, result: TurnResult) => void): void {
     this.turnListeners.push(listener);
+  }
+
+  /**
+   * Calls `listener` when an agent's session reports an error outside a turn
+   * (it crashed, or was stopped, between turns). Errors in a turn come with its
+   * end: an engine marks a turn it starts by itself as working by its first event.
+   */
+  onSessionError(listener: (agentId: string, message: string) => void): void {
+    this.sessionErrorListeners.push(listener);
   }
 
   /** Calls `listener` whenever an agent's background work changes, or some of it ends. */
@@ -359,6 +369,34 @@ export class AgentManager {
     for (let i = msgs.length - 1; i >= 0; i--) {
       const b = msgs[i]?.body;
       if (b?.type === 'assistant') return b.text;
+    }
+    return null;
+  }
+
+  /** When the person last wrote to it (not the majordomo or the app), if ever. */
+  lastFromPerson(agentId: string): number | null {
+    const msgs = this.deps.repos.messages.list(agentId);
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (m?.body.type === 'user' && !m.body.from) return m.createdAt;
+    }
+    return null;
+  }
+
+  /** What its latest turn's error said, if that turn failed with one. */
+  turnError(agentId: string): string | null {
+    const msgs = this.deps.repos.messages.list(agentId);
+    let i = msgs.length - 1;
+    const end = msgs[i]?.body;
+    if (end?.type === 'turn_end') {
+      if (end.text) return end.text;
+      i--;
+    }
+    // Back to where the turn began: an error only it reported (a crash, say).
+    for (; i >= 0; i--) {
+      const b = msgs[i]?.body;
+      if (!b || b.type === 'user' || b.type === 'turn_end') break;
+      if (b.type === 'error') return b.message;
     }
     return null;
   }
@@ -1178,6 +1216,15 @@ export class AgentManager {
         break;
       case 'error':
         this.addMessage(agentId, { type: 'error', message: event.message });
+        if (!this.running.has(agentId) && !this.closing) {
+          for (const l of this.sessionErrorListeners) {
+            try {
+              l(agentId, event.message);
+            } catch {
+              // A listener's failure mustn't break the agent's event stream.
+            }
+          }
+        }
         break;
       case 'notice':
         this.note(agentId, event.text);

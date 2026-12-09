@@ -5,8 +5,9 @@
 // they wait silently and one summary follows when the hours end.
 //
 // Kept quiet on purpose: no "finished" item for an agent the person is looking
-// at, and none (nor errors) for work the majordomo handed out: it hears about
-// those itself and reports back.
+// at, and none (nor errors) for work the majordomo handed out, including what a
+// worker does after its task ended: the majordomo hears about those itself
+// (LeadService.hears) and reports back.
 //
 // It also offers, one card per room, to archive the agents a room has beyond
 // its crew (LeadService.spareIn), without a notification: see reviewCrew.
@@ -41,11 +42,13 @@ const cut = (t: string, n: number) => {
 
 type CrewItem = NeedsYouItem & { kind: 'crew' };
 
-/** What reviewCrew needs from the rest of the app. */
-export interface CrewWatch {
+/** What this service needs from LeadService (made after it): for reviewCrew, and for handed-out work. */
+export interface LeadWatch {
   rooms: () => Room[];
   /** LeadService.spareIn. */
   spare: (roomId: string) => Array<{ surplus: number; agents: Agent[] }>;
+  /** LeadService.hears. */
+  hears: (agentId: string) => boolean;
 }
 
 /** Kinds that show the person hasn't seen what an agent said or asked yet. */
@@ -59,7 +62,10 @@ export class NeedsYouService {
   /** Agents whose reply under way compares plans, with what for. */
   private comparing = new Map<string, string>();
   private timer: ReturnType<typeof setInterval> | undefined;
-  private crew: CrewWatch | undefined;
+  private lead: LeadWatch | undefined;
+  /** Closed (the app is quitting): what agents do as they stop isn't kept. */
+  private closed = false;
+  private readonly unsubscribe: () => void;
   /** Per room, the latest crew review: an earlier one still checking worktrees gives way to it. */
   private crewReviews = new Map<string, number>();
   /** Rooms whose crew review may open an offer: kept until a review gets to the end. */
@@ -83,13 +89,15 @@ export class NeedsYouService {
     // Nothing is live after a restart: open prompts and questions can't be answered any more.
     const stale = deps.repos.needsYou.open().filter((i) => i.kind === 'permission' || i.kind === 'question');
     deps.repos.needsYou.resolve(stale.map((i) => i.id));
-    deps.hub.subscribe((e) => this.handle(e));
+    this.unsubscribe = deps.hub.subscribe((e) => this.handle(e));
     deps.agents.onTurnEnd((agentId) => {
+      if (this.closed) return;
       // A reply that ended without a turn_end event (its session crashed or stopped)
       // wasn't the comparison either: don't let a later reply pass for it.
       this.comparing.delete(agentId);
-      // The person's own chat with it. A task handed out ends later, when LeadService closes it
-      // (after any background work), and that reviews it again.
+      // A turn outside a task (the person's chat with it, or one it starts itself after a task).
+      // A task handed out ends later, when LeadService closes it (after any background work),
+      // and that reviews it again.
       this.reviewCrewOf(agentId, true);
     });
     this.timer = setInterval(() => this.flushHeld(), 60_000);
@@ -147,6 +155,8 @@ export class NeedsYouService {
   }
 
   close(): void {
+    this.closed = true;
+    this.unsubscribe();
     if (this.timer) clearInterval(this.timer);
   }
 
@@ -265,13 +275,13 @@ export class NeedsYouService {
   }
 
   /**
-   * Starts offering to archive agents rooms can spare, and checks every room
-   * now (as on startup). LeadService comes after this service, so it's wired
-   * in here.
+   * Leaves handed-out work to the majordomo, starts offering to archive agents
+   * rooms can spare, and checks every room now (as on startup). LeadService
+   * comes after this service, so it's wired in here.
    */
-  watchCrew(crew: CrewWatch): Promise<void> {
-    this.crew = crew;
-    this.noteLimits(crew.rooms());
+  watchLead(lead: LeadWatch): Promise<void> {
+    this.lead = lead;
+    this.noteLimits(lead.rooms());
     return this.reviewCrew(true);
   }
 
@@ -289,8 +299,8 @@ export class NeedsYouService {
    * agent not among those kept is spare.
    */
   async reviewCrew(open: boolean, roomId?: string): Promise<void> {
-    const crew = this.crew;
-    if (!crew) return;
+    const crew = this.lead;
+    if (!crew || this.closed) return;
     const ids = roomId
       ? [roomId]
       : [...new Set([...crew.rooms().map((r) => r.id), ...this.crewItems().map((i) => i.room.id)])];
@@ -303,7 +313,7 @@ export class NeedsYouService {
     if (roomId) void this.reviewCrew(open, roomId);
   }
 
-  private async reviewRoom(crew: CrewWatch, roomId: string, open: boolean): Promise<void> {
+  private async reviewRoom(crew: LeadWatch, roomId: string, open: boolean): Promise<void> {
     if (open) this.crewOpening.add(roomId);
     if (!this.crewOpening.has(roomId)) {
       // Only narrowing (and no review that may open one is under way): the card's agents
@@ -348,7 +358,7 @@ export class NeedsYouService {
   }
 
   /** The room's spare agents, by engine, without those with something the person hasn't seen. */
-  private spare(crew: CrewWatch, roomId: string): Array<{ surplus: number; agents: Agent[] }> {
+  private spare(crew: LeadWatch, roomId: string): Array<{ surplus: number; agents: Agent[] }> {
     const unseen = new Set(this.list().flatMap((i) => (UNSEEN.has(i.kind) ? [i.agentId] : [])));
     return crew.spare(roomId).map((g) => ({ ...g, agents: g.agents.filter((a) => !unseen.has(a.id)) }));
   }
@@ -356,7 +366,7 @@ export class NeedsYouService {
   /** Brings up, changes or closes the room's card to offer these agents. Without `open`, only narrows it. */
   private offerCrew(roomId: string, agentIds: string[], open: boolean): void {
     const current = this.crewItems().find((i) => i.room.id === roomId);
-    const room = this.crew?.rooms().find((r) => r.id === roomId);
+    const room = this.lead?.rooms().find((r) => r.id === roomId);
     const ids = !room ? [] : open ? agentIds : agentIds.filter((id) => current?.agentIds.includes(id));
     const [first] = ids;
     if (!first) {
@@ -396,7 +406,7 @@ export class NeedsYouService {
   }
 
   private finished(agentId: string): void {
-    if (this.isLookingAt(agentId) || this.delegated(agentId)) return;
+    if (this.isLookingAt(agentId) || this.handedOut(agentId)) return;
     // One "finished" per agent: the newest replaces the last.
     this.resolve(
       this.openFor(agentId, 'done').map((i) => i.id),
@@ -407,7 +417,7 @@ export class NeedsYouService {
   }
 
   private turnProblem(agentId: string, message: string): void {
-    if (this.delegated(agentId)) return;
+    if (this.handedOut(agentId)) return;
     // An error usually arrives twice (the error, then the turn ending with it): notify once.
     const prev = this.openFor(agentId, 'error');
     const repeat = prev.some((i) => Date.now() - i.createdAt < 5_000);
@@ -418,9 +428,9 @@ export class NeedsYouService {
     this.add(agentId, { kind: 'error', message: cut(message, 1000) }, !repeat);
   }
 
-  /** A worker on a task from the majordomo: it reports to the majordomo, not to the person. */
-  private delegated(agentId: string): boolean {
-    return this.deps.repos.delegations.list({ workerAgentId: agentId, status: 'running' }).length > 0;
+  /** Work from the majordomo, which hears how it goes and tells the person. */
+  private handedOut(agentId: string): boolean {
+    return this.lead?.hears(agentId) ?? false;
   }
 
   private isLookingAt(agentId: string): boolean {

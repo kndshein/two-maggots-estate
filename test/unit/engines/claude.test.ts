@@ -161,6 +161,16 @@ describe('ClaudeEventMapper', () => {
     ).toEqual([]);
   });
 
+  it('marks a turn Claude starts by itself as working when it opens with an error', () => {
+    const mapper = new ClaudeEventMapper();
+    mapper.setStatus('idle');
+    const out = mapper.map(m({ type: 'assistant', ...base, error: 'rate_limit', message: { content: [] } }));
+    expect(out).toEqual<AgentEvent[]>([
+      { kind: 'status', status: 'thinking' },
+      { kind: 'error', message: 'Hit a usage limit on your Claude plan. Try again later.' },
+    ]);
+  });
+
   it('maps results to turn_end, and to interrupted after an interrupt', () => {
     const mapper = new ClaudeEventMapper();
     mapper.setStatus('thinking');
@@ -235,6 +245,31 @@ describe('ClaudeEventMapper', () => {
     const out = mapper.map(m({ type: 'result', ...base, subtype: 'error_during_execution', is_error: true }));
     expect(out).toContainEqual({ kind: 'turn_end', result: 'interrupted' });
     expect(mapper.background).toEqual([{ id: 't1', description: 'Tests' }]);
+  });
+
+  it('reports a background task ending even when the list dropped it first', () => {
+    const mapper = new ClaudeEventMapper();
+    const tasks = (list: Array<Record<string, unknown>>) =>
+      mapper.map(m({ type: 'system', subtype: 'background_tasks_changed', ...base, tasks: list }));
+    const ended = (taskId: string) =>
+      mapper.map(
+        m({
+          type: 'system',
+          subtype: 'task_notification',
+          ...base,
+          task_id: taskId,
+          status: 'completed',
+          summary: 'Reviewed',
+          output_file: '',
+        }),
+      );
+    tasks([{ task_id: 't1', task_type: 'local_agent', description: 'Review the change' }]);
+    tasks([]);
+    expect(ended('t1')).toEqual([
+      { kind: 'background_done', taskId: 't1', status: 'completed', summary: 'Reviewed' },
+    ]);
+    // Once only.
+    expect(ended('t1')).toEqual([]);
   });
 
   it('counts only background tasks ending, not foreground ones', () => {
