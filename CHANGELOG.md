@@ -10,6 +10,7 @@
   - When the person picks the Claude agent's plan, the Majordomo tells that agent to go ahead with its plan and the changes chosen, instead of sending the plan back to it.
 - **Long sessions compact at 200K tokens.** Every Claude session in chat, the Majordomo's included, summarises its conversation once it reaches 200K tokens. Before, on a 1M-token model like Opus 5.5 it almost never did, and sessions grew past 500K, all of it read again (from cache) on every call. An agent may now lose some earlier detail and read a file again. The Terminal tab follows your own Claude settings.
 - **A fresh session for a new issue.** When the Majordomo hands an agent work or a plan on another Linear issue than the one it last handed it, the agent starts a fresh session, with the end of its chat so far as a recap, instead of carrying the old issue's context. More work on the same issue, and work with no issue, carry on in the same session.
+- **Tokens per turn.** The app keeps what each agent's turns used in tokens, as Claude and Antigravity report it, and the **Time** tab shows today and the last 7 days, in all and per agent (the Majordomo first): cache reads, cache writes, input, output, and how many times a session compacted. Claude's numbers include subagents (like a reviewer), compaction and billed classifier calls; the first turn after a session resumes counts only the main agent's own calls. Antigravity doesn't say when it compacts. Kept for 90 days, in the app's database only.
 
 ## 0.13.1 — Tasks that wait for background work, and a tighter status bar
 

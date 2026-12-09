@@ -1,7 +1,7 @@
 // Claude wire format → AgentEvent. The only place (with engine.ts) that knows
 // the Agent SDK's message shapes.
 
-import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { ModelUsage, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import {
   DEFAULT_PERMISSION_MODE,
   PERMISSION_MODES,
@@ -9,7 +9,9 @@ import {
   type AgentEvent,
   type AgentStatus,
   type BackgroundTask,
+  type ModelTokens,
   type PermissionMode,
+  type TokenCounts,
   type UsageLimit,
 } from '../types';
 
@@ -78,6 +80,18 @@ export class ClaudeEventMapper {
    * process (a new mapper) starts with none.
    */
   background: BackgroundTask[] = [];
+  /**
+   * The session was resumed: Claude Code's first result then carries the totals
+   * of the turns before (when the transcript saved them), so its per-model
+   * totals can't tell this turn's share.
+   */
+  resumed = false;
+  /** The model the session runs, from its init message. */
+  private model: string | undefined;
+  /** Per-model totals in the last result: each result carries the process's running total. */
+  private totals: Record<string, ModelUsage> | undefined;
+  /** Compactions in the turn under way. */
+  private compactions = 0;
 
   /** Returns a status event if the status changed, else nothing. */
   setStatus(status: AgentStatus): AgentEvent[] {
@@ -95,6 +109,10 @@ export class ClaudeEventMapper {
       case 'system':
         if (msg.subtype === 'init') return [...this.mapInit(msg), ...this.checkMode(msg.permissionMode)];
         if (msg.subtype === 'status') return this.checkMode(msg.permissionMode);
+        if (msg.subtype === 'compact_boundary') {
+          this.compactions++;
+          return [];
+        }
         if (msg.subtype === 'permission_denied') {
           // Only the classifier's refusals: a deny rule or the mode isn't auto mode's doing.
           // A subagent's denial stays inside its Task card, like the rest of its messages.
@@ -145,7 +163,53 @@ export class ClaudeEventMapper {
       this.sessionId = msg.session_id;
       out.push({ kind: 'session', sessionId: msg.session_id });
     }
+    this.model = msg.model;
     return out;
+  }
+
+  /**
+   * What the turn used. `modelUsage` counts every call (subagents, compaction,
+   * billed classifier calls) but as the process's running total, so this turn's
+   * share is the change since the last result. Right after a resume there's no
+   * last result to go by, so that turn counts the main loop's own `usage` only.
+   */
+  private tokens(msg: Extract<SDKMessage, { type: 'result' }>): AgentEvent[] {
+    const totals = msg.modelUsage ?? {};
+    let models: ModelTokens[];
+    if (this.totals || !this.resumed) {
+      models = Object.entries(totals).map(([model, now]) => {
+        const before = this.totals?.[model];
+        const turn = { model, ...countsOf(now) };
+        if (!before) return turn;
+        const prev = countsOf(before);
+        const diff = {
+          model,
+          input: turn.input - prev.input,
+          cacheRead: turn.cacheRead - prev.cacheRead,
+          cacheWrite: turn.cacheWrite - prev.cacheWrite,
+          output: turn.output - prev.output,
+        };
+        // A total that went down was reset (as by /clear): it counts from zero.
+        return diff.input < 0 || diff.cacheRead < 0 || diff.cacheWrite < 0 || diff.output < 0 ? turn : diff;
+      });
+    } else {
+      const u = msg.usage;
+      models = [
+        {
+          model: this.model ?? Object.keys(totals)[0] ?? 'unknown',
+          input: u?.input_tokens ?? 0,
+          cacheRead: u?.cache_read_input_tokens ?? 0,
+          cacheWrite: u?.cache_creation_input_tokens ?? 0,
+          output: u?.output_tokens ?? 0,
+        },
+      ];
+    }
+    // A result from a crash may carry zeroed totals: the next turn still goes by the last real ones.
+    if (Object.values(totals).some((t) => sum(countsOf(t)) > 0)) this.totals = totals;
+    const compactions = this.compactions;
+    this.compactions = 0;
+    models = models.filter((m) => sum(m) > 0);
+    return models.length || compactions ? [{ kind: 'tokens', models, compactions }] : [];
   }
 
   /** The person approved a plan, so Claude leaves plan mode: that's not a fallback. */
@@ -250,6 +314,7 @@ export class ClaudeEventMapper {
       this.sessionId = msg.session_id;
       out.push({ kind: 'session', sessionId: msg.session_id });
     }
+    out.push(...this.tokens(msg));
     if (interrupted) {
       // Background work outlives an interrupt; the app stops it task by task (AgentManager.interrupt).
       out.push({ kind: 'turn_end', result: 'interrupted' });
@@ -267,6 +332,19 @@ export class ClaudeEventMapper {
     out.push(...this.setStatus('idle'));
     return out;
   }
+}
+
+function countsOf(u: ModelUsage): TokenCounts {
+  return {
+    input: u.inputTokens,
+    cacheRead: u.cacheReadInputTokens,
+    cacheWrite: u.cacheCreationInputTokens,
+    output: u.outputTokens,
+  };
+}
+
+function sum(t: TokenCounts): number {
+  return t.input + t.cacheRead + t.cacheWrite + t.output;
 }
 
 function summarise(content: unknown): string | undefined {

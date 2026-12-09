@@ -347,6 +347,32 @@ describe('Antigravity sessions (fake agy)', () => {
     ]);
   });
 
+  it('reports the tokens each turn used, once, under the session’s model', async () => {
+    const log = await start({ tickMs: 2 }, { model: 'Gemini 4 Hydrogen' });
+    await session!.send(PROMPTS.hello);
+    await until(() => turnEnds(log.events).length === 1);
+    const tokens = () => log.events.filter((e) => e.kind === 'tokens');
+    expect(tokens()).toEqual([
+      {
+        kind: 'tokens',
+        models: [{ model: 'gemini-4-hydrogen', input: 100, cacheRead: 900, cacheWrite: 20, output: 7 }],
+        compactions: 0,
+      },
+    ]);
+    // Before the turn ends, so it's kept with that turn.
+    expect(log.events.findIndex((e) => e.kind === 'tokens')).toBeLessThan(
+      log.events.findIndex((e) => e.kind === 'turn_end'),
+    );
+    // A message sent mid-turn is a second prompt in the same turn: its answer reports the whole turn.
+    await session!.send(PROMPTS.long);
+    await until(() => log.events.filter((e) => e.kind === 'assistant_text' && e.partial).length > 1);
+    await session!.send(PROMPTS.hello);
+    await until(() => turnEnds(log.events).length === 2);
+    expect(tokens()[1]).toMatchObject({
+      models: [{ input: 100, cacheRead: 900, cacheWrite: 20, output: 7 }],
+    });
+  });
+
   it('answers permission prompts only once, never "always"', async () => {
     const log = await start({ onlyAllowAlways: true });
     await session!.send(PROMPTS.toolAllow);

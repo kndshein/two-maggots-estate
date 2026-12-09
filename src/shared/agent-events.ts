@@ -56,7 +56,21 @@ export type AgentEvent =
   /** The session moved to another mode the person chose (approving a plan leaves plan mode). */
   | { kind: 'mode'; mode: PermissionMode }
   /** The account's plan or usage limits, as the engine reports them mid-session. */
-  | { kind: 'usage'; usage: EngineUsage };
+  | { kind: 'usage'; usage: EngineUsage }
+  /** What a turn used, per model, and how many times the session compacted its conversation in it. */
+  | { kind: 'tokens'; models: ModelTokens[]; compactions: number };
+
+/** Tokens as the engines count them. Cache reads and writes aren't in `input`. */
+export interface TokenCounts {
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+}
+
+export interface ModelTokens extends TokenCounts {
+  model: string;
+}
 
 /** How much of one usage limit is left. */
 export interface UsageLimit {

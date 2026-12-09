@@ -1454,6 +1454,20 @@ code.branch {
   font-variant-numeric: tabular-nums;
 }
 
+.time-view h4 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+}
+
+.token-table .num,
+.token-table th:not(:first-child) {
+  text-align: right;
+}
+
+.token-total td {
+  font-weight: 600;
+}
+
 /* Command palette (Ctrl+K) */
 
 .palette-backdrop {

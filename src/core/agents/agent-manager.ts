@@ -1200,6 +1200,11 @@ export class AgentManager {
         repos.agents.setPermissionMode(agentId, event.mode);
         this.publishAgents();
         break;
+      case 'tokens': {
+        const engine = repos.agents.get(agentId)?.engine;
+        if (engine) repos.tokenUse.record({ agentId, engine, at: Date.now(), ...event });
+        break;
+      }
       case 'usage': {
         const engine = repos.agents.get(agentId)?.engine;
         if (!engine) break;

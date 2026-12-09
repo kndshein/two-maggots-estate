@@ -145,6 +145,18 @@ describe('AgentManager', () => {
     expect(engine.started[1]?.systemPromptAppend).toContain('You: pong');
   });
 
+  it('keeps the tokens each turn used, for the Time tab', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, FAKE_PROMPTS.tokens);
+    await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+    const now = Date.now();
+    const report = repos.tokenUse.report(now - 60_000, now - 60_000);
+    expect(report.today).toEqual({ input: 12, cacheRead: 5000, cacheWrite: 350, output: 43, compactions: 1 });
+    expect(report.agents).toEqual([
+      expect.objectContaining({ agentId: agent.id, name: 'Pip', role: 'worker', engine: 'claude' }),
+    ]);
+  });
+
   it('cancels open permission prompts when stopped', async () => {
     const agent = await manager.create({ roomId, name: 'Pip' });
     await manager.send(agent.id, PROMPTS.toolDeny);

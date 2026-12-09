@@ -6,7 +6,9 @@ import {
   DEFAULT_PERMISSION_MODE,
   type AgentStatus,
   type EngineId,
+  type ModelTokens,
   type PermissionMode,
+  type TokenCounts,
 } from '../../shared/agent-events';
 import {
   roleForBody,
@@ -25,6 +27,9 @@ import {
   type QueuedWork,
   type Room,
   type RoomKind,
+  type TokenReport,
+  type TokenTotals,
+  TOKEN_USE_KEEP_DAYS,
 } from '../../shared/models';
 
 type Db = Database.Database;
@@ -812,6 +817,106 @@ export class WorkQueueRepo {
   }
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const ZERO_TOKENS: TokenTotals = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, compactions: 0 };
+
+const addTokens = (a: TokenTotals, b: TokenTotals): TokenTotals => ({
+  input: a.input + b.input,
+  cacheRead: a.cacheRead + b.cacheRead,
+  cacheWrite: a.cacheWrite + b.cacheWrite,
+  output: a.output + b.output,
+  compactions: a.compactions + b.compactions,
+});
+
+const tokenSum = (t: TokenCounts) => t.input + t.cacheRead + t.cacheWrite + t.output;
+
+export class TokenUseRepo {
+  private prunedAt = 0;
+
+  constructor(private readonly db: Db) {}
+
+  /** A turn's tokens, one row per model. Rows past the keep period go, once a day. */
+  record(turn: {
+    agentId: string;
+    engine: EngineId;
+    at: number;
+    models: ModelTokens[];
+    compactions: number;
+  }): void {
+    // The compactions go on one row: the model that did most of the turn, which ran the session.
+    const rows = [...turn.models].sort((a, b) => tokenSum(b) - tokenSum(a));
+    if (!rows.length && turn.compactions)
+      rows.push({ model: '', input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });
+    const insert = this.db.prepare(
+      `INSERT INTO token_use (agent_id, engine, model, at, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, compactions)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.db.transaction(() => {
+      rows.forEach((m, i) =>
+        insert.run(
+          turn.agentId,
+          turn.engine,
+          m.model,
+          turn.at,
+          m.input,
+          m.cacheRead,
+          m.cacheWrite,
+          m.output,
+          i === 0 ? turn.compactions : 0,
+        ),
+      );
+    })();
+    if (turn.at - this.prunedAt >= DAY_MS) this.prune(turn.at);
+  }
+
+  /** Deletes rows older than the keep period. */
+  prune(now: number): void {
+    this.prunedAt = now;
+    this.db.prepare('DELETE FROM token_use WHERE at < ?').run(now - TOKEN_USE_KEEP_DAYS * DAY_MS);
+  }
+
+  /** Totals per agent since `weekStart`, and since `todayStart` (both epoch ms). */
+  report(todayStart: number, weekStart: number): TokenReport {
+    const sums = (col: string) =>
+      `SUM(CASE WHEN at >= @today THEN ${col} ELSE 0 END) AS today_${col}, SUM(${col}) AS week_${col}`;
+    const cols = ['input_tokens', 'cache_read_tokens', 'cache_write_tokens', 'output_tokens', 'compactions'];
+    const rows = this.db
+      .prepare(
+        `SELECT t.agent_id, t.engine, a.name, a.role, ${cols.map(sums).join(', ')}
+         FROM token_use t LEFT JOIN agents a ON a.id = t.agent_id
+         WHERE t.at >= @week
+         GROUP BY t.agent_id, t.engine`,
+      )
+      .all({ today: todayStart, week: weekStart }) as Array<Record<string, unknown>>;
+    const totals = (r: Record<string, unknown>, when: 'today' | 'week'): TokenTotals => ({
+      input: Number(r[`${when}_input_tokens`]),
+      cacheRead: Number(r[`${when}_cache_read_tokens`]),
+      cacheWrite: Number(r[`${when}_cache_write_tokens`]),
+      output: Number(r[`${when}_output_tokens`]),
+      compactions: Number(r[`${when}_compactions`]),
+    });
+    const agents = rows
+      .map((r) => ({
+        agentId: r.agent_id as string,
+        name: (r.name as string | null) ?? null,
+        role: (r.role as 'worker' | 'lead' | null) ?? null,
+        engine: r.engine as EngineId,
+        today: totals(r, 'today'),
+        week: totals(r, 'week'),
+      }))
+      .sort(
+        (a, b) =>
+          Number(b.role === 'lead') - Number(a.role === 'lead') || tokenSum(b.week) - tokenSum(a.week),
+      );
+    return {
+      today: agents.reduce((t, a) => addTokens(t, a.today), ZERO_TOKENS),
+      week: agents.reduce((t, a) => addTokens(t, a.week), ZERO_TOKENS),
+      agents,
+    };
+  }
+}
+
 export interface Repos {
   db: Db;
   needsYou: NeedsYouRepo;
@@ -822,6 +927,7 @@ export interface Repos {
   agents: AgentRepo;
   messages: MessageRepo;
   settings: SettingsRepo;
+  tokenUse: TokenUseRepo;
 }
 
 export function createRepos(db: Db): Repos {
@@ -835,5 +941,6 @@ export function createRepos(db: Db): Repos {
     agents: new AgentRepo(db),
     messages: new MessageRepo(db),
     settings: new SettingsRepo(db),
+    tokenUse: new TokenUseRepo(db),
   };
 }

@@ -20,6 +20,7 @@ import {
   type PermissionContext,
   type QueuedMessage,
   type TimeHistory,
+  type TokenReport,
   type Room,
   type RoomLoad,
 } from './models';
@@ -114,6 +115,8 @@ export const schemas = {
   'engines.loginStatus': z.object({ refresh: z.boolean().optional() }),
   'time.list': z.object({}),
   'time.history': z.object({}),
+  /** Tokens agents used today and in the last 7 days. */
+  'tokens.report': z.object({}),
   /** Minutes added (or taken off) by hand: the 5, 10 and 15 minute buttons. */
   'time.adjust': z.object({
     issueId: id,
@@ -184,6 +187,7 @@ export interface Outputs {
   'engines.loginStatus': EngineLogin[];
   'time.list': IssueTime[];
   'time.history': TimeHistory;
+  'tokens.report': TokenReport;
   'time.adjust': void;
   'time.done': void;
   'settings.list': Settings;

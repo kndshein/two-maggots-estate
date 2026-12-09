@@ -5,6 +5,7 @@
 // the last activity. Overlapping work on one issue counts once.
 
 import type { DayTime } from '../../shared/models';
+import { midnight } from '../../shared/days';
 
 export const IDLE_MS = 10 * 60_000;
 
@@ -32,11 +33,6 @@ export function dayOf(at: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-function nextMidnight(at: number): number {
-  const d = new Date(at);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
-}
-
 /** Harvest stores hundredths of an hour. */
 const hours = (ms: number) => Math.round((ms / 3_600_000) * 100) / 100;
 
@@ -51,7 +47,7 @@ export function byDay(spans: readonly Span[], adjustMs: number, now: number, idl
   const add = (date: string, v: number) => ms.set(date, (ms.get(date) ?? 0) + v);
   for (const [s, e] of stretches(spans, idleMs)) {
     for (let from = s; from < e;) {
-      const to = Math.min(e, nextMidnight(from));
+      const to = Math.min(e, midnight(from, 1));
       add(dayOf(from), to - from);
       from = to;
     }

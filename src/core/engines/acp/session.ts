@@ -11,6 +11,7 @@ import {
   type PermissionDecision,
   type PermissionMode,
   type StartOptions,
+  type TokenCounts,
 } from '../types';
 import { AcpConnection, AcpError, methodNotFound, type AcpTransport } from './connection';
 import { AcpEventMapper, statusForKind, toolName, type AcpToolCall } from './mapper';
@@ -94,6 +95,10 @@ export class AcpSession implements AgentSession {
   private cancelledThrough = 0;
   /** Stopped for safety: its status stays "error". */
   private fatal = false;
+  /** The model the session runs, as the CLI names it. */
+  private model = '';
+  /** What the turn's prompts used, as each prompt's answer reports it. */
+  private turnTokens: TokenCounts | undefined;
 
   private constructor(
     transport: AcpTransport,
@@ -197,6 +202,8 @@ export class AcpSession implements AgentSession {
       );
     }
     await this.applyMode(want);
+    const model = configOption(result, 'model')?.currentValue;
+    if (typeof model === 'string') this.model = model;
     if (opts.model) await this.applyModel(opts.model, configOption(result, 'model'));
 
     this.ready = true;
@@ -257,6 +264,7 @@ export class AcpSession implements AgentSession {
       { sessionId: this.id, configId: 'model', value: match.value },
       this.flavour.handshakeTimeoutMs,
     );
+    this.model = match.value;
   }
 
   private async onRequest(method: string, params: unknown): Promise<unknown> {
@@ -386,14 +394,37 @@ export class AcpSession implements AgentSession {
     this.prompts++;
     const seq = ++this.promptSeq;
     this.conn
-      .call<{ stopReason?: unknown }>('session/prompt', {
+      .call<{ stopReason?: unknown; usage?: unknown }>('session/prompt', {
         sessionId: this.id,
         prompt: [{ type: 'text', text }],
       })
       .then(
-        (res) => this.promptDone(seq, typeof res?.stopReason === 'string' ? res.stopReason : 'end_turn'),
+        (res) => {
+          this.addTokens(res?.usage);
+          this.promptDone(seq, typeof res?.stopReason === 'string' ? res.stopReason : 'end_turn');
+        },
         (err: Error) => this.promptDone(seq, undefined, err),
       );
+  }
+
+  /**
+   * A prompt's token use, from its answer (ACP's `usage`, still marked unstable,
+   * so read with care). Like Claude's, input doesn't count cache reads and writes.
+   * agy reports a turn taken over mid-turn in the last prompt's answer only, so
+   * adding the answers up counts it once (and would still be right for a CLI
+   * that reports each prompt).
+   */
+  private addTokens(usage: unknown): void {
+    if (!usage || typeof usage !== 'object') return;
+    const u = usage as Record<string, unknown>;
+    const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+    const t = this.turnTokens ?? { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
+    this.turnTokens = {
+      input: t.input + n(u.inputTokens),
+      cacheRead: t.cacheRead + n(u.cachedReadTokens),
+      cacheWrite: t.cacheWrite + n(u.cachedWriteTokens),
+      output: t.output + n(u.outputTokens),
+    };
   }
 
   /** `seq` is the prompt that came back last: it decides how the turn ended. */
@@ -407,6 +438,11 @@ export class AcpSession implements AgentSession {
     for (const cancel of [...this.waiting]) cancel();
     const { events, text } = this.mapper.endTurn();
     const out: AgentEvent[] = [...this.mapper.closeOpenTools(), ...events];
+    if (this.turnTokens) {
+      // ACP doesn't say when the CLI compacts.
+      out.push({ kind: 'tokens', models: [{ model: this.model, ...this.turnTokens }], compactions: 0 });
+      this.turnTokens = undefined;
+    }
     // Interrupted only if this prompt was among those cancelled: a message sent
     // after the interrupt runs as a turn of its own.
     if (this.fatal) {

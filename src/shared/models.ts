@@ -1,6 +1,6 @@
 // Records as the UI sees them. Produced by src/core/db repositories.
 
-import type { AgentStatus, EngineId, PermissionMode, PermissionRequest } from './agent-events';
+import type { AgentStatus, EngineId, PermissionMode, PermissionRequest, TokenCounts } from './agent-events';
 
 export type RoomKind = 'repo' | 'workspace';
 
@@ -148,6 +148,29 @@ export interface IssueEntry {
 export interface TimeHistory {
   today: DayTime;
   entries: Array<IssueEntry & { issue: IssueRef }>;
+}
+
+/** How many days what agents used in tokens is kept. */
+export const TOKEN_USE_KEEP_DAYS = 90;
+
+/** Tokens used over a stretch of time, and the compactions in it. */
+export interface TokenTotals extends TokenCounts {
+  compactions: number;
+}
+
+/** What the Time tab shows of tokens used: today and the last 7 days (today included), in all and per agent. */
+export interface TokenReport {
+  today: TokenTotals;
+  week: TokenTotals;
+  /** The majordomo first, then the most used in the 7 days. `name` is null for an agent whose room was removed. */
+  agents: Array<{
+    agentId: string;
+    name: string | null;
+    role: Agent['role'] | null;
+    engine: EngineId;
+    today: TokenTotals;
+    week: TokenTotals;
+  }>;
 }
 
 /** A task the majordomo handed to a worker. */
