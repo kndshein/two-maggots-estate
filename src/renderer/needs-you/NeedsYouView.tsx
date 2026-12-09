@@ -2,7 +2,7 @@
 // Permission prompts here work the same as in chat.
 
 import { useEffect, useState } from 'react';
-import type { NeedsYouItem } from '../../shared/models';
+import type { Agent, NeedsYouItem } from '../../shared/models';
 import { inDoNotDisturb } from '../../shared/settings';
 import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
@@ -14,6 +14,7 @@ import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { useSettings } from '../store/settings';
 import { useView } from '../store/view';
+import { tidyAgents } from './tidy';
 
 /** A question from an agent (the majordomo's ask_papa), answered with an option or free text. */
 export function QuestionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'question' }> }) {
@@ -90,23 +91,51 @@ const KIND_LABEL: Record<NeedsYouItem['kind'], string> = {
   tidy: 'Issue done',
 };
 
+/**
+ * The issue of each agent's latest task (null: none), looked up again as they
+ * start or finish work, since a new task can come with either.
+ */
+function useTaskIssues(ids: string[], all: Agent[]): Record<string, string | null> | null {
+  const [issues, setIssues] = useState<Record<string, string | null> | null>(null);
+  const idList = ids.join(',');
+  const statuses = ids.map((id) => all.find((a) => a.id === id)?.status ?? '').join(',');
+  useEffect(() => {
+    let current = true;
+    void Promise.all(
+      idList.split(',').map(async (id) => {
+        const issue = await estate.invoke('agents.issue', { id }).catch(() => null);
+        return [id, issue?.id ?? null] as const;
+      }),
+    ).then((found) => current && setIssues(Object.fromEntries(found)));
+    return () => {
+      current = false;
+    };
+  }, [idList, statuses]);
+  return issues;
+}
+
 /** An issue is done: archive the agents that worked on it, or keep them. */
 function TidyCard({ item }: { item: Extract<NeedsYouItem, { kind: 'tidy' }> }) {
   const all = useAgents((s) => s.agents);
-  const agents = all.filter((a) => item.agentIds.includes(a.id));
+  const issues = useTaskIssues(item.agentIds, all);
+  const agents = issues ? tidyAgents(item, all, issues) : [];
   const [busy, setBusy] = useState(false);
   const dismiss = () => attempt(() => estate.invoke('needsYou.dismiss', { id: item.id }));
   const archiveAll = async () => {
     setBusy(true);
     // One by one: an agent with uncommitted changes still asks on its own. Any not
-    // archived (declined, or working again) keep the offer open.
-    let all = true;
-    for (const a of agents) all = (await archiveAgent(a, { confirmed: true })) && all;
+    // archived (declined, or working again), and any left off the card for now
+    // (working), keep the offer open.
+    const hidden = all.some((a) => item.agentIds.includes(a.id) && !agents.includes(a));
+    let done = true;
+    for (const a of agents) done = (await archiveAgent(a, { confirmed: true })) && done;
     setBusy(false);
-    if (all) await dismiss();
+    if (done && !hidden) await dismiss();
   };
+  // Not looked up yet: saying none are free would be wrong a moment later.
+  if (!issues) return null;
   if (agents.length === 0) {
-    return <p className="ny-body">Its agents are already archived.</p>;
+    return <p className="ny-body">None of its agents is free to archive: they're archived or working.</p>;
   }
   return (
     <div className="ny-body">

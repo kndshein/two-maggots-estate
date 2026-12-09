@@ -8,7 +8,7 @@
 // at, and none (nor errors) for work the majordomo handed out: it hears about
 // those itself and reports back.
 
-import type { AgentManager } from '../agents/agent-manager';
+import { APP_SENDER, type AgentManager } from '../agents/agent-manager';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
 import type { AppEvent } from '../../shared/ipc';
@@ -58,6 +58,10 @@ export class NeedsYouService {
     // Nothing is live after a restart: open prompts and questions can't be answered any more.
     const stale = deps.repos.needsYou.open().filter((i) => i.kind === 'permission' || i.kind === 'question');
     deps.repos.needsYou.resolve(stale.map((i) => i.id));
+    // Offers made before agents got new work (or by a version that didn't track it) lose those agents.
+    for (const item of this.list()) {
+      if (item.kind === 'tidy') this.keepInTidy(item, (id) => this.tidyable(id, item.issue.id));
+    }
     deps.hub.subscribe((e) => this.handle(e));
     // A reply that ended without a turn_end event (its session crashed or stopped)
     // wasn't the comparison either: don't let a later reply pass for it.
@@ -123,6 +127,15 @@ export class NeedsYouService {
       );
       return;
     }
+    // New work for an agent (a task handed out, or the person writing to it): archiving it
+    // would cut that off, so it leaves the offers to archive it. Not the app's nudge to
+    // carry on after background work: that's still the old task.
+    if (e.type === 'message' && e.message.body.type === 'user' && e.message.body.from !== APP_SENDER) {
+      const { agentId } = e.message;
+      for (const item of this.list()) {
+        if (item.kind === 'tidy') this.keepInTidy(item, (id) => id !== agentId);
+      }
+    }
     // Writing to the majordomo answers plans it's waiting on (to choose one, or ask
     // more); not a message written before they were shown that waited in its queue.
     if (e.type === 'message' && e.message.body.type === 'user' && !e.message.body.from) {
@@ -182,17 +195,46 @@ export class NeedsYouService {
     this.comparing.set(agentId, also ? `${also}; ${task}` : task);
   }
 
-  /** An issue is done: offers to archive the agents that worked on it (quietly: nothing is waiting on them). */
-  offerTidy(issue: IssueRef, agentIds: string[]): void {
+  /**
+   * An issue is done: offers to archive the agents that worked on it last and
+   * aren't still at it (rework). Quietly: nothing is waiting on them.
+   */
+  offerTidy(issue: IssueRef): void {
     // Done again (after rework): this offer replaces the last one for the issue.
     const old = this.list().filter((i) => i.kind === 'tidy' && i.issue.id === issue.id);
     this.resolve(
       old.map((i) => i.id),
       false,
     );
+    const agentIds = this.deps.agents
+      .list()
+      .filter((a) => this.tidyable(a.id, issue.id))
+      .map((a) => a.id);
     const [first] = agentIds;
     if (first) this.add(first, { kind: 'tidy', issue, agentIds }, false);
     else if (old.length) this.publish();
+  }
+
+  /** Whether an archive offer for the issue may list the agent: idle, with that issue its latest task. */
+  private tidyable(agentId: string, issueId: string): boolean {
+    // get() leaves out archived agents.
+    const agent = this.deps.agents.get(agentId);
+    return (
+      agent?.role === 'worker' &&
+      !this.deps.agents.isBusy(agentId) &&
+      this.deps.repos.delegations.list({ workerAgentId: agentId })[0]?.issue?.id === issueId
+    );
+  }
+
+  /** Narrows an archive offer to the agents that pass; closes it once none are left. */
+  private keepInTidy(item: NeedsYouItem & { kind: 'tidy' }, keep: (agentId: string) => boolean): void {
+    const agentIds = item.agentIds.filter(keep);
+    if (agentIds.length === item.agentIds.length) return;
+    const [first] = agentIds;
+    if (!first) return this.resolve([item.id]);
+    // Shown under its first agent: one that just left it mustn't head it.
+    this.deps.repos.needsYou.update(item.id, first, { kind: 'tidy', issue: item.issue, agentIds });
+    this.publish();
   }
 
   /** Closes the agent's open questions, telling whoever waits that no answer came. */

@@ -263,6 +263,15 @@ describe('AgentManager', () => {
     expect(fresh.systemPromptAppend).not.toContain('ME-2');
   });
 
+  it("won't archive an agent whose session is being reset for a task on another issue", async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, PROMPTS.hello);
+    await until(() => transcript(agent.id).some((m) => m.type === 'turn_end'));
+    const handOff = manager.send(agent.id, 'Start ME-2', { from: 'Majordomo', newIssue: 'ME-2' });
+    await expect(manager.archive(agent.id)).rejects.toThrow(/is working/);
+    await handOff;
+  });
+
   it('starts queued turns at once when the cap goes up, and stops nothing when it goes down', async () => {
     let cap = 1;
     const capped = new AgentManager({

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Done issues no longer offer to archive agents that have new work.** When an issue is done, Needs you offers to archive the agents that worked on it. An agent now leaves that offer as soon as it gets new work, from the Majordomo or from you writing to it, and the offer closes once none are left. Before, the offer kept listing it while it worked, and **Archive them** would have tried to archive it mid-task. Offers left open from before this update are checked when the app starts. The card also leaves out any agent that's working or on a newer task at that moment. Its **Archive** button keeps the offer open for any agent it left out.
+- **Archive** now waits while an agent is being set up for a task on another issue. Before, archiving it in the moment its session was being reset would archive it and cut off the task.
+
 ## 0.14.0 — Fewer tokens, the Majordomo's model and effort, and token use in the Time tab
 
 - **Reports that arrive together get one reply.** Reports from agents and the app's messages (a free slot, a permission prompt, time to log) that wait while the Majordomo replies now go in as one turn, instead of one turn each. Each still shows as its own card. Your own messages still each get a reply of their own, in order, and a report never goes ahead of a message you sent before it. Plans that arrive with other reports are still compared, and **Plans ready** names every task compared.

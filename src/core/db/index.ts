@@ -562,6 +562,16 @@ export class NeedsYouRepo {
     ).map(toNeedsYou);
   }
 
+  /** Changes an open item's agent and what it says. */
+  update(id: string, agentId: string, payload: NeedsYouPayload): void {
+    const { kind, ...rest } = payload;
+    this.db
+      .prepare(
+        'UPDATE needs_you SET agent_id = ?, kind = ?, payload_json = ? WHERE id = ? AND resolved_at IS NULL',
+      )
+      .run(agentId, kind, JSON.stringify(rest), id);
+  }
+
   /** Resolves items; returns how many were open. */
   resolve(ids: string[]): number {
     const stmt = this.db.prepare('UPDATE needs_you SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL');
