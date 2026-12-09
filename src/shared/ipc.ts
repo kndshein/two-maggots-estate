@@ -16,6 +16,7 @@ import {
   type ChatMessage,
   type IssueRef,
   type IssueTime,
+  type LongRunningWork,
   type NeedsYouItem,
   type PermissionContext,
   type QueuedMessage,
@@ -82,6 +83,8 @@ export const schemas = {
   'agents.unqueue': z.object({ id, queuedId: id }),
   'agents.interrupt': z.object({ id }),
   'agents.stop': z.object({ id }),
+  'agents.stopBackground': z.object({ id }),
+  'agents.longRunning': z.object({}),
   'agents.resume': z.object({ id }),
   /** The majordomo starts on a fresh session next time, with a summary of the work under way. */
   'agents.freshSession': z.object({ id }),
@@ -182,6 +185,8 @@ export interface Outputs {
   'agents.unqueue': string;
   'agents.interrupt': void;
   'agents.stop': void;
+  'agents.stopBackground': void;
+  'agents.longRunning': LongRunningWork[];
   'agents.resume': void;
   'agents.freshSession': void;
   'agents.archive': void;
@@ -246,6 +251,8 @@ export type AppEvent =
   | { type: 'terminals-changed'; terminals: OpenTerminal[] }
   /** The dev servers the app runs changed. */
   | { type: 'dev-servers-changed'; servers: DevServerInfo[] }
+  /** Background work past a check changed (ME-117). */
+  | { type: 'long-running-changed'; work: LongRunningWork[] }
   /** The open Needs-you items changed. */
   | { type: 'needs-you-changed'; items: NeedsYouItem[] }
   /** Show this agent (a notification was clicked). */

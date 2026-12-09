@@ -9,7 +9,7 @@ import { TimeKeeper } from '../../src/core/time/time-keeper';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { AgentStatus } from '../../src/shared/agent-events';
 import type { Agent, IssueRef, MessageBody } from '../../src/shared/models';
-import { FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
 const MIN = 60_000;
@@ -285,6 +285,41 @@ describe('time kept per issue', () => {
     tick(MIN);
     time.about(ISSUE); // The majordomo, still on that message.
     expect(time.list()).toEqual([]);
+  });
+
+  it('counts a worker’s background work until it ends, however long, and stopping it ends the count', async () => {
+    task(pip, ISSUE);
+    await agents.send(pip.id, FAKE_PROMPTS.background);
+    await until(() => repos.agents.get(pip.id)?.status === 'waiting_background');
+    tick(95 * MIN); // Past every check: nothing caps it.
+    expect(minutes()).toBe(95);
+    expect(time.list()[0]?.growing).toBe(true);
+    await agents.stopBackground(pip.id);
+    await until(() => repos.agents.get(pip.id)?.status === 'idle');
+    tick(30 * MIN);
+    expect(minutes()).toBe(95);
+    expect(time.list()[0]?.growing).toBe(false);
+  });
+
+  it("never counts the majordomo's background work, so its next reply is only about its own issues", async () => {
+    const marks = (id: string) => repos.issueTime.open(id).spans.length;
+    const replies = () => repos.messages.list(majordomo.id).filter((m) => m.body.type === 'turn_end').length;
+    time.waitsOnPerson(ISSUE);
+    await agents.send(majordomo.id, FAKE_PROMPTS.background);
+    await until(() => repos.agents.get(majordomo.id)?.status === 'waiting_background');
+    const atEnd = marks(ISSUE.id);
+    tick(60 * MIN);
+    expect(minutes()).toBe(0);
+    expect(time.list().find((t) => t.issue.id === ISSUE.id)?.growing).toBe(false);
+
+    await agents.stopBackground(majordomo.id);
+    await until(() => repos.agents.get(majordomo.id)?.status === 'idle');
+    time.waitsOnPerson(OTHER);
+    const before = replies();
+    await agents.send(majordomo.id, 'Plans are in.');
+    await until(() => replies() > before);
+    expect(marks(ISSUE.id)).toBe(atEnd);
+    expect(marks(OTHER.id)).toBeGreaterThan(0);
   });
 
   it("counts the majordomo's replies only for the issues they're about", async () => {

@@ -60,13 +60,12 @@ import {
 import { crewSize, DEFAULT_ROOM_LIMIT, issueLimitOf } from '../../shared/settings';
 import { senders } from '../../shared/senders';
 import type { TimeKeeper } from '../time/time-keeper';
+import { BackgroundWatch, CHECK_EVERY_MS, type LongRunningWork } from '../agents/background-watch';
 
 export const MAX_AGENTS_PER_GOAL = 5;
 export const MAX_FAILURES_IN_A_ROW = 3;
 /** Tasks per goal before the majordomo has to check with the person: stops hand-off loops. */
 export const MAX_TASKS_PER_GOAL = 10;
-/** How long a task waits on its agent's background work before it's reported anyway. */
-export const BACKGROUND_WAIT_CAP_MS = 30 * 60_000;
 /** Once its background work has ended, how long an agent has to pick up again on its own. */
 export const BACKGROUND_WAKE_MS = 5_000;
 
@@ -225,18 +224,18 @@ export class LeadService {
    * none left. `awaited`: it ended a turn waiting on that work, so it's owed a
    * nudge if it doesn't pick up by itself once the work ends.
    */
+  private readonly watch: BackgroundWatch;
   private holding = new Map<
     string,
     {
       delegationId: string;
       awaited: boolean;
       nudged: boolean;
-      cap: ReturnType<typeof setTimeout>;
       wake?: ReturnType<typeof setTimeout>;
     }
   >();
   /**
-   * Workers whose task ended (done, at the cap, failed or cancelled), with when
+   * Workers whose task ended (done, reported at a background check, failed or cancelled), with when
    * and how. Until the person writes to one or it's handed new work, what it
    * does next (a turn it starts by itself, an error) is still that task's, and
    * goes to the majordomo: see hears.
@@ -266,11 +265,19 @@ export class LeadService {
       autoStart?: () => boolean;
       /** Agents' dev servers, for the majordomo's dev-server tools. */
       devServers?: DevServerService;
+      /** Background work still running was checked on, or stopped after a check. */
+      longRunningChanged?: () => void;
       /** Tests shorten these. */
-      waitCapMs?: number;
+      checkEveryMs?: number;
       wakeMs?: number;
     },
   ) {
+    this.watch = new BackgroundWatch({
+      agents: deps.agents,
+      checked: (work) => this.longRunning(work),
+      changed: () => deps.longRunningChanged?.(),
+      everyMs: () => this.checkEveryMs(),
+    });
     deps.agents.onTurnEnd((agentId, result) => {
       this.turnEnded(agentId, result);
       // A turn freeing can make space on its engine for a queue's head.
@@ -1861,7 +1868,7 @@ export class LeadService {
     this.deps.closed?.(d.workerAgentId);
   }
 
-  /** Keeps the task open while its agent's background work runs, up to the cap. */
+  /** Keeps the task open while its agent's background work runs, up to its first check (see longRunning). */
   private hold(d: Delegation, worker: Agent): void {
     const { agents } = this.deps;
     const tasks = agents.backgroundTasks(worker.id);
@@ -1869,14 +1876,12 @@ export class LeadService {
     if (held) {
       held.awaited ||= tasks.length > 0;
     } else {
-      const cap = setTimeout(() => this.capReached(worker.id), this.deps.waitCapMs ?? BACKGROUND_WAIT_CAP_MS);
-      cap.unref?.();
-      this.holding.set(worker.id, { delegationId: d.id, awaited: tasks.length > 0, nudged: false, cap });
+      this.holding.set(worker.id, { delegationId: d.id, awaited: tasks.length > 0, nudged: false });
       const lead = agents.get(d.leadAgentId);
       if (lead && tasks.length) {
         agents.note(
           lead.id,
-          `${worker.name} is waiting on work it runs in the background: ${tasks.map((t) => t.description).join('; ')}. Its task stays open until that ends.`,
+          `${worker.name} is waiting on work it runs in the background: ${tasks.map((t) => t.description).join('; ')}. Its task stays open until that ends, or is reported if it's still running at the next check (every ${Math.round(this.checkEveryMs() / 60_000)} minutes from when the work started).`,
           worker.id,
         );
       }
@@ -1892,7 +1897,6 @@ export class LeadService {
   private letGo(agentId: string): void {
     const held = this.holding.get(agentId);
     if (!held) return;
-    clearTimeout(held.cap);
     if (held.wake) clearTimeout(held.wake);
     this.holding.delete(agentId);
   }
@@ -1955,24 +1959,47 @@ export class LeadService {
     this.close(d, 'done');
   }
 
-  /** Still waiting at the cap: the majordomo hears now, with what's still running, and later of what follows. */
-  private capReached(agentId: string): void {
-    const held = this.holding.get(agentId);
-    if (!held || this.deps.agents.isClosing()) return;
-    const d = this.deps.repos.delegations.get(held.delegationId);
-    if (!d || d.status !== 'running') {
-      this.letGo(agentId);
+  /** Background work past a check, for the Running panel. */
+  longRunningWork(): LongRunningWork[] {
+    return this.watch.list();
+  }
+
+  private checkEveryMs(): number {
+    return this.deps.checkEveryMs ?? CHECK_EVERY_MS;
+  }
+
+  /**
+   * A worker's background work is still running at a check. A task still open
+   * on it is reported now, with what's running, and what follows is passed on
+   * later; otherwise the majordomo hears how long it has run. Nothing is stopped.
+   */
+  private longRunning(work: LongRunningWork): void {
+    const { agents, repos } = this.deps;
+    const worker = agents.get(work.agentId);
+    if (!worker) return;
+    const minutes = Math.round(work.runningMs / 60_000);
+    const what = work.tasks.join('; ');
+    const held = this.holding.get(work.agentId);
+    const d = held && repos.delegations.get(held.delegationId);
+    if (d?.status === 'running') {
+      this.close(
+        d,
+        'done',
+        `\n\n(Reported after ${minutes} minutes of work in the background, still running: ${what}. It isn't stopped by itself, and its time counts toward the issue until it ends; stop_background stops it. If it picks up again, you'll hear what it says.)`,
+      );
       return;
     }
-    const still = this.deps.agents.backgroundTasks(agentId).map((t) => t.description);
-    const minutes = Math.round((this.deps.waitCapMs ?? BACKGROUND_WAIT_CAP_MS) / 60_000);
-    this.close(
-      d,
-      'done',
-      still.length
-        ? `\n\n(Reported after ${minutes} minutes of waiting. Still running in the background: ${still.join('; ')}. If it picks up again, you'll hear what it says.)`
-        : `\n\n(Reported after ${minutes} minutes of waiting.)`,
-    );
+    if (held) this.letGo(work.agentId);
+    const lead = agents.lead();
+    if (!lead) return;
+    const issue = repos.delegations.list({ workerAgentId: worker.id })[0]?.issue;
+    agents
+      .send(
+        lead.id,
+        `${worker.name}${issue ? ` (on ${issue.id} "${issue.title}")` : ''} has had work running in the background for ${minutes} minutes: ${what}. It isn't stopped by itself, and its time counts toward the issue until it ends. Check whether it's still doing something useful; if it's stuck, stop it with stop_background.`,
+        { from: APP_SENDER, fromAgentIds: [worker.id] },
+      )
+      .catch(() => undefined);
   }
 
   /**

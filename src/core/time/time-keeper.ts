@@ -1,6 +1,7 @@
 // Keeps the time per Linear issue, for Harvest (the person's rules):
-// - An agent counts while it works on the issue (not while it waits on a
-//   permission prompt, is queued or idle). The majordomo's replies count only
+// - An agent counts while it works on the issue, and a worker while it waits
+//   on work it runs in the background, until that ends (not while it waits on
+//   a permission prompt, is queued or idle). The majordomo's replies count only
 //   for the issues they're about: its report on the issue, or a message it
 //   says is about it (about_issue, plan, delegate, issue_done).
 // - The person counts while active in the app with the issue's chat open: an
@@ -266,9 +267,14 @@ export class TimeKeeper {
   private status(agentId: string, status: AgentStatus): void {
     const now = this.now();
     const was = this.working.get(agentId);
-    if (WORKING.has(status)) {
+    const agent = this.deps.agents.get(agentId);
+    // Not the majordomo's: its time is per reply, for the issues that reply is about. Counted past the
+    // reply's end, those would keep counting while it moved on to others.
+    const counts =
+      WORKING.has(status) ||
+      (status === 'waiting_background' && agent !== undefined && agent.role !== 'lead');
+    if (counts) {
       if (was) return;
-      const agent = this.deps.agents.get(agentId);
       if (!agent) return;
       if (agent.role === 'lead' && !this.leadInTurn) {
         // A new reply: about the reports it's been sent since its last one.

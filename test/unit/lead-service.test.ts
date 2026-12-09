@@ -33,8 +33,8 @@ describe('LeadService (the majordomo’s tools)', () => {
   let workshop: Room;
   let loginOk: boolean;
   let garden: Room;
-  /** How long a task waits on background work before it's reported anyway; tests shorten it. */
-  let waitCapMs: number;
+  /** How often background work is checked on (a task waiting on it is reported at the first); tests shorten it. */
+  let checkEveryMs: number;
   let wakeMs: number;
 
   beforeEach(() => {
@@ -55,14 +55,14 @@ describe('LeadService (the majordomo’s tools)', () => {
       loginStatus: () => ({ ok: loginOk, detail: loginOk ? 'ok' : 'logged out' }),
       leadDir: join(dir, 'majordomo'),
     });
-    waitCapMs = 60_000;
+    checkEveryMs = 60_000;
     wakeMs = 30;
     lead = new LeadService({
       agents,
       repos,
       rooms,
-      get waitCapMs() {
-        return waitCapMs;
+      get checkEveryMs() {
+        return checkEveryMs;
       },
       get wakeMs() {
         return wakeMs;
@@ -373,7 +373,7 @@ describe('LeadService (the majordomo’s tools)', () => {
     });
 
     it('a task with only background work left: cancel by agent points to stop_background once it’s reported', async () => {
-      waitCapMs = 40;
+      checkEveryMs = 40;
       const { id, pip } = await start();
       await until(() => repos.delegations.get(id)?.status === 'done');
       await expect(tool('cancel', { agent: pip.id })).rejects.toThrow(
@@ -423,12 +423,12 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(nudges).toHaveLength(1);
     });
 
-    it('reports at the cap with what’s still running, then what it says when it picks up', async () => {
-      waitCapMs = 40;
+    it('reports at the first check with what’s still running, then what it says when it picks up', async () => {
+      checkEveryMs = 40;
       const { id, session } = await start();
       await until(() => repos.delegations.get(id)?.status === 'done');
       expect(repos.delegations.get(id)?.resultText).toContain(
-        `Still running in the background: ${FAKE_REVIEWER.description}`,
+        `of work in the background, still running: ${FAKE_REVIEWER.description}`,
       );
       await until(() => reportsFrom('Pip').length === 1);
 
@@ -490,8 +490,33 @@ describe('LeadService (the majordomo’s tools)', () => {
       await until(() => repos.delegations.get(id)?.status === 'cancelled');
     });
 
-    it('after the cap, an interrupt or a new task means nothing more is passed on', async () => {
-      waitCapMs = 40;
+    it('later checks tell the majordomo about the work, not report the task again, and stop once it’s stopped', async () => {
+      checkEveryMs = 40;
+      const { id, pip } = await start();
+      await until(() => repos.delegations.get(id)?.status === 'done');
+      const followUps = () =>
+        transcript(majordomo.id).filter(
+          (b) =>
+            b.type === 'user' &&
+            b.from === 'Two Maggots Estate' &&
+            b.text.startsWith('Pip has had work running'),
+        );
+      await until(() => followUps().length >= 2);
+      expect(followUps()[0]).toMatchObject({ text: expect.stringContaining(FAKE_REVIEWER.description) });
+      expect(reportsFrom('Pip')).toHaveLength(1);
+      expect(lead.longRunningWork()).toEqual([
+        expect.objectContaining({ agentId: pip.id, tasks: [FAKE_REVIEWER.description] }),
+      ]);
+
+      await tool('stop_background', { agent: 'Pip' });
+      await until(() => lead.longRunningWork().length === 0);
+      const after = followUps().length;
+      await new Promise((r) => setTimeout(r, 120));
+      expect(followUps()).toHaveLength(after);
+    });
+
+    it('after the first check, an interrupt or a new task means nothing more is passed on', async () => {
+      checkEveryMs = 40;
       const { id, pip } = await start();
       await until(() => repos.delegations.get(id)?.status === 'done');
       await until(() => reportsFrom('Pip').length === 1);
