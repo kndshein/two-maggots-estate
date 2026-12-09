@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import Database from 'better-sqlite3';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,7 +38,56 @@ describe('database', () => {
       { name: '008_auto_mode.sql' },
       { name: '009_room_limits.sql' },
       { name: '010_token_use.sql' },
+      { name: '011_plans_in_flight.sql' },
     ]);
+  });
+
+  it('counts nothing new when plans start to count: only what was in flight before stays', () => {
+    const file = join(dir, 'old.sqlite');
+    const old = new Database(file);
+    old.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)');
+    const migrations = join(__dirname, '../../src/core/db/migrations');
+    for (const name of readdirSync(migrations).filter((n) => n < '011')) {
+      old.exec(readFileSync(join(migrations, name), 'utf8'));
+      old.prepare('INSERT INTO schema_migrations VALUES (?, 1)').run(name);
+    }
+    const issue = (n: number) =>
+      JSON.stringify({ id: `ME-${n}`, title: `Issue ${n}`, url: `https://x/ME-${n}` });
+    old.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES ('r1', 'R', 'repo', '/r', 1);
+      INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
+        ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1),
+        ('a1', 'r1', 'Pip', 'claude', 'worker', 'idle', 1),
+        ('a2', 'r1', 'Moss', 'antigravity', 'worker', 'idle', 1);`);
+    const add = old.prepare(`INSERT INTO delegations
+      (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at, phase, issue_json)
+      VALUES (?, 'lead', ?, 'g', 't', 'done', ?, ?, ?)`);
+    // Planned only: didn't count before, so it doesn't start to.
+    add.run('d1', 'a2', 10, 'plan', issue(1));
+    // Planned, then worked on: still in flight.
+    add.run('d2', 'a1', 11, 'plan', issue(2));
+    add.run('d3', 'a1', 12, 'work', issue(2));
+    // A plan with no issue from before: no draft, so it never counts.
+    add.run('d4', 'a2', 13, 'plan', null);
+    old.close();
+
+    const upgraded = createRepos(openDatabase(file));
+    expect(upgraded.delegations.issuesInFlight().map((f) => [f.issue?.id, f.worked, f.since])).toEqual([
+      ['ME-2', true, 11],
+    ]);
+    // A new plan on the planned-only issue counts from now (a hand-out in the
+    // migration's own millisecond wouldn't: it's released at that time).
+    const migrated = Date.now();
+    while (Date.now() === migrated);
+    upgraded.delegations.create({
+      leadAgentId: 'lead',
+      workerAgentId: 'a2',
+      goalId: 'g',
+      task: 't',
+      phase: 'plan',
+      issue: JSON.parse(issue(1)),
+    });
+    expect(upgraded.delegations.issuesInFlight().map((f) => f.issue?.id)).toEqual(['ME-2', 'ME-1']);
+    upgraded.db.close();
   });
 
   it('moves agents on the old ask-every-time default to auto mode, keeping plan and accept-edits', () => {

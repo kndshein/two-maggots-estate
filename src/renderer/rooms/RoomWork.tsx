@@ -1,6 +1,7 @@
-// A room's issues in flight against its limit, as a badge on its sign in the
-// sidebar. Acting on them (starting queued work, reordering, Stop counting) goes
-// through the Majordomo until the room pages exist; Done is in the Time tab.
+// A room's issues in flight (planned or worked on, and plans with no issue yet)
+// against its limit, as a badge on its sign in the sidebar. Acting on them
+// (starting queued work, reordering, Stop counting) goes through the Majordomo
+// until the room pages exist; Done is in the Time tab.
 
 import type { RoomLoad } from '../../shared/models';
 import { useRooms } from '../store/rooms';
@@ -15,11 +16,24 @@ export function loadText(load: RoomLoad): string | null {
   return queued ? `${count} · ${queued}` : count;
 }
 
-/** The tooltip: what's in flight and what's queued, by issue. */
-function loadTitle(load: RoomLoad): string {
+const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…` : t);
+
+/**
+ * The tooltip: what's in flight and what's queued, by issue. "(plan)": only
+ * planned so far, or a queued plan. A plan with no issue gets a line of its own,
+ * named by its task.
+ */
+export function loadTitle(load: RoomLoad): string {
   const lines = ['Issues in flight / this room’s limit'];
-  if (load.inFlight.length) lines.push(`In flight: ${load.inFlight.map((f) => f.issue.id).join(', ')}`);
-  if (load.queue.length) lines.push(`Queued: ${load.queue.map((q) => q.args.issue.id).join(', ')}`);
+  const issues = load.inFlight.flatMap((f) => (f.issue ? [`${f.issue.id}${f.worked ? '' : ' (plan)'}`] : []));
+  if (issues.length) lines.push(`In flight: ${issues.join(', ')}`);
+  for (const f of load.inFlight) if (!f.issue) lines.push(`Plan with no issue: “${clip(f.task, 60)}”`);
+  const queued = load.queue.map((q) => {
+    if (!q.args.issue) return 'a plan with no issue';
+    const plan = q.args.tool === 'plan' || q.args.phase === 'plan';
+    return `${q.args.issue.id}${plan ? ' (plan)' : ''}`;
+  });
+  if (queued.length) lines.push(`Queued: ${queued.join(', ')}`);
   return lines.join('\n');
 }
 

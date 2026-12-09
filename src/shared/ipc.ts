@@ -56,8 +56,11 @@ export const schemas = {
   'queue.start': z.object({ id, anyway: z.boolean().optional() }),
   'queue.drop': z.object({ id }),
   'queue.move': z.object({ id, by: z.union([z.literal(-1), z.literal(1)]) }),
-  /** "Stop counting" an abandoned issue in flight, until it's handed out again. */
-  'issues.release': z.object({ issueId: id }),
+  /**
+   * "Stop counting" an abandoned issue in flight, until it's handed out again,
+   * or a plan with no issue (by any of its delegations), for good.
+   */
+  'issues.release': z.union([z.object({ issueId: id }), z.object({ delegationId: id })]),
   'rooms.remove': z.object({ id }),
   'agents.list': z.object({}),
   'agents.create': z.object({

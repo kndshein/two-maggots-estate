@@ -344,6 +344,7 @@ interface DelegationRow {
   phase: Delegation['phase'];
   plan_group: string | null;
   issue_json: string | null;
+  draft: string | null;
   reported_at: number | null;
 }
 
@@ -367,6 +368,7 @@ function toDelegation(r: DelegationRow): Delegation & { goalId: string } {
     phase: r.phase,
     planGroup: r.plan_group,
     issue: parseIssue(r.issue_json),
+    draft: r.draft,
     resultText: r.result_text,
     createdAt: r.created_at,
     finishedAt: r.finished_at,
@@ -385,11 +387,13 @@ export class DelegationRepo {
     phase?: Delegation['phase'];
     planGroup?: string;
     issue?: IssueRef;
+    /** Only for a plan with no issue. */
+    draft?: string;
   }): Delegation {
     const id = randomUUID();
     this.db
       .prepare(
-        "INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at, phase, plan_group, issue_json) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)",
+        "INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at, phase, plan_group, issue_json, draft) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -401,6 +405,7 @@ export class DelegationRepo {
         input.phase ?? 'work',
         input.planGroup ?? null,
         input.issue ? JSON.stringify(input.issue) : null,
+        input.issue ? null : (input.draft ?? null),
       );
     return this.get(id) as Delegation;
   }
@@ -458,52 +463,80 @@ export class DelegationRepo {
   }
 
   /**
-   * Issues in flight, oldest hand-out first, in one room or all. An issue is in
-   * flight where its latest work delegation that didn't fail went, if that was
-   * handed out after the issue was last done (an issue entry) and after it was
-   * last released ("Stop counting"). Plans and work without an issue never count.
+   * Issues in flight, oldest first, in one room or all. An issue is in flight
+   * from its first hand-out (to plan or work) after it was last done (an issue
+   * entry) or released ("Stop counting"), in the room its latest hand-out went
+   * to. A plan with no issue counts the same way under its draft, until it gets
+   * an issue or is released (both clear the draft). Hand-outs that failed and
+   * work without an issue never count.
    */
   issuesInFlight(roomId?: string): InFlightIssue[] {
     const rows = this.db
       .prepare(
-        `WITH work AS (
-           SELECT d.id, d.worker_agent_id, d.issue_json, d.created_at,
+        `WITH handed AS (
+           SELECT d.id, d.worker_agent_id, d.issue_json, d.draft, d.task, d.phase, d.created_at, d.rowid AS rid,
              json_extract(d.issue_json, '$.id') AS issue_id,
-             ROW_NUMBER() OVER (
-               PARTITION BY json_extract(d.issue_json, '$.id') ORDER BY d.created_at DESC, d.rowid DESC
-             ) AS n
+             COALESCE(json_extract(d.issue_json, '$.id'), 'draft:' || d.draft) AS key
            FROM delegations d
-           WHERE d.phase = 'work' AND d.status <> 'failed' AND d.issue_json IS NOT NULL
+           WHERE d.status <> 'failed'
+         ),
+         live AS (
+           SELECT * FROM handed h
+           WHERE h.key IS NOT NULL
+             AND h.created_at > COALESCE((SELECT MAX(e.completed_at) FROM issue_entries e WHERE e.issue_id = h.issue_id), -1)
+             AND h.created_at > COALESCE((SELECT i.released_at FROM issues i WHERE i.id = h.issue_id), -1)
+         ),
+         ranked AS (
+           SELECT l.*,
+             ROW_NUMBER() OVER (PARTITION BY l.key ORDER BY l.created_at DESC, l.rid DESC) AS n,
+             FIRST_VALUE(l.task) OVER (PARTITION BY l.key ORDER BY l.created_at, l.rid) AS first_task,
+             MIN(l.created_at) OVER (PARTITION BY l.key) AS since,
+             MAX(l.phase = 'work') OVER (PARTITION BY l.key) AS worked
+           FROM live l
          )
-         SELECT w.id, w.worker_agent_id, w.issue_json, w.created_at, a.room_id
-         FROM work w JOIN agents a ON a.id = w.worker_agent_id
-         WHERE w.n = 1 AND w.issue_id IS NOT NULL AND a.room_id IS NOT NULL
-           AND w.created_at > COALESCE((SELECT MAX(e.completed_at) FROM issue_entries e WHERE e.issue_id = w.issue_id), -1)
-           AND w.created_at > COALESCE((SELECT i.released_at FROM issues i WHERE i.id = w.issue_id), -1)
-           AND (@room IS NULL OR a.room_id = @room)
-         ORDER BY w.created_at, w.id`,
+         SELECT r.id, r.worker_agent_id, r.issue_json, r.draft, r.first_task, r.since, r.worked, a.room_id
+         FROM ranked r JOIN agents a ON a.id = r.worker_agent_id
+         WHERE r.n = 1 AND a.room_id IS NOT NULL AND (@room IS NULL OR a.room_id = @room)
+         ORDER BY r.since, r.id`,
       )
       .all({ room: roomId ?? null }) as Array<{
       id: string;
       worker_agent_id: string;
-      issue_json: string;
-      created_at: number;
+      issue_json: string | null;
+      draft: string | null;
+      first_task: string;
+      since: number;
+      worked: number;
       room_id: string;
     }>;
     return rows.flatMap((r) => {
       const issue = parseIssue(r.issue_json);
-      return issue
-        ? [
-            {
-              issue,
-              roomId: r.room_id,
-              delegationId: r.id,
-              workerAgentId: r.worker_agent_id,
-              since: r.created_at,
-            },
-          ]
-        : [];
+      if (!issue && !r.draft) return [];
+      return [
+        {
+          issue,
+          draft: issue ? null : r.draft,
+          task: r.first_task,
+          worked: r.worked === 1,
+          roomId: r.room_id,
+          delegationId: r.id,
+          workerAgentId: r.worker_agent_id,
+          since: r.since,
+        },
+      ];
     });
+  }
+
+  /** A plan with no issue gets one: from its hand-out on, it counts as that issue. */
+  giveIssue(draft: string, issue: IssueRef): void {
+    this.db
+      .prepare('UPDATE delegations SET issue_json = ?, draft = NULL WHERE draft = ?')
+      .run(JSON.stringify(issue), draft);
+  }
+
+  /** "Stop counting" a plan with no issue: it never counts again. */
+  releaseDraft(draft: string): void {
+    this.db.prepare('UPDATE delegations SET draft = NULL WHERE draft = ?').run(draft);
   }
 
   finish(id: string, status: Exclude<Delegation['status'], 'running'>, resultText: string | null): void {

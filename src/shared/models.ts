@@ -185,6 +185,12 @@ export interface Delegation {
   /** Plans asked of several agents at once share this. */
   planGroup: string | null;
   issue: IssueRef | null;
+  /**
+   * A plan with no issue yet: what it counts as in its room until it gets an
+   * issue or is released (see DelegationRepo.issuesInFlight). Its plan round's
+   * group, shared by follow-up plans to the same agent.
+   */
+  draft: string | null;
   resultText: string | null;
   createdAt: number;
   finishedAt: number | null;
@@ -223,20 +229,30 @@ export interface DoNotDisturb {
   end: string;
 }
 
-/** What `delegate` was asked, kept while the work waits for space in its room. */
-export interface QueuedArgs {
-  task: string;
-  /** The agent to do it, or none: a new one in the room. */
-  agent?: string;
-  name?: string;
-  engine: EngineId;
-  issue: IssueRef;
-  direct?: boolean;
-  /** The goal it was handed out under (the person's message then). */
-  goalId: string;
-}
+/**
+ * What the majordomo asked, kept while it waits for space in its room: a
+ * `delegate` (rows from before plans queued have no `tool`), or a `plan`, which
+ * starts by asking for plans again.
+ */
+export type QueuedArgs =
+  | {
+      tool?: 'delegate';
+      task: string;
+      /** The agent to do it, or none: a new one in the room. */
+      agent?: string;
+      name?: string;
+      engine: EngineId;
+      /** Absent: work. */
+      phase?: Delegation['phase'];
+      /** Only a plan can be without one. */
+      issue?: IssueRef;
+      direct?: boolean;
+      /** The goal it was handed out under (the person's message then). */
+      goalId: string;
+    }
+  | { tool: 'plan'; task: string; issue?: IssueRef; goalId: string };
 
-/** Work waiting for space in its room's limit on issues in flight. */
+/** Work (or a plan) waiting for space in its room's limit on issues in flight. */
 export interface QueuedWork {
   id: string;
   roomId: string;
@@ -246,15 +262,30 @@ export interface QueuedWork {
   queuedAt: number;
 }
 
-/** An issue in flight: handed out as work and not yet done or released. */
+/**
+ * An issue in flight: handed out (to plan or work) and not yet done or
+ * released. Or a plan with no issue yet, from its hand-out until it gets one
+ * or is released.
+ */
 export interface InFlightIssue {
-  issue: IssueRef;
+  /** Null: a plan with no issue (see draft). */
+  issue: IssueRef | null;
+  draft: string | null;
+  /** What was first handed out: names a plan with no issue. */
+  task: string;
+  /** Work has been handed out on it, not only plans. */
+  worked: boolean;
   roomId: string;
-  /** Its latest work delegation, and who has it. */
+  /** Its latest hand-out, and who has it. */
   delegationId: string;
   workerAgentId: string;
+  /** Its first hand-out since it was last done or released. */
   since: number;
 }
+
+/** What counts once in a room: an issue's id, or a plan with no issue's draft. */
+export const inFlightKey = (x: { issue: IssueRef | null; draft: string | null }): string =>
+  x.issue ? x.issue.id : `draft:${x.draft}`;
 
 /** A room's issues in flight against its limit, and what waits. */
 export interface RoomLoad {

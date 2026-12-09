@@ -391,4 +391,165 @@ describe('plan first, then Claude works', () => {
     await new Promise((r) => setTimeout(r, 100));
     expect(fromWorkers().filter((b) => /The plans are in/.test(b.text))).toHaveLength(1);
   });
+
+  describe('counting toward the room’s limit', () => {
+    const OTHER: IssueRef = { id: 'GRN-7', title: 'Fix footer', url: 'https://linear.app/x/issue/GRN-7' };
+    const garden = () => repos.rooms.list()[0]!;
+    const inFlight = () =>
+      repos.delegations
+        .issuesInFlight(garden().id)
+        .map((f) => ({ key: f.issue?.id ?? 'draft', worked: f.worked }));
+    const settled = () => until(() => repos.delegations.list().every((d) => d.status !== 'running'), 5000);
+    const queuedIdOf = (out: string) => /Queued id: (\S+)/.exec(out)?.[1] as string;
+
+    it('counts a plan round once, and the work that follows on its issue with it', async () => {
+      await lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE });
+      expect(repos.delegations.list().filter((d) => d.phase === 'plan')).toHaveLength(2);
+      expect(inFlight()).toEqual([{ key: 'GRN-42', worked: false }]);
+      await until(() => fromWorkers().length === 1);
+      await majordomoReplied();
+      await new Promise((r) => setTimeout(r, 5));
+      await personSays("Go with Claude's plan.");
+      await lead.delegate({ agent: worker('claude').id, task: PROMPTS.hello, issue: ISSUE });
+      expect(inFlight()).toEqual([{ key: 'GRN-42', worked: true }]);
+    });
+
+    it('counts a plan with no issue, with its follow-ups, until its work names one', async () => {
+      await lead.plan({ room: 'Garden', task: 'Add a footer' });
+      expect(inFlight()).toEqual([{ key: 'draft', worked: false }]);
+      await until(() => fromWorkers().length === 1);
+      await settled();
+      const pip = worker('claude');
+      // A follow-up question to one planner is the same plan.
+      await lead.delegate({ agent: pip.id, task: PROMPTS.hello, phase: 'plan' });
+      await settled();
+      expect(inFlight()).toEqual([{ key: 'draft', worked: false }]);
+      await until(() => fromWorkers().length === 2);
+      await majordomoReplied();
+      await new Promise((r) => setTimeout(r, 5));
+      await personSays("Go with Claude's plan.");
+      await lead.delegate({ agent: pip.id, task: PROMPTS.hello, issue: ISSUE });
+      expect(inFlight()).toEqual([{ key: 'GRN-42', worked: true }]);
+      // Every hand-out of that plan is now on the issue: done or released, it all stops counting.
+      expect(repos.delegations.list().map((d) => [d.issue?.id, d.draft])).toEqual(
+        repos.delegations.list().map(() => ['GRN-42', null]),
+      );
+    });
+
+    it('gives a plan with no issue the issue a follow-up plan names once the person replied, so it counts once', async () => {
+      // Pip worked on another issue before: the plan, not that, is what its session is on.
+      await lead.delegate({ direct: true, room: 'Garden', task: PROMPTS.hello, issue: OTHER });
+      await settled();
+      lead.release({ issueId: OTHER.id }, 'person');
+      const pip = worker('claude');
+      await lead.plan({ room: 'Garden', task: 'Add a footer' });
+      expect(repos.delegations.list({ workerAgentId: pip.id })[0]?.phase).toBe('plan');
+      await until(() => fromWorkers().length === 1);
+      await settled();
+      await majordomoReplied();
+      await new Promise((r) => setTimeout(r, 5));
+      await personSays('It’s for GRN-42.');
+      const session = repos.agents.get(pip.id)?.sessionId;
+      expect(session).toBeTruthy();
+      await lead.delegate({ agent: pip.id, task: PROMPTS.hello, phase: 'plan', issue: ISSUE });
+      expect(inFlight()).toEqual([{ key: 'GRN-42', worked: false }]);
+      expect(
+        repos.delegations
+          .list()
+          .filter((d) => d.phase === 'plan')
+          .map((d) => [d.issue?.id, d.draft]),
+      ).toEqual([
+        ['GRN-42', null],
+        ['GRN-42', null],
+        ['GRN-42', null],
+      ]);
+      // Not a new issue for its session: it carries on with the plan.
+      expect(repos.agents.get(pip.id)?.sessionId).toBe(session);
+    });
+
+    it('counts a plan on an issue on its own before the person replies to the plan with no issue', async () => {
+      await lead.plan({ room: 'Garden', task: 'Add a footer' });
+      await until(() => fromWorkers().length === 1);
+      await settled();
+      // An unrelated new task for the same agent mustn't take over the other plan.
+      await lead.delegate({ agent: worker('claude').id, task: PROMPTS.hello, phase: 'plan', issue: ISSUE });
+      expect(inFlight().map((f) => f.key)).toEqual(['draft', 'GRN-42']);
+      expect(repos.delegations.list({ workerAgentId: worker('antigravity').id })[0]).toMatchObject({
+        issue: null,
+        draft: expect.any(String),
+      });
+    });
+
+    it('stops counting a plan with no issue when it’s released, for good', async () => {
+      await lead.plan({ room: 'Garden', task: 'Add a footer' });
+      const [d] = repos.delegations.list({ workerAgentId: worker('antigravity').id });
+      expect(lead.release({ delegationId: d!.id }, 'person')).toBe(
+        'A plan with no issue (delegation ' + d!.id + ") no longer counts toward Garden's limit.",
+      );
+      expect(inFlight()).toEqual([]);
+      expect(() => lead.release({ delegationId: d!.id }, 'person')).toThrow(
+        /isn't part of anything in flight/,
+      );
+      await settled();
+      // A follow-up to a released plan starts a new one.
+      await lead.delegate({ agent: worker('claude').id, task: PROMPTS.hello, phase: 'plan' });
+      expect(inFlight()).toEqual([{ key: 'draft', worked: false }]);
+    });
+
+    it('queues a plan when the room is full, lets one on an issue in flight through, and starts it when asked', async () => {
+      repos.rooms.update(garden().id, { issueLimit: 1 });
+      await lead.delegate({ direct: true, room: 'Garden', task: PROMPTS.hello, issue: OTHER });
+      await settled();
+      const out = await lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE });
+      expect(out).toMatch(/Garden is full: 1 of 1 issues are in flight there \(GRN-7\), so this is queued/);
+      const q = queuedIdOf(out);
+      expect(repos.workQueue.list()).toMatchObject([
+        { id: q, args: { tool: 'plan', task: 'Add a footer', issue: ISSUE } },
+      ]);
+      expect(repos.delegations.list().filter((d) => d.phase === 'plan')).toEqual([]);
+      // With no issue it counts too, so it's queued after it.
+      expect(await lead.plan({ room: 'Garden', task: 'Tidy up' })).toMatch(
+        /so this is queued instead \(#2 in its queue\)/,
+      );
+      // On the issue in flight, it goes through.
+      expect(await lead.plan({ room: 'Garden', task: 'Plan more', issue: OTHER })).toMatch(
+        /Asked for a plan from/,
+      );
+      await settled();
+      await expect(lead.startQueued(q, { by: 'person' })).rejects.toThrow(/Garden is full/);
+      expect(repos.workQueue.list()).toHaveLength(2);
+
+      lead.release({ issueId: OTHER.id }, 'person');
+      const started = await lead.startQueued(q, { by: 'person' });
+      expect(started).toMatch(/Asked for a plan from .* \(Fake engine\)/);
+      expect(started).toMatch(/Asked for a plan from .* \(Antigravity\)/);
+      expect(
+        repos.delegations.list().filter((d) => d.phase === 'plan' && d.issue?.id === ISSUE.id),
+      ).toHaveLength(2);
+      expect(inFlight()).toEqual([{ key: 'GRN-42', worked: false }]);
+      expect(repos.workQueue.list().map((w) => w.args.task)).toEqual(['Tidy up']);
+    });
+
+    it('won’t queue a plan that couldn’t start once there’s space', async () => {
+      repos.rooms.update(garden().id, { issueLimit: 1 });
+      await lead.delegate({ direct: true, room: 'Garden', task: PROMPTS.hello, issue: OTHER });
+      await settled();
+      // 9 of the goal's 10 tasks are used: a plan round needs two, so it's refused, not queued.
+      for (let i = 0; i < 8; i++) {
+        const d = repos.delegations.create({
+          leadAgentId: majordomo.id,
+          workerAgentId: worker('claude').id,
+          goalId: 'none',
+          task: 't',
+        });
+        repos.delegations.finish(d.id, 'done', 'ok');
+      }
+      await expect(lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE })).rejects.toThrow(
+        /This goal has had or queued 9 of its 10 tasks, and this needs 2/,
+      );
+      expect(repos.workQueue.list()).toEqual([]);
+      const release = lead.tools().find((t) => t.name === 'release_issue')!;
+      await expect(release.run({})).rejects.toThrow(/Give issueId, or delegationId/);
+    });
+  });
 });
