@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 — Fewer tokens, the Majordomo's model and effort, and token use in the Time tab
 
 - **Reports that arrive together get one reply.** Reports from agents and the app's messages (a free slot, a permission prompt, time to log) that wait while the Majordomo replies now go in as one turn, instead of one turn each. Each still shows as its own card. Your own messages still each get a reply of their own, in order, and a report never goes ahead of a message you sent before it. Plans that arrive with other reports are still compared, and **Plans ready** names every task compared.
 - **New session for the Majordomo.** A button in its chat header (and "New Majordomo session" in **Ctrl+K**) starts it on a fresh Claude session, after asking. The chat stays, but it starts with a short summary of the work under way (rooms, open issues and their plans, running and queued work) instead of the whole conversation. It's off while the Majordomo replies.
