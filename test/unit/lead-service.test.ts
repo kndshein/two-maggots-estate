@@ -327,12 +327,12 @@ describe('LeadService (the majordomo’s tools)', () => {
   describe('work an agent leaves running in the background', () => {
     const reportsFrom = (name: string) =>
       transcript(majordomo.id).filter((b) => b.type === 'user' && b.from === name);
-    const start = async () => {
+    const start = async (more: Partial<Parameters<LeadService['delegate']>[0]> = { name: 'Pip' }) => {
       const out = await lead.delegate({
         direct: true,
         room: 'Workshop',
-        name: 'Pip',
         task: FAKE_PROMPTS.background,
+        ...more,
       });
       const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
       await until(() => agents.get(pip.id)?.status === 'waiting_background');
@@ -404,6 +404,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(repos.delegations.get(id)?.resultText).toContain('PR #12 is open');
       await until(() => reportsFrom('Pip').length === 1);
       await new Promise((r) => setTimeout(r, 80));
+      // Never reported early: the report is all, with no finished message after it.
       expect(reportsFrom('Pip')).toHaveLength(1);
       expect(agents.get(pip.id)?.status).toBe('idle');
     });
@@ -423,20 +424,119 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(nudges).toHaveLength(1);
     });
 
-    it('reports at the first check with what’s still running, then what it says when it picks up', async () => {
+    /** Reported at the first check, on an issue, from an agent on a branch. */
+    const reportedEarly = async () => {
       checkEveryMs = 40;
-      const { id, session } = await start();
-      await until(() => repos.delegations.get(id)?.status === 'done');
+      const pip = await agents.create({ roomId: workshop.id, name: 'Pip' });
+      repos.agents.setWorktree(pip.id, null, 'me-1-review-it');
+      const started = await start({
+        agent: 'Pip',
+        issue: { id: 'ME-1', title: 'Review it', url: 'https://linear.app/x/issue/ME-1' },
+      });
+      await until(() => repos.delegations.get(started.id)?.status === 'done');
+      await until(() => reportsFrom('Pip').length === 1);
+      return started;
+    };
+    const finishedMessages = () =>
+      reportsFrom('Pip').filter((b) => b.type === 'user' && b.text.startsWith('Pip finished the task on'));
+    /** Gives a second message time to arrive, if one were coming. */
+    const settle = () => new Promise((r) => setTimeout(r, 150));
+
+    it('reports at the first check with what’s still running, then once it finishes, its final answer', async () => {
+      const { id, session } = await reportedEarly();
       expect(repos.delegations.get(id)?.resultText).toContain(
         `of work in the background, still running: ${FAKE_REVIEWER.description}`,
       );
-      await until(() => reportsFrom('Pip').length === 1);
 
-      session.finishBackground({ wake: true });
+      const answer = `The reviewer found nothing. ${'Details. '.repeat(500)}`;
+      session.finishBackground({ wake: true, reply: answer });
       await until(() => reportsFrom('Pip').length === 2);
-      expect(reportsFrom('Pip')[1]).toMatchObject({
-        text: expect.stringContaining('said more after its task was reported'),
-      });
+      await settle();
+      expect(reportsFrom('Pip')).toHaveLength(2);
+      expect(finishedMessages()).toHaveLength(1);
+      const text = (finishedMessages()[0] as { text: string }).text;
+      expect(text).toContain(`Pip finished the task on ME-1 "Review it" (delegation ${id})`);
+      expect(text).toContain('The reviewer found nothing.');
+      expect(text).toMatch(/Cut at 3,000 of \d[\d,]* characters: collect with full: true for the rest\./);
+      expect(text).toContain('Branch: me-1-review-it');
+      // collect has the final answer, not the one at the check.
+      expect((await lead.collect(id, { full: true })).answer).toBe(answer);
+      expect(lead.longRunningWork()).toEqual([]);
+    });
+
+    it('background work that ends after the turn did, with no pickup: it’s told, then the majordomo hears once', async () => {
+      const { pip, session } = await reportedEarly();
+      session.finishBackground({ wake: false });
+      await until(() => finishedMessages().length === 1);
+      await settle();
+      expect(reportsFrom('Pip')).toHaveLength(2);
+      expect(
+        transcript(pip.id).filter((b) => b.type === 'user' && b.from === 'Two Maggots Estate'),
+      ).toHaveLength(1);
+    });
+
+    it('a turn that ends after its background work did: one finished message, not one for each', async () => {
+      const { pip, session } = await reportedEarly();
+      // Picked up again while the work still runs: that turn's end isn't the finish.
+      await agents.send(pip.id, PROMPTS.hello, { from: 'Two Maggots Estate' });
+      await until(() => transcript(pip.id).filter((b) => b.type === 'turn_end').length === 2);
+      await settle();
+      expect(reportsFrom('Pip')).toHaveLength(1);
+      // The work ends during a turn; the turn ends after.
+      await agents.send(pip.id, PROMPTS.toolAllow, { from: 'Two Maggots Estate' });
+      await until(() => agents.openPermissions(pip.id).length === 1);
+      // As Claude does, it starts a turn about the ended work once this one is over.
+      session.finishBackground({ wake: true, reply: 'The review is in: all clear.' });
+      await settle();
+      expect(reportsFrom('Pip')).toHaveLength(1);
+      agents.respondPermission(agents.openPermissions(pip.id)[0]!.requestId, { behavior: 'allow' });
+      await until(() => finishedMessages().length === 1);
+      await settle();
+      // Not the turn the work ended in: the one after, about it. And nothing more.
+      expect(reportsFrom('Pip')).toHaveLength(2);
+      expect((finishedMessages()[0] as { text: string }).text).toContain('The review is in: all clear.');
+      // It picked up by itself: never told the work ended.
+      expect(
+        transcript(pip.id).filter((b) => b.type === 'user' && b.text.includes('has ended')),
+      ).toHaveLength(0);
+    });
+
+    it('once the person writes to it, its finish is theirs: no nudge, no finished message', async () => {
+      const { pip, session } = await reportedEarly();
+      await agents.send(pip.id, PROMPTS.hello);
+      await until(() => transcript(pip.id).filter((b) => b.type === 'turn_end').length === 2);
+      session.finishBackground({ wake: false });
+      await settle();
+      expect(reportsFrom('Pip')).toHaveLength(1);
+      expect(
+        transcript(pip.id).filter((b) => b.type === 'user' && b.from === 'Two Maggots Estate'),
+      ).toHaveLength(0);
+      // Free for the next task.
+      await expect(lead.delegate({ direct: true, agent: 'Pip', task: PROMPTS.hello })).resolves.toMatch(
+        /Delegated/,
+      );
+    });
+
+    it.each([
+      ['the person’s Stop', (id: string) => agents.stopBackground(id)],
+      ['the majordomo’s stop_background', () => tool('stop_background', { agent: 'Pip' })],
+      ['an interrupt or cancel', (id: string) => agents.interrupt(id)],
+    ])('after %s, nothing more is sent, even if it picks up', async (_, stop) => {
+      const { id, pip, session } = await reportedEarly();
+      session.wakeOnStop = true;
+      await stop(pip.id);
+      // It picks up about the stop, as Claude can: what it says isn't passed on.
+      await until(() =>
+        transcript(pip.id).some((b) => b.type === 'assistant' && b.text === 'The reviewer was stopped.'),
+      );
+      await settle();
+      expect(reportsFrom('Pip')).toHaveLength(1);
+      // Cancelling it now: it was already reported.
+      expect(await lead.cancel(id)).toBe('That delegation already ended (done).');
+      // Free for the next task.
+      await expect(lead.delegate({ direct: true, agent: 'Pip', task: PROMPTS.hello })).resolves.toMatch(
+        /Delegated/,
+      );
     });
 
     it('interrupting it stops the background work and ends the task', async () => {

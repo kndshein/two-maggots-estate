@@ -324,21 +324,24 @@ export class FakeSession implements AgentSession {
       summary: 'No problems found',
     });
     this.emit({ kind: 'background', tasks: [] });
-    if (!opts.wake) return;
+    if (opts.wake) this.pickUp(opts.reply ?? 'The reviewer found nothing. PR #12 is open.');
+  }
+
+  /** A turn of its own about background work that ended, as Claude starts. */
+  private pickUp(reply: string): void {
     this.turn = this.turn.then(async () => {
       if (this.ended) return;
       this.setStatus('thinking');
       await this.tick();
-      this.emit({
-        kind: 'assistant_text',
-        text: opts.reply ?? 'The reviewer found nothing. PR #12 is open.',
-      });
+      this.emit({ kind: 'assistant_text', text: reply });
       this.endTurn('success');
     });
   }
 
   /** Background tasks it was asked to stop. */
   readonly stoppedBackground: string[] = [];
+  /** Starts a turn about background work it was asked to stop, as Claude can. */
+  wakeOnStop = false;
 
   async stopBackground(): Promise<void> {
     for (const t of this.background) {
@@ -348,6 +351,7 @@ export class FakeSession implements AgentSession {
     if (this.background.length) {
       this.background = [];
       this.emit({ kind: 'background', tasks: [] });
+      if (this.wakeOnStop) this.pickUp('The reviewer was stopped.');
     }
   }
 

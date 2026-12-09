@@ -164,6 +164,16 @@ export interface AgentManagerDeps {
   leadConfig?: () => { model?: string; effort?: EffortLevel };
 }
 
+function callEach<A extends unknown[]>(listeners: Array<(...args: A) => void>, ...args: A): void {
+  for (const l of listeners) {
+    try {
+      l(...args);
+    } catch {
+      // A listener's failure mustn't break the agent's event stream.
+    }
+  }
+}
+
 export class AgentManager {
   private live = new Map<string, LiveAgent>();
   private pending = new Map<string, PendingPermission>();
@@ -205,6 +215,7 @@ export class AgentManager {
   private promptListeners: Array<(p: OpenPermission) => void> = [];
   private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
   private backgroundListeners: Array<(agentId: string) => void> = [];
+  private stoppingListeners: Array<(agentId: string, stopping: Promise<void>) => void> = [];
   private sessionErrorListeners: Array<(agentId: string, message: string) => void> = [];
   /**
    * Per agent: the work its session runs in the background, and what of it
@@ -286,6 +297,16 @@ export class AgentManager {
   /** Calls `listener` whenever an agent's background work changes, or some of it ends. */
   onBackgroundChange(listener: (agentId: string) => void): void {
     this.backgroundListeners.push(listener);
+  }
+
+  /**
+   * Calls `listener` as an agent's background work is being stopped (the
+   * person's Stop, stop_background, an interrupt or cancel, or the app after a
+   * turn's error), before it ends; `stopping` settles once it has, or rejects
+   * if it couldn't be.
+   */
+  onBackgroundStopping(listener: (agentId: string, stopping: Promise<void>) => void): void {
+    this.stoppingListeners.push(listener);
   }
 
   /** Calls `listener` whenever an agent's permission prompt opens. */
@@ -751,7 +772,10 @@ export class AgentManager {
     const tasks = this.backgroundTasks(agentId).map((t) => t.description);
     const live = this.live.get(agentId);
     if (!tasks.length || !live) return [];
-    await (await live.session).stopBackground?.();
+    const stopping = (await live.session).stopBackground?.();
+    // Before the work ends: what the agent does about its end follows the stop.
+    if (stopping) callEach(this.stoppingListeners, agentId, stopping);
+    await stopping;
     this.note(agentId, 'Stopped the work it ran in the background.');
     return tasks;
   }
@@ -1030,13 +1054,7 @@ export class AgentManager {
 
   private emitBackground(agentId: string): void {
     if (this.closing) return;
-    for (const l of this.backgroundListeners) {
-      try {
-        l(agentId);
-      } catch {
-        // A listener's failure mustn't break the agent's event stream.
-      }
-    }
+    callEach(this.backgroundListeners, agentId);
   }
 
   /** Its session ended: whatever it ran in the background ended with it. */
@@ -1048,13 +1066,7 @@ export class AgentManager {
 
   private emitTurnEnd(agentId: string, result: TurnResult): void {
     if (this.closing) return;
-    for (const l of this.turnListeners) {
-      try {
-        l(agentId, result);
-      } catch {
-        // A listener's failure mustn't break the agent's event stream.
-      }
-    }
+    callEach(this.turnListeners, agentId, result);
   }
 
   private drain(engine: EngineId): void {
@@ -1272,13 +1284,7 @@ export class AgentManager {
       case 'error':
         this.addMessage(agentId, { type: 'error', message: event.message });
         if (!this.running.has(agentId) && !this.closing) {
-          for (const l of this.sessionErrorListeners) {
-            try {
-              l(agentId, event.message);
-            } catch {
-              // A listener's failure mustn't break the agent's event stream.
-            }
-          }
+          callEach(this.sessionErrorListeners, agentId, event.message);
         }
         break;
       case 'notice':
@@ -1316,25 +1322,13 @@ export class AgentManager {
       case 'usage': {
         const engine = repos.agents.get(agentId)?.engine;
         if (!engine) break;
-        for (const l of this.usageListeners) {
-          try {
-            l(engine, event.usage);
-          } catch {
-            // A listener's failure mustn't break the agent's event stream.
-          }
-        }
+        callEach(this.usageListeners, engine, event.usage);
         break;
       }
       case 'permission_request': {
         const open = this.openPermissions(agentId).find((p) => p.requestId === event.requestId);
         if (!open) break;
-        for (const l of this.promptListeners) {
-          try {
-            l(open);
-          } catch {
-            // A listener's failure mustn't break the agent's event stream.
-          }
-        }
+        callEach(this.promptListeners, open);
         break;
       }
       case 'permission_cancelled': {

@@ -560,6 +560,11 @@ export class DelegationRepo {
       )
       .run(status, resultText, Date.now(), id);
   }
+
+  /** The final answer of a task reported before its agent finished (at a background check). */
+  setResult(id: string, resultText: string | null): void {
+    this.db.prepare('UPDATE delegations SET result_text = ? WHERE id = ?').run(resultText, id);
+  }
 }
 
 interface NeedsYouRow {
