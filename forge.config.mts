@@ -39,9 +39,10 @@ const config: ForgeConfig = {
     new MakerDeb({}),
   ],
   // Run by the release workflow, with the run's own GITHUB_TOKEN. The release
-  // is tagged v<package.json version>. It starts as a draft, which Electron's
-  // update service ignores, and the workflow publishes it once every file is
-  // up: a half-uploaded release would stall updates while the service caches it.
+  // is tagged v<package.json version>. It starts as a draft, which GitHub's
+  // "latest release" (where installed copies look) skips, and the workflow
+  // publishes it once every file is up: a half-uploaded release would fail
+  // their checks until its RELEASES file and package were there.
   publishers: [
     new PublisherGitHub({
       repository: GITHUB_REPO,

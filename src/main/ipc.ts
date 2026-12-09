@@ -7,7 +7,7 @@ import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/i
 import type { EngineId, PermissionMode } from '../shared/agent-events';
 import { midnight } from '../shared/days';
 import { setBadge } from './notifier';
-import { restartToUpdate, updateReady } from './updates';
+import { checkForUpdate, restartToUpdate, updateStatus } from './updates';
 import type { App } from './app';
 
 type Handlers = { [C in Channel]: (input: never) => Outputs[C] | Promise<Outputs[C]> };
@@ -111,7 +111,8 @@ function handlers(app: App): Handlers {
       const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
       return res.canceled ? null : (res.filePaths[0] ?? null);
     },
-    'updates.ready': () => updateReady(),
+    'updates.status': () => updateStatus(),
+    'updates.check': () => checkForUpdate(),
     'updates.restart': () => restartToUpdate(),
   };
   return h as unknown as Handlers;
