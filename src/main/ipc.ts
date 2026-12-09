@@ -47,8 +47,8 @@ function handlers(app: App): Handlers {
     'queue.move': (input: { id: string; by: -1 | 1 }) => {
       app.lead.moveQueued(input.id, input.by);
     },
-    'issues.release': (input: { issueId: string }) => {
-      app.lead.release(input.issueId, 'person');
+    'issues.release': (input: { issueId: string } | { delegationId: string }) => {
+      app.lead.release(input, 'person');
     },
     'agents.list': () => agents.list(),
     'agents.create': (input: { roomId: string; name: string; model?: string; engine?: EngineId }) =>

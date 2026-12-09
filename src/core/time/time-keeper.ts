@@ -213,7 +213,7 @@ export class TimeKeeper {
     if (
       !open.spans.length &&
       !open.adjustMs &&
-      !repos.delegations.issuesInFlight().some((f) => f.issue.id === issueId)
+      !repos.delegations.issuesInFlight().some((f) => f.issue?.id === issueId)
     ) {
       return `${issueId} has no time open (it was already logged when it was done, or none was kept), so there's nothing to log.`;
     }

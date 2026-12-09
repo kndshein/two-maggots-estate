@@ -58,7 +58,8 @@ describe('issues in flight per room', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const inFlight = (roomId?: string) => app.repos.delegations.issuesInFlight(roomId).map((f) => f.issue.id);
+  const inFlight = (roomId?: string) =>
+    app.repos.delegations.issuesInFlight(roomId).map((f) => f.issue?.id ?? `plan: ${f.task}`);
   const load = (roomId: string) => app.lead.roomLoad().find((l) => l.roomId === roomId)!;
   const work = (agent: Agent, n: number, task: string = PROMPTS.hello) =>
     app.lead.delegate({ direct: true, agent: agent.id, task, issue: issue(n) });
@@ -111,7 +112,7 @@ describe('issues in flight per room', () => {
     expect(inFlight()).toEqual([]);
   });
 
-  it('doesn’t count plans, work without an issue, or a hand-off that failed', async () => {
+  it('counts plans, but not work without an issue or a hand-off that failed', async () => {
     const lead = app.agents.lead()!;
     await finished(await app.lead.delegate({ direct: true, agent: pip.id, task: PROMPTS.hello }));
     await finished(
@@ -125,7 +126,7 @@ describe('issues in flight per room', () => {
       issue: issue(3),
     });
     app.repos.delegations.finish(failed.id, 'failed', 'It never got going.');
-    expect(inFlight()).toEqual([]);
+    expect(inFlight()).toEqual(['ME-2']);
   });
 
   it('marks an issue with no time done, so it leaves its room', async () => {
@@ -174,12 +175,18 @@ describe('issues in flight per room', () => {
     expect(toMajordomo()).toContainEqual(expect.stringMatching(/^Queued in Garden \(#1\) for Moss/));
     // The same issue again is refused, not queued twice.
     await expect(work(pip, 2)).rejects.toThrow(/ME-2 is already queued in Garden/);
-    // More work on an issue in flight there, work without an issue and plans aren't held back.
+    // More work or a plan on an issue in flight there, and work without an issue, aren't held back.
     await finished(await work(pip, 1));
     await finished(await app.lead.delegate({ direct: true, agent: pip.id, task: PROMPTS.hello }));
     await finished(
-      await app.lead.delegate({ phase: 'plan', agent: pip.id, task: PROMPTS.hello, issue: issue(9) }),
+      await app.lead.delegate({ phase: 'plan', agent: pip.id, task: PROMPTS.hello, issue: issue(1) }),
     );
+    // A plan on another issue counts, so it's held back like work.
+    expect(
+      await app.lead.delegate({ phase: 'plan', agent: pip.id, task: PROMPTS.hello, issue: issue(9) }),
+    ).toMatch(/Garden is full: .*\(#2 in its queue\)/);
+    expect(app.repos.workQueue.list(garden)[1]?.args).toMatchObject({ agent: pip.id, phase: 'plan' });
+    expect(inFlight(garden)).toEqual(['ME-1']);
     // Another room has its own space.
     await finished(
       await app.lead.delegate({ direct: true, room: shed, task: PROMPTS.hello, issue: issue(3) }),
@@ -187,13 +194,13 @@ describe('issues in flight per room', () => {
     expect(inFlight(shed)).toEqual(['ME-3']);
     // A room with work already waiting queues new work behind it.
     app.settings.set('rooms.issueLimit', 2);
-    expect(await work(pip, 4)).toMatch(/queued behind it \(#2\)/);
+    expect(await work(pip, 4)).toMatch(/queued behind it \(#3\)/);
 
     // Space, but nothing starts by itself.
     await app.time.done('ME-1', 'majordomo');
     await new Promise((r) => setTimeout(r, 50));
     expect(app.repos.delegations.list().filter((d) => d.issue?.id === 'ME-2')).toEqual([]);
-    expect(app.repos.workQueue.list(garden)).toHaveLength(2);
+    expect(app.repos.workQueue.list(garden)).toHaveLength(3);
   });
 
   it('tells the majordomo once when queued work could start, and never starts it', async () => {
@@ -427,10 +434,10 @@ describe('issues in flight per room', () => {
     await expect(
       app.lead.delegate({ phase: 'plan', agent: moss.id, task: PROMPTS.hello, issue: issue(7) }),
     ).rejects.toThrow(/Moss has queued work on ME-2/);
-    // Questions about the queued issue's own plan are fine.
-    await finished(
-      await app.lead.delegate({ phase: 'plan', agent: moss.id, task: PROMPTS.hello, issue: issue(2) }),
-    );
+    // A plan on the queued issue would start it counting, so it's refused like more work on it.
+    await expect(
+      app.lead.delegate({ phase: 'plan', agent: moss.id, task: PROMPTS.hello, issue: issue(2) }),
+    ).rejects.toThrow(/ME-2 is already queued in Garden/);
   });
 
   it('doesn’t tell the majordomo again as an agent with queued work gets busy and free', async () => {
