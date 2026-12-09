@@ -220,7 +220,13 @@ describe('issues in flight per room', () => {
 
     // Its engine fills up and frees, the limit is saved again: no second message.
     for (let i = 0; i < 2; i++) {
-      const busy = await app.lead.delegate({ direct: true, room: shed, task: PROMPTS.long });
+      // A new agent each time: the one before may not have stopped yet.
+      const busy = await app.lead.delegate({
+        direct: true,
+        room: shed,
+        task: PROMPTS.long,
+        name: `Busy ${i}`,
+      });
       await app.lead.cancel(delegationId(busy));
     }
     app.settings.set('rooms.issueLimit', 1);
@@ -464,5 +470,114 @@ describe('issues in flight per room', () => {
     expect(slots()).toHaveLength(2);
     expect(slots()[1]).toContain(`(queued id ${b})`);
     expect([...startedFor(2), ...startedFor(3)]).toEqual([]);
+  });
+
+  describe("a room's crew", () => {
+    const toRoom = (n?: number, task: string = PROMPTS.hello, name?: string) =>
+      app.lead.delegate({
+        direct: true,
+        room: garden,
+        task,
+        ...(n ? { issue: issue(n) } : {}),
+        ...(name ? { name } : {}),
+      });
+    const workerOf = (out: string) => app.lead.check(delegationId(out)).agent;
+    const workers = () => app.agents.list().filter((a) => a.role !== 'lead');
+
+    it('hands work to a free crew agent, by issue, then what it holds, then the least used', async () => {
+      // Pip first: neither holds anything, and it's older.
+      const one = await toRoom(1);
+      await finished(one);
+      expect(workerOf(one)).toBe('Pip');
+      // Pip holds ME-1 in flight: Moss.
+      const two = await toRoom(2);
+      await finished(two);
+      expect(workerOf(two)).toBe('Moss');
+      // More on ME-1: Pip, which worked on it.
+      const again = await toRoom(1);
+      await finished(again);
+      expect(workerOf(again)).toBe('Pip');
+      expect(workers()).toHaveLength(2);
+    });
+
+    it('makes an agent only while the crew is short, and refuses when none is free unless named', async () => {
+      await app.agents.archive(moss.id);
+      // Pip is busy and the crew of 2 is short: a new agent.
+      const busy = await toRoom(undefined, PROMPTS.long);
+      const made = await toRoom(undefined, PROMPTS.long);
+      expect(workerOf(busy)).toBe('Pip');
+      expect(workers()).toHaveLength(2);
+      expect(workerOf(made)).not.toBe('Pip');
+      await expect(toRoom()).rejects.toThrow(
+        /Garden keeps 2 .* agents \(its crew\), and none is free for this: Pip is working; .* is working\. .*pass name/,
+      );
+      expect(workerOf(await toRoom(undefined, PROMPTS.hello, 'Fern'))).toBe('Fern');
+      await app.lead.cancel(delegationId(busy));
+      await app.lead.cancel(delegationId(made));
+    });
+
+    it('starts queued work by itself with the setting on, and tells the majordomo', async () => {
+      app.settings.set('rooms.issueLimit', 1);
+      app.settings.set('rooms.autoStartQueued', true);
+      await finished(await work(pip, 1));
+      const q = queuedId(await toRoom(2));
+      expect(JSON.parse(await tool('list_queue'))[0].queue).toMatchObject([
+        { queuedId: q, agent: '(a crew agent)' },
+      ]);
+      await app.time.done('ME-1', 'majordomo');
+      await until(() => startedFor(2).length === 1);
+      await until(() =>
+        toMajordomo().some((t) =>
+          t.startsWith('A slot was free in Garden, so the app started queued work on ME-2 by itself'),
+        ),
+      );
+      expect(slots()).toEqual([]);
+    });
+
+    it('offers to archive the agents beyond the crew once the limit drops', async () => {
+      app.settings.set('rooms.issueLimit', 1);
+      const crew = () => app.needsYou.list().filter((i) => i.kind === 'crew');
+      await until(() => crew().length === 1);
+      expect(crew()[0]).toMatchObject({ room: { id: garden, name: 'Garden' }, agentIds: [pip.id] });
+      // Pip gets new work (off the card) on an issue it holds in flight: Moss is the one spare now.
+      await finished(await work(pip, 1));
+      await until(() => crew()[0]?.agentIds.join() === moss.id);
+      expect(crew()).toHaveLength(1);
+    });
+
+    it('offers an agent once its task closes, not at its turn end while the task is still open', async () => {
+      const crew = () => app.needsYou.list().filter((i) => i.kind === 'crew');
+      app.settings.set('rooms.issueLimit', 1);
+      await until(() => crew().length === 1);
+      // New work closes the card; Pip stays busy, so Moss is the one to spare once its task closes.
+      const pips = await work(pip, 1, PROMPTS.long);
+      await finished(await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.hello }));
+      await until(() => crew()[0]?.agentIds.join() === moss.id);
+      await app.lead.cancel(delegationId(pips));
+    });
+
+    it('makes no more agents than the crew is short, even when asked at once', async () => {
+      await app.agents.archive(moss.id);
+      const busy = await toRoom(undefined, PROMPTS.long);
+      const both = await Promise.allSettled([
+        toRoom(undefined, PROMPTS.long),
+        toRoom(undefined, PROMPTS.long),
+      ]);
+      expect(both.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+      expect(workers()).toHaveLength(2);
+      await app.lead.cancel(delegationId(busy));
+      for (const r of both) if (r.status === 'fulfilled') await app.lead.cancel(delegationId(r.value));
+    });
+
+    it('starts work already announced once the setting is turned on', async () => {
+      app.settings.set('rooms.issueLimit', 1);
+      await finished(await work(pip, 1));
+      await toRoom(2);
+      await app.time.done('ME-1', 'majordomo');
+      await until(() => slots().length === 1);
+      expect(startedFor(2)).toEqual([]);
+      app.settings.set('rooms.autoStartQueued', true);
+      await until(() => startedFor(2).length === 1);
+    });
   });
 });

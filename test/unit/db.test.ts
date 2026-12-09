@@ -39,6 +39,7 @@ describe('database', () => {
       { name: '009_room_limits.sql' },
       { name: '010_token_use.sql' },
       { name: '011_plans_in_flight.sql' },
+      { name: '012_crew_offers.sql' },
     ]);
   });
 
@@ -87,6 +88,37 @@ describe('database', () => {
       issue: JSON.parse(issue(1)),
     });
     expect(upgraded.delegations.issuesInFlight().map((f) => f.issue?.id)).toEqual(['ME-2', 'ME-1']);
+    upgraded.db.close();
+  });
+
+  it("closes open offers to archive a done issue's agents, and finds the latest crew kept per room", () => {
+    const file = join(dir, 'old.sqlite');
+    const old = new Database(file);
+    old.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)');
+    const migrations = join(__dirname, '../../src/core/db/migrations');
+    for (const name of readdirSync(migrations).filter((n) => n < '012')) {
+      old.exec(readFileSync(join(migrations, name), 'utf8'));
+      old.prepare('INSERT INTO schema_migrations VALUES (?, 1)').run(name);
+    }
+    old.exec(`INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
+        ('a1', NULL, 'Pip', 'claude', 'worker', 'idle', 1);
+      INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at) VALUES
+        ('t1', 'a1', 'tidy', '{"kind":"tidy","issue":{"id":"ME-1","title":"x","url":"u"},"agentIds":["a1"]}', 1),
+        ('d1', 'a1', 'done', '{"kind":"done","summary":"Did it."}', 1);`);
+    old.close();
+
+    const upgraded = createRepos(openDatabase(file));
+    expect(upgraded.needsYou.open().map((i) => i.id)).toEqual(['d1']);
+    const room = { id: 'r1', name: 'Garden' };
+    const kept = upgraded.needsYou.add('a1', { kind: 'crew', room, agentIds: ['a1'] });
+    expect(upgraded.needsYou.lastKeptCrew('r1')).toBeUndefined();
+    upgraded.needsYou.update(kept.id, 'a1', { kind: 'crew', room, agentIds: ['a1'], kept: true });
+    upgraded.needsYou.resolve([kept.id]);
+    // Archived instead of kept: not counted as kept.
+    const archived = upgraded.needsYou.add('a1', { kind: 'crew', room, agentIds: ['a2'] });
+    upgraded.needsYou.resolve([archived.id]);
+    expect(upgraded.needsYou.lastKeptCrew('r1')?.agentIds).toEqual(['a1']);
+    expect(upgraded.needsYou.lastKeptCrew('r2')).toBeUndefined();
     upgraded.db.close();
   });
 

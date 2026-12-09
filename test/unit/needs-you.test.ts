@@ -11,6 +11,7 @@ import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import { SettingsService } from '../../src/core/settings/settings-service';
 import { inDoNotDisturb } from '../../src/shared/settings';
 import type { AppEvent } from '../../src/shared/ipc';
+import type { Agent } from '../../src/shared/models';
 import { FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
@@ -236,77 +237,110 @@ describe('NeedsYouService', () => {
     expect(kinds()).toEqual(['plans']);
   });
 
-  const issue = { id: 'GRN-42', title: 'Build header', url: 'https://linear.app/x/issue/GRN-42' };
-  const other = { id: 'GRN-43', title: 'Build footer', url: 'https://linear.app/x/issue/GRN-43' };
-  const handOut = (workerAgentId: string, on: typeof issue) =>
-    repos.delegations.create({ leadAgentId: 'lead', workerAgentId, goalId: 'g', task: 'Do it', issue: on });
-  const tidies = () => needsYou.list().filter((i) => i.kind === 'tidy');
+  describe('the offer to archive agents a room can spare', () => {
+    // Stands in for LeadService.spareIn: the room's agents beyond its crew, by engine.
+    let spare: Agent[];
+    let surplus: number;
+    const crewCards = () => needsYou.list().filter((i) => i.kind === 'crew');
+    const watch = () =>
+      needsYou.watchCrew({
+        rooms: () => repos.rooms.list(),
+        spare: (id) => (id === roomId && spare.length ? [{ surplus, agents: spare }] : []),
+      });
 
-  it('replaces the tidy-up offer when an issue is done again', async () => {
-    const pip = await agents.create({ roomId, name: 'Pip' });
-    handOut(pip.id, issue);
-    needsYou.offerTidy(issue);
-    needsYou.offerTidy(issue);
-    expect(kinds()).toEqual(['tidy']);
-    // Since moved on to another issue: nothing to offer for this one.
-    handOut(pip.id, other);
-    needsYou.offerTidy(issue);
-    expect(kinds()).toEqual([]);
-  });
-
-  it("offers to archive an issue's agents once it's done, without a notification", async () => {
-    const pip = await agents.create({ roomId, name: 'Pip' });
-    const moss = await agents.create({ roomId, name: 'Moss' });
-    handOut(pip.id, issue);
-    handOut(moss.id, other);
-    needsYou.offerTidy(issue);
-    expect(needsYou.list()).toEqual([expect.objectContaining({ kind: 'tidy', issue, agentIds: [pip.id] })]);
-    expect(notices).toEqual([]);
-    needsYou.dismiss(needsYou.list()[0]!.id);
-    expect(kinds()).toEqual([]);
-  });
-
-  it('drops an agent from the offer when it gets new work, and closes the offer when none are left', async () => {
-    const pip = await agents.create({ roomId, name: 'Pip' });
-    const moss = await agents.create({ roomId, name: 'Moss' });
-    handOut(pip.id, issue);
-    handOut(moss.id, issue);
-    needsYou.offerTidy(issue);
-    expect(tidies()).toEqual([expect.objectContaining({ agentId: pip.id, agentIds: [pip.id, moss.id] })]);
-
-    // The majordomo hands Pip a task on another issue.
-    handOut(pip.id, other);
-    events = [];
-    await agents.send(pip.id, PROMPTS.hello, { from: 'Majordomo' });
-    // Shown under the agent still in it.
-    expect(tidies()).toEqual([expect.objectContaining({ agentId: moss.id, agentIds: [moss.id] })]);
-    expect(events.some((e) => e.type === 'needs-you-changed')).toBe(true);
-
-    // The app's nudge to carry on after background work is still the old task.
-    await agents.send(moss.id, PROMPTS.hello, { from: APP_SENDER });
-    expect(tidies()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
-
-    // The person writes to Moss directly: that's new work too.
-    await agents.send(moss.id, PROMPTS.hello);
-    expect(tidies()).toEqual([]);
-  });
-
-  it('drops agents with newer tasks from offers left over from before a restart', async () => {
-    const pip = await agents.create({ roomId, name: 'Pip' });
-    const moss = await agents.create({ roomId, name: 'Moss' });
-    handOut(pip.id, issue);
-    handOut(moss.id, other);
-    repos.needsYou.add(pip.id, { kind: 'tidy', issue, agentIds: [pip.id, moss.id] });
-    repos.needsYou.add(moss.id, { kind: 'tidy', issue: { ...issue, id: 'GRN-41' }, agentIds: [moss.id] });
-    const after = new NeedsYouService({
-      repos,
-      hub,
-      agents,
-      notify: () => undefined,
-      dnd: () => settings.get('notify.dnd'),
+    beforeEach(() => {
+      spare = [];
+      surplus = 1;
     });
-    expect(after.list()).toEqual([expect.objectContaining({ kind: 'tidy', issue, agentIds: [pip.id] })]);
-    after.close();
+
+    it('offers, quietly, as many as the room has over its crew, under the first', async () => {
+      const pip = await agents.create({ roomId, name: 'Pip' });
+      const moss = await agents.create({ roomId, name: 'Moss' });
+      spare = [pip, moss];
+      await watch();
+      expect(crewCards()).toEqual([
+        expect.objectContaining({
+          agentId: pip.id,
+          room: { id: roomId, name: 'Garden' },
+          agentIds: [pip.id],
+        }),
+      ]);
+      expect(notices).toEqual([]);
+      surplus = 2;
+      await needsYou.reviewCrew(true, roomId);
+      expect(crewCards()).toEqual([expect.objectContaining({ agentIds: [pip.id, moss.id] })]);
+    });
+
+    it("only narrows the offer on a change that can't bring one up", async () => {
+      const pip = await agents.create({ roomId, name: 'Pip' });
+      const moss = await agents.create({ roomId, name: 'Moss' });
+      await watch();
+      spare = [pip, moss];
+      surplus = 2;
+      // Made by hand: no offer.
+      await needsYou.reviewCrew(false);
+      expect(crewCards()).toEqual([]);
+      await needsYou.reviewCrew(true);
+      spare = [moss, await agents.create({ roomId, name: 'Fern' })];
+      await needsYou.reviewCrew(false);
+      expect(crewCards()).toEqual([expect.objectContaining({ agentId: moss.id, agentIds: [moss.id] })]);
+      spare = [];
+      await needsYou.reviewCrew(false);
+      expect(crewCards()).toEqual([]);
+    });
+
+    it('drops an agent from the offer when it gets new work, not for the nudge after background work', async () => {
+      const pip = await agents.create({ roomId, name: 'Pip' });
+      const moss = await agents.create({ roomId, name: 'Moss' });
+      spare = [pip, moss];
+      surplus = 2;
+      await watch();
+      spare = [];
+      events = [];
+      await agents.send(pip.id, PROMPTS.hello, { from: 'Majordomo' });
+      expect(crewCards()).toEqual([expect.objectContaining({ agentId: moss.id, agentIds: [moss.id] })]);
+      expect(events.some((e) => e.type === 'needs-you-changed')).toBe(true);
+      await agents.send(moss.id, PROMPTS.hello, { from: APP_SENDER });
+      expect(crewCards()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
+      await agents.send(moss.id, PROMPTS.hello);
+      expect(crewCards()).toEqual([]);
+    });
+
+    it("leaves out an agent whose reply or question the person hasn't seen", async () => {
+      const pip = await agents.create({ roomId, name: 'Pip' });
+      const moss = await agents.create({ roomId, name: 'Moss' });
+      repos.needsYou.add(pip.id, { kind: 'done', summary: 'Did it.' });
+      spare = [pip, moss];
+      await watch();
+      expect(crewCards()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
+    });
+
+    it('keeps the agents kept, until another is spare', async () => {
+      const pip = await agents.create({ roomId, name: 'Pip' });
+      spare = [pip];
+      await watch();
+      needsYou.dismiss(crewCards()[0]!.id);
+      expect(crewCards()).toEqual([]);
+      expect(repos.needsYou.lastKeptCrew(roomId)?.agentIds).toEqual([pip.id]);
+      await needsYou.reviewCrew(true);
+      expect(crewCards()).toEqual([]);
+      const moss = await agents.create({ roomId, name: 'Moss' });
+      spare = [moss];
+      await needsYou.reviewCrew(true);
+      expect(crewCards()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
+    });
+
+    it("reviews a room when its limit changes, and closes its offer when it's removed", async () => {
+      const pip = await agents.create({ roomId, name: 'Pip' });
+      await watch();
+      spare = [pip];
+      repos.rooms.update(roomId, { issueLimit: 1 });
+      hub.publish({ type: 'rooms-changed', rooms: repos.rooms.list() });
+      await until(() => crewCards().length === 1);
+      repos.rooms.remove(roomId);
+      hub.publish({ type: 'rooms-changed', rooms: repos.rooms.list() });
+      await until(() => crewCards().length === 0);
+    });
   });
 
   it('drops prompts and questions left over from before a restart', () => {

@@ -2,7 +2,7 @@
 // Permission prompts here work the same as in chat.
 
 import { useEffect, useState } from 'react';
-import type { Agent, NeedsYouItem } from '../../shared/models';
+import type { NeedsYouItem } from '../../shared/models';
 import { inDoNotDisturb } from '../../shared/settings';
 import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
@@ -14,7 +14,7 @@ import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { useSettings } from '../store/settings';
 import { useView } from '../store/view';
-import { tidyAgents } from './tidy';
+import { crewAgents } from './crew';
 
 /** A question from an agent (the majordomo's ask_papa), answered with an option or free text. */
 export function QuestionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'question' }> }) {
@@ -88,73 +88,48 @@ const KIND_LABEL: Record<NeedsYouItem['kind'], string> = {
   error: 'Hit an error',
   done: 'Finished',
   plans: 'Plans ready',
-  tidy: 'Issue done',
+  crew: 'Agents to spare',
 };
 
-/**
- * The issue of each agent's latest task (null: none), looked up again as they
- * start or finish work, since a new task can come with either.
- */
-function useTaskIssues(ids: string[], all: Agent[]): Record<string, string | null> | null {
-  const [issues, setIssues] = useState<Record<string, string | null> | null>(null);
-  const idList = ids.join(',');
-  const statuses = ids.map((id) => all.find((a) => a.id === id)?.status ?? '').join(',');
-  useEffect(() => {
-    let current = true;
-    void Promise.all(
-      idList.split(',').map(async (id) => {
-        const issue = await estate.invoke('agents.issue', { id }).catch(() => null);
-        return [id, issue?.id ?? null] as const;
-      }),
-    ).then((found) => current && setIssues(Object.fromEntries(found)));
-    return () => {
-      current = false;
-    };
-  }, [idList, statuses]);
-  return issues;
-}
-
-/** An issue is done: archive the agents that worked on it, or keep them. */
-function TidyCard({ item }: { item: Extract<NeedsYouItem, { kind: 'tidy' }> }) {
+/** A room has agents beyond its crew: archive them, or keep them. */
+function CrewCard({ item }: { item: Extract<NeedsYouItem, { kind: 'crew' }> }) {
   const all = useAgents((s) => s.agents);
-  const issues = useTaskIssues(item.agentIds, all);
-  const agents = issues ? tidyAgents(item, all, issues) : [];
+  const agents = crewAgents(item, all);
   const [busy, setBusy] = useState(false);
-  const dismiss = () => attempt(() => estate.invoke('needsYou.dismiss', { id: item.id }));
+  const one = agents.length === 1;
+  // One by one: an agent with uncommitted changes still asks on its own. Main
+  // closes the card once none of them is left to offer.
   const archiveAll = async () => {
     setBusy(true);
-    // One by one: an agent with uncommitted changes still asks on its own. Any not
-    // archived (declined, or working again), and any left off the card for now
-    // (working), keep the offer open.
-    const hidden = all.some((a) => item.agentIds.includes(a.id) && !agents.includes(a));
-    let done = true;
-    for (const a of agents) done = (await archiveAgent(a, { confirmed: true })) && done;
+    for (const a of agents) await archiveAgent(a, { confirmed: true });
     setBusy(false);
-    if (done && !hidden) await dismiss();
   };
-  // Not looked up yet: saying none are free would be wrong a moment later.
-  if (!issues) return null;
   if (agents.length === 0) {
-    return <p className="ny-body">None of its agents is free to archive: they're archived or working.</p>;
+    return <p className="ny-body">None of them is free to archive now: they're archived or working.</p>;
   }
   return (
     <div className="ny-body">
       <p>
-        <a href={item.issue.url} target="_blank" rel="noreferrer">
-          {item.issue.id}
-        </a>{' '}
-        {item.issue.title} is done. Archive the {agents.length === 1 ? 'agent' : 'agents'} that worked on it (
-        {agents.map((a) => a.name).join(', ')})?{' '}
-        {agents.length === 1
-          ? 'Its worktree is removed; its branch, commits and chat are kept.'
-          : 'Their worktrees are removed; their branches, commits and chats are kept.'}
+        {item.room.name} has more agents than its crew needs. Archive {agents.map((a) => a.name).join(', ')}?{' '}
+        {/* A workspace room's agents have no worktree of their own. */}
+        {!agents.some((a) => a.worktreePath)
+          ? one
+            ? 'Its chat is kept.'
+            : 'Their chats are kept.'
+          : one
+            ? 'Its worktree is removed; its branch, commits and chat are kept.'
+            : 'Their worktrees are removed; their branches, commits and chats are kept.'}
       </p>
       <div className="ny-actions">
         <button className="btn small" disabled={busy} onClick={() => void archiveAll()}>
-          Archive {agents.length === 1 ? 'it' : 'them'}
+          Archive {one ? 'it' : 'them'}
         </button>
-        <button className="btn small" disabled={busy} onClick={() => void dismiss()}>
-          Keep {agents.length === 1 ? 'it' : 'them'}
+        <button
+          className="btn small"
+          disabled={busy}
+          onClick={() => void attempt(() => estate.invoke('needsYou.dismiss', { id: item.id }))}
+        >
+          Keep {one ? 'it' : 'them'}
         </button>
       </div>
     </div>
@@ -187,7 +162,7 @@ function Item({ item }: { item: NeedsYouItem }) {
           <Markdown text={item.summary} />
         </div>
       )}
-      {item.kind === 'tidy' && <TidyCard item={item} />}
+      {item.kind === 'crew' && <CrewCard item={item} />}
       {item.kind === 'plans' && (
         <p className="ny-body">
           The plans for <em>{item.task}</em> are compared in the majordomo&apos;s chat. Reply there to choose
@@ -200,7 +175,7 @@ function Item({ item }: { item: NeedsYouItem }) {
             Open {name}
           </button>
         )}
-        {(item.kind === 'done' || item.kind === 'error' || item.kind === 'plans' || item.kind === 'tidy') && (
+        {(item.kind === 'done' || item.kind === 'error' || item.kind === 'plans') && (
           <button
             className="link"
             onClick={() => void attempt(() => estate.invoke('needsYou.dismiss', { id: item.id }))}
@@ -221,7 +196,7 @@ export function NeedsYouView() {
         <div>
           <h2>Needs you</h2>
           <div className="chat-sub">
-            Prompts, questions, plans to choose from, errors, finished work and done issues, oldest first
+            Prompts, questions, plans to choose from, errors, finished work and agents to spare, oldest first
           </div>
         </div>
         <DoNotDisturbStatus />

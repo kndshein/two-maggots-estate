@@ -6,7 +6,7 @@
 
 import type { EffortLevel as SdkEffortLevel } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { AVAILABLE_ENGINES, DEFAULT_PERMISSION_MODE, PERMISSION_MODES } from './agent-events';
+import { AVAILABLE_ENGINES, DEFAULT_PERMISSION_MODE, PERMISSION_MODES, type EngineId } from './agent-events';
 import type { DoNotDisturb } from './models';
 
 export type AvailableEngine = (typeof AVAILABLE_ENGINES)[number];
@@ -43,6 +43,20 @@ export const roomLimitOverride = z
 export function issueLimitOf(room: { issueLimit: number | null }, defaultLimit: number): number | null {
   const limit = room.issueLimit ?? defaultLimit;
   return limit === 0 ? null : limit;
+}
+
+/**
+ * How many agents of an engine a room keeps (its crew): a Claude agent for
+ * each issue it may have in flight, and one of any other engine (Antigravity
+ * only plans). Null when its limit is unlimited: then it keeps whatever it has.
+ */
+export function crewSize(
+  room: { issueLimit: number | null },
+  engine: EngineId,
+  defaultLimit: number,
+): number | null {
+  const limit = issueLimitOf(room, defaultLimit);
+  return limit === null ? null : engine === 'claude' ? limit : 1;
 }
 
 const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use a time like 22:00.');
@@ -88,6 +102,11 @@ export const SETTINGS = {
     schema: roomLimit,
     default: DEFAULT_ROOM_LIMIT,
     label: 'Issues in flight per room',
+  }),
+  'rooms.autoStartQueued': define({
+    schema: z.boolean(),
+    default: false,
+    label: 'Start queued work automatically',
   }),
   'agents.permissionMode': define({
     schema: z.enum(PERMISSION_MODES),
