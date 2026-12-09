@@ -171,6 +171,7 @@ export function createApp(opts: {
     },
     devServers,
     autoStart: () => settings.get('rooms.autoStartQueued'),
+    longRunningChanged: () => hub.publish({ type: 'long-running-changed', work: lead.longRunningWork() }),
   });
   /**
    * Issues in flight, a queue, or space for one may have changed: the window

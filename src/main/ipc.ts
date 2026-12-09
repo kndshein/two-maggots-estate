@@ -69,6 +69,10 @@ function handlers(app: App): Handlers {
     'agents.unqueue': (input: { id: string; queuedId: string }) => agents.unqueue(input.id, input.queuedId),
     'agents.interrupt': (input: { id: string }) => agents.interrupt(input.id),
     'agents.stop': (input: { id: string }) => agents.stop(input.id),
+    'agents.stopBackground': async (input: { id: string }) => {
+      await agents.stopBackground(input.id);
+    },
+    'agents.longRunning': () => app.lead.longRunningWork(),
     'agents.freshSession': (input: { id: string }) => agents.freshLeadSession(input.id),
     'agents.resume': (input: { id: string }) => agents.resume(input.id),
     'agents.archive': (input: { id: string; discardChanges?: boolean }) =>

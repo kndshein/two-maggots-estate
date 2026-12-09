@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import type { EngineLogin, OpenTerminal, UpdateStatus } from '../../shared/ipc';
 import type { DevServerInfo } from '../../shared/dev-servers';
-import type { IssueTime } from '../../shared/models';
+import type { IssueTime, LongRunningWork } from '../../shared/models';
 
 interface AppState {
   logins: EngineLogin[];
@@ -11,6 +11,8 @@ interface AppState {
   terminals: OpenTerminal[];
   /** Dev servers the app runs for agents. */
   devServers: DevServerInfo[];
+  /** Background work agents have kept running past a check. */
+  longRunning: LongRunningWork[];
   /** Where updating stands; null until main says. */
   update: UpdateStatus | null;
   /** A restart to update is under way, from wherever it was clicked. */
@@ -21,6 +23,7 @@ interface AppState {
   setIssueTimes(issueTimes: IssueTime[]): void;
   setTerminals(terminals: OpenTerminal[]): void;
   setDevServers(devServers: DevServerInfo[]): void;
+  setLongRunning(longRunning: LongRunningWork[]): void;
   setUpdate(update: UpdateStatus): void;
   setRestarting(restarting: boolean): void;
   showError(error: string | null): void;
@@ -31,6 +34,7 @@ export const useAppState = create<AppState>((set) => ({
   issueTimes: [],
   terminals: [],
   devServers: [],
+  longRunning: [],
   update: null,
   restarting: false,
   error: null,
@@ -38,6 +42,7 @@ export const useAppState = create<AppState>((set) => ({
   setIssueTimes: (issueTimes) => set({ issueTimes }),
   setTerminals: (terminals) => set({ terminals }),
   setDevServers: (devServers) => set({ devServers }),
+  setLongRunning: (longRunning) => set({ longRunning }),
   setUpdate: (update) => set({ update }),
   setRestarting: (restarting) => set({ restarting }),
   showError: (error) => set({ error }),

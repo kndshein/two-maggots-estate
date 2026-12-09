@@ -36,6 +36,9 @@ export function handleEvent(e: AppEvent): void {
     case 'dev-servers-changed':
       useAppState.getState().setDevServers(e.servers);
       break;
+    case 'long-running-changed':
+      useAppState.getState().setLongRunning(e.work);
+      break;
     case 'needs-you-changed':
       useNeedsYou.getState().setItems(e.items);
       break;
@@ -76,7 +79,7 @@ export function handleEvent(e: AppEvent): void {
 export function connect(): () => void {
   const off = estate.onEvent(handleEvent);
   void attempt(async () => {
-    const [rooms, load, agents, logins, terminals, devServers, needsYou, issueTimes, update] =
+    const [rooms, load, agents, logins, terminals, devServers, longRunning, needsYou, issueTimes, update] =
       await Promise.all([
         estate.invoke('rooms.list', {}),
         estate.invoke('rooms.load', {}),
@@ -84,6 +87,7 @@ export function connect(): () => void {
         estate.invoke('engines.loginStatus', {}),
         estate.invoke('terminal.list', {}),
         estate.invoke('devServers.list', {}),
+        estate.invoke('agents.longRunning', {}),
         estate.invoke('needsYou.list', {}),
         estate.invoke('time.list', {}),
         estate.invoke('updates.status', {}),
@@ -94,6 +98,7 @@ export function connect(): () => void {
     useNeedsYou.getState().setItems(needsYou);
     useAppState.getState().setTerminals(terminals);
     useAppState.getState().setDevServers(devServers);
+    useAppState.getState().setLongRunning(longRunning);
     useRooms.getState().setRooms(rooms);
     useRooms.getState().setLoad(load);
     useAgents.getState().setAgents(agents);

@@ -60,13 +60,12 @@ import {
 import { crewSize, DEFAULT_ROOM_LIMIT, issueLimitOf } from '../../shared/settings';
 import { senders } from '../../shared/senders';
 import type { TimeKeeper } from '../time/time-keeper';
+import { BackgroundWatch, CHECK_EVERY_MS, type LongRunningWork } from '../agents/background-watch';
 
 export const MAX_AGENTS_PER_GOAL = 5;
 export const MAX_FAILURES_IN_A_ROW = 3;
 /** Tasks per goal before the majordomo has to check with the person: stops hand-off loops. */
 export const MAX_TASKS_PER_GOAL = 10;
-/** How long a task waits on its agent's background work before it's reported anyway. */
-export const BACKGROUND_WAIT_CAP_MS = 30 * 60_000;
 /** Once its background work has ended, how long an agent has to pick up again on its own. */
 export const BACKGROUND_WAKE_MS = 5_000;
 
@@ -223,20 +222,25 @@ export class LeadService {
    * By agent: a task whose agent ended its turn with work still running in the
    * background (or just ended there). It stays open until a turn ends with
    * none left. `awaited`: it ended a turn waiting on that work, so it's owed a
-   * nudge if it doesn't pick up by itself once the work ends.
+   * nudge if it doesn't pick up by itself once the work ends. `reported`: the
+   * task was reported at a check while the work still ran; it's held on until
+   * the agent finishes, so the majordomo hears so once (see finished), unless
+   * `stopped` (the person or majordomo stopped the work).
    */
+  private readonly watch: BackgroundWatch;
   private holding = new Map<
     string,
     {
       delegationId: string;
       awaited: boolean;
       nudged: boolean;
-      cap: ReturnType<typeof setTimeout>;
       wake?: ReturnType<typeof setTimeout>;
+      reported?: boolean;
+      stopped?: boolean;
     }
   >();
   /**
-   * Workers whose task ended (done, at the cap, failed or cancelled), with when
+   * Workers whose task ended (done, reported at a background check, failed or cancelled), with when
    * and how. Until the person writes to one or it's handed new work, what it
    * does next (a turn it starts by itself, an error) is still that task's, and
    * goes to the majordomo: see hears.
@@ -266,17 +270,32 @@ export class LeadService {
       autoStart?: () => boolean;
       /** Agents' dev servers, for the majordomo's dev-server tools. */
       devServers?: DevServerService;
+      /** Background work still running was checked on, or stopped after a check. */
+      longRunningChanged?: () => void;
       /** Tests shorten these. */
-      waitCapMs?: number;
+      checkEveryMs?: number;
       wakeMs?: number;
     },
   ) {
+    this.watch = new BackgroundWatch({
+      agents: deps.agents,
+      checked: (work) => this.longRunning(work),
+      changed: () => deps.longRunningChanged?.(),
+      everyMs: () => this.checkEveryMs(),
+    });
     deps.agents.onTurnEnd((agentId, result) => {
       this.turnEnded(agentId, result);
       // A turn freeing can make space on its engine for a queue's head.
       this.changed();
     });
     deps.agents.onBackgroundChange((agentId) => this.backgroundChanged(agentId));
+    deps.agents.onBackgroundStopping((agentId, stopping) => {
+      const held = this.holding.get(agentId);
+      if (!held?.reported) return;
+      held.stopped = true;
+      // Still running: its end is still to be heard of.
+      stopping.catch(() => (held.stopped = false));
+    });
     deps.agents.onSessionError((agentId, message) => this.sessionFailed(agentId, message));
     deps.agents.onPermissionPrompt((p) => this.promptOpened(p));
   }
@@ -1837,7 +1856,8 @@ export class LeadService {
     if (!worker || worker.role === 'lead') return;
     const d = repos.delegations.list({ workerAgentId: agentId, status: 'running' })[0];
     if (!d) {
-      this.followedUp(worker, result);
+      if (this.holding.get(agentId)?.reported) this.reportedTurnEnded(worker, result);
+      else this.followedUp(worker, result);
       return;
     }
     // Work it left running, or that ended as the turn did: the engine starts a turn about it.
@@ -1853,7 +1873,8 @@ export class LeadService {
   }
 
   private close(d: Delegation, status: EndedStatus, after = ''): void {
-    this.letGo(d.workerAgentId);
+    const held = this.holding.get(d.workerAgentId);
+    if (!(held?.reported && held.delegationId === d.id)) this.letGo(d.workerAgentId);
     const reply = this.deps.agents.lastReply(d.workerAgentId);
     this.deps.repos.delegations.finish(d.id, status, reply || after ? `${reply ?? ''}${after}` : null);
     this.endedTask(d.workerAgentId, status);
@@ -1861,7 +1882,10 @@ export class LeadService {
     this.deps.closed?.(d.workerAgentId);
   }
 
-  /** Keeps the task open while its agent's background work runs, up to the cap. */
+  /**
+   * Keeps the task open while its agent's background work runs, up to its
+   * first check (see longRunning); past that, held on until it finishes.
+   */
   private hold(d: Delegation, worker: Agent): void {
     const { agents } = this.deps;
     const tasks = agents.backgroundTasks(worker.id);
@@ -1869,14 +1893,12 @@ export class LeadService {
     if (held) {
       held.awaited ||= tasks.length > 0;
     } else {
-      const cap = setTimeout(() => this.capReached(worker.id), this.deps.waitCapMs ?? BACKGROUND_WAIT_CAP_MS);
-      cap.unref?.();
-      this.holding.set(worker.id, { delegationId: d.id, awaited: tasks.length > 0, nudged: false, cap });
+      this.holding.set(worker.id, { delegationId: d.id, awaited: tasks.length > 0, nudged: false });
       const lead = agents.get(d.leadAgentId);
       if (lead && tasks.length) {
         agents.note(
           lead.id,
-          `${worker.name} is waiting on work it runs in the background: ${tasks.map((t) => t.description).join('; ')}. Its task stays open until that ends.`,
+          `${worker.name} is waiting on work it runs in the background: ${tasks.map((t) => t.description).join('; ')}. Its task stays open until that ends, or is reported if it's still running at the next check (every ${Math.round(this.checkEveryMs() / 60_000)} minutes from when the work started).`,
           worker.id,
         );
       }
@@ -1892,7 +1914,6 @@ export class LeadService {
   private letGo(agentId: string): void {
     const held = this.holding.get(agentId);
     if (!held) return;
-    clearTimeout(held.cap);
     if (held.wake) clearTimeout(held.wake);
     this.holding.delete(agentId);
   }
@@ -1930,13 +1951,15 @@ export class LeadService {
     // A turn of its own (whose end decides) or new background work.
     if (agents.isBusy(agentId) || agents.backgroundTasks(agentId).length) return;
     const d = repos.delegations.get(held.delegationId);
-    if (!d || d.status !== 'running') {
+    // Ended meanwhile (cancelled, say), or reported and then stopped or taken over by the person: nothing more to say.
+    if (!d || (d.status !== 'running' && (!held.reported || held.stopped || !this.endedFor(agentId)))) {
       this.letGo(agentId);
       return;
     }
     // Archived meanwhile: nothing more will come.
     if (!agents.get(agentId)) {
-      this.close(d, 'cancelled');
+      if (d.status === 'running') this.close(d, 'cancelled');
+      else this.letGo(agentId);
       return;
     }
     if (held.awaited && !held.nudged) {
@@ -1949,30 +1972,127 @@ export class LeadService {
           { from: APP_SENDER },
         )
         // It can't be told: what it said last is all there is.
-        .catch(() => this.close(d, 'done'));
+        .catch(() => this.done(d));
       return;
     }
-    this.close(d, 'done');
+    this.done(d);
   }
 
-  /** Still waiting at the cap: the majordomo hears now, with what's still running, and later of what follows. */
-  private capReached(agentId: string): void {
-    const held = this.holding.get(agentId);
-    if (!held || this.deps.agents.isClosing()) return;
-    const d = this.deps.repos.delegations.get(held.delegationId);
-    if (!d || d.status !== 'running') {
-      this.letGo(agentId);
+  /** Its agent is done with it: the task closes now, or if it was reported at a check, the majordomo hears it finished. */
+  private done(d: Delegation): void {
+    if (d.status === 'running') this.close(d, 'done');
+    else this.finished(d.workerAgentId);
+  }
+
+  /** A turn of an agent whose task was reported at a check while it still worked. */
+  private reportedTurnEnded(worker: Agent, result: TurnResult): void {
+    const held = this.holding.get(worker.id);
+    if (!held) return;
+    if (result === 'error' && !held.stopped) {
+      this.letGo(worker.id);
+      // As after any task that ended.
+      this.followedUp(worker, result);
       return;
     }
-    const still = this.deps.agents.backgroundTasks(agentId).map((t) => t.description);
-    const minutes = Math.round((this.deps.waitCapMs ?? BACKGROUND_WAIT_CAP_MS) / 60_000);
-    this.close(
-      d,
-      'done',
-      still.length
-        ? `\n\n(Reported after ${minutes} minutes of waiting. Still running in the background: ${still.join('; ')}. If it picks up again, you'll hear what it says.)`
-        : `\n\n(Reported after ${minutes} minutes of waiting.)`,
-    );
+    // Stopped: held on, silent, until it settles (a turn it starts about the stop is part of it).
+    if (result !== 'success') held.stopped = true;
+    // Work still running, or just ended (the engine starts a turn about it): what it says after.
+    const { agents } = this.deps;
+    if (
+      held.stopped ||
+      agents.backgroundTasks(worker.id).length ||
+      agents.endedBackground(worker.id).length
+    ) {
+      this.backgroundChanged(worker.id);
+      return;
+    }
+    this.finished(worker.id);
+  }
+
+  /**
+   * A task reported at a check while its agent still worked, now done (no turn
+   * under way, no background work left): the majordomo hears its final answer,
+   * once. Not if the person has written to the agent since: what it said is theirs.
+   */
+  private finished(agentId: string): void {
+    const held = this.holding.get(agentId);
+    this.letGo(agentId);
+    const { agents, repos } = this.deps;
+    const worker = agents.get(agentId);
+    const d = held && repos.delegations.get(held.delegationId);
+    const lead = d && agents.get(d.leadAgentId);
+    if (!worker || !d || !lead || !this.endedFor(agentId)) return;
+    const reply = agents.lastReply(agentId);
+    // For collect: the answer the report had is out of date.
+    if (reply) repos.delegations.setResult(d.id, reply);
+    const what = `the ${NOUN[d.phase]}${d.issue ? ` on ${d.issue.id} "${d.issue.title}"` : ''} (delegation ${d.id})`;
+    const text = [
+      `${worker.name} finished ${what}, reported earlier while its background work still ran.`,
+      reply ? reported(reply, TASK_REPORT_MAX) : '(No reply.)',
+      ...(worker.branch ? [`Branch: ${worker.branch}`] : []),
+    ].join('\n\n');
+    agents
+      .send(lead.id, text, {
+        from: worker.name,
+        fromAgentIds: [worker.id],
+        // As for a report: the person reads about the issue next.
+        onDeliver: () => {
+          if (d.issue) this.deps.time?.waitsOnPerson(d.issue);
+        },
+      })
+      .catch((err: Error) => {
+        if (agents.isClosing()) return;
+        agents.note(
+          lead.id,
+          `${worker.name} finished ${what}, but the majordomo couldn't be told: ${err.message}`,
+          worker.id,
+        );
+      });
+  }
+
+  /** Background work past a check, for the Running panel. */
+  longRunningWork(): LongRunningWork[] {
+    return this.watch.list();
+  }
+
+  private checkEveryMs(): number {
+    return this.deps.checkEveryMs ?? CHECK_EVERY_MS;
+  }
+
+  /**
+   * A worker's background work is still running at a check. A task still open
+   * on it is reported now, with what's running, and what follows is passed on
+   * later; otherwise the majordomo hears how long it has run. Nothing is stopped.
+   */
+  private longRunning(work: LongRunningWork): void {
+    const { agents, repos } = this.deps;
+    const worker = agents.get(work.agentId);
+    if (!worker) return;
+    const minutes = Math.round(work.runningMs / 60_000);
+    const what = work.tasks.join('; ');
+    const held = this.holding.get(work.agentId);
+    const d = held && !held.reported ? repos.delegations.get(held.delegationId) : undefined;
+    if (held && d?.status === 'running') {
+      // Kept on (see close), to tell the majordomo once it finishes.
+      held.reported = true;
+      this.close(
+        d,
+        'done',
+        `\n\n(Reported after ${minutes} minutes of work in the background, still running: ${what}. It isn't stopped by itself, and its time counts toward the issue until it ends; stop_background stops it. Once it finishes, you'll hear its final answer, unless it's stopped or the person writes to it first.)`,
+      );
+      return;
+    }
+    if (held && !held.reported) this.letGo(work.agentId);
+    const lead = agents.lead();
+    if (!lead) return;
+    const issue = repos.delegations.list({ workerAgentId: worker.id })[0]?.issue;
+    agents
+      .send(
+        lead.id,
+        `${worker.name}${issue ? ` (on ${issue.id} "${issue.title}")` : ''} has had work running in the background for ${minutes} minutes: ${what}. It isn't stopped by itself, and its time counts toward the issue until it ends. Check whether it's still doing something useful; if it's stuck, stop it with stop_background.`,
+        { from: APP_SENDER, fromAgentIds: [worker.id] },
+      )
+      .catch(() => undefined);
   }
 
   /**
@@ -2059,6 +2179,8 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
     // On a task still open, endedFor has nothing: a hand-out clears it before its delegation exists.
     const e = this.endedFor(agentId);
     if (!worker || worker.role === 'lead' || !e) return;
+    // Reported at a check and still being finished: this is how it ends.
+    if (this.holding.get(agentId)?.reported) this.letGo(agentId);
     this.tellLead(
       worker,
       `${worker.name}'s session failed after its task ${this.endedAs(e.status)}: ${message}`,

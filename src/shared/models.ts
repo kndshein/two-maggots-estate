@@ -132,6 +132,17 @@ export interface DayTime {
   hours: number;
 }
 
+/** Work a worker has run in the background past at least one check (ME-117). */
+export interface LongRunningWork {
+  agentId: string;
+  /** When its background work began. */
+  since: number;
+  /** How long it had run at the latest check: a whole number of check intervals. */
+  runningMs: number;
+  /** What runs, as the engine describes it. */
+  tasks: string[];
+}
+
 /** An issue's time not yet logged, for the Time tab and the chat header. */
 export interface IssueTime {
   issue: IssueRef;

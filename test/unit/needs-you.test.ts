@@ -157,7 +157,7 @@ describe('NeedsYouService', () => {
 
   describe('what a worker does after a task the majordomo handed out', () => {
     let lead: LeadService;
-    let waitCapMs: number;
+    let checkEveryMs: number;
     let majordomoId: string;
     const settle = () => new Promise((r) => setTimeout(r, 60));
     const itemsFor = (id: string) => needsYou.list().filter((i) => i.agentId === id);
@@ -187,13 +187,13 @@ describe('NeedsYouService', () => {
     };
 
     beforeEach(async () => {
-      waitCapMs = 60_000;
+      checkEveryMs = 60_000;
       lead = new LeadService({
         agents,
         repos,
         rooms: new RoomRegistry(repos.rooms),
-        get waitCapMs() {
-          return waitCapMs;
+        get checkEveryMs() {
+          return checkEveryMs;
         },
         wakeMs: 30,
       });
@@ -202,7 +202,7 @@ describe('NeedsYouService', () => {
     });
 
     it('a turn after the cap: no item, and the majordomo hears what it said', async () => {
-      waitCapMs = 40;
+      checkEveryMs = 40;
       const { pip, session } = await handOut(FAKE_PROMPTS.background);
       await ended(pip.id);
       session.finishBackground({ wake: true });
@@ -213,7 +213,7 @@ describe('NeedsYouService', () => {
     });
 
     it('a failed turn after the cap: no item, and the majordomo hears the error', async () => {
-      waitCapMs = 40;
+      checkEveryMs = 40;
       const { pip, session } = await handOut(FAKE_PROMPTS.background);
       await ended(pip.id);
       ownTurn(session, { kind: 'turn_end', result: 'error', text: 'API overloaded' });
@@ -273,7 +273,7 @@ describe('NeedsYouService', () => {
     }, 15_000);
 
     it('once the person writes to it after the cap, it’s theirs: an item, and the majordomo isn’t told', async () => {
-      waitCapMs = 40;
+      checkEveryMs = 40;
       const { pip, session } = await handOut(FAKE_PROMPTS.background);
       await ended(pip.id);
       await agents.send(pip.id, PROMPTS.hello);
