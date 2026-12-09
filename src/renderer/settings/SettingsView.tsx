@@ -19,9 +19,11 @@ import {
 } from '../../shared/settings';
 import { estate } from '../estate';
 import { PERMISSION_LABEL } from '../status';
-import { attempt } from '../store/app';
+import { attempt, useAppState } from '../store/app';
 import { useRooms } from '../store/rooms';
 import { saveSetting, useSettings } from '../store/settings';
+import { canCheck, checkForUpdate, useRestartToUpdate } from '../update-actions';
+import type { UpdateStatus } from '../../shared/ipc';
 
 // One section per area. Later ones (theme, Lobby retention) go in the same list.
 function Section({ title, intro, children }: { title: string; intro?: ReactNode; children: ReactNode }) {
@@ -292,6 +294,76 @@ function DoNotDisturbHours({ value }: { value: DoNotDisturb }) {
   );
 }
 
+const megabytes = (bytes: number) => Math.round(bytes / 1_000_000);
+
+/** The line under the version: what the last check found, or what's happening now. */
+function updateLine(u: UpdateStatus): string {
+  switch (u.state) {
+    case 'off':
+      return 'Updates only work in the installed app.';
+    case 'idle':
+      return 'Not checked yet.';
+    case 'checking':
+      return 'Checking GitHub for a newer version…';
+    case 'up-to-date':
+      return `You're on the newest version (checked at ${new Date(u.checkedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}).`;
+    case 'downloading':
+      return `Downloading v${u.version}…`;
+    case 'ready':
+      return `v${u.version} is downloaded and ready.`;
+    case 'failed':
+      return u.error;
+  }
+}
+
+/** Shows without settings: it doesn't use them. */
+function Updates() {
+  const update = useAppState((s) => s.update);
+  const { restarting, restart } = useRestartToUpdate();
+  if (!update) return null;
+  return (
+    <Section title="Updates">
+      <div className="settings-row">
+        <span className="update-version">Version {update.current}</span>
+        <span className={`settings-note ${update.state === 'failed' ? 'error' : ''}`} role="status">
+          {updateLine(update)}
+        </span>
+      </div>
+      {update.state === 'downloading' && (
+        <div className="settings-row">
+          <progress
+            className="update-progress"
+            value={update.received}
+            max={update.total}
+            aria-label={`Downloading v${update.version}`}
+          />
+          <span className="settings-note">
+            {megabytes(update.received)} of {megabytes(update.total)} MB
+          </span>
+        </div>
+      )}
+      {canCheck(update) && (
+        <div className="settings-row">
+          <button className="btn small" onClick={() => void checkForUpdate()}>
+            {update.state === 'failed' ? 'Try again' : 'Update now'}
+          </button>
+        </div>
+      )}
+      {update.state === 'ready' && (
+        <div className="settings-row">
+          <button className="btn small primary" disabled={restarting} onClick={restart}>
+            {restarting ? 'Restarting…' : 'Restart to update'}
+          </button>
+          <span className="settings-note">
+            Restarting stops any agent mid-task, as quitting does (it asks first if any are). Or quit as
+            usual: the next start is the new version.
+          </span>
+        </div>
+      )}
+    </Section>
+  );
+}
+
 function Sections({ settings }: { settings: Settings }) {
   return (
     <>
@@ -340,6 +412,7 @@ export function SettingsView() {
         <h2>Settings</h2>
         <span className="settings-note">Changes save as you make them.</span>
       </header>
+      <Updates />
       {settings ? <Sections settings={settings} /> : <p className="settings-note">Loading…</p>}
     </section>
   );

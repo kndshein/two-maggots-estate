@@ -1355,6 +1355,10 @@ code.branch {
 .settings-row > label:first-child {
   min-width: 110px;
 }
+/* A long note beside it would otherwise squeeze a button onto two lines. */
+.settings-row > .btn {
+  flex-shrink: 0;
+}
 .settings-row.dnd {
   gap: 6px;
 }
@@ -1370,6 +1374,13 @@ code.branch {
 .settings-note {
   color: var(--ink-soft);
   font-size: 13px;
+}
+.update-version {
+  min-width: 110px;
+}
+.update-progress {
+  width: 260px;
+  accent-color: var(--leaf);
 }
 
 /* Time tab */

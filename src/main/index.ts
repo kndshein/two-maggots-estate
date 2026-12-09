@@ -99,7 +99,7 @@ function run(): void {
       .catch((err) => console.error('[estate] could not resend to the majordomo', err));
 
     createWindow();
-    startUpdates(() => core?.hub.publish({ type: 'update-ready' }));
+    startUpdates((status) => core?.hub.publish({ type: 'update-status', status }));
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });

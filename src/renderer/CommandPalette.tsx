@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { freshSession } from './chat/agent-actions';
 import { matches } from './palette-match';
 import { useAgents } from './store/agents';
+import { useAppState } from './store/app';
 import { useRooms } from './store/rooms';
 import { useView } from './store/view';
+import { canCheck, checkForUpdate, restartToUpdate } from './update-actions';
 
 interface Command {
   label: string;
@@ -11,7 +13,7 @@ interface Command {
   run(): void;
 }
 
-/** Ctrl+K: jump to an agent or a panel, add a room or an agent, or start the Majordomo fresh. */
+/** Ctrl+K: jump to an agent or a panel, add a room or an agent, start the Majordomo fresh, or update the app. */
 export function CommandPalette() {
   const open = useView((s) => s.palette);
   const setPalette = useView((s) => s.setPalette);
@@ -34,6 +36,8 @@ function Palette({ onClose }: { onClose: () => void }) {
   const agents = useAgents((s) => s.agents);
   const select = useAgents((s) => s.select);
   const rooms = useRooms((s) => s.rooms);
+  const updateReady = useAppState((s) => s.update?.state === 'ready');
+  const updateCheckable = useAppState((s) => canCheck(s.update));
   const { show, add } = useView.getState();
   const [query, setQuery] = useState('');
   const [at, setAt] = useState(0);
@@ -60,6 +64,22 @@ function Palette({ onClose }: { onClose: () => void }) {
       { label: 'Needs you', hint: 'Panel', run: () => show('needs-you') },
       { label: 'Time', hint: 'Panel', run: () => show('time') },
       { label: 'Settings', hint: 'Panel · Ctrl+,', run: () => show('settings') },
+      // Settings shows how the check and download go.
+      ...(updateCheckable
+        ? [
+            {
+              label: 'Update now',
+              hint: 'Action',
+              run: () => {
+                show('settings');
+                void checkForUpdate();
+              },
+            },
+          ]
+        : []),
+      ...(updateReady
+        ? [{ label: 'Restart to update', hint: 'Action', run: () => void restartToUpdate() }]
+        : []),
       { label: 'Add a room', hint: 'Action', run: () => add({ kind: 'room' }) },
       ...rooms.map((r) => ({
         label: `Add an agent to ${r.name}`,
@@ -70,7 +90,7 @@ function Palette({ onClose }: { onClose: () => void }) {
         },
       })),
     ];
-  }, [agents, rooms, select, show, add]);
+  }, [agents, rooms, updateReady, updateCheckable, select, show, add]);
 
   const shown = commands.filter((c) => matches(`${c.label} ${c.hint ?? ''}`, query));
   const current = Math.min(at, Math.max(0, shown.length - 1));

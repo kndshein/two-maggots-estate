@@ -1,14 +1,15 @@
 import { useEffect, useState } from 'react';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
+import { useRestartToUpdate } from './update-actions';
 import { loginEntry, loginLabel, loginTooltip, nextReset } from './usage-format';
 
 export function StatusBar() {
   const logins = useAppState((s) => s.logins);
   const setLogins = useAppState((s) => s.setLogins);
-  const updateReady = useAppState((s) => s.updateReady);
+  const updateReady = useAppState((s) => s.update?.state === 'ready');
   const [checking, setChecking] = useState(false);
-  const [restarting, setRestarting] = useState(false);
+  const { restarting, restart } = useRestartToUpdate();
   // Main leaves out limits that had already reset when it sent them; this
   // drops the ones that reset while shown, even if nothing else changes.
   const [now, setNow] = useState(() => Date.now());
@@ -58,14 +59,9 @@ export function StatusBar() {
       {updateReady && (
         <button
           className="update-ready"
-          title="Restarts into the new version. Like quitting, it stops any agent mid-reply. Or quit as usual: the next start is the new version."
+          title="Restarts into the new version. Like quitting, it stops any agent mid-task (it asks first if any are). Or quit as usual: the next start is the new version."
           disabled={restarting}
-          onClick={() => {
-            setRestarting(true);
-            void attempt(() => estate.invoke('updates.restart', {})).then((ok) => {
-              if (ok === undefined) setRestarting(false);
-            });
-          }}
+          onClick={restart}
         >
           {restarting ? 'Restarting…' : '↑ Restart to update'}
         </button>

@@ -130,8 +130,9 @@ export const schemas = {
   /** Only the person's settings: the value is checked against the setting's own type in main. */
   'settings.set': z.object({ key: z.enum(SETTING_KEYS), value: z.unknown() }),
   'system.pickFolder': z.object({ title: z.string().max(200).optional() }),
-  /** Whether a new version is downloaded and waiting for a restart. */
-  'updates.ready': z.object({}),
+  'updates.status': z.object({}),
+  /** Checks GitHub for a newer release now, and downloads it if there is one. */
+  'updates.check': z.object({}),
   'updates.restart': z.object({}),
 } as const;
 
@@ -196,7 +197,8 @@ export interface Outputs {
   'settings.list': Settings;
   'settings.set': void;
   'system.pickFolder': string | null;
-  'updates.ready': boolean;
+  'updates.status': UpdateStatus;
+  'updates.check': void;
   'updates.restart': void;
 }
 
@@ -230,8 +232,24 @@ export type AppEvent =
   | { type: 'open-agent'; agentId: string }
   /** Show the Needs-you panel (the app was launched again, e.g. from a notification). */
   | { type: 'show-needs-you' }
-  /** A new version is downloaded: restarting starts it. */
-  | { type: 'update-ready' };
+  | { type: 'update-status'; status: UpdateStatus };
+
+/** Where updating stands, for Settings and the status bar. */
+export type UpdateState =
+  /** Not the installed Windows app (`npm start`): it never checks. */
+  | { state: 'off' }
+  /** Not checked yet since the app started. */
+  | { state: 'idle' }
+  | { state: 'checking' }
+  | { state: 'up-to-date'; checkedAt: number }
+  /** `received` and `total` are bytes of the update package. */
+  | { state: 'downloading'; version: string; received: number; total: number }
+  /** Downloaded: restarting starts it (or the next start does). */
+  | { state: 'ready'; version: string }
+  | { state: 'failed'; error: string };
+
+/** `current`: the version running now. */
+export type UpdateStatus = { current: string } & UpdateState;
 
 /** A terminal running an agent's session. */
 export interface OpenTerminal {
