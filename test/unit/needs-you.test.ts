@@ -236,24 +236,73 @@ describe('NeedsYouService', () => {
     expect(kinds()).toEqual(['plans']);
   });
 
+  const issue = { id: 'GRN-42', title: 'Build header', url: 'https://linear.app/x/issue/GRN-42' };
+  const other = { id: 'GRN-43', title: 'Build footer', url: 'https://linear.app/x/issue/GRN-43' };
+  const handOut = (workerAgentId: string, on: typeof issue) =>
+    repos.delegations.create({ leadAgentId: 'lead', workerAgentId, goalId: 'g', task: 'Do it', issue: on });
+  const tidies = () => needsYou.list().filter((i) => i.kind === 'tidy');
+
   it('replaces the tidy-up offer when an issue is done again', async () => {
     const pip = await agents.create({ roomId, name: 'Pip' });
-    const issue = { id: 'GRN-42', title: 'Build header', url: 'https://linear.app/x/issue/GRN-42' };
-    needsYou.offerTidy(issue, [pip.id]);
-    needsYou.offerTidy(issue, [pip.id]);
+    handOut(pip.id, issue);
+    needsYou.offerTidy(issue);
+    needsYou.offerTidy(issue);
     expect(kinds()).toEqual(['tidy']);
-    needsYou.offerTidy(issue, []);
+    // Since moved on to another issue: nothing to offer for this one.
+    handOut(pip.id, other);
+    needsYou.offerTidy(issue);
     expect(kinds()).toEqual([]);
   });
 
   it("offers to archive an issue's agents once it's done, without a notification", async () => {
     const pip = await agents.create({ roomId, name: 'Pip' });
-    const issue = { id: 'GRN-42', title: 'Build header', url: 'https://linear.app/x/issue/GRN-42' };
-    needsYou.offerTidy(issue, [pip.id]);
+    const moss = await agents.create({ roomId, name: 'Moss' });
+    handOut(pip.id, issue);
+    handOut(moss.id, other);
+    needsYou.offerTidy(issue);
     expect(needsYou.list()).toEqual([expect.objectContaining({ kind: 'tidy', issue, agentIds: [pip.id] })]);
     expect(notices).toEqual([]);
     needsYou.dismiss(needsYou.list()[0]!.id);
     expect(kinds()).toEqual([]);
+  });
+
+  it('drops an agent from the offer when it gets new work, and closes the offer when none are left', async () => {
+    const pip = await agents.create({ roomId, name: 'Pip' });
+    const moss = await agents.create({ roomId, name: 'Moss' });
+    handOut(pip.id, issue);
+    handOut(moss.id, issue);
+    needsYou.offerTidy(issue);
+    expect(tidies()).toEqual([expect.objectContaining({ agentId: pip.id, agentIds: [pip.id, moss.id] })]);
+
+    // The majordomo hands Pip a task on another issue.
+    handOut(pip.id, other);
+    events = [];
+    await agents.send(pip.id, PROMPTS.hello, { from: 'Majordomo' });
+    // Shown under the agent still in it.
+    expect(tidies()).toEqual([expect.objectContaining({ agentId: moss.id, agentIds: [moss.id] })]);
+    expect(events.some((e) => e.type === 'needs-you-changed')).toBe(true);
+
+    // The person writes to Moss directly: that's new work too.
+    await agents.send(moss.id, PROMPTS.hello);
+    expect(tidies()).toEqual([]);
+  });
+
+  it('drops agents with newer tasks from offers left over from before a restart', async () => {
+    const pip = await agents.create({ roomId, name: 'Pip' });
+    const moss = await agents.create({ roomId, name: 'Moss' });
+    handOut(pip.id, issue);
+    handOut(moss.id, other);
+    repos.needsYou.add(pip.id, { kind: 'tidy', issue, agentIds: [pip.id, moss.id] });
+    repos.needsYou.add(moss.id, { kind: 'tidy', issue: { ...issue, id: 'GRN-41' }, agentIds: [moss.id] });
+    const after = new NeedsYouService({
+      repos,
+      hub,
+      agents,
+      notify: () => undefined,
+      dnd: () => settings.get('notify.dnd'),
+    });
+    expect(after.list()).toEqual([expect.objectContaining({ kind: 'tidy', issue, agentIds: [pip.id] })]);
+    after.close();
   });
 
   it('drops prompts and questions left over from before a restart', () => {

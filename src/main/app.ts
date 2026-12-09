@@ -107,22 +107,10 @@ export function createApp(opts: {
     repos,
     agents,
     hub,
-    // Its agents can go: the ones that worked on it last and aren't still at it (rework).
-    // And it's no longer in flight: its room may have space.
+    // Its agents can go. And it's no longer in flight: its room may have space.
     onDone: (issue) => {
       roomsChanged();
-      needsYou.offerTidy(
-        issue,
-        agents
-          .list()
-          .filter(
-            (a) =>
-              a.role !== 'lead' &&
-              !agents.isBusy(a.id) &&
-              repos.delegations.list({ workerAgentId: a.id })[0]?.issue?.id === issue.id,
-          )
-          .map((a) => a.id),
-      );
+      needsYou.offerTidy(issue);
     },
   });
   const lead = new LeadService({
