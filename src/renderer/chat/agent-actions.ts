@@ -1,5 +1,5 @@
 // Agent actions used from more than one place: the chat header, the command
-// palette and the Needs-you tidy-up after an issue is done.
+// palette and the Needs-you offer to archive a room's agents beyond its crew.
 
 import type { Agent } from '../../shared/models';
 import { estate } from '../estate';

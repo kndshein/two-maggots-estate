@@ -107,10 +107,10 @@ export function createApp(opts: {
     repos,
     agents,
     hub,
-    // Its agents can go. And it's no longer in flight: its room may have space.
-    onDone: (issue) => {
+    // It's no longer in flight: its room may have space, and agents to spare.
+    onDone: () => {
       roomsChanged();
-      needsYou.offerTidy(issue);
+      void needsYou.reviewCrew(true);
     },
   });
   const lead = new LeadService({
@@ -122,6 +122,9 @@ export function createApp(opts: {
     plansComing: (id, task) => needsYou.plansComing(id, task),
     issueLimit: () => settings.get('rooms.issueLimit'),
     changed: () => roomsChanged(),
+    released: () => void needsYou.reviewCrew(true),
+    closed: (agentId) => needsYou.reviewCrewOf(agentId, true),
+    autoStart: () => settings.get('rooms.autoStartQueued'),
   });
   /**
    * Issues in flight, a queue, or space for one may have changed: the window
@@ -142,12 +145,14 @@ export function createApp(opts: {
       e.type === 'terminals-changed'
     )
       roomsChanged();
+    if (e.type === 'settings-changed' && e.key === 'rooms.autoStartQueued') lead.autoStartChanged();
   });
   agents.setLeadTools(() => lead.tools());
   agents.setLeadBriefing(() => lead.briefing());
   agents.ensureLead();
   // Queued work survives a restart: tell the majordomo about any that could start now.
   roomsChanged();
+  void needsYou.watchCrew({ rooms: () => rooms.list(), spare: (id) => lead.spareIn(id) });
 
   const terminals: TerminalService = new TerminalService({
     agents,

@@ -3,7 +3,7 @@ import { createRepos, openDatabase } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
 import { SettingsService } from '../../src/core/settings/settings-service';
 import { schemas, type AppEvent } from '../../src/shared/ipc';
-import { DEFAULT_DND, DEFAULT_ENGINE_CAP, SETTING_KEYS } from '../../src/shared/settings';
+import { crewSize, DEFAULT_DND, DEFAULT_ENGINE_CAP, SETTING_KEYS } from '../../src/shared/settings';
 
 function setup() {
   const repos = createRepos(openDatabase(':memory:'));
@@ -19,6 +19,7 @@ describe('SettingsService', () => {
     expect(settings.all()).toEqual({
       'engines.claude.concurrency': DEFAULT_ENGINE_CAP,
       'engines.antigravity.concurrency': DEFAULT_ENGINE_CAP,
+      'rooms.autoStartQueued': false,
       'rooms.issueLimit': 2,
       'agents.permissionMode': 'auto',
       'majordomo.model': 'default',
@@ -76,5 +77,12 @@ describe('SettingsService', () => {
     for (const key of SETTING_KEYS) {
       expect(schemas['settings.set'].safeParse({ key, value: 1 }).success).toBe(true);
     }
+  });
+
+  it("sizes a room's crew from its limit: a Claude agent per issue, one of any other engine, none without a limit", () => {
+    expect(crewSize({ issueLimit: null }, 'claude', 3)).toBe(3);
+    expect(crewSize({ issueLimit: 1 }, 'claude', 3)).toBe(1);
+    expect(crewSize({ issueLimit: 4 }, 'antigravity', 3)).toBe(1);
+    expect(crewSize({ issueLimit: 0 }, 'claude', 3)).toBeNull();
   });
 });

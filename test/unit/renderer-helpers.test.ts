@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { languageOf } from '../../src/renderer/chat/highlight';
-import { tidyAgents } from '../../src/renderer/needs-you/tidy';
+import { crewAgents } from '../../src/renderer/needs-you/crew';
 import { matches } from '../../src/renderer/palette-match';
 import type { Agent } from '../../src/shared/models';
 
@@ -44,21 +44,18 @@ describe("the Needs-you card's archive offer", () => {
     agentId: 'pip',
     createdAt: 0,
     resolvedAt: null,
-    kind: 'tidy' as const,
-    issue: { id: 'GRN-42', title: 'Build header', url: 'https://linear.app/x/issue/GRN-42' },
-    agentIds: ['pip', 'moss', 'fern', 'reed', 'gone'],
+    kind: 'crew' as const,
+    room: { id: 'r', name: 'Garden' },
+    agentIds: ['moss', 'pip', 'reed', 'gone'],
   };
 
-  it('leaves out agents that are working, on a newer task, archived, or not looked up yet', () => {
+  it("leaves out agents that are working or archived, in the offer's order", () => {
     const agents = [
       agent('pip', 'idle'),
-      agent('moss', 'thinking'),
-      agent('fern', 'idle'),
+      agent('moss', 'idle'),
       agent('reed', 'waiting_background'),
       agent('wren', 'idle'),
     ];
-    const issues = { pip: 'GRN-42', moss: 'GRN-42', fern: 'GRN-43', reed: 'GRN-42', wren: 'GRN-42' };
-    expect(tidyAgents(item, agents, issues).map((a) => a.id)).toEqual(['pip']);
-    expect(tidyAgents(item, agents, {})).toEqual([]);
+    expect(crewAgents(item, agents).map((a) => a.id)).toEqual(['moss', 'pip']);
   });
 });

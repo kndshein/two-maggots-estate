@@ -7,12 +7,16 @@
 // Kept quiet on purpose: no "finished" item for an agent the person is looking
 // at, and none (nor errors) for work the majordomo handed out: it hears about
 // those itself and reports back.
+//
+// It also offers, one card per room, to archive the agents a room has beyond
+// its crew (LeadService.spareIn), without a notification: see reviewCrew.
 
 import { APP_SENDER, type AgentManager } from '../agents/agent-manager';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
+import { uncommittedFiles } from '../rooms/worktrees';
 import type { AppEvent } from '../../shared/ipc';
-import type { DoNotDisturb, IssueRef, NeedsYouItem, NeedsYouPayload } from '../../shared/models';
+import type { Agent, DoNotDisturb, NeedsYouItem, NeedsYouPayload, Room } from '../../shared/models';
 import { inDoNotDisturb } from '../../shared/settings';
 import { plainText } from './plain-text';
 
@@ -35,6 +39,18 @@ const cut = (t: string, n: number) => {
   return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 };
 
+type CrewItem = NeedsYouItem & { kind: 'crew' };
+
+/** What reviewCrew needs from the rest of the app. */
+export interface CrewWatch {
+  rooms: () => Room[];
+  /** LeadService.spareIn. */
+  spare: (roomId: string) => Array<{ surplus: number; agents: Agent[] }>;
+}
+
+/** Kinds that show the person hasn't seen what an agent said or asked yet. */
+const UNSEEN: ReadonlySet<NeedsYouItem['kind']> = new Set(['permission', 'question', 'error', 'done']);
+
 export class NeedsYouService {
   private viewing: { agentId: string | null; focused: boolean } = { agentId: null, focused: false };
   private answers = new Map<string, (answer: string) => void>();
@@ -43,6 +59,15 @@ export class NeedsYouService {
   /** Agents whose reply under way compares plans, with what for. */
   private comparing = new Map<string, string>();
   private timer: ReturnType<typeof setInterval> | undefined;
+  private crew: CrewWatch | undefined;
+  /** Per room, the latest crew review: an earlier one still checking worktrees gives way to it. */
+  private crewReviews = new Map<string, number>();
+  /** Rooms whose crew review may open an offer: kept until a review gets to the end. */
+  private crewOpening = new Set<string>();
+  /** Agents with a terminal open, to tell when one closes. */
+  private inTerminal = new Set<string>();
+  /** Each room's own limit, to tell when one changes. */
+  private roomLimits = new Map<string, number | null>();
 
   constructor(
     private readonly deps: {
@@ -58,14 +83,15 @@ export class NeedsYouService {
     // Nothing is live after a restart: open prompts and questions can't be answered any more.
     const stale = deps.repos.needsYou.open().filter((i) => i.kind === 'permission' || i.kind === 'question');
     deps.repos.needsYou.resolve(stale.map((i) => i.id));
-    // Offers made before agents got new work (or by a version that didn't track it) lose those agents.
-    for (const item of this.list()) {
-      if (item.kind === 'tidy') this.keepInTidy(item, (id) => this.tidyable(id, item.issue.id));
-    }
     deps.hub.subscribe((e) => this.handle(e));
-    // A reply that ended without a turn_end event (its session crashed or stopped)
-    // wasn't the comparison either: don't let a later reply pass for it.
-    deps.agents.onTurnEnd((agentId) => this.comparing.delete(agentId));
+    deps.agents.onTurnEnd((agentId) => {
+      // A reply that ended without a turn_end event (its session crashed or stopped)
+      // wasn't the comparison either: don't let a later reply pass for it.
+      this.comparing.delete(agentId);
+      // The person's own chat with it. A task handed out ends later, when LeadService closes it
+      // (after any background work), and that reviews it again.
+      this.reviewCrewOf(agentId, true);
+    });
     this.timer = setInterval(() => this.flushHeld(), 60_000);
     this.timer.unref?.();
   }
@@ -80,12 +106,23 @@ export class NeedsYouService {
     if (agentId && focused) this.seen(agentId);
   }
 
-  /** Clears a finished, error or plans item. Prompts and questions need an answer instead. */
+  /**
+   * Clears a finished, error or plans item, or keeps a crew's agents (no new
+   * offer until another is spare). Prompts and questions need an answer instead.
+   */
   dismiss(id: string): void {
     const item = this.deps.repos.needsYou.get(id);
     if (!item || item.resolvedAt) return;
     if (item.kind === 'permission' || item.kind === 'question') {
       throw new Error('That needs an answer, not a dismissal.');
+    }
+    if (item.kind === 'crew') {
+      this.deps.repos.needsYou.update(item.id, item.agentId, {
+        kind: 'crew',
+        room: item.room,
+        agentIds: item.agentIds,
+        kept: true,
+      });
     }
     this.resolve([id]);
   }
@@ -117,6 +154,33 @@ export class NeedsYouService {
     // Hours that ended early (or were turned off): the summary of what was held goes now.
     if (e.type === 'settings-changed') {
       if (e.key === 'notify.dnd') this.flushHeld();
+      // The crew a room keeps follows its limit.
+      if (e.key === 'rooms.issueLimit') void this.reviewCrew(true);
+      return;
+    }
+    if (e.type === 'rooms-changed') {
+      // A room's own limit changed: its crew may have changed. A room removed takes its offer with it.
+      const changed = e.rooms.filter(
+        (r) => this.roomLimits.has(r.id) && this.roomLimits.get(r.id) !== r.issueLimit,
+      );
+      this.noteLimits(e.rooms);
+      for (const r of changed) void this.reviewCrew(true, r.id);
+      for (const i of this.crewItems())
+        if (!e.rooms.some((r) => r.id === i.room.id)) void this.reviewCrew(false, i.room.id);
+      return;
+    }
+    if (e.type === 'agents-changed') {
+      // Made (by hand, say) or archived: an offer only narrows, so making one never brings one up.
+      for (const id of new Set(this.crewItems().map((i) => i.room.id))) void this.reviewCrew(false, id);
+      return;
+    }
+    if (e.type === 'terminals-changed') {
+      const open = new Set(e.terminals.map((t) => t.agentId));
+      const closed = [...this.inTerminal].filter((id) => !open.has(id));
+      const opened = [...open].filter((id) => !this.inTerminal.has(id));
+      this.inTerminal = open;
+      for (const id of closed) this.reviewCrewOf(id, true);
+      for (const id of opened) this.reviewCrewOf(id, false);
       return;
     }
     if (e.type === 'permission-resolved') {
@@ -128,12 +192,17 @@ export class NeedsYouService {
       return;
     }
     // New work for an agent (a task handed out, or the person writing to it): archiving it
-    // would cut that off, so it leaves the offers to archive it. Not the app's nudge to
+    // would cut that off, so it leaves the offer to archive it, now. Not the app's nudge to
     // carry on after background work: that's still the old task.
     if (e.type === 'message' && e.message.body.type === 'user' && e.message.body.from !== APP_SENDER) {
       const { agentId } = e.message;
-      for (const item of this.list()) {
-        if (item.kind === 'tidy') this.keepInTidy(item, (id) => id !== agentId);
+      for (const item of this.crewItems()) {
+        if (item.agentIds.includes(agentId))
+          this.offerCrew(
+            item.room.id,
+            item.agentIds.filter((id) => id !== agentId),
+            false,
+          );
       }
     }
     // Writing to the majordomo answers plans it's waiting on (to choose one, or ask
@@ -196,45 +265,122 @@ export class NeedsYouService {
   }
 
   /**
-   * An issue is done: offers to archive the agents that worked on it last and
-   * aren't still at it (rework). Quietly: nothing is waiting on them.
+   * Starts offering to archive agents rooms can spare, and checks every room
+   * now (as on startup). LeadService comes after this service, so it's wired
+   * in here.
    */
-  offerTidy(issue: IssueRef): void {
-    // Done again (after rework): this offer replaces the last one for the issue.
-    const old = this.list().filter((i) => i.kind === 'tidy' && i.issue.id === issue.id);
-    this.resolve(
-      old.map((i) => i.id),
-      false,
-    );
-    const agentIds = this.deps.agents
-      .list()
-      .filter((a) => this.tidyable(a.id, issue.id))
-      .map((a) => a.id);
-    const [first] = agentIds;
-    if (first) this.add(first, { kind: 'tidy', issue, agentIds }, false);
-    else if (old.length) this.publish();
+  watchCrew(crew: CrewWatch): Promise<void> {
+    this.crew = crew;
+    this.noteLimits(crew.rooms());
+    return this.reviewCrew(true);
   }
 
-  /** Whether an archive offer for the issue may list the agent: idle, with that issue its latest task. */
-  private tidyable(agentId: string, issueId: string): boolean {
-    // get() leaves out archived agents.
-    const agent = this.deps.agents.get(agentId);
-    return (
-      agent?.role === 'worker' &&
-      !this.deps.agents.isBusy(agentId) &&
-      this.deps.repos.delegations.list({ workerAgentId: agentId })[0]?.issue?.id === issueId
-    );
+  /**
+   * Checks a room's agents (every room's, without one) against its crew, for
+   * the card offering to archive the ones it can spare (LeadService.spareIn):
+   * as many as it has over its crew, clean worktrees first, then the least
+   * recently used, leaving out any with something the person hasn't seen yet
+   * (a prompt, question, error or reply). One card per room, under its first
+   * agent. `open`: it may bring the card up or add to it (an issue done or
+   * released, a turn or background work ending, a terminal closing, a limit
+   * changing, startup). Otherwise it only narrows or closes one (new work, an
+   * agent made or archived, a room removed), so making an agent by hand never
+   * brings one up. After the person keeps them, it doesn't come back until an
+   * agent not among those kept is spare.
+   */
+  async reviewCrew(open: boolean, roomId?: string): Promise<void> {
+    const crew = this.crew;
+    if (!crew) return;
+    const ids = roomId
+      ? [roomId]
+      : [...new Set([...crew.rooms().map((r) => r.id), ...this.crewItems().map((i) => i.room.id)])];
+    await Promise.all(ids.map((id) => this.reviewRoom(crew, id, open)));
   }
 
-  /** Narrows an archive offer to the agents that pass; closes it once none are left. */
-  private keepInTidy(item: NeedsYouItem & { kind: 'tidy' }, keep: (agentId: string) => boolean): void {
-    const agentIds = item.agentIds.filter(keep);
-    if (agentIds.length === item.agentIds.length) return;
-    const [first] = agentIds;
-    if (!first) return this.resolve([item.id]);
-    // Shown under its first agent: one that just left it mustn't head it.
-    this.deps.repos.needsYou.update(item.id, first, { kind: 'tidy', issue: item.issue, agentIds });
-    this.publish();
+  /** reviewCrew for the agent's room. */
+  reviewCrewOf(agentId: string, open: boolean): void {
+    const roomId = this.deps.agents.get(agentId)?.roomId;
+    if (roomId) void this.reviewCrew(open, roomId);
+  }
+
+  private async reviewRoom(crew: CrewWatch, roomId: string, open: boolean): Promise<void> {
+    if (open) this.crewOpening.add(roomId);
+    if (!this.crewOpening.has(roomId)) {
+      // Only narrowing (and no review that may open one is under way): the card's agents
+      // still spare, in its order, with no need to check worktrees again.
+      const current = this.crewItems().find((i) => i.room.id === roomId);
+      if (!current) return;
+      const keep = this.spare(crew, roomId).flatMap((g) =>
+        current.agentIds.filter((id) => g.agents.some((a) => a.id === id)).slice(0, g.surplus),
+      );
+      this.offerCrew(
+        roomId,
+        current.agentIds.filter((id) => keep.includes(id)),
+        false,
+      );
+      return;
+    }
+    const review = (this.crewReviews.get(roomId) ?? 0) + 1;
+    this.crewReviews.set(roomId, review);
+    const dirty = new Set<string>();
+    const checked = new Set<string>();
+    await Promise.all(
+      this.spare(crew, roomId)
+        .flatMap((g) => g.agents)
+        .map(async (a) => {
+          const files = a.worktreePath ? await uncommittedFiles(a.worktreePath).catch(() => null) : [];
+          if (files?.length !== 0) dirty.add(a.id);
+          checked.add(a.id);
+        }),
+    );
+    if (this.crewReviews.get(roomId) !== review) return;
+    const opening = this.crewOpening.delete(roomId);
+    // Checked again: any given work meanwhile drop out, and any spare only now wait for the next review.
+    const offer = this.spare(crew, roomId).flatMap((g) =>
+      g.agents
+        .filter((a) => checked.has(a.id))
+        // Stable: least recently used first among the clean ones, then the rest.
+        .sort((x, y) => Number(dirty.has(x.id)) - Number(dirty.has(y.id)))
+        .slice(0, g.surplus)
+        .map((a) => a.id),
+    );
+    this.offerCrew(roomId, offer, opening);
+  }
+
+  /** The room's spare agents, by engine, without those with something the person hasn't seen. */
+  private spare(crew: CrewWatch, roomId: string): Array<{ surplus: number; agents: Agent[] }> {
+    const unseen = new Set(this.list().flatMap((i) => (UNSEEN.has(i.kind) ? [i.agentId] : [])));
+    return crew.spare(roomId).map((g) => ({ ...g, agents: g.agents.filter((a) => !unseen.has(a.id)) }));
+  }
+
+  /** Brings up, changes or closes the room's card to offer these agents. Without `open`, only narrows it. */
+  private offerCrew(roomId: string, agentIds: string[], open: boolean): void {
+    const current = this.crewItems().find((i) => i.room.id === roomId);
+    const room = this.crew?.rooms().find((r) => r.id === roomId);
+    const ids = !room ? [] : open ? agentIds : agentIds.filter((id) => current?.agentIds.includes(id));
+    const [first] = ids;
+    if (!first) {
+      if (current) this.resolve([current.id]);
+      return;
+    }
+    if (current) {
+      if (ids.join() === current.agentIds.join()) return;
+      this.deps.repos.needsYou.update(current.id, first, { kind: 'crew', room: current.room, agentIds: ids });
+      this.publish();
+      return;
+    }
+    const kept = this.deps.repos.needsYou.lastKeptCrew(roomId)?.agentIds ?? [];
+    if (ids.every((id) => kept.includes(id))) return;
+    // Quietly: nothing is waiting on them.
+    this.add(first, { kind: 'crew', room: { id: roomId, name: (room as Room).name }, agentIds: ids }, false);
+  }
+
+  private crewItems(): CrewItem[] {
+    return this.list().filter((i): i is CrewItem => i.kind === 'crew');
+  }
+
+  private noteLimits(rooms: Room[]): void {
+    this.roomLimits = new Map(rooms.map((r) => [r.id, r.issueLimit]));
   }
 
   /** Closes the agent's open questions, telling whoever waits that no answer came. */
@@ -337,8 +483,8 @@ export class NeedsYouService {
         return { title: `${name} finished`, body: plainText(item.summary, 200) };
       case 'plans':
         return { title: 'Plans are ready', body: `Choose one for: ${oneLine(item.task, 160)}` };
-      case 'tidy':
-        return { title: `${item.issue.id} is done`, body: 'Archive the agents that worked on it?' };
+      case 'crew':
+        return { title: `${item.room.name} has agents to spare`, body: 'Archive the ones it doesn’t need?' };
     }
   }
 

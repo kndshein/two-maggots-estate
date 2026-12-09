@@ -209,8 +209,12 @@ export type NeedsYouPayload =
   | { kind: 'done'; summary: string }
   /** The majordomo compared plans and waits for the person to choose. */
   | { kind: 'plans'; task: string }
-  /** An issue is done: its agents can be archived and their worktrees removed. */
-  | { kind: 'tidy'; issue: IssueRef; agentIds: string[] };
+  /**
+   * A room has more agents than its crew needs (crewSize): these idle ones can
+   * be archived. `kept`: the person chose to keep them (set as it closes), so
+   * no new offer comes until another agent there is spare.
+   */
+  | { kind: 'crew'; room: { id: string; name: string }; agentIds: string[]; kept?: boolean };
 
 export type NeedsYouKind = NeedsYouPayload['kind'];
 

@@ -605,6 +605,19 @@ export class NeedsYouRepo {
       .run(agentId, kind, JSON.stringify(rest), id);
   }
 
+  /** The latest offer to archive a room's spare agents that the person chose to keep, if any. */
+  lastKeptCrew(roomId: string): (NeedsYouItem & { kind: 'crew' }) | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM needs_you
+         WHERE kind = 'crew' AND resolved_at IS NOT NULL
+           AND json_extract(payload_json, '$.room.id') = ? AND json_extract(payload_json, '$.kept') = 1
+         ORDER BY resolved_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(roomId) as NeedsYouRow | undefined;
+    return row && (toNeedsYou(row) as NeedsYouItem & { kind: 'crew' });
+  }
+
   /** Resolves items; returns how many were open. */
   resolve(ids: string[]): number {
     const stmt = this.db.prepare('UPDATE needs_you SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL');

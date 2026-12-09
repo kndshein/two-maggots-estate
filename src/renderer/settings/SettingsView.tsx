@@ -250,6 +250,20 @@ function MajordomoModelAndEffort({ settings }: { settings: Settings }) {
   );
 }
 
+function AutoStartQueued({ value }: { value: boolean }) {
+  return (
+    <div className="settings-row">
+      <input
+        id="rooms.autoStartQueued"
+        type="checkbox"
+        checked={value}
+        onChange={(e) => void saveSetting('rooms.autoStartQueued', e.target.checked)}
+      />
+      <label htmlFor="rooms.autoStartQueued">{SETTINGS['rooms.autoStartQueued'].label}</label>
+    </div>
+  );
+}
+
 function DoNotDisturbHours({ value }: { value: DoNotDisturb }) {
   const save = (next: DoNotDisturb) => void saveSetting('notify.dnd', next);
   return (
@@ -291,9 +305,10 @@ function Sections({ settings }: { settings: Settings }) {
       </Section>
       <Section
         title="Rooms"
-        intro="How many Linear issues can be in flight in each room: handed out as work by the Majordomo and not yet done. When a room is full, new work waits in its queue (the badge on the room in the sidebar counts it) and once there's space the Majordomo asks you in chat whether to start it. Plans, work without an issue and more work on an issue already in flight don't count. Leave a room blank to use the default, or put 0 for no limit. Lowering a limit doesn't stop work under way."
+        intro="How many issues can be in flight in each room: planned or worked on by the Majordomo's agents and not yet done (a plan with no issue counts too). When a room is full, new plans and work wait in its queue (the badge on the room in the sidebar counts it); once there's space, the Majordomo asks you in chat whether to start it, or with Start queued work automatically, the app starts it and the Majordomo tells you. Each room keeps a crew of agents for this: a Claude agent per issue it may have in flight, and one Antigravity agent; Needs you offers to archive any others once they're idle. Leave a room blank to use the default, or put 0 for no limit. Lowering a limit doesn't stop work under way."
       >
         <RoomLimits fallback={settings['rooms.issueLimit']} />
+        <AutoStartQueued value={settings['rooms.autoStartQueued']} />
       </Section>
       <Section
         title="Majordomo"
