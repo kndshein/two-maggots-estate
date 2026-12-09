@@ -23,6 +23,8 @@ export interface FakeEngineOptions {
   refuseModes?: PermissionMode[];
   /** Every send fails, as a session that has ended would. */
   failSends?: boolean;
+  /** It serves app tools to workers (as Claude does), so worker hooks add theirs. */
+  mcpTools?: boolean;
 }
 
 /** Prompts only this fake understands. */
@@ -43,6 +45,8 @@ export const FAKE_PROMPTS = {
   background: 'FAKE: start a background reviewer',
   /** Starts a reviewer in the background that ends just before the turn does. */
   backgroundEndsFirst: 'FAKE: start a quick background reviewer',
+  /** Starts a reviewer in the background, then its turn fails. */
+  backgroundThenError: 'FAKE: start a background reviewer, then fail',
   /** Reports the tokens its turn used (with a subagent's model) and a compaction. */
   tokens: 'FAKE: use some tokens',
 } as const;
@@ -54,18 +58,20 @@ export class FakeEngine implements EngineInfo {
   readonly id = 'claude' as const;
   readonly displayName = 'Fake engine';
   readonly usageNote = 'Fake usage.';
-  readonly capabilities = {
-    structuredChat: true,
-    permissionRequests: true,
-    interrupt: true,
-    resume: true,
-    mcpTools: false,
-  };
+  readonly capabilities: EngineInfo['capabilities'];
   readonly started: StartOptions[] = [];
   /** Every session it started, in order. */
   readonly sessions: FakeSession[] = [];
 
-  constructor(private readonly opts: FakeEngineOptions = {}) {}
+  constructor(private readonly opts: FakeEngineOptions = {}) {
+    this.capabilities = {
+      structuredChat: true,
+      permissionRequests: true,
+      interrupt: true,
+      resume: true,
+      mcpTools: opts.mcpTools ?? false,
+    };
+  }
 
   async checkLogin(): Promise<LoginStatus> {
     return this.opts.login ?? { ok: true, detail: 'Fake subscription' };
@@ -215,6 +221,12 @@ export class FakeSession implements AgentSession {
       this.emit({ kind: 'background', tasks: [] });
       this.emit({ kind: 'assistant_text', text: 'The quick review is done.' });
       return this.endTurn('success');
+    }
+    if (text.startsWith(FAKE_PROMPTS.backgroundThenError)) {
+      this.background = [FAKE_REVIEWER];
+      this.emit({ kind: 'background', tasks: [...this.background] });
+      this.emit({ kind: 'turn_end', result: 'error', text: 'API Error: overloaded' });
+      return this.setStatus('idle');
     }
     if (text.startsWith(FAKE_PROMPTS.background)) {
       this.background = [FAKE_REVIEWER];

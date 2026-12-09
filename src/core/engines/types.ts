@@ -90,8 +90,22 @@ export interface StartOptions {
   recapIfFresh?: string;
   /** It has the person's Harvest connector (the majordomo, which logs time); other agents don't. */
   harvest?: boolean;
-  /** App-provided tools (the majordomo's). Engines with `mcpTools` expose them to the model, allowed without asking. */
+  /**
+   * App-provided tools (the majordomo's, and a worker's dev_server). Engines
+   * with `mcpTools` expose them to the model, allowed without asking unless
+   * the tool says `ask`.
+   */
   appTools?: AppTool[];
+  /**
+   * Checked before each shell command (Bash, PowerShell) the model runs: a
+   * reason refuses it, and the model is told why. For engines with `mcpTools`.
+   */
+  shellGuard?: (command: string) => string | null;
+  /**
+   * Told about processes its session left behind (as its background work or
+   * the session itself stopped) that the engine then stopped, or couldn't.
+   */
+  onLeftovers?: (text: string) => void;
   onPermission: (req: PermissionRequest) => Promise<PermissionDecision>;
 }
 
@@ -102,6 +116,8 @@ export interface AppTool {
   input: ZodRawShape;
   /** Returns text for the model. A thrown error goes back to the model as a failed call. */
   run(args: Record<string, unknown>): Promise<string>;
+  /** Asks like any other tool (by the agent's mode) instead of running without asking. */
+  ask?: boolean;
 }
 
 export interface AgentSession {

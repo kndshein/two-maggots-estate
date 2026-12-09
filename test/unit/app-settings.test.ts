@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp, type App } from '../../src/main/app';
 import { FakeEngine } from '../fakes/fake-engine';
+import { noProcesses } from '../fakes/fake-processes';
 import { PROMPTS } from '../fakes/scripts';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
@@ -26,7 +27,7 @@ describe('Settings in the app', () => {
     dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'estate-app-settings-')));
     mkdirSync(join(dir, 'garden'));
     engine = new FakeEngine();
-    app = createApp({ dataDir: join(dir, 'data'), engines: { claude: engine } });
+    app = createApp({ dataDir: join(dir, 'data'), engines: { claude: engine }, processes: noProcesses });
     await app.refreshLogins();
     roomId = app.rooms.createWorkspaceRoom({ path: join(dir, 'garden'), name: 'Garden' }).id;
   });

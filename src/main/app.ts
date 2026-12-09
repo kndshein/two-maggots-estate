@@ -5,6 +5,10 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { AgentManager } from '../core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../core/db';
+import { DevServerService } from '../core/dev/dev-servers';
+import { Janitor } from '../core/dev/janitor';
+import { systemNode, type NodeFinder } from '../core/dev/node-versions';
+import { workerSession } from '../core/dev/worker-tools';
 import { AntigravityEngine } from '../core/engines/antigravity/engine';
 import { ClaudeEngine } from '../core/engines/claude/engine';
 import type { EngineId, EngineInfo, LoginStatus } from '../core/engines/types';
@@ -15,6 +19,7 @@ import { TimeKeeper } from '../core/time/time-keeper';
 import { realFolder, RoomRegistry } from '../core/rooms/room-registry';
 import { SettingsService } from '../core/settings/settings-service';
 import { TerminalService, type SpawnPty, type TerminalEvents } from '../core/terminal/terminal-service';
+import { sharedScanner, systemProcesses, type ProcessScanner } from '../core/util/processes';
 import type { EngineLogin } from '../shared/ipc';
 import { AVAILABLE_ENGINES } from '../shared/agent-events';
 import { engineCapKey } from '../shared/settings';
@@ -33,6 +38,7 @@ export interface App {
   needsYou: NeedsYouService;
   time: TimeKeeper;
   terminals: TerminalService;
+  devServers: DevServerService;
   logins(): EngineLogin[];
   refreshLogins(): Promise<EngineLogin[]>;
   close(): Promise<void>;
@@ -47,6 +53,10 @@ export function createApp(opts: {
   notify?: (notice: Notice) => void;
   /** Where terminal output goes (the window). */
   terminalData?: TerminalEvents['data'];
+  /** Lists processes and port owners; tests pass a fake. Default: the system's. */
+  processes?: ProcessScanner;
+  /** Finds Node installs for dev servers; tests pass a fake. */
+  node?: NodeFinder;
 }): App {
   // Full real path, so agents' worktrees and the majordomo's folder never use Windows short names.
   mkdirSync(opts.dataDir, { recursive: true });
@@ -61,8 +71,11 @@ export function createApp(opts: {
   const hub = new EventHub();
   const settings = new SettingsService({ store: repos.settings, hub });
   const rooms = new RoomRegistry(repos.rooms);
+  // One scan shared by whoever asks at once (every session stopping at quit, say).
+  const processes = sharedScanner(opts.processes ?? systemProcesses);
+  const worktreesDir = join(dataDir, 'worktrees');
   const engines: Partial<Record<EngineId, EngineInfo>> = opts.engines ?? {
-    claude: new ClaudeEngine(),
+    claude: new ClaudeEngine({ processes }),
     antigravity: new AntigravityEngine(),
   };
   const loginBoard = new Logins({
@@ -77,7 +90,7 @@ export function createApp(opts: {
     hub,
     engines,
     loginStatus: (engine): LoginStatus | undefined => loginBoard.get(engine),
-    worktreesDir: join(dataDir, 'worktrees'),
+    worktreesDir,
     leadDir: join(dataDir, 'majordomo'),
     cap: (engine) => settings.engineCap(engine),
     newAgentMode: () => settings.get('agents.permissionMode'),
@@ -113,6 +126,35 @@ export function createApp(opts: {
       void needsYou.reviewCrew(true);
     },
   });
+  /** What the app stopped (or couldn't) of an agent's: in its chat, and to the majordomo. */
+  function report(agentId: string | null, text: string): void {
+    if (agentId && repos.agents.get(agentId)) agents.note(agentId, text);
+    lead.tellAbout(agentId, text);
+  }
+  const devServers = new DevServerService({
+    agents: { get: (id) => agents.get(id), list: () => agents.list(), roomOf: (a) => agents.roomOf(a) },
+    rooms: {
+      list: () => rooms.list(),
+      get: (id) => rooms.get(id),
+      setDevPort: (id, port) => {
+        rooms.setDevPort(id, port);
+        hub.publish({ type: 'rooms-changed', rooms: rooms.list() });
+      },
+    },
+    repo: repos.devServers,
+    scanner: processes,
+    node: opts.node ?? systemNode,
+    worktreesDir,
+    report,
+    changed: () => hub.publish({ type: 'dev-servers-changed', servers: devServers.list() }),
+  });
+  const janitor = new Janitor({
+    scanner: processes,
+    worktreesDir,
+    agents: () => repos.agents.list({ includeArchived: true }),
+    report,
+  });
+  const sweep = () => void janitor.sweep().catch((err) => console.error('[estate] sweep failed', err));
   const lead = new LeadService({
     agents,
     repos,
@@ -123,7 +165,11 @@ export function createApp(opts: {
     issueLimit: () => settings.get('rooms.issueLimit'),
     changed: () => roomsChanged(),
     released: () => void needsYou.reviewCrew(true),
-    closed: (agentId) => needsYou.reviewCrewOf(agentId, true),
+    closed: (agentId) => {
+      needsYou.reviewCrewOf(agentId, true);
+      sweep();
+    },
+    devServers,
     autoStart: () => settings.get('rooms.autoStartQueued'),
   });
   /**
@@ -147,6 +193,25 @@ export function createApp(opts: {
       roomsChanged();
     if (e.type === 'settings-changed' && e.key === 'rooms.autoStartQueued') lead.autoStartChanged();
   });
+  agents.setWorkerHooks({
+    session: (agent) => workerSession(devServers, agent, () => agents.roomOf(agent)),
+    leftovers: report,
+    aroundBranch: (agentId, fn) => devServers.around(agentId, fn),
+    releaseWorktree: async (agentId) => {
+      await devServers.stop(agentId);
+      await janitor.sweep();
+    },
+    roomRemoved: async (roomId) => {
+      await devServers.stopRoom(roomId);
+      await janitor.sweep();
+    },
+    ended: sweep,
+  });
+  // Left by a crash, or by sessions that ended while the app was closed: stopped now, and said.
+  void devServers
+    .cleanUpAfterCrash()
+    .catch((err) => console.error('[estate] dev server cleanup failed', err))
+    .then(sweep);
   agents.setLeadTools(() => lead.tools());
   agents.setLeadBriefing(() => lead.briefing());
   agents.ensureLead();
@@ -188,6 +253,7 @@ export function createApp(opts: {
     needsYou,
     time,
     terminals,
+    devServers,
     logins: () => loginBoard.list(),
     refreshLogins: () => loginBoard.refreshAll(),
     async close() {
@@ -196,6 +262,8 @@ export function createApp(opts: {
       // Before the sessions stop: agents at work count up to now.
       time.close();
       terminals.closeAll();
+      // First, and at once: a server left running would hold its port and lock its worktree.
+      devServers.stopAll();
       needsYou.close();
       await agents.shutdown();
       repos.db.close();

@@ -1,0 +1,290 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  descendants,
+  leftoversText,
+  orphansUnder,
+  parsePs,
+  parseWindowsProcesses,
+  sameProcess,
+  sharedScanner,
+  stopLeftovers,
+  STOP_IT_YOURSELF,
+  treeRoots,
+  type ProcessInfo,
+  type ProcessScanner,
+} from '../../src/core/util/processes';
+
+const WT = 'C:\\data\\worktrees';
+const p = (pid: number, ppid: number, commandLine: string, startedAt = 1_000 + pid): ProcessInfo => ({
+  pid,
+  ppid,
+  commandLine,
+  startedAt,
+});
+
+/** A machine whose processes the test changes; kill drops a pid and its tree. */
+function machine(initial: ProcessInfo[]) {
+  let list = [...initial];
+  const scanner: ProcessScanner & { scans: number } = {
+    scans: 0,
+    list() {
+      this.scans++;
+      return Promise.resolve([...list]);
+    },
+    portOwners: () => Promise.resolve([]),
+  };
+  const kill = vi.fn((pid: number) => {
+    const gone = new Set([pid, ...descendants(pid, list).map((d) => d.pid)]);
+    list = list.filter((x) => !gone.has(x.pid));
+    return Promise.resolve();
+  });
+  return {
+    scanner,
+    kill,
+    set: (l: ProcessInfo[]) => (list = l),
+  };
+}
+
+describe('process lists', () => {
+  it('reads Windows CIM output, one process or many, with or without a start time', () => {
+    expect(parseWindowsProcesses('')).toEqual([]);
+    expect(
+      parseWindowsProcesses(
+        JSON.stringify({ ProcessId: 5, ParentProcessId: 1, CommandLine: null, Started: null }),
+      ),
+    ).toEqual([{ pid: 5, ppid: 1, commandLine: '' }]);
+    const [one] = parseWindowsProcesses(
+      JSON.stringify([
+        { ProcessId: 7, ParentProcessId: 5, CommandLine: 'node x', Started: '2026-12-01T10:00:00.0000000Z' },
+      ]),
+    );
+    expect(one).toEqual({
+      pid: 7,
+      ppid: 5,
+      commandLine: 'node x',
+      startedAt: Date.parse('2026-12-01T10:00:00Z'),
+    });
+  });
+
+  it('reads ps output, with days in the elapsed time, and skips lines it can’t read', () => {
+    const now = 10_000_000;
+    const list = parsePs(
+      ['  12     1       05:03 node a.js', '13 12 1-02:00:01 /bin/sh -c x', 'garbage'].join('\n'),
+      now,
+    );
+    expect(list).toEqual([
+      { pid: 12, ppid: 1, startedAt: now - 303_000, commandLine: 'node a.js' },
+      { pid: 13, ppid: 12, startedAt: now - (86_400 + 7_201) * 1000, commandLine: '/bin/sh -c x' },
+    ]);
+  });
+
+  it('walks descendants at any depth, ignoring a process that names itself its parent', () => {
+    const list = [p(1, 0, 'root'), p(2, 1, 'a'), p(3, 2, 'b'), p(4, 4, 'self'), p(5, 9, 'other')];
+    expect(descendants(1, list).map((x) => x.pid)).toEqual([2, 3]);
+    expect(descendants(4, list)).toEqual([]);
+  });
+
+  it('keeps only the top of each tree', () => {
+    const list = [p(1, 0, 'a'), p(2, 1, 'b'), p(3, 2, 'c'), p(9, 0, 'd')];
+    expect(treeRoots([list[1]!, list[2]!, list[3]!], list).map((x) => x.pid)).toEqual([2, 9]);
+  });
+});
+
+describe('orphans under the worktrees', () => {
+  const vite = (pid: number, ppid: number, started?: number) =>
+    p(pid, ppid, `node ${WT}\\r1\\pip\\node_modules\\vite\\bin\\vite.js`, started);
+
+  it('finds a server whose shell and npm are gone, from its topmost launcher', () => {
+    const list = [
+      p(100, 50, 'cmd.exe /d /s /c npm run dev'), // 50 is gone
+      p(
+        101,
+        100,
+        `"C:\\Program Files\\nodejs\\node.exe" C:\\npm\\node_modules\\npm\\bin\\npm-cli.js run dev`,
+      ),
+      vite(102, 101),
+    ];
+    expect(orphansUnder(WT, list).map((x) => x.pid)).toEqual([100]);
+  });
+
+  it('leaves one the app, a terminal or a Claude Code session still runs', () => {
+    const list = [
+      p(10, 0, 'C:\\Estate\\Two Maggots Estate.exe'),
+      p(11, 10, 'cmd.exe /c npm run dev'),
+      vite(12, 11),
+    ];
+    expect(orphansUnder(WT, list)).toEqual([]);
+  });
+
+  it('counts a parent Windows gave a reused pid as gone', () => {
+    const list = [p(10, 0, 'C:\\Estate\\Two Maggots Estate.exe', 5_000), vite(12, 10, 1_000)];
+    expect(orphansUnder(WT, list).map((x) => x.pid)).toEqual([12]);
+  });
+
+  it('ignores processes outside the worktrees, and a folder that only starts the same', () => {
+    const list = [
+      p(12, 3, 'node C:\\data\\worktrees-old\\x\\vite.js'),
+      p(13, 3, 'node C:\\elsewhere\\vite.js'),
+    ];
+    expect(orphansUnder(WT, list)).toEqual([]);
+  });
+
+  it('counts a parent off Windows that is init, launchd or a systemd --user subreaper as gone', () => {
+    const list = [
+      p(1, 0, '/sbin/launchd'),
+      p(40, 1, '/bin/sh -c npm run dev'),
+      vite(41, 40),
+      p(60, 1, '/usr/lib/systemd/systemd --user'),
+      vite(61, 60),
+    ];
+    expect(orphansUnder(WT, list).map((x) => x.pid)).toEqual([40, 61]);
+  });
+
+  it('never climbs into an interactive shell, so a person’s terminal isn’t taken for a launcher', () => {
+    const list = [
+      p(20, 999, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'), // its parent is gone
+      p(21, 20, 'cmd.exe /d /s /c npm run dev'),
+      vite(22, 21),
+      p(30, 999, '/bin/bash -l'),
+      p(31, 30, 'bash -lc "npm run dev"'),
+      vite(32, 31),
+    ];
+    expect(orphansUnder(WT, list)).toEqual([]);
+    // The same commands with their one-shot shells' parent gone are orphans, from the shell down.
+    expect(orphansUnder(WT, list.slice(1, 3).concat(list.slice(4))).map((x) => x.pid)).toEqual([21, 31]);
+  });
+
+  it('climbs through npm off Windows, where ps shows the title npm gives itself', () => {
+    const list = [
+      p(1, 0, '/sbin/launchd'),
+      p(50, 1, 'npm run dev'), // the agent's shell that ran it is gone
+      p(51, 50, 'sh -c vite'),
+      p(52, 51, '/data/worktrees/r1/pip/node_modules/.bin/vite'),
+    ];
+    expect(orphansUnder('/data/worktrees', list).map((x) => x.pid)).toEqual([50]);
+  });
+
+  it('leaves a terminal kept open after its command, and a program opened on a worktree’s folder', () => {
+    const list = [
+      p(70, 999, 'pwsh.exe -NoExit -Command . shell-integration.ps1'),
+      p(71, 70, 'cmd.exe /d /s /c npm run dev'),
+      vite(72, 71),
+      // An editor whose launcher has exited, opened on Pip's worktree.
+      p(80, 999, `"C:\\Program Files\\Editor\\editor.exe" ${WT}\\r1\\pip`),
+    ];
+    expect(orphansUnder(WT, list)).toEqual([]);
+  });
+
+  it('leaves an editor opened on a file in a worktree, with the person’s terminals under it', () => {
+    const list = [
+      p(1, 0, '/sbin/launchd'),
+      p(80, 1, `/Applications/Editor.app/Contents/MacOS/Editor /data/worktrees/r1/pip/src/app.ts`),
+      p(81, 80, '/bin/zsh -il'),
+      p(90, 999, `"C:\\Program Files\\Editor\\editor.exe" ${WT}\\r1\\pip\\src\\app.ts`),
+    ];
+    expect(orphansUnder('/data/worktrees', list)).toEqual([]);
+    expect(orphansUnder(WT, list)).toEqual([]);
+  });
+
+  it('finds a program that lives in a worktree, or a runtime given a script there', () => {
+    const list = [
+      p(1, 0, '/sbin/launchd'),
+      p(40, 1, '/data/worktrees/r1/pip/node_modules/@esbuild/linux-x64/bin/esbuild --service'),
+      p(41, 1, 'python3 /data/worktrees/r1/pip/manage.py runserver'),
+      p(42, 1, '/usr/bin/node --inspect /data/worktrees/r1/pip/server.js'),
+    ];
+    expect(orphansUnder('/data/worktrees', list).map((x) => x.pid)).toEqual([40, 41, 42]);
+  });
+
+  it('matches paths whatever their slashes and case', () => {
+    const list = [p(12, 3, 'node c:/DATA/worktrees/R1/pip/vite.js')];
+    expect(orphansUnder(WT, list).map((x) => x.pid)).toEqual([12]);
+  });
+});
+
+describe('stopping what was left', () => {
+  it('knows a pid given to another program is not the same process', () => {
+    const before = p(5, 1, 'node a.js', 100);
+    expect(sameProcess(before, p(5, 1, 'node a.js', 100))).toBe(true);
+    expect(sameProcess(before, p(5, 1, 'notepad.exe', 100))).toBe(false);
+    expect(sameProcess(before, p(5, 1, 'node a.js', 10_000))).toBe(false);
+    expect(sameProcess(before, undefined)).toBe(false);
+    expect(sameProcess({ pid: 5, ppid: 1, commandLine: 'node a.js' }, p(5, 1, 'node a.js', 200))).toBe(true);
+  });
+
+  it('knows one process across two ps scans, though its start time is worked out from whole seconds', () => {
+    // 05:03 elapsed at the first scan; 1.9 s later ps says 05:04.
+    const [first] = parsePs('12 1 05:03 node a.js', 10_000_000);
+    const [second] = parsePs('12 1 05:04 node a.js', 10_001_900);
+    expect(sameProcess(first!, second)).toBe(true);
+  });
+
+  it('stops the trees still running, but not what lives on under the session, nor a reused pid', async () => {
+    const cli = p(1, 0, 'claude');
+    const mcp = p(2, 1, 'node mcp.js');
+    const server = p(3, 9, 'node vite.js');
+    const child = p(4, 3, 'esbuild');
+    const reused = p(6, 0, 'node old.js', 1);
+    const m = machine([cli, mcp, server, child, { ...reused, commandLine: 'notepad.exe' }]);
+    const res = await stopLeftovers(m.scanner, [cli, mcp, server, child, reused], {
+      keepUnder: 1,
+      kill: m.kill,
+    });
+    expect(m.kill.mock.calls.map((c) => c[0])).toEqual([3]);
+    expect(res).toEqual({ stopped: [server], failed: [] });
+  });
+
+  it('says which wouldn’t stop', async () => {
+    const stuck = p(3, 9, 'node vite.js');
+    const m = machine([stuck]);
+    const res = await stopLeftovers(m.scanner, [stuck], { kill: () => Promise.resolve() });
+    expect(res).toEqual({ stopped: [], failed: [stuck] });
+    expect(leftoversText(res, 'after its session ended')).toBe(
+      `Couldn't stop PID 3 (node vite.js), left running after its session ended. ${STOP_IT_YOURSELF}`,
+    );
+    expect(leftoversText({ stopped: [], failed: [] }, 'x')).toBeNull();
+  });
+
+  it('doesn’t scan when there was nothing to begin with', async () => {
+    const m = machine([]);
+    expect(await stopLeftovers(m.scanner, [], { kill: m.kill })).toEqual({ stopped: [], failed: [] });
+    expect(m.scanner.scans).toBe(0);
+  });
+});
+
+describe('a shared scanner', () => {
+  it('gives callers who ask during a scan the next one, so a kill they just made shows', async () => {
+    const results: Array<(l: ProcessInfo[]) => void> = [];
+    const base: ProcessScanner = {
+      list: () => new Promise((r) => results.push(r)),
+      portOwners: () => Promise.resolve([]),
+    };
+    const shared = sharedScanner(base);
+    const first = shared.list();
+    const second = shared.list();
+    const third = shared.list();
+    expect(results).toHaveLength(1);
+    results[0]!([p(1, 0, 'before the kill')]);
+    expect((await first)[0]!.commandLine).toBe('before the kill');
+    await vi.waitFor(() => expect(results).toHaveLength(2));
+    results[1]!([p(1, 0, 'after')]);
+    expect(await second).toEqual(await third);
+    expect((await second)[0]!.commandLine).toBe('after');
+    // Once idle, a call scans at once.
+    void shared.list();
+    expect(results).toHaveLength(3);
+  });
+
+  it('still scans for later callers after one fails', async () => {
+    let n = 0;
+    const base: ProcessScanner = {
+      list: () => (n++ === 0 ? Promise.reject(new Error('boom')) : Promise.resolve([p(1, 0, 'ok')])),
+      portOwners: () => Promise.resolve([]),
+    };
+    const shared = sharedScanner(base);
+    const first = shared.list();
+    const second = shared.list();
+    await expect(first).rejects.toThrow('boom');
+    expect(await second).toHaveLength(1);
+  });
+});

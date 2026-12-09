@@ -76,4 +76,46 @@ describe('RoomRegistry', () => {
     const room = rooms.createRepoRoom({ path: folder('r', 'dir') });
     expect(() => rooms.update(room.id, { repos: [] })).toThrow(/Only workspace/);
   });
+
+  describe('dev server settings', () => {
+    it('starts with none, saves what’s given, and leaves the rest', () => {
+      const room = rooms.createRepoRoom({ path: folder('r', 'dir') });
+      expect(room.dev).toEqual({ command: null, node: null, port: null });
+      rooms.update(room.id, { dev: { command: '  pnpm dev --port {port} ', node: 'v22.12' } });
+      rooms.setDevPort(room.id, 4400);
+      expect(rooms.get(room.id)?.dev).toEqual({
+        command: 'pnpm dev --port {port}',
+        node: '22.12',
+        port: 4400,
+      });
+    });
+
+    it('clearing a field goes back to what the room’s files say', () => {
+      const room = rooms.createRepoRoom({ path: folder('r', 'dir') });
+      rooms.update(room.id, { dev: { command: 'npm start', node: '22', port: 4400 } });
+      rooms.update(room.id, { dev: { command: '', node: null, port: null } });
+      expect(rooms.get(room.id)?.dev).toEqual({ command: null, node: null, port: null });
+    });
+
+    it('refuses a bad Node version or port, naming the room', () => {
+      const room = rooms.createRepoRoom({ path: folder('r', 'dir'), name: 'Greenhouse' });
+      expect(() => rooms.update(room.id, { dev: { node: 'latest' } })).toThrow(
+        "Greenhouse's dev server: Use a version like 22, 24.13 or 22.23.5.",
+      );
+      expect(() => rooms.update(room.id, { dev: { port: 80 } })).toThrow(/^Greenhouse's dev server: /);
+      expect(() => rooms.update(room.id, { dev: { port: 4400.5 } })).toThrow(/^Greenhouse's dev server: /);
+      expect(rooms.get(room.id)?.dev).toEqual({ command: null, node: null, port: null });
+    });
+
+    it('won’t give two rooms the same port', () => {
+      const a = rooms.createRepoRoom({ path: folder('a', 'dir'), name: 'Greenhouse' });
+      const b = rooms.createRepoRoom({ path: folder('b', 'dir'), name: 'Orchard' });
+      rooms.setDevPort(a.id, 4400);
+      expect(() => rooms.update(b.id, { dev: { port: 4400 } })).toThrow(
+        '"Greenhouse" already uses port 4400 for its dev server.',
+      );
+      // Its own port again is fine.
+      rooms.update(a.id, { dev: { port: 4400 } });
+    });
+  });
 });

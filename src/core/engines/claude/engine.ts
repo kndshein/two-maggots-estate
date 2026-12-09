@@ -1,18 +1,32 @@
 // Claude Code adapter (BUILD_SPEC section 5), built on the Agent SDK's
 // streaming-input query().
 
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type {
+  HookCallbackMatcher,
   Options,
   PermissionResult,
   SDKMessage,
   SDKUserMessage,
   SettingSource,
   Settings,
+  SpawnedProcess,
+  SpawnOptions,
 } from '@anthropic-ai/claude-agent-sdk';
 import type { EffortLevel } from '../../../shared/settings';
 import { buildAgentEnv } from '../../env';
 import { AsyncQueue } from '../../util/async-queue';
+import { killTree } from '../../util/kill-tree';
+import {
+  descendants,
+  leftoversText,
+  stopLeftovers,
+  systemProcesses,
+  type ProcessInfo,
+  type KillTree,
+  type ProcessScanner,
+} from '../../util/processes';
 import {
   DEFAULT_PERMISSION_MODE,
   statusForTool,
@@ -53,6 +67,14 @@ export interface ClaudeEngineDeps {
   settingSources?: SettingSource[];
   /** How long stop() waits for a graceful exit before aborting. */
   stopTimeoutMs?: number;
+  /** Lists processes, to stop what a session leaves running. Default: the system's. */
+  processes?: ProcessScanner;
+  /** Starts the Claude Code CLI. Default: child_process.spawn, as the SDK does. */
+  spawn?: (o: SpawnOptions) => SpawnedProcess & { pid?: number };
+  /** How long background work's processes get to end after it stops, before they're stopped. */
+  leftoverGraceMs?: number;
+  /** Ends a process tree. Default: killTree. */
+  kill?: KillTree;
 }
 
 const HARVEST = 'mcp__claude_ai_Harvest';
@@ -211,7 +233,11 @@ async function appMcp(tools: AppTool[]): Promise<AppMcp> {
       }),
     ),
   });
-  return { name: APP_MCP_NAME, server, allowed: tools.map((t) => `mcp__${APP_MCP_NAME}__${t.name}`) };
+  return {
+    name: APP_MCP_NAME,
+    server,
+    allowed: tools.filter((t) => !t.ask).map((t) => `mcp__${APP_MCP_NAME}__${t.name}`),
+  };
 }
 
 async function sdkQuery(): Promise<QueryFn> {
@@ -276,8 +302,48 @@ export class ClaudeEngine implements EngineInfo {
       settingSources: this.deps.settingSources ?? ['user', 'project', 'local'],
       stopTimeoutMs: this.deps.stopTimeoutMs ?? 5_000,
       mcp: opts.appTools?.length ? await appMcp(opts.appTools) : undefined,
+      processes: this.deps.processes ?? systemProcesses,
+      spawn: this.deps.spawn ?? spawnCli,
+      leftoverGraceMs: this.deps.leftoverGraceMs ?? 1_000,
+      kill: this.deps.kill,
     });
   }
+}
+
+/** As the SDK's own local spawn, which a custom one replaces. */
+function spawnCli(o: SpawnOptions): SpawnedProcess & { pid?: number } {
+  return spawn(o.command, o.args, {
+    cwd: o.cwd,
+    env: o.env,
+    signal: o.signal,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+}
+
+/** How much of the CLI's stderr is kept, to say why it failed. */
+const STDERR_TAIL = 4_000;
+
+/** Refuses shell commands the guard says no to, telling the model why. */
+function shellGuardHook(guard: (command: string) => string | null): HookCallbackMatcher {
+  return {
+    matcher: 'Bash|PowerShell',
+    hooks: [
+      async (input) => {
+        if (input.hook_event_name !== 'PreToolUse') return {};
+        const command = (input.tool_input as { command?: unknown } | null)?.command;
+        const reason = typeof command === 'string' ? guard(command) : null;
+        if (!reason) return {};
+        return {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: reason,
+          },
+        };
+      },
+    ],
+  };
 }
 
 class ClaudeSession implements AgentSession {
@@ -300,9 +366,16 @@ class ClaudeSession implements AgentSession {
       settingSources: SettingSource[];
       stopTimeoutMs: number;
       mcp?: AppMcp;
+      processes: ProcessScanner;
+      spawn: (o: SpawnOptions) => SpawnedProcess & { pid?: number };
+      leftoverGraceMs: number;
+      kill?: KillTree;
     },
   ) {
     this.stopTimeoutMs = cfg.stopTimeoutMs;
+    this.processes = cfg.processes;
+    this.leftoverGraceMs = cfg.leftoverGraceMs;
+    this.kill = cfg.kill ?? killTree;
     this.mapper.wantMode = opts.permissionMode ?? DEFAULT_PERMISSION_MODE;
     this.mapper.resumed = Boolean(opts.resumeSessionId);
     this.sessionId = new Promise<string>((resolve, reject) => {
@@ -332,7 +405,19 @@ class ClaudeSession implements AgentSession {
           reason: ctx.decisionReason,
           personOnly: personOnly(toolName, ctx),
         }),
+      // Its own spawn, to know the CLI's pid: what it starts is stopped with it (stop()).
+      spawnClaudeCodeProcess: (o) => {
+        const child = cfg.spawn(o);
+        this.cliPid = child.pid;
+        const stderr = (child as { stderr?: NodeJS.ReadableStream | null }).stderr;
+        stderr?.setEncoding?.('utf8');
+        stderr?.on('data', (d: string) => {
+          this.stderrTail = (this.stderrTail + d).slice(-STDERR_TAIL);
+        });
+        return child;
+      },
     };
+    if (opts.shellGuard) options.hooks = { PreToolUse: [shellGuardHook(opts.shellGuard)] };
     if (opts.model) options.model = opts.model;
     if (opts.effort) options.effort = opts.effort;
     if (opts.resumeSessionId) options.resume = opts.resumeSessionId;
@@ -371,6 +456,13 @@ class ClaudeSession implements AgentSession {
   }
 
   private readonly stopTimeoutMs: number;
+  private readonly processes: ProcessScanner;
+  private readonly leftoverGraceMs: number;
+  private readonly kill: KillTree;
+  /** The Claude Code CLI's process, once started. */
+  private cliPid: number | undefined;
+  /** The end of what the CLI wrote to stderr: with a custom spawn, the SDK's errors leave it out. */
+  private stderrTail = '';
   /** Linear and Harvest tools outside the allow list ask the person, not the classifier. */
   private readonly connectorsAskFirst: Promise<void>;
 
@@ -393,7 +485,9 @@ class ClaudeSession implements AgentSession {
       }
     } catch (err) {
       if (!this.abort.signal.aborted) {
-        this.emit([{ kind: 'error', message: (err as Error).message }, ...this.mapper.setStatus('error')]);
+        const tail = this.stderrTail.trim();
+        const message = tail ? `${(err as Error).message}\n${tail}` : (err as Error).message;
+        this.emit([{ kind: 'error', message }, ...this.mapper.setStatus('error')]);
       }
     } finally {
       this.input.close();
@@ -468,10 +562,53 @@ class ClaudeSession implements AgentSession {
     await this.query.interrupt();
   }
 
-  /** An interrupt between turns leaves background work running, so each task is stopped by name. */
+  /**
+   * An interrupt between turns leaves background work running, so each task
+   * is stopped by name. Stopping a task ends its shell, not always what the
+   * shell started (a dev server's node), so whatever ran under the CLI before
+   * and outlives it is stopped too; the CLI's own children (its MCP servers)
+   * carry on.
+   */
   async stopBackground(): Promise<void> {
-    if (this.input.isClosed) return;
+    if (this.input.isClosed || this.mapper.background.length === 0) return;
+    const before = await this.tree(false);
     await Promise.all(this.mapper.background.map((t) => this.query.stopTask(t.id).catch(() => undefined)));
+    await this.stopLeft(before, 'after its background work was stopped', {
+      graceMs: this.leftoverGraceMs,
+      keepUnder: this.cliPid,
+    });
+  }
+
+  /** What runs under the CLI (and the CLI itself, if asked); nothing if its pid isn't known. */
+  private async tree(withCli: boolean): Promise<ProcessInfo[]> {
+    const pid = this.cliPid;
+    if (pid === undefined) return [];
+    try {
+      const list = await this.processes.list();
+      const cli = withCli ? list.filter((p) => p.pid === pid) : [];
+      return [...cli, ...descendants(pid, list)];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Gives `before` a moment to end on its own, then stops what's left and says so. */
+  private async stopLeft(
+    before: ProcessInfo[],
+    when: string,
+    o: { graceMs: number; keepUnder?: number },
+  ): Promise<void> {
+    if (before.length === 0) return;
+    if (o.graceMs > 0) await new Promise((r) => setTimeout(r, o.graceMs));
+    try {
+      const text = leftoversText(
+        await stopLeftovers(this.processes, before, { keepUnder: o.keepUnder, kill: this.kill }),
+        when,
+      );
+      if (text) this.opts.onLeftovers?.(text);
+    } catch (err) {
+      this.opts.onLeftovers?.(`Couldn't check for processes left running ${when}: ${(err as Error).message}`);
+    }
   }
 
   /** Unset goes back to Claude Code's default model, and the model's default effort. */
@@ -511,9 +648,11 @@ class ClaudeSession implements AgentSession {
 
   async stop(): Promise<void> {
     const busy = !['idle', 'starting', 'stopped', 'error'].includes(this.mapper.status);
-    if (busy && !this.input.isClosed) {
-      await this.interrupt().catch(() => undefined);
-    }
+    // What runs under it, taken while the interrupt goes (the CLI stays until its input closes).
+    const [before] = await Promise.all([
+      this.tree(true),
+      busy && !this.input.isClosed ? this.interrupt().catch(() => undefined) : undefined,
+    ]);
     this.input.close();
     const timedOut = await Promise.race([
       this.done.then(() => false),
@@ -524,5 +663,8 @@ class ClaudeSession implements AgentSession {
       this.query.close();
       await this.done;
     }
+    // Ending the CLI doesn't end what it started (on Windows above all), nor,
+    // if it hung, the CLI: whichever of them still runs is stopped, tree and all.
+    await this.stopLeft(before, 'after its session ended', { graceMs: 0 });
   }
 }

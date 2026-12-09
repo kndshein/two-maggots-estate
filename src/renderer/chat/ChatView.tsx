@@ -15,6 +15,7 @@ import { TerminalView } from './TerminalView';
 import { ToolCard } from './ToolCard';
 import { Markdown } from './Markdown';
 import { archiveAgent, freshSession } from './agent-actions';
+import { switchDevServer } from '../rooms/RunningPanel';
 import { Report, summaryLine } from './report';
 import { senderLabel } from '../../shared/senders';
 import { useShallow } from 'zustand/react/shallow';
@@ -110,6 +111,7 @@ export function ChatView({ agent }: { agent: Agent }) {
   const room = rooms.find((r) => r.id === agent.roomId);
   const isLead = agent.role === 'lead';
   const terminal = useAppState((s) => s.terminals.find((t) => t.agentId === agent.id));
+  const devServer = useAppState((s) => s.devServers.some((d) => d.agentId === agent.id));
   const [tab, setTab] = useState<'chat' | 'terminal'>(terminal ? 'terminal' : 'chat');
   const draft = useDrafts((s) => s.drafts[agent.id] ?? '');
   const setDraftText = useDrafts((s) => s.setDraft);
@@ -302,6 +304,15 @@ export function ChatView({ agent }: { agent: Agent }) {
               }
             >
               New session
+            </button>
+          )}
+          {!isLead && agent.worktreePath && !devServer && (
+            <button
+              className="btn"
+              onClick={() => void switchDevServer(agent.id)}
+              title={`Run the room's dev server from ${agent.name}'s worktree, on the room's port`}
+            >
+              Start dev server
             </button>
           )}
           {!isLead && (

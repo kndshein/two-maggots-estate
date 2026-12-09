@@ -1,10 +1,11 @@
 // IPC wiring: one invoke channel, every input validated with zod before it
 // reaches core. Errors come back as readable messages, never stack traces.
 
-import { BrowserWindow, dialog, ipcMain } from 'electron';
+import { BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { INVOKE_CHANNEL } from '../shared/channels';
 import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/ipc';
 import type { EngineId, PermissionMode } from '../shared/agent-events';
+import type { RoomDevConfig } from '../shared/models';
 import { midnight } from '../shared/days';
 import { setBadge } from './notifier';
 import { checkForUpdate, restartToUpdate, updateStatus } from './updates';
@@ -28,7 +29,13 @@ function handlers(app: App): Handlers {
       publishRooms();
       return room;
     },
-    'rooms.update': (input: { id: string; name?: string; repos?: string[]; issueLimit?: number | null }) => {
+    'rooms.update': (input: {
+      id: string;
+      name?: string;
+      repos?: string[];
+      issueLimit?: number | null;
+      dev?: Partial<RoomDevConfig>;
+    }) => {
       const room = rooms.update(input.id, input);
       publishRooms();
       return room;
@@ -111,11 +118,25 @@ function handlers(app: App): Handlers {
       const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
       return res.canceled ? null : (res.filePaths[0] ?? null);
     },
+    'devServers.list': () => app.devServers.list(),
+    'devServers.start': (input: { agentId: string }) => app.devServers.start(input.agentId, 'switch'),
+    'devServers.stop': (input: { agentId: string }) => app.devServers.stop(input.agentId),
+    'devServers.logs': (input: { agentId: string }) => app.devServers.logs(input.agentId),
+    'devServers.open': async (input: { agentId: string }) => {
+      // Only a server the app runs, and only on this machine: the window's own link rule (https only) stays as it is.
+      // urlOf builds a localhost URL today; the check keeps this handler from opening anything else if that changes.
+      const url = app.devServers.urlOf(input.agentId);
+      if (!url || !/^http:\/\/(localhost|127\.0\.0\.1):\d+(\/|$)/.test(url)) {
+        throw new Error('That dev server isn’t running.');
+      }
+      await shell.openExternal(url);
+    },
+    'devServers.setup': (input: { roomId: string }) => app.devServers.setup(input.roomId),
     'updates.status': () => updateStatus(),
     'updates.check': () => checkForUpdate(),
     'updates.restart': () => restartToUpdate(),
   };
-  return h as unknown as Handlers;
+  return h satisfies Handlers;
 }
 
 export function registerIpc(app: App): void {

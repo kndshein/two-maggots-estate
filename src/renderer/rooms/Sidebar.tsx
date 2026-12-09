@@ -11,6 +11,7 @@ import { useRooms } from '../store/rooms';
 import { estate } from '../estate';
 import { AddRoomDialog } from './AddRoomDialog';
 import { RoomCount } from './RoomWork';
+import { RunningPanel } from './RunningPanel';
 import { useView } from '../store/view';
 
 function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
@@ -213,6 +214,7 @@ export function Sidebar() {
       </div>
       <MajordomoItem />
       <PanelButtons />
+      <RunningPanel />
       {rooms.length === 0 ? (
         <p className="hint sidebar-empty">
           Add a room to get started. A room is a repo or a workspace folder.

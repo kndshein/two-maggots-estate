@@ -40,6 +40,7 @@ describe('database', () => {
       { name: '010_token_use.sql' },
       { name: '011_plans_in_flight.sql' },
       { name: '012_crew_offers.sql' },
+      { name: '013_dev_servers.sql' },
     ]);
   });
 

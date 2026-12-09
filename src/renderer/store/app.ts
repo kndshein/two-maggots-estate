@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { EngineLogin, OpenTerminal, UpdateStatus } from '../../shared/ipc';
+import type { DevServerInfo } from '../../shared/dev-servers';
 import type { IssueTime } from '../../shared/models';
 
 interface AppState {
@@ -8,6 +9,8 @@ interface AppState {
   issueTimes: IssueTime[];
   /** Agents whose session is open in a terminal. */
   terminals: OpenTerminal[];
+  /** Dev servers the app runs for agents. */
+  devServers: DevServerInfo[];
   /** Where updating stands; null until main says. */
   update: UpdateStatus | null;
   /** A restart to update is under way, from wherever it was clicked. */
@@ -17,6 +20,7 @@ interface AppState {
   setLogins(logins: EngineLogin[]): void;
   setIssueTimes(issueTimes: IssueTime[]): void;
   setTerminals(terminals: OpenTerminal[]): void;
+  setDevServers(devServers: DevServerInfo[]): void;
   setUpdate(update: UpdateStatus): void;
   setRestarting(restarting: boolean): void;
   showError(error: string | null): void;
@@ -26,12 +30,14 @@ export const useAppState = create<AppState>((set) => ({
   logins: [],
   issueTimes: [],
   terminals: [],
+  devServers: [],
   update: null,
   restarting: false,
   error: null,
   setLogins: (logins) => set({ logins }),
   setIssueTimes: (issueTimes) => set({ issueTimes }),
   setTerminals: (terminals) => set({ terminals }),
+  setDevServers: (devServers) => set({ devServers }),
   setUpdate: (update) => set({ update }),
   setRestarting: (restarting) => set({ restarting }),
   showError: (error) => set({ error }),

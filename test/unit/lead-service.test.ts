@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AgentManager } from '../../src/core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
+import type { DevServerService } from '../../src/core/dev/dev-servers';
 import { LeadService } from '../../src/core/lead/lead-service';
 import { DEFAULT_ENGINE_CAP } from '../../src/shared/settings';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
@@ -100,6 +101,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       'check',
       'collect',
       'cancel',
+      'stop_background',
       'about_issue',
       'issue_done',
       'ask_papa',
@@ -337,6 +339,48 @@ describe('LeadService (the majordomo’s tools)', () => {
       return { id: delegationId(out), pip, session: engine.sessions.at(-1)! };
     };
 
+    const tool = (name: string, args: Record<string, unknown>) =>
+      lead
+        .tools()
+        .find((t) => t.name === name)!
+        .run(args);
+
+    it('lists what each agent runs in the background', async () => {
+      await start();
+      const listed = JSON.parse(await runTool(lead, 'list_agents')) as {
+        agents: Array<{ name: string; background: string[] }>;
+      };
+      expect(listed.agents.find((a) => a.name === 'Pip')?.background).toEqual([FAKE_REVIEWER.description]);
+    });
+
+    it('cancels by agent name, stopping its background work, and says so when it has no task', async () => {
+      const { id, pip, session } = await start();
+      expect(await tool('cancel', { agent: 'pip' })).toMatch(/Cancelled/);
+      expect(session.stoppedBackground).toEqual([FAKE_REVIEWER.id]);
+      expect(repos.delegations.get(id)?.status).toBe('cancelled');
+      await expect(tool('cancel', { agent: pip.id })).rejects.toThrow('Pip has no task running.');
+      await expect(tool('cancel', {})).rejects.toThrow('Give delegationId, or agent.');
+    });
+
+    it('stop_background stops the work, and the task waiting on it ends', async () => {
+      const { id, session } = await start();
+      expect(await tool('stop_background', { agent: 'Pip' })).toBe(
+        `Stopped Pip's background work: ${FAKE_REVIEWER.description}.`,
+      );
+      expect(session.stoppedBackground).toEqual([FAKE_REVIEWER.id]);
+      await until(() => repos.delegations.get(id)?.status !== 'running');
+      expect(await tool('stop_background', { agent: 'Pip' })).toBe('Pip runs nothing in the background.');
+    });
+
+    it('a task with only background work left: cancel by agent points to stop_background once it’s reported', async () => {
+      waitCapMs = 40;
+      const { id, pip } = await start();
+      await until(() => repos.delegations.get(id)?.status === 'done');
+      await expect(tool('cancel', { agent: pip.id })).rejects.toThrow(
+        'Pip has no task running. To stop its background work, use stop_background.',
+      );
+    });
+
     it('keeps the task open while it waits, and reports once when it picks up by itself', async () => {
       const { id, pip, session } = await start();
       expect(repos.delegations.get(id)?.status).toBe('running');
@@ -562,6 +606,94 @@ describe('LeadService (the majordomo’s tools)', () => {
     await expect(lead.delegate({ task: 'x' })).rejects.toThrow(/which room/);
     await expect(lead.delegate({ room: 'Attic', task: 'x' })).rejects.toThrow(/No room called "Attic"/);
     await expect(lead.delegate({ agent: 'Nobody', task: 'x' })).rejects.toThrow(/No agent called/);
+  });
+
+  describe('telling the majordomo what the app did', () => {
+    const fromApp = () =>
+      transcript(majordomo.id).filter((b) => b.type === 'user' && b.from === 'Two Maggots Estate');
+
+    it('as from the agent, from the app when there is none, and never about the majordomo itself', async () => {
+      const pip = await agents.create({ roomId: workshop.id, name: 'Pip' });
+      lead.tellAbout(pip.id, 'Stopped PID 9, left running after its session ended.');
+      await until(() => transcript(majordomo.id).some((b) => b.type === 'user' && b.from === 'Pip'));
+      lead.tellAbout(null, 'Stopped PID 10, left running from a worktree.');
+      await until(() => fromApp().length === 1);
+      lead.tellAbout(majordomo.id, 'Stopped PID 11.');
+      await new Promise((r) => setTimeout(r, 30));
+      expect(
+        transcript(majordomo.id).filter(
+          (b) => b.type === 'user' && 'text' in b && /PID 11/.test(String(b.text)),
+        ),
+      ).toEqual([]);
+    });
+  });
+
+  describe('dev-server tools', () => {
+    let calls: string[];
+    let running: Set<string>;
+    let withDev: LeadService;
+    const devTool = (name: string, args: Record<string, unknown> = {}) =>
+      withDev
+        .tools()
+        .find((t) => t.name === name)!
+        .run(args);
+
+    beforeEach(() => {
+      calls = [];
+      running = new Set();
+      const devServers = {
+        list: () => [...running].map((agentId) => ({ agentId, url: 'http://localhost:4400' })),
+        get: (agentId: string) => (running.has(agentId) ? { agentId } : undefined),
+        start: async (agentId: string, how: string) => {
+          calls.push(`start ${agentId} ${how}`);
+          running.add(agentId);
+          return { agentName: agents.get(agentId)!.name, url: 'http://localhost:4400' };
+        },
+        stop: async (agentId: string) => {
+          calls.push(`stop ${agentId}`);
+          running.delete(agentId);
+        },
+        stopRoom: async (roomId: string) => {
+          calls.push(`room ${roomId}`);
+        },
+      };
+      withDev = new LeadService({
+        agents,
+        repos,
+        rooms: new RoomRegistry(repos.rooms),
+        devServers: devServers as unknown as DevServerService,
+      });
+    });
+
+    it('come after the background tools, only with dev servers', () => {
+      const names = withDev.tools().map((t) => t.name);
+      expect(names.slice(names.indexOf('stop_background') + 1, names.indexOf('about_issue'))).toEqual([
+        'list_dev_servers',
+        'start_dev_server',
+        'stop_dev_server',
+      ]);
+    });
+
+    it('start switches the room’s server to the agent’s, and stop takes an agent or a room', async () => {
+      const pip = await agents.create({ roomId: workshop.id, name: 'Pip' });
+      expect(await devTool('start_dev_server', { agent: 'pip' })).toBe(
+        "Pip's dev server answers at http://localhost:4400.",
+      );
+      expect(JSON.parse(await devTool('list_dev_servers'))).toEqual([
+        { agentId: pip.id, url: 'http://localhost:4400' },
+      ]);
+      expect(await devTool('stop_dev_server', { agent: 'Pip' })).toBe("Stopped Pip's dev server.");
+      expect(await devTool('stop_dev_server', { agent: 'Pip' })).toBe('Pip has no dev server.');
+      expect(await devTool('stop_dev_server', { room: 'workshop' })).toBe(
+        'Stopped the dev servers in Workshop.',
+      );
+      await expect(devTool('stop_dev_server', {})).rejects.toThrow('Give agent or room.');
+      expect(calls).toEqual([`start ${pip.id} switch`, `stop ${pip.id}`, `room ${workshop.id}`]);
+    });
+
+    it('won’t run the majordomo’s own dev server', async () => {
+      await expect(devTool('start_dev_server', { agent: majordomo.id })).rejects.toThrow(/No agent called/);
+    });
   });
 });
 

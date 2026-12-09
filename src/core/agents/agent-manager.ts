@@ -119,6 +119,29 @@ export interface SendOptions {
   newIssue?: string;
 }
 
+/**
+ * What runs alongside agents' work (dev servers, and what sessions leave
+ * running): set once those services exist.
+ */
+export interface WorkerHooks {
+  /** A worker's session extras, for engines with `mcpTools`: tools, a shell guard and a prompt line. */
+  session(agent: Agent): {
+    appTools: AppTool[];
+    shellGuard?: (command: string) => string | null;
+    prompt: string;
+  };
+  /** Its session stopped processes it left behind (or couldn't). */
+  leftovers(agentId: string, text: string): void;
+  /** Runs `fn` (a branch switch) with the agent's dev server stopped, and starts it again after. */
+  aroundBranch<T>(agentId: string, fn: () => Promise<T>): Promise<T>;
+  /** Before its worktree goes: what runs from it stops. */
+  releaseWorktree(agentId: string): Promise<void>;
+  /** The room's agents have stopped and it's about to go. */
+  roomRemoved(roomId: string): Promise<void>;
+  /** Its session or some of its background work ended: look for what that left running. */
+  ended(agentId: string): void;
+}
+
 export interface AgentManagerDeps {
   repos: Repos;
   rooms: RoomRegistry;
@@ -177,6 +200,7 @@ export class AgentManager {
   private freshening = new Set<string>();
   /** What's under way, for a majordomo session that starts fresh; set once the lead service exists. */
   private leadBriefing: (() => string) | null = null;
+  private hooks: WorkerHooks | null = null;
   private turnListeners: Array<(agentId: string, result: TurnResult) => void> = [];
   private promptListeners: Array<(p: OpenPermission) => void> = [];
   private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
@@ -201,6 +225,11 @@ export class AgentManager {
   /** What a fresh majordomo session starts knowing about the work under way. */
   setLeadBriefing(briefing: () => string): void {
     this.leadBriefing = briefing;
+  }
+
+  /** Dev servers and cleanup (from each worker's next session on, for its tools). */
+  setWorkerHooks(hooks: WorkerHooks): void {
+    this.hooks = hooks;
   }
 
   /**
@@ -320,12 +349,11 @@ export class AgentManager {
     }
     const holder = this.list().find((a) => a.id !== agentId && a.branch === branch && a.worktreePath);
     if (holder) throw new Error(`${holder.name} already works on ${branch}; give the task to it instead.`);
-    await switchWorktreeBranch({
-      repo: room.path,
-      worktree: agent.worktreePath,
-      branch,
-      oldBranch: agent.branch,
-    });
+    const worktree = agent.worktreePath;
+    const switchBranch = () =>
+      switchWorktreeBranch({ repo: room.path, worktree, branch, oldBranch: agent.branch });
+    // On Windows a server running from the worktree locks files the switch rewrites.
+    await (this.hooks ? this.hooks.aroundBranch(agentId, switchBranch) : switchBranch());
     this.deps.repos.agents.setWorktree(agentId, agent.worktreePath, branch);
     this.publishAgents();
     return this.requireAgent(agentId);
@@ -702,10 +730,7 @@ export class AgentManager {
     const session = await live.session;
     // An interrupt, mid-turn or between turns, leaves background work running: it's stopped task by task.
     const waiting = this.isWaiting(agentId);
-    if (this.backgroundTasks(agentId).length) {
-      await session.stopBackground?.();
-      this.note(agentId, 'Stopped the work it ran in the background.');
-    }
+    await this.stopBackground(agentId);
     if (waiting && !this.running.has(agentId)) {
       // No turn to interrupt: its task (from the majordomo) ends here, as an interrupted turn would end it.
       this.emitTurnEnd(agentId, 'interrupted');
@@ -716,6 +741,19 @@ export class AgentManager {
     // An interrupt answers open permission prompts; don't leave their cards up
     // until a message sent meanwhile finishes.
     this.cancelPermissions(agentId);
+  }
+
+  /**
+   * Stops the work it runs in the background, leaving any turn under way.
+   * Returns what was stopped (descriptions); nothing if it ran none.
+   */
+  async stopBackground(agentId: string): Promise<string[]> {
+    const tasks = this.backgroundTasks(agentId).map((t) => t.description);
+    const live = this.live.get(agentId);
+    if (!tasks.length || !live) return [];
+    await (await live.session).stopBackground?.();
+    this.note(agentId, 'Stopped the work it ran in the background.');
+    return tasks;
   }
 
   async stop(agentId: string): Promise<void> {
@@ -777,6 +815,8 @@ export class AgentManager {
     if (this.isBusy(agentId) || this.resets.has(agentId))
       throw new Error(`${agent.name} just started working. Try again when it's done.`);
     await this.stop(agentId);
+    // Its dev server, and anything else still running from the worktree, would keep it from going.
+    await this.hooks?.releaseWorktree(agentId);
     const room = this.roomOf(agent);
     if (agent.worktreePath && room) await removeWorktree(room.path, agent.worktreePath);
     this.deps.repos.agents.setWorktree(agentId, null, agent.branch);
@@ -794,6 +834,7 @@ export class AgentManager {
     const inTerminal = agents.find((a) => this.inTerminal.has(a.id));
     if (inTerminal) throw new Error(`Close ${inTerminal.name}'s terminal first.`);
     await Promise.all(agents.map((a) => this.stop(a.id)));
+    await this.hooks?.roomRemoved(roomId);
     for (const a of agents) {
       if (!a.worktreePath || !room) continue;
       const dirty = await uncommittedFiles(a.worktreePath).catch(() => ['?']);
@@ -1070,6 +1111,7 @@ export class AgentManager {
     let cwd: string;
     let prompt: string;
     let appTools: AppTool[] | undefined;
+    let shellGuard: ((command: string) => string | null) | undefined;
     let config: { model?: string; effort?: EffortLevel } = { model: agent.model ?? undefined };
     if (agent.role === 'lead') {
       if (!this.deps.leadDir) return Promise.reject(new Error('The majordomo has no folder to work in.'));
@@ -1084,6 +1126,13 @@ export class AgentManager {
       cwd = agent.worktreePath ?? room.path;
       const where = agent.branch ? ` on the git branch "${agent.branch}" (its own worktree)` : '';
       prompt = `You are "${agent.name}", one of several agents working in Two Maggots Estate, in the room "${room.name}"${where}. Tasks may come from the person or from the majordomo, which coordinates the agents.`;
+      // Engines without app tools have no dev_server to be sent to.
+      if (this.hooks && engine.capabilities.mcpTools) {
+        const extras = this.hooks.session(agent);
+        appTools = extras.appTools;
+        shellGuard = extras.shellGuard;
+        prompt += extras.prompt;
+      }
     }
     const recap = this.recaps.get(agent.id);
     this.recaps.delete(agent.id);
@@ -1107,6 +1156,8 @@ export class AgentManager {
         systemPromptAppend: prompt,
         recapIfFresh,
         appTools,
+        shellGuard,
+        onLeftovers: (text) => this.hooks?.leftovers(agent.id, text),
         harvest: agent.role === 'lead',
         onPermission: (req) =>
           new Promise<PermissionDecision>((resolve) => {
@@ -1148,6 +1199,7 @@ export class AgentManager {
       // Nor is it still working, whatever its last status said (the time kept per issue goes by it).
       const status = this.deps.repos.agents.get(agentId)?.status;
       if (status && BUSY.has(status)) this.setStatus(agentId, this.closing ? 'stopped' : 'error');
+      if (!this.closing) this.hooks?.ended(agentId);
     }
   }
 
@@ -1213,6 +1265,9 @@ export class AgentManager {
         });
         this.turnDone(agentId);
         this.emitTurnEnd(agentId, event.result);
+        // A failed turn's background work has nobody to report to: it stops with it.
+        if (event.result === 'error' && this.backgroundTasks(agentId).length)
+          void this.stopBackgroundAfterError(agentId, live);
         break;
       case 'error':
         this.addMessage(agentId, { type: 'error', message: event.message });
@@ -1246,6 +1301,7 @@ export class AgentManager {
         bg.ended.push(event.summary);
         this.background.set(agentId, bg);
         this.emitBackground(agentId);
+        this.hooks?.ended(agentId);
         break;
       }
       case 'mode':
@@ -1294,6 +1350,16 @@ export class AgentManager {
         });
         break;
       }
+    }
+  }
+
+  private async stopBackgroundAfterError(agentId: string, live: LiveAgent): Promise<void> {
+    try {
+      await live.session;
+      if (this.live.get(agentId) !== live || this.running.has(agentId)) return;
+      await this.stopBackground(agentId);
+    } catch {
+      // The session ended meanwhile: its background work ended with it.
     }
   }
 

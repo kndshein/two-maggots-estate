@@ -1,6 +1,7 @@
 // An ACP transport over a child process's stdin and stdout.
 
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { killTree } from '../../util/kill-tree';
 import type { AcpTransport } from './connection';
 
 /** How much of the process's stderr to keep for error messages. */
@@ -79,15 +80,8 @@ export function processTransport(file: string, args: string[], opts: ProcessTran
   const kill = () => {
     // Not a process that has already exited: Windows may have given its pid to another.
     if (exited || child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
-    if (process.platform === 'win32') {
-      // The whole tree: the CLI may have started commands of its own.
-      execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () =>
-        child.kill(),
-      );
-    } else {
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 2_000).unref?.();
-    }
+    // The whole tree: the CLI may have started commands of its own.
+    void killTree(child.pid).then(() => child.kill());
   };
 
   return {
