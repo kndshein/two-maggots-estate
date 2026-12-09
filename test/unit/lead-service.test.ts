@@ -212,16 +212,21 @@ describe('LeadService (the majordomo’s tools)', () => {
     ).toBe(false);
   });
 
-  it('never approves a planner’s tools, and doesn’t ask the majordomo to', async () => {
+  it.each([
+    ['plan', /only planning/],
+    ['ask', /only answering a question/],
+  ] as const)('never approves the tools of a %s, and doesn’t ask the majordomo to', async (phase, why) => {
     const answer = (args: Record<string, unknown>) =>
       lead
         .tools()
         .find((t) => t.name === 'answer_permission')!
         .run(args);
-    await lead.delegate({ phase: 'plan', room: 'Garden', name: 'Pip', task: PROMPTS.toolAllow });
+    const out = await lead.delegate({ phase, room: 'Garden', name: 'Pip', task: PROMPTS.toolAllow });
     await until(() => lead.listAgents()[0]?.permissionPrompts.length === 1);
+    // Running: list_agents gives its delegation id.
+    expect(lead.listAgents()[0]?.runningDelegationId).toBe(delegationId(out));
     const [prompt] = lead.listAgents()[0]!.permissionPrompts;
-    await expect(answer({ requestId: prompt!.requestId, allow: true })).rejects.toThrow(/only planning/);
+    await expect(answer({ requestId: prompt!.requestId, allow: true })).rejects.toThrow(why);
     expect(
       repos.messages.list(majordomo.id).some((m) => m.body.type === 'user' && m.body.from === 'Pip'),
     ).toBe(false);
@@ -265,10 +270,19 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect.objectContaining({
         name: 'Pip',
         room: 'Garden',
-        currentTask: null,
-        lastTask: 'Water the plants',
+        task: 'Water the plants',
+        runningDelegationId: null,
       }),
     ]);
+  });
+
+  it('shows the majordomo only the start of a task it wrote', async () => {
+    const task = `Water the plants. ${'Then the next bed. '.repeat(20)}`;
+    const out = await lead.delegate({ direct: true, room: 'garden', task });
+    await until(() => lead.check(delegationId(out)).status === 'done');
+    const gist = `${task.slice(0, 200)}…`;
+    expect(lead.listAgents()[0]?.task).toBe(gist);
+    expect(lead.check(delegationId(out)).task).toBe(gist);
   });
 
   it('reports a task with its branch, and says when its answer was cut', async () => {

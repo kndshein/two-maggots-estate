@@ -180,8 +180,11 @@ export interface Delegation {
   workerAgentId: string;
   task: string;
   status: 'running' | 'done' | 'failed' | 'cancelled';
-  /** 'plan': work out how (any engine). 'work': do it (Claude only). */
-  phase: 'plan' | 'work';
+  /**
+   * 'ask': answer a question, changing nothing (any engine, never on an issue).
+   * 'plan': work out how (any engine). 'work': do it (Claude only).
+   */
+  phase: 'ask' | 'plan' | 'work';
   /** Plans asked of several agents at once share this. */
   planGroup: string | null;
   issue: IssueRef | null;

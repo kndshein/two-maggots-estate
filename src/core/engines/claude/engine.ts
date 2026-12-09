@@ -8,6 +8,7 @@ import type {
   SDKMessage,
   SDKUserMessage,
   SettingSource,
+  Settings,
 } from '@anthropic-ai/claude-agent-sdk';
 import type { EffortLevel } from '../../../shared/settings';
 import { buildAgentEnv } from '../../env';
@@ -57,12 +58,19 @@ export interface ClaudeEngineDeps {
 const HARVEST = 'mcp__claude_ai_Harvest';
 const LINEAR = 'mcp__claude_ai_Linear';
 
+/** The person's claude.ai connectors, by their MCP server names. */
+const LINEAR_SERVER = 'claude.ai Linear';
+const HARVEST_SERVER = 'claude.ai Harvest';
+
 /**
  * The claude.ai connectors (by their MCP server names) whose tools never go
  * to auto mode's classifier: they run as in the ask-first mode, so only the
- * allow list below runs without asking. Set per session (see ClaudeSession).
+ * allow list below runs without asking. Set per session (see ClaudeSession),
+ * for the connectors it has (connectorSettings).
  */
-export const ASK_FIRST_SERVERS = ['claude.ai Linear', 'claude.ai Harvest'];
+export function askFirstServers(harvest: boolean): string[] {
+  return harvest ? [LINEAR_SERVER, HARVEST_SERVER] : [LINEAR_SERVER];
+}
 
 /** Those connectors' tools, which ask the person (not the majordomo) when not on the allow list. */
 const CONNECTOR_TOOL = /^mcp__claude_ai_(Linear|Harvest)__/;
@@ -92,81 +100,83 @@ export function personOnly(tool: string, details: PromptDetails): string | undef
 
 /**
  * The person's claude.ai Linear and Harvest connectors: these tools run
- * without asking, so agents can look things up and update issues on their own
- * (and the majordomo log time: see connectorPermissions). Listed one by one
+ * without asking, so agents can look things up and update issues on their own,
+ * and the majordomo (the only one with Harvest) log time. Listed one by one
  * rather than the whole connector, so anything else (deleting, comments and
  * other things that notify people, money, projects, clients, timers, editing
  * entries, sharing, merging) and any tool a connector adds later asks the
- * person, even in auto mode (ASK_FIRST_SERVERS). The person's own deny and ask
+ * person, even in auto mode (askFirstServers). The person's own deny and ask
  * rules still win. These go in each session's own settings layer: the
  * person's settings files aren't touched.
  */
-export const CONNECTOR_PERMISSIONS = {
-  allow: [
-    ...[
-      'get_account_settings',
-      'get_expense',
-      'get_invoice',
-      'get_project_budget',
-      'get_running_timer',
-      'get_time_report',
-      'list_clients',
-      'list_expense_categories',
-      'list_expenses',
-      'list_invoices',
-      'list_project_assignments',
-      'list_projects',
-      'list_tasks',
-      'list_time_entries',
-      'list_users',
-      'search_help_center',
-    ].map((t) => `${HARVEST}__${t}`),
-    ...[
-      'extract_images',
-      'get_attachment',
-      'get_diff',
-      'get_diff_threads',
-      'get_document',
-      'get_initiative',
-      'get_issue',
-      'get_issue_status',
-      'get_milestone',
-      'get_project',
-      'get_release',
-      'get_release_note',
-      'get_status_updates',
-      'get_team',
-      'get_template',
-      'get_user',
-      'get_workspace',
-      'list_comments',
-      'list_cycles',
-      'list_diffs',
-      'list_documents',
-      'list_initiatives',
-      'list_issue_labels',
-      'list_issue_statuses',
-      'list_issues',
-      'list_milestones',
-      'list_project_labels',
-      'list_projects',
-      'list_teams',
-      'list_templates',
-      'list_users',
-      'search_documentation',
-      'whoami',
-      // Creating and updating issues (status, branch, the monthly upkeep ones).
-      'save_issue',
-    ].map((t) => `${LINEAR}__${t}`),
-  ],
-};
+const HARVEST_ALLOW = [
+  'get_account_settings',
+  'get_expense',
+  'get_invoice',
+  'get_project_budget',
+  'get_running_timer',
+  'get_time_report',
+  'list_clients',
+  'list_expense_categories',
+  'list_expenses',
+  'list_invoices',
+  'list_project_assignments',
+  'list_projects',
+  'list_tasks',
+  'list_time_entries',
+  'list_users',
+  'search_help_center',
+  // A finished entry, never a timer: Harvest runs one timer at a time, the person's.
+  'log_time',
+].map((t) => `${HARVEST}__${t}`);
 
-/** Only the majordomo logs time; other agents ask first, so nothing is logged twice. */
-const LOG_TIME = `${HARVEST}__log_time`;
+const LINEAR_ALLOW = [
+  'extract_images',
+  'get_attachment',
+  'get_diff',
+  'get_diff_threads',
+  'get_document',
+  'get_initiative',
+  'get_issue',
+  'get_issue_status',
+  'get_milestone',
+  'get_project',
+  'get_release',
+  'get_release_note',
+  'get_status_updates',
+  'get_team',
+  'get_template',
+  'get_user',
+  'get_workspace',
+  'list_comments',
+  'list_cycles',
+  'list_diffs',
+  'list_documents',
+  'list_initiatives',
+  'list_issue_labels',
+  'list_issue_statuses',
+  'list_issues',
+  'list_milestones',
+  'list_project_labels',
+  'list_projects',
+  'list_teams',
+  'list_templates',
+  'list_users',
+  'search_documentation',
+  'whoami',
+  // Creating and updating issues (status, branch, the monthly upkeep ones).
+  'save_issue',
+].map((t) => `${LINEAR}__${t}`);
 
-/** The connector rules for a session: `logsTime` adds Harvest's log_time (a finished entry, never a timer). */
-export function connectorPermissions(logsTime: boolean): { allow: string[] } {
-  return { allow: logsTime ? [...CONNECTOR_PERMISSIONS.allow, LOG_TIME] : CONNECTOR_PERMISSIONS.allow };
+/**
+ * The connector settings for a session. Only the majordomo (`harvest`) has
+ * Harvest, so time is logged once; other sessions don't load it at all, so
+ * its tools and instructions cost them nothing.
+ */
+export function connectorSettings(harvest: boolean): Pick<Settings, 'permissions' | 'deniedMcpServers'> {
+  return harvest
+    ? { permissions: { allow: [...LINEAR_ALLOW, ...HARVEST_ALLOW] } }
+    : { permissions: { allow: LINEAR_ALLOW }, deniedMcpServers: [{ serverName: HARVEST_SERVER }] };
 }
 
 /**
@@ -313,7 +323,7 @@ class ClaudeSession implements AgentSession {
       systemPrompt: { type: 'preset', preset: 'claude_code', append: opts.systemPromptAppend },
       includePartialMessages: true,
       settings: {
-        permissions: connectorPermissions(Boolean(opts.logsTime)),
+        ...connectorSettings(Boolean(opts.harvest)),
         autoCompactWindow: AUTO_COMPACT_WINDOW,
       },
       canUseTool: (toolName, input, ctx) =>
@@ -337,16 +347,18 @@ class ClaudeSession implements AgentSession {
     this.query = queryFn({ prompt: this.input, options });
     // Before any message: the CLI keeps it until those servers connect.
     this.connectorsAskFirst = Promise.all(
-      ASK_FIRST_SERVERS.map((name) => this.query.setMcpPermissionModeOverride(name, 'default')),
+      askFirstServers(Boolean(opts.harvest)).map((name) =>
+        this.query.setMcpPermissionModeOverride(name, 'default'),
+      ),
     ).then(() => undefined);
-    // Without it the classifier could approve any Linear or Harvest action: stop, and say why.
+    // Without it the classifier could approve any connector action (Linear, and Harvest for the majordomo): stop, and say why.
     this.connectorsAskFirst.catch((err: Error) => {
       // Already stopping (or ended another way): that's not this failure's doing.
       if (this.abort.signal.aborted || this.input.isClosed) return;
       this.emit([
         {
           kind: 'error',
-          message: `Claude Code couldn't be set to ask before Linear and Harvest actions (${err.message}), so this session was stopped. Update Claude Code.`,
+          message: `Claude Code couldn't be set to ask before ${opts.harvest ? 'Linear and Harvest' : 'Linear'} actions (${err.message}), so this session was stopped. Update Claude Code.`,
         },
         ...this.mapper.setStatus('error'),
       ]);

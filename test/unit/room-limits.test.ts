@@ -167,7 +167,8 @@ describe('issues in flight per room', () => {
     await finished(first);
     const out = await work(moss, 2);
     expect(out).toMatch(/Garden is full: 1 of 1 issues are in flight there \(ME-1\), so this is queued/);
-    expect(out).toContain("Don't set ME-2 to In Progress in Linear until it starts.");
+    // Queued work hasn't started.
+    expect(out).not.toMatch(/starts now/);
     expect(app.repos.workQueue.list(garden)).toMatchObject([
       { position: 1, args: { agent: moss.id, issue: issue(2), engine: 'claude', direct: true } },
     ]);
@@ -178,6 +179,8 @@ describe('issues in flight per room', () => {
     // More work or a plan on an issue in flight there, and work without an issue, aren't held back.
     await finished(await work(pip, 1));
     await finished(await app.lead.delegate({ direct: true, agent: pip.id, task: PROMPTS.hello }));
+    // Nor is a question, which never counts.
+    await finished(await app.lead.delegate({ phase: 'ask', agent: pip.id, task: PROMPTS.hello }));
     await finished(
       await app.lead.delegate({ phase: 'plan', agent: pip.id, task: PROMPTS.hello, issue: issue(1) }),
     );
@@ -278,6 +281,9 @@ describe('issues in flight per room', () => {
 
     const out = await app.lead.startQueued(q, { by: 'person' });
     expect(out).toMatch(/^Delegated to Moss/);
+    expect(out).toContain(
+      "ME-2 starts now: if it hasn't started in Linear (unstarted or backlog), set it to its team's started status.",
+    );
     await finished(out);
     expect(app.repos.workQueue.list()).toEqual([]);
     expect(inFlight(garden)).toEqual(['ME-2']);

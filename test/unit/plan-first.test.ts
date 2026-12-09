@@ -210,14 +210,52 @@ describe('plan first, then Claude works', () => {
     );
   });
 
-  it('reminds the majordomo to move an issue to in progress when its work is handed out, not its plan', async () => {
-    const plan = await lead.delegate({ room: 'Garden', task: 'Plan it', phase: 'plan', issue: ISSUE });
-    expect(plan).not.toMatch(/in-progress/);
-    await until(() => repos.delegations.list().every((d) => d.status !== 'running'));
-    const work = await lead.delegate({ room: 'Garden', task: PROMPTS.hello, issue: ISSUE, direct: true });
-    expect(work).toMatch(
-      /If GRN-42 hasn't started in Linear yet, set it to its team's in-progress status now\./,
-    );
+  const STARTS =
+    /GRN-42 starts now: if it hasn't started in Linear \(unstarted or backlog\), set it to its team's started status\./g;
+
+  it('tells the majordomo once that an issue starts, when its planning starts', async () => {
+    const plan = await lead.plan({ room: 'Garden', task: 'Plan it', issue: ISSUE });
+    // Once for the round, not per planner.
+    expect(plan.match(STARTS)).toHaveLength(1);
+    await until(() => fromWorkers().length === 1);
+    await majordomoReplied();
+    await new Promise((r) => setTimeout(r, 5));
+    await personSays("Go with Pip's plan.");
+    // It's in flight already: a follow-up and the work don't say it again.
+    const work = await lead.delegate({ agent: worker('claude').id, task: PROMPTS.hello, issue: ISSUE });
+    expect(work).toMatch(/^Delegated to Pip/);
+    expect(work).not.toMatch(/starts now/);
+  });
+
+  it('tells the majordomo an issue starts when it is first named on a plan with no issue', async () => {
+    const plan = await lead.delegate({ room: 'Garden', task: 'Plan it', phase: 'plan' });
+    expect(plan).not.toMatch(/starts now/);
+    await until(() => fromWorkers().length === 1);
+    await majordomoReplied();
+    await new Promise((r) => setTimeout(r, 5));
+    await personSays('Go ahead, for GRN-42.');
+    const work = await lead.delegate({ agent: worker('claude').id, task: PROMPTS.hello, issue: ISSUE });
+    expect(work.match(STARTS)).toHaveLength(1);
+  });
+
+  it('asks an agent a question that changes nothing, on no issue, and never counts it', async () => {
+    await expect(
+      lead.delegate({ room: 'Garden', task: 'Where is the header?', phase: 'ask', issue: ISSUE }),
+    ).rejects.toThrow(/A question isn't on an issue/);
+    const out = await lead.delegate({
+      room: 'Garden',
+      task: 'Where is the header?',
+      phase: 'ask',
+      engine: 'antigravity',
+    });
+    expect(out).toMatch(/^Asked \w+ \(Antigravity\) in Garden/);
+    expect(repos.messages.list(worker('antigravity').id)[0]?.body).toMatchObject({
+      type: 'user',
+      text: expect.stringMatching(/Where is the header\?[\s\S]*Answer only: don't edit files/),
+    });
+    expect(repos.delegations.issuesInFlight(repos.rooms.list()[0]!.id)).toEqual([]);
+    await until(() => fromWorkers().length === 1);
+    expect(fromWorkers()[0]?.text).toMatch(/finished the question/);
   });
 
   it('a reply queued while the comparison was being written doesn’t count, though it arrives after', async () => {
