@@ -24,6 +24,7 @@ import {
   type TokenReport,
   type Room,
   type RoomLoad,
+  type RoomMessage,
 } from './models';
 import { SETTING_KEYS, roomLimitOverride, type SettingKey, type Settings } from './settings';
 import type { LinearSignIn, LinearSourceOption, PrLink, RoomIssues } from './linear';
@@ -75,6 +76,8 @@ export const schemas = {
   'rooms.planIssue': z.object({ roomId: id, issueId: id, title: z.string().max(500) }),
   /** Each room's issues in flight against its limit, and its queue. */
   'rooms.load': z.object({}),
+  /** The majordomo's latest message about each room. */
+  'rooms.messages': z.object({}),
   /** Starts queued work now; `anyway` (confirmed by the person) goes over the room's limit. */
   'queue.start': z.object({ id, anyway: z.boolean().optional() }),
   'queue.drop': z.object({ id }),
@@ -197,6 +200,7 @@ export interface Outputs {
   'rooms.update': Room;
   'rooms.remove': void;
   'rooms.load': RoomLoad[];
+  'rooms.messages': RoomMessage[];
   'linear.status': LinearSignIn;
   'linear.signIn': void;
   'linear.signOut': void;
@@ -271,6 +275,8 @@ export type AppEvent =
   | { type: 'rooms-changed'; rooms: Room[] }
   /** Issues in flight per room, a limit or a queue changed. */
   | { type: 'room-load-changed'; load: RoomLoad[] }
+  /** The majordomo's latest message about a room, or whether one waits on the person, changed. */
+  | { type: 'room-messages-changed'; messages: RoomMessage[] }
   | { type: 'agents-changed'; agents: Agent[] }
   /** The majordomo's queue changed. */
   | { type: 'queue-changed'; agentId: string; queued: QueuedMessage[] }

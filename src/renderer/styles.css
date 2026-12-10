@@ -12,6 +12,7 @@
   --leaf-dark: #4f7333;
   --berry: #b9493c;
   --honey: #e0a73a;
+  --honey-tint: #fbe7bf;
   --sky: #5b8db3;
   --radius: 8px;
   --font: 'Segoe UI', system-ui, -apple-system, sans-serif;
@@ -1927,4 +1928,60 @@ code.branch {
 }
 .rp-error {
   color: var(--berry);
+}
+
+/* The majordomo's latest message about a room (ME-122) */
+.msg-about {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: min(760px, 100%);
+  border-radius: 12px;
+  transition: box-shadow 0.4s;
+}
+.msg-about.focused {
+  box-shadow: 0 0 0 3px var(--honey);
+}
+.room-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.room-chip {
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-soft);
+  background: var(--cream);
+  border: 1px solid var(--paper-dim);
+  border-radius: 10px;
+  padding: 0 8px;
+  cursor: pointer;
+}
+.room-chip:hover {
+  border-color: var(--ink-soft);
+}
+.room-chip.waiting {
+  border-color: var(--honey);
+  background: var(--honey-tint);
+  color: var(--ink);
+}
+.rp-latest {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rp-latest-meta {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+.rp-waits {
+  background: var(--honey-tint);
+  color: var(--ink);
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-size: 12px;
 }

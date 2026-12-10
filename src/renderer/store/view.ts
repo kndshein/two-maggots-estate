@@ -13,6 +13,9 @@ interface ViewState {
   /** The add-room dialog, or the add-agent form for a room. */
   adding: { kind: 'room' } | { kind: 'agent'; roomId: string } | null;
   palette: boolean;
+  /** A message the chat scrolls to as it shows (from a room's page), then clears. */
+  focusMessage: string | null;
+  setFocusMessage(id: string | null): void;
   show(panel: Exclude<Panel, 'room'> | null): void;
   showRoom(roomId: string): void;
   add(adding: ViewState['adding']): void;
@@ -24,6 +27,8 @@ export const useView = create<ViewState>((set) => ({
   roomId: null,
   adding: null,
   palette: false,
+  focusMessage: null,
+  setFocusMessage: (focusMessage) => set({ focusMessage }),
   show: (panel) => set({ panel, roomId: null }),
   showRoom: (roomId) => set({ panel: 'room', roomId }),
   add: (adding) => set({ adding }),

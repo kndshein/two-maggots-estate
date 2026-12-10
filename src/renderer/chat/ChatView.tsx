@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PermissionMode } from '../../shared/agent-events';
 import type { Agent, ChatMessage, IssueRef, QueuedMessage, Room } from '../../shared/models';
 import { formatMs, IssueLink, issueMs, useTimeNow } from '../issue-time';
@@ -9,6 +9,8 @@ import { attempt, useAppState } from '../store/app';
 import { loadTranscript } from '../store/bridge';
 import { useChat } from '../store/chat';
 import { useRooms } from '../store/rooms';
+import { useView } from '../store/view';
+import { RoomChips } from '../rooms/RoomMessage';
 import { estate } from '../estate';
 import { PermissionPrompt } from './PermissionPrompt';
 import { TerminalView } from './TerminalView';
@@ -30,8 +32,24 @@ const NO_ROOMS: Room[] = [];
 /** Within this many pixels of the end, the transcript counts as at the bottom and follows new output. */
 const NEAR_BOTTOM = 40;
 
-/** Memoised: while a reply streams the chat re-renders often, and old messages don't change. */
-const Message = memo(function Message({ m }: { m: ChatMessage }) {
+/** How long a message shown from a room's page stays highlighted. */
+const FOCUS_MS = 2000;
+
+/**
+ * Memoised: while a reply streams the chat re-renders often, and old messages don't change.
+ * `about`: the rooms this is the majordomo's latest message about.
+ */
+const Message = memo(function Message({ m, about }: { m: ChatMessage; about?: string[] }) {
+  if (!about?.length) return <MessageBody m={m} />;
+  return (
+    <div className="msg-about" data-msg={m.id}>
+      <RoomChips roomIds={about} />
+      <MessageBody m={m} />
+    </div>
+  );
+});
+
+function MessageBody({ m }: { m: ChatMessage }) {
   const b = m.body;
   const select = useAgents((s) => s.select);
   const linked = useAgents((s) =>
@@ -81,7 +99,7 @@ const Message = memo(function Message({ m }: { m: ChatMessage }) {
     case 'error':
       return <div className="msg-note msg-error">{b.message}</div>;
   }
-});
+}
 
 /** The Linear issue of the agent's latest task, looked up again as tasks start. */
 function useAgentIssue(agent: Agent): IssueRef | null {
@@ -132,6 +150,15 @@ export function ChatView({ agent }: { agent: Agent }) {
   const issueTime = issue ? issueTimes.find((t) => t.issue.id === issue.id) : undefined;
   const now = useTimeNow(issueTimes);
   const [escArmed, setEscArmed] = useState(false);
+  const roomMessages = useRooms((s) => (isLead ? s.messages : null));
+  const aboutRooms = useMemo(() => {
+    const by = new Map<string, string[]>();
+    for (const r of Object.values(roomMessages ?? {}))
+      by.set(r.messageId, [...(by.get(r.messageId) ?? []), r.roomId]);
+    return by;
+  }, [roomMessages]);
+  const focus = useView((s) => (isLead ? s.focusMessage : null));
+  const loaded = useChat((s) => Boolean(s.loaded[agent.id]));
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const busy = BUSY_STATUSES.includes(agent.status);
@@ -199,6 +226,25 @@ export function ChatView({ agent }: { agent: Agent }) {
   useLayoutEffect(() => {
     if (tab === 'chat') toBottom();
   }, [toBottom, tab]);
+
+  // A message picked on a room's page: after the jump to the latest above, so this one wins.
+  // On the terminal tab the transcript is hidden: it waits until the chat shows.
+  const unfocus = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!focus || !el || !loaded || tab !== 'chat') return;
+    const target = el.querySelector<HTMLElement>(`[data-msg="${CSS.escape(focus)}"]`);
+    useView.getState().setFocusMessage(null);
+    if (!target) return;
+    target.scrollIntoView({ block: 'center' });
+    lastTop.current = el.scrollTop;
+    pin(el.scrollHeight - el.scrollTop - el.clientHeight <= 1);
+    el.querySelector('.msg-about.focused')?.classList.remove('focused');
+    target.classList.add('focused');
+    clearTimeout(unfocus.current);
+    unfocus.current = setTimeout(() => target.classList.remove('focused'), FOCUS_MS);
+  }, [focus, loaded, pin, tab]);
+  useEffect(() => () => clearTimeout(unfocus.current), []);
 
   // Esc interrupts, after a second press to confirm.
   useEffect(() => {
@@ -405,7 +451,7 @@ export function ChatView({ agent }: { agent: Agent }) {
             </div>
           )}
           {messages.map((m) => (
-            <Message key={m.id} m={m} />
+            <Message key={m.id} m={m} about={aboutRooms.get(m.id)} />
           ))}
           {streaming && (
             <div className="msg msg-assistant msg-streaming">
