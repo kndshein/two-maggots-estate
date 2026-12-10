@@ -18,6 +18,9 @@ export function handleEvent(e: AppEvent): void {
     case 'room-load-changed':
       useRooms.getState().setLoad(e.load);
       break;
+    case 'room-messages-changed':
+      useRooms.getState().setMessages(e.messages);
+      break;
     case 'agents-changed':
       useAgents.getState().setAgents(e.agents);
       break;
@@ -110,6 +113,11 @@ export function connect(): () => void {
   void attempt(async () => {
     const linear = await estate.invoke('linear.status', {});
     if (!useAppState.getState().linear) useAppState.getState().setLinear(linear);
+  });
+  // On its own: it reads the majordomo's whole transcript, and the rest needn't wait on it.
+  void attempt(async () => {
+    const messages = await estate.invoke('rooms.messages', {});
+    if (!useRooms.getState().messages) useRooms.getState().setMessages(messages);
   });
   // On its own, so Settings and the do-not-disturb note don't wait on (or fail with) the rest.
   void attempt(async () => {

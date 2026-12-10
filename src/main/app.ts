@@ -14,6 +14,7 @@ import { ClaudeEngine } from '../core/engines/claude/engine';
 import type { EngineId, EngineInfo, LoginStatus } from '../core/engines/types';
 import { EventHub } from '../core/events/event-hub';
 import { LeadService } from '../core/lead/lead-service';
+import { RoomMessages } from '../core/lead/room-messages';
 import { LinearService, type SecretStore } from '../core/linear/linear-service';
 import { NeedsYouService, type Notice } from '../core/notify/needs-you';
 import { TimeKeeper } from '../core/time/time-keeper';
@@ -35,6 +36,7 @@ export interface App {
   rooms: RoomRegistry;
   agents: AgentManager;
   lead: LeadService;
+  roomMessages: RoomMessages;
   settings: SettingsService;
   needsYou: NeedsYouService;
   time: TimeKeeper;
@@ -230,6 +232,13 @@ export function createApp(opts: {
     hears: (id) => lead.hears(id),
   });
 
+  const roomMessages = new RoomMessages({
+    repos,
+    hub,
+    lead: () => agents.lead(),
+    open: () => needsYou.list(),
+  });
+
   const terminals: TerminalService = new TerminalService({
     agents,
     engines,
@@ -270,6 +279,7 @@ export function createApp(opts: {
     rooms,
     agents,
     lead,
+    roomMessages,
     settings,
     needsYou,
     time,
@@ -287,6 +297,7 @@ export function createApp(opts: {
       // First, and at once: a server left running would hold its port and lock its worktree.
       devServers.stopAll();
       needsYou.close();
+      roomMessages.close();
       await linear.close();
       await agents.shutdown();
       repos.db.close();

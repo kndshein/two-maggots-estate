@@ -319,6 +319,20 @@ export interface InFlightIssue {
 export const inFlightKey = (x: { issue: IssueRef | null; draft: string | null }): string =>
   x.issue ? x.issue.id : `draft:${x.draft}`;
 
+/**
+ * The majordomo's latest message about a room: the last reply of its latest
+ * turn that named the room (in a report, or a tool call), or the question that
+ * turn waits on. Worked out from the transcript when asked, never stored.
+ */
+export interface RoomMessage {
+  roomId: string;
+  messageId: string;
+  text: string;
+  createdAt: number;
+  /** The room waits on the person: an issue of its, or plans or a question from a turn about it. */
+  waiting: boolean;
+}
+
 /** A room's issues in flight against its limit, and what waits. */
 export interface RoomLoad {
   roomId: string;

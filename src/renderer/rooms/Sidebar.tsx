@@ -10,6 +10,7 @@ import { isBlocking, useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { estate } from '../estate';
 import { AddRoomDialog } from './AddRoomDialog';
+import { RoomWaitingMark } from './RoomMessage';
 import { RoomCount } from './RoomWork';
 import { RunningPanel } from './RunningPanel';
 import { useView } from '../store/view';
@@ -118,6 +119,7 @@ function RoomItem({ room }: { room: Room }) {
         >
           {room.name}
         </button>
+        <RoomWaitingMark roomId={room.id} />
         <RoomCount roomId={room.id} />
         <span className="room-kind">{room.kind}</span>
         <button className="icon" title="Remove room" aria-label={`Remove ${room.name}`} onClick={remove}>

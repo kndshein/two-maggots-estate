@@ -52,6 +52,7 @@ function handlers(app: App): Handlers {
       publishRooms();
     },
     'rooms.load': () => app.lead.roomLoad(),
+    'rooms.messages': () => app.roomMessages.list(),
     'linear.status': () => app.linear.status(),
     'linear.signIn': () => app.linear.signIn(),
     'linear.signOut': () => app.linear.signOut(),

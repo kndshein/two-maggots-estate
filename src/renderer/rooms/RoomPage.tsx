@@ -18,6 +18,7 @@ import { useAgents } from '../store/agents';
 import { attempt, useAppState } from '../store/app';
 import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
+import { LatestFromMajordomo } from './RoomMessage';
 
 const PRIORITY = ['', 'Urgent', 'High', 'Medium', 'Low'];
 
@@ -416,6 +417,8 @@ export function RoomPage({ roomId }: { roomId: string }) {
       </header>
       <div className="rp-body">
         <LinearSource room={room} issues={issues} />
+
+        <LatestFromMajordomo roomId={room.id} />
 
         {waiting.length > 0 && (
           <>
