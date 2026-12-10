@@ -2,6 +2,8 @@
 // the renderer (which draws them). `src/core/engines/types.ts` re-exports these
 // as part of the adapter contract.
 
+import type { Question } from './questions';
+
 export type EngineId = 'claude' | 'codex' | 'antigravity';
 
 /** Engines the app can run today. */
@@ -112,7 +114,15 @@ export interface PermissionRequest {
   plan?: boolean;
   /** Why only the person may answer it (say, one of their own `ask` rules made it ask), if so. */
   personOnly?: string;
+  /** It asks the person questions (Claude Code's AskUserQuestion): answered, not allowed or denied. */
+  questions?: Question[];
 }
+
+/** An open prompt as the app shows it (in the agent's chat and in Needs you). */
+export type ShownPermission = Pick<
+  PermissionRequest,
+  'requestId' | 'tool' | 'input' | 'title' | 'reason' | 'plan' | 'questions'
+>;
 
 export type PermissionDecision =
   { behavior: 'allow'; updatedInput?: unknown } | { behavior: 'deny'; message: string };

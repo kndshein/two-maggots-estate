@@ -58,6 +58,7 @@ import {
   type RoomLoad,
 } from '../../shared/models';
 import { crewSize, DEFAULT_ROOM_LIMIT, issueLimitOf } from '../../shared/settings';
+import type { Question } from '../../shared/questions';
 import { senders } from '../../shared/senders';
 import type { TimeKeeper } from '../time/time-keeper';
 import { BackgroundWatch, CHECK_EVERY_MS, type LongRunningWork } from '../agents/background-watch';
@@ -95,6 +96,18 @@ const NAMES = [
 const agentOf = (q: QueuedWork): string | undefined => (q.args.tool === 'plan' ? undefined : q.args.agent);
 
 const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…` : t);
+/**
+ * Text as its words, padded with spaces, so a containment check matches whole
+ * words in order ("no" isn't in "know"). Case, punctuation and curly quotes don't count.
+ */
+const wordsOf = (t: string) => {
+  const words = t
+    .toLowerCase()
+    .replace(/[‘’]/g, "'")
+    .split(/[^\p{L}\p{N}']+/u)
+    .filter(Boolean);
+  return words.length ? ` ${words.join(' ')} ` : '';
+};
 
 /**
  * How much of a task the majordomo sees again (it wrote the whole task): enough
@@ -490,7 +503,7 @@ export class LeadService {
       {
         name: 'answer_permission',
         description:
-          "Answers a tool permission prompt for the person, on work you handed out to an agent in auto mode (list_agents and check show open prompts, with the auto-mode classifier's reason; onlyThePerson says why one isn't yours to answer). Allow only what is clearly part of the task the person gave; deny, or leave it to the person, when it's risky, irreversible or outside it. It refuses plans (an agent asking to go ahead with its plan, or a planner's tools), questions (phase: 'ask'), the person's own ask rules, Linear and Harvest actions, and agents set to ask the person. The agent's chat notes that you answered.",
+          "Answers a tool permission prompt for the person, on work you handed out to an agent in auto mode (list_agents and check show open prompts, with the auto-mode classifier's reason; onlyThePerson says why one isn't yours to answer). Allow only what is clearly part of the task the person gave; deny, or leave it to the person, when it's risky, irreversible or outside it. It refuses plans (an agent asking to go ahead with its plan, or a planner's tools), agents only answering a question (phase: 'ask'), agents' questions to the person (see pass_on_answer), the person's own ask rules, Linear and Harvest actions, and agents set to ask the person. The agent's chat notes that you answered.",
         input: {
           requestId: z.string().min(1).max(100).describe('From the prompt in list_agents or check.'),
           allow: z.boolean(),
@@ -499,6 +512,11 @@ export class LeadService {
         run: async (a) => {
           const requestId = String(a.requestId);
           const open = this.deps.agents.openPermissions().find((p) => p.requestId === requestId);
+          if (open?.questions) {
+            throw new Error(
+              "That's a question for the person: pass their answer on with pass_on_answer if they gave it to you, or leave it to them.",
+            );
+          }
           const notYours = open && this.notYours(open);
           // Denying a planner's (or answerer's) tool keeps it read-only; anything else not yours is the person's call.
           if (
@@ -515,7 +533,76 @@ export class LeadService {
           return `${a.allow ? 'Allowed' : 'Denied'} ${p.agentName}'s ${p.tool}.`;
         },
       },
+      {
+        name: 'pass_on_answer',
+        description:
+          "Passes the person's answer on to an agent's questions (list_agents and check show them, with their options), when the person gave you that answer in chat. Never answer from your own judgment: if they haven't said, tell them the agent is waiting. quote: the person's own words, word for word, from one message they sent you, from the one that led to the agent's task (or to its question, for an agent not on a task) on; it must contain every answer. Each answer is the label of one of the question's options (several joined with \", \" where it allows more than one), or else the person's own words. The agent's chat shows the quote.",
+        input: {
+          requestId: z.string().min(1).max(100).describe('From the question in list_agents or check.'),
+          answers: z
+            .array(z.string().min(1).max(2_000))
+            .min(1)
+            .max(10)
+            .describe('One per question, in the order asked.'),
+          quote: z
+            .string()
+            .min(1)
+            .max(2_000)
+            .describe("The person's words that give the answer, word for word."),
+        },
+        run: async (a) => {
+          const p = this.passOnAnswer(String(a.requestId), a.answers as string[], String(a.quote));
+          return `Passed the person's answer on to ${p.agentName}.`;
+        },
+      },
     ];
+  }
+
+  /**
+   * Answers an agent's questions with what the person told the majordomo. The
+   * quote and every answer that isn't an option must be in the person's own
+   * messages, word for word, so only the person's answer gets through.
+   */
+  /** The agent's task under way, if it has one. */
+  private runningDelegation(agentId: string): Delegation | undefined {
+    return this.deps.repos.delegations.list({ workerAgentId: agentId, status: 'running' })[0];
+  }
+
+  private passOnAnswer(requestId: string, answers: string[], quote: string): OpenPermission {
+    const { agents } = this.deps;
+    const p = agents.openPermissions().find((o) => o.requestId === requestId);
+    if (!p) throw new Error('That question is no longer open. list_agents shows the open ones.');
+    const questions = p.questions;
+    if (!questions)
+      throw new Error(`That's ${p.agentName}'s ${p.tool} prompt, not a question: see answer_permission.`);
+    const lead = agents.lead();
+    if (!lead) throw new Error('There is no majordomo to have heard the person.');
+    if (p.agentId === lead.id) throw new Error('That question is your own, and only the person answers it.');
+    const since = this.runningDelegation(p.agentId)?.createdAt ?? p.openedAt;
+    const theirs = agents.messages(lead.id).filter((m) => m.body.type === 'user' && !m.body.from);
+    const after = theirs.findIndex((m) => m.createdAt >= since);
+    // From the person's last message before the task (or question): it's what led to it, and may answer it.
+    const start = Math.max(0, (after === -1 ? theirs.length : after) - 1);
+    const said = theirs.slice(start).map((m) => wordsOf((m.body as { text: string }).text));
+    const quoted = wordsOf(quote);
+    if (!quoted || !said.some((s) => s.includes(quoted))) {
+      throw new Error(
+        `The person didn't write "${clip(quote.trim(), 200)}" to you, word for word, since the message that led to ${p.agentName}'s task: ask them, or tell them it's waiting.`,
+      );
+    }
+    // Each answer has to be in the quote, so the quote is what answers it.
+    answers.forEach((answer, i) => {
+      const q = questions[i];
+      // Several choices may mix options with the person's words: each is checked.
+      const parts = q?.multiSelect ? answer.split(',') : [answer];
+      const inQuote = (t: string) => !!wordsOf(t) && quoted.includes(wordsOf(t));
+      if (q && !inQuote(answer) && !parts.every(inQuote)) {
+        throw new Error(
+          `"${clip(answer.trim(), 200)}" isn't in your quote: quote the person's words that give each answer (an option's label, or their own words).`,
+        );
+      }
+    });
+    return agents.answerQuestion(requestId, answers, { quote });
   }
 
   /** For the majordomo: agents' dev servers, each in its agent's worktree, on its room's port. */
@@ -581,8 +668,9 @@ export class LeadService {
       tool: p.tool,
       ...(p.title ? { title: p.title } : {}),
       ...(p.reason ? { reason: p.reason } : {}),
-      input: clip(JSON.stringify(p.input) ?? '', 1500),
-      ...((n) => (n ? { onlyThePerson: n } : {}))(this.notYours(p)),
+      // Questions are answered with the person's words (pass_on_answer), never by the rules for tool prompts.
+      ...(p.questions ? { questions: p.questions } : { input: clip(JSON.stringify(p.input) ?? '', 1500) }),
+      ...((n) => (n ? { onlyThePerson: n } : {}))(p.questions ? undefined : this.notYours(p)),
     }));
   }
 
@@ -1833,9 +1921,10 @@ export class LeadService {
    * may answer: tell it. Others wait for the person (see notYours).
    */
   private promptOpened(p: OpenPermission): void {
-    const { agents, repos } = this.deps;
+    if (p.questions) return this.questionAsked(p, p.questions);
+    const { agents } = this.deps;
     if (this.notYours(p)) return;
-    const d = repos.delegations.list({ workerAgentId: p.agentId, status: 'running' })[0];
+    const d = this.runningDelegation(p.agentId);
     const lead = d && agents.get(d.leadAgentId);
     if (!d || !lead) return;
     const text = [
@@ -1846,6 +1935,28 @@ export class LeadService {
     ]
       .filter(Boolean)
       .join('\n');
+    this.tellLead({ id: p.agentId, name: p.agentName }, text, lead.id);
+  }
+
+  /**
+   * A worker on a task asks the person questions: the majordomo hears them as
+   * they're asked, so it can pass on an answer the person already gave it.
+   */
+  private questionAsked(p: OpenPermission, questions: Question[]): void {
+    const d = this.runningDelegation(p.agentId);
+    const lead = d && this.deps.agents.get(d.leadAgentId);
+    if (!d || !lead) return;
+    const asked = questions.map((q, i) => {
+      const options = q.options
+        .map((o) => `"${o.label}"${o.description ? ` (${o.description})` : ''}`)
+        .join(', ');
+      return `${i + 1}. ${q.question}${options ? `\n   Options${q.multiSelect ? ' (any that apply)' : ''}: ${options}` : ''}`;
+    });
+    const text = [
+      `${p.agentName} asks the person ${questions.length > 1 ? 'these questions' : 'a question'} in delegation ${d.id} (request id ${p.requestId}):`,
+      ...asked,
+      "If the person already answered it in what they told you (in the message that led to the task or since), pass their answer on with pass_on_answer, quoting their words. Otherwise tell them it's waiting on their answer (they can answer in the app); don't answer it yourself.",
+    ].join('\n');
     this.tellLead({ id: p.agentId, name: p.agentName }, text, lead.id);
   }
 

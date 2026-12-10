@@ -6,6 +6,7 @@ import type { NeedsYouItem } from '../../shared/models';
 import { inDoNotDisturb } from '../../shared/settings';
 import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
+import { QuestionForm } from '../chat/QuestionForm';
 import { archiveAgent } from '../chat/agent-actions';
 import { estate } from '../estate';
 import { useAgents } from '../store/agents';
@@ -16,48 +17,15 @@ import { useSettings } from '../store/settings';
 import { useView } from '../store/view';
 import { crewAgents } from './crew';
 
-/** A question from an agent (the majordomo's ask_papa), answered with an option or free text. */
+/** The majordomo's question (ask_papa): its options are plain labels. */
 export function QuestionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'question' }> }) {
-  const [text, setText] = useState('');
-  const [busy, setBusy] = useState(false);
-  const answer = async (value: string) => {
-    if (!value.trim()) return;
-    setBusy(true);
-    await attempt(() => estate.invoke('needsYou.answer', { id: item.id, answer: value.trim() }));
-    setBusy(false);
-  };
   return (
-    <div className="question" role="group" aria-label="Question">
-      <div className="question-text">
-        <Markdown text={item.question} />
-      </div>
-      {item.options && (
-        <div className="question-options">
-          {item.options.map((o) => (
-            <button key={o} className="btn small" disabled={busy} onClick={() => void answer(o)}>
-              {o}
-            </button>
-          ))}
-        </div>
-      )}
-      <form
-        className="question-answer"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void answer(text);
-        }}
-      >
-        <input
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder={item.options ? 'Or type an answer…' : 'Type an answer…'}
-          maxLength={20_000}
-        />
-        <button type="submit" className="btn primary small" disabled={busy || !text.trim()}>
-          Answer
-        </button>
-      </form>
-    </div>
+    <QuestionForm
+      questions={[{ question: item.question, options: (item.options ?? []).map((label) => ({ label })) }]}
+      onAnswer={([answer]) =>
+        attempt(() => estate.invoke('needsYou.answer', { id: item.id, answer: answer! }))
+      }
+    />
   );
 }
 
@@ -147,7 +115,9 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
       <div className="ny-head">
         <strong>{name}</strong>
         {room && <span className="ny-room">{room.name}</span>}
-        <span className="ny-kind">{KIND_LABEL[item.kind]}</span>
+        <span className="ny-kind">
+          {item.kind === 'permission' && item.questions ? KIND_LABEL.question : KIND_LABEL[item.kind]}
+        </span>
         <span className="ny-time">
           {new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
         </span>

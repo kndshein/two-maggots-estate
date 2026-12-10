@@ -12,7 +12,7 @@ import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { Agent, MessageBody, Room } from '../../src/shared/models';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
-import { FAKE_PROMPTS, FAKE_REVIEWER, FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FAKE_QUESTIONS, FAKE_REVIEWER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
@@ -106,6 +106,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       'issue_done',
       'ask_papa',
       'answer_permission',
+      'pass_on_answer',
     ]);
   });
 
@@ -235,6 +236,90 @@ describe('LeadService (the majordomo’s tools)', () => {
     // Denying stays possible.
     await expect(answer({ requestId: prompt!.requestId, allow: false })).resolves.toBe("Denied Pip's Bash.");
   });
+
+  it.each(['work', 'plan'] as const)(
+    'tells the majordomo a %s agent’s questions, and passes on only the person’s own answer',
+    async (phase) => {
+      const pass = (args: Record<string, unknown>) =>
+        lead
+          .tools()
+          .find((t) => t.name === 'pass_on_answer')!
+          .run(args);
+      const said = async (text: string, from?: string) => {
+        repos.messages.add(majordomo.id, { type: 'user', text, ...(from ? { from } : {}) });
+        await new Promise((r) => setTimeout(r, 5));
+      };
+      await said('Earlier: use MySQL');
+      await said('Fix the export, and use Postgres');
+      const out = await lead.delegate({
+        phase,
+        ...(phase === 'work' ? { direct: true } : {}),
+        room: 'Garden',
+        name: 'Pip',
+        task: FAKE_PROMPTS.question,
+      });
+      await until(() => lead.listAgents()[0]?.permissionPrompts.length === 1);
+      const [prompt] = lead.listAgents()[0]!.permissionPrompts;
+      expect(prompt).toMatchObject({ tool: 'AskUserQuestion', questions: FAKE_QUESTIONS });
+      expect(prompt).not.toHaveProperty('onlyThePerson');
+      expect(lead.check(delegationId(out)).permissionPrompts).toEqual([prompt]);
+      // The majordomo hears the questions as they're asked, from the agent.
+      await until(() =>
+        repos.messages
+          .list(majordomo.id)
+          .some(
+            (m) =>
+              m.body.type === 'user' &&
+              m.body.from === 'Pip' &&
+              m.body.text.includes(prompt!.requestId) &&
+              m.body.text.includes('Which database?') &&
+              m.body.text.includes('"Postgres" (The usual)'),
+          ),
+      );
+      const requestId = prompt!.requestId;
+      await expect(
+        lead
+          .tools()
+          .find((t) => t.name === 'answer_permission')!
+          .run({ requestId, allow: true }),
+      ).rejects.toThrow(/pass_on_answer/);
+
+      const refused = (quote: string, answers: string[], why: RegExp) =>
+        expect(pass({ requestId, answers, quote })).rejects.toThrow(why);
+      // Only from the message that led to the task on.
+      await refused('use MySQL', ['SQLite', 'Lint'], /didn't write/);
+      // Whole words only.
+      await refused('Postgre', ['Postgres', 'Lint'], /didn't write/);
+      // The quote has to give every answer.
+      await refused('use Postgres', ['Postgres', 'Lint'], /isn't in your quote/);
+      // An agent's report quoting the person isn't the person.
+      await said('They said: run the lint', 'Pip');
+      await refused('run the lint', ['Postgres', 'Lint'], /didn't write/);
+      await said('Postgres, and run the lint and the e2e suite please');
+      // Words from two messages aren't one quote.
+      await refused('use Postgres Postgres, and run', ['Postgres', 'Lint'], /didn't write/);
+      await refused('Postgres, and run the lint', ['Postgres', 'Lint, deploy it'], /isn't in your quote/);
+      await expect(
+        pass({
+          requestId,
+          answers: ['Postgres', 'Lint, the e2e suite'],
+          quote: 'Postgres, and run the lint and the e2e suite',
+        }),
+      ).resolves.toBe("Passed the person's answer on to Pip.");
+      const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
+      await until(() =>
+        transcript(pip.id).some(
+          (b) =>
+            b.type === 'assistant' &&
+            b.text === 'Told: {"Which database?":"Postgres","Which checks?":"Lint, the e2e suite"}',
+        ),
+      );
+      expect(transcript(pip.id)).toContainEqual({
+        type: 'note',
+        text: 'Majordomo passed on your answer: “Postgres, and run the lint and the e2e suite”',
+      });
+    },
+  );
 
   it('creates an agent for a task, and tells the majordomo when it’s done', async () => {
     const out = await lead.delegate({ direct: true, room: 'garden', task: 'Water the plants' });

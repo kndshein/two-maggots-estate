@@ -147,6 +147,11 @@ export const schemas = {
       z.object({ behavior: z.literal('deny'), message: z.string().max(2000) }),
     ]),
   }),
+  /** Answers an agent's questions: one answer per question, in order. */
+  'permissions.answer': z.object({
+    requestId: id,
+    answers: z.array(z.string().trim().min(1).max(20_000)).min(1).max(10),
+  }),
   /** Where an open permission request would act (its file, inside the agent's folder or not). */
   'permissions.context': z.object({ requestId: id }),
   'engines.loginStatus': z.object({ refresh: z.boolean().optional() }),
@@ -236,6 +241,7 @@ export interface Outputs {
   'terminal.close': void;
   'terminal.list': OpenTerminal[];
   'permissions.respond': void;
+  'permissions.answer': void;
   'permissions.context': PermissionContext | null;
   'engines.loginStatus': EngineLogin[];
   'time.list': IssueTime[];
