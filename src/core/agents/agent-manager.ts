@@ -11,6 +11,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { DEFAULT_ENGINE_CAP, type EffortLevel } from '../../shared/settings';
+import { hasAnswers, withAnswers } from '../../shared/questions';
 import { toolFile } from '../../shared/tool-input';
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
@@ -41,11 +42,12 @@ import type {
 } from '../../shared/models';
 
 interface PendingPermission extends PermissionRequest {
+  openedAt: number;
   resolve: (d: PermissionDecision) => void;
 }
 
 /** An open permission prompt, as the majordomo sees it. */
-export type OpenPermission = PermissionRequest & { agentName: string };
+export type OpenPermission = PermissionRequest & { agentName: string; openedAt: number };
 
 interface LiveAgent {
   session: Promise<AgentSession>;
@@ -96,7 +98,7 @@ Agents and rooms:
 - Rooms have a limit on issues in flight, and plan and delegate queue what would go over it. When the app tells you about queued work, do what its message says.
 - Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. Split big goals across agents when the parts are independent.
 - Don't poll: you get a message when an agent finishes (or all plans are in), with its answer (or each plan), whole unless it says it was cut.
-- Agents run in auto mode. When a tool permission prompt opens on a task you handed out, you get a message: see answer_permission.
+- Agents run in auto mode. When a tool permission prompt opens on a task you handed out, you get a message: see answer_permission. When an agent asks the person questions, you get them too: see pass_on_answer.
 - Coordinate rather than doing repo work yourself: for a question about a room's code that isn't about a plan (step 3), ask an agent there (delegate, phase: 'ask') rather than reading or searching it yourself. Your own folder is only a scratch space.
 - If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa: it notifies the person and waits for their answer.`;
 
@@ -470,6 +472,25 @@ export class AgentManager {
       p.agentId,
       `${MAJORDOMO_NAME} ${allow ? 'allowed' : 'denied'} ${p.tool} for you${why ? `: ${why}` : '.'}`,
     );
+    return p;
+  }
+
+  /**
+   * Answers an agent's questions (one answer per question, in order). `passedOn`
+   * is the person's words the majordomo quoted when passing their answer on;
+   * without it the person answered in the app.
+   */
+  answerQuestion(requestId: string, answers: string[], passedOn?: { quote: string }): OpenPermission {
+    const p = this.openPermissions().find((o) => o.requestId === requestId);
+    if (!p) throw new Error('That question is no longer open. list_agents shows the open ones.');
+    if (!p.questions) throw new Error(`That's ${p.agentName}'s ${p.tool} prompt, not a question.`);
+    this.respondPermission(requestId, {
+      behavior: 'allow',
+      updatedInput: withAnswers(p.input, p.questions, answers),
+    });
+    if (passedOn) {
+      this.note(p.agentId, `${MAJORDOMO_NAME} passed on your answer: “${passedOn.quote.trim()}”`);
+    }
     return p;
   }
 
@@ -902,6 +923,10 @@ export class AgentManager {
   respondPermission(requestId: string, decision: PermissionDecision): void {
     const p = this.pending.get(requestId);
     if (!p) throw new Error('That permission request is no longer open.');
+    // Allowed bare, Claude Code would take its questions as answered with nothing.
+    if (p.questions && decision.behavior === 'allow' && !hasAnswers(decision.updatedInput)) {
+      throw new Error(`${p.tool} asks questions: answer them, or skip it.`);
+    }
     this.pending.delete(requestId);
     p.resolve(decision);
     this.deps.hub.publish({
@@ -1173,7 +1198,7 @@ export class AgentManager {
         harvest: agent.role === 'lead',
         onPermission: (req) =>
           new Promise<PermissionDecision>((resolve) => {
-            this.pending.set(req.requestId, { ...req, resolve });
+            this.pending.set(req.requestId, { ...req, openedAt: Date.now(), resolve });
           }),
       }),
     };

@@ -14,6 +14,7 @@ import type {
   SpawnedProcess,
   SpawnOptions,
 } from '@anthropic-ai/claude-agent-sdk';
+import { askedQuestions } from '../../../shared/questions';
 import type { EffortLevel } from '../../../shared/settings';
 import { buildAgentEnv } from '../../env';
 import { AsyncQueue } from '../../util/async-queue';
@@ -504,6 +505,7 @@ class ClaudeSession implements AgentSession {
     about: { title?: string; reason?: string; personOnly?: string },
   ): Promise<PermissionResult> {
     const requestId = randomUUID();
+    const questions = askedQuestions(tool, input);
     const request = {
       requestId,
       tool,
@@ -513,6 +515,7 @@ class ClaudeSession implements AgentSession {
       // Leaving plan mode is how Claude asks to go ahead with its plan.
       ...(tool === 'ExitPlanMode' ? { plan: true } : {}),
       ...(about.personOnly ? { personOnly: about.personOnly } : {}),
+      ...(questions ? { questions } : {}),
     };
     const decision = this.opts.onPermission({ ...request, agentId: this.opts.agentId });
     this.emit([{ kind: 'permission_request', ...request }, ...this.mapper.setStatus('waiting_permission')]);
