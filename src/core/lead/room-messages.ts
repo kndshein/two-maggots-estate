@@ -22,10 +22,14 @@ export interface RoomMessageInput {
   /** The majordomo's transcript, oldest first. */
   messages: ChatMessage[];
   lookup: RoomLookup;
-  /** Rooms with an issue waiting on the person. */
-  issuesWaiting: Set<string>;
-  /** The majordomo's open Needs-you items. */
-  open: Pick<NeedsYouItem, 'kind' | 'createdAt'>[];
+  /**
+   * When each room started waiting on the person: an issue of its reported to
+   * the majordomo, or plans with no issue reported, not yet worked on. A reply
+   * of theirs about the room since answers it.
+   */
+  asks: Array<{ roomId: string; at: number }>;
+  /** When the majordomo's open questions to the person were asked. */
+  questions: number[];
 }
 
 interface Turn {
@@ -33,6 +37,8 @@ interface Turn {
   /** Its last reply so far. */
   reply: ChatMessage | undefined;
   question: { message: ChatMessage; text: string } | undefined;
+  /** When the person wrote their messages in it (before it waited in the queue, if it did). */
+  person: number[];
   start: number;
   /** Undefined: still under way. */
   end: number | undefined;
@@ -72,9 +78,18 @@ function splitTurns(messages: ChatMessage[], lookup: RoomLookup): Turn[] {
   const turns: Turn[] = [];
   let turn: Turn | undefined;
   for (const m of messages) {
-    turn ??= { rooms: new Set(), reply: undefined, question: undefined, start: m.createdAt, end: undefined };
+    turn ??= {
+      rooms: new Set(),
+      reply: undefined,
+      question: undefined,
+      person: [],
+      start: m.createdAt,
+      end: undefined,
+    };
     const b = m.body;
-    if (b.type === 'user' && b.fromAgentIds) {
+    if (b.type === 'user' && !b.from) {
+      turn.person.push(b.queuedAt ?? m.createdAt);
+    } else if (b.type === 'user' && b.fromAgentIds) {
       for (const id of b.fromAgentIds) {
         const r = lookup.agentRoom(id);
         if (r) turn.rooms.add(r);
@@ -100,11 +115,7 @@ function splitTurns(messages: ChatMessage[], lookup: RoomLookup): Turn[] {
   return turns;
 }
 
-/**
- * The turn an open item came from: the last to start before it. A question is
- * asked mid-turn; plans are offered as their turn ends, just before its
- * turn_end message is written, so possibly a few ms before that turn's end.
- */
+/** The turn a question came from: the last to start before it was asked (mid-turn). */
 function turnOf(turns: Turn[], createdAt: number): Turn | undefined {
   for (let i = turns.length - 1; i >= 0; i--) {
     const t = turns[i];
@@ -113,15 +124,41 @@ function turnOf(turns: Turn[], createdAt: number): Turn | undefined {
   return undefined;
 }
 
+/**
+ * When the person last replied about each room: the rooms the turn their reply
+ * led to is about or, once it has ended about none (a reply like "ok thanks",
+ * which the majordomo needn't answer with a tool), those of the last message it
+ * showed before they wrote it. One written while a report waited in the queue
+ * doesn't answer what that report brought.
+ */
+function lastAnswers(turns: Turn[]): Map<string, number> {
+  const answered = new Map<string, number>();
+  const shown = turns.flatMap((t) => {
+    const at = Math.max(t.reply?.createdAt ?? -Infinity, t.question?.message.createdAt ?? -Infinity);
+    return at > -Infinity ? [{ at, rooms: t.rooms }] : [];
+  });
+  for (const t of turns) {
+    for (const at of t.person) {
+      const before = shown.findLast((s) => s.at < at);
+      const rooms = t.rooms.size || t.end === undefined ? t.rooms : (before?.rooms ?? []);
+      for (const r of rooms) answered.set(r, Math.max(answered.get(r) ?? 0, at));
+    }
+  }
+  return answered;
+}
+
 export function roomMessages(input: RoomMessageInput): RoomMessage[] {
   const turns = splitTurns(input.messages, input.lookup);
-  const waiting = new Set(input.issuesWaiting);
+  const answered = lastAnswers(turns);
+  const waiting = new Set(
+    input.asks.filter((a) => a.at > (answered.get(a.roomId) ?? -Infinity)).map((a) => a.roomId),
+  );
+  // An open question waits until it is answered, whatever else is said meanwhile.
   const asking = new Set<Turn>();
-  for (const item of input.open) {
-    if (item.kind !== 'plans' && item.kind !== 'question') continue;
-    const t = turnOf(turns, item.createdAt);
+  for (const at of input.questions) {
+    const t = turnOf(turns, at);
     if (!t) continue;
-    if (item.kind === 'question') asking.add(t);
+    asking.add(t);
     for (const r of t.rooms) waiting.add(r);
   }
   const latest = new Map<string, RoomMessage>();
@@ -189,7 +226,9 @@ const REFRESH_MS = 100;
 /**
  * Keeps the result for the window, worked out again (shortly after, so a burst
  * of changes counts once) when the majordomo's transcript, its open items, an
- * issue's waiting, or the rooms and agents change. The transcript is read once
+ * issue's waiting, or the rooms and agents change. A task's report time has no
+ * event of its own; it's written as its report reaches the majordomo, so the
+ * majordomo's next message picks it up. The transcript is read once
  * and then kept up to date from the hub's message events.
  */
 export class RoomMessages {
@@ -254,16 +293,26 @@ export class RoomMessages {
       this.transcript = new Map(repos.messages.list(lead.id).map((m) => [m.id, m]));
     }
     const lookup = repoLookup(repos);
-    const issuesWaiting = new Set<string>();
+    const asks: RoomMessageInput['asks'] = [];
     for (const issue of repos.issueTime.openIssues()) {
-      const r = issue.waitingSince !== null && lookup.issueRoom(issue.id);
-      if (r) issuesWaiting.add(r);
+      if (issue.waitingSince === null) continue;
+      const roomId = lookup.issueRoom(issue.id);
+      if (roomId) asks.push({ roomId, at: issue.waitingSince });
+    }
+    // Plans for an issue wait through the issue; plans with none have only their report to go by.
+    for (const f of repos.delegations.issuesInFlight()) {
+      if (f.issue || f.worked) continue;
+      const d = repos.delegations.get(f.delegationId);
+      if (d?.phase === 'plan' && d.reportedAt !== null) asks.push({ roomId: f.roomId, at: d.reportedAt });
     }
     return roomMessages({
       messages: [...this.transcript.values()],
       lookup,
-      issuesWaiting,
-      open: this.deps.open().filter((i) => i.agentId === lead.id && i.resolvedAt === null),
+      asks,
+      questions: this.deps
+        .open()
+        .filter((i) => i.agentId === lead.id && i.kind === 'question' && i.resolvedAt === null)
+        .map((i) => i.createdAt),
     });
   }
 }
