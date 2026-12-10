@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentManager } from '../../src/core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
@@ -361,6 +361,25 @@ describe('LeadService (the majordomo’s tools)', () => {
         runningDelegationId: null,
       }),
     ]);
+  });
+
+  it('gives agents made at once for two hand-outs different names', async () => {
+    // In a repo room an agent is only listed once its worktree is made: a while.
+    const create = agents.create.bind(agents);
+    vi.spyOn(agents, 'create').mockImplementation(async (input) => {
+      await new Promise((r) => setTimeout(r, 20));
+      return create(input);
+    });
+    await Promise.all([
+      lead.delegate({ direct: true, room: 'garden', task: 'Water the plants' }),
+      lead.delegate({ direct: true, room: 'garden', task: 'Rake the leaves' }),
+    ]);
+    expect(
+      lead
+        .listAgents()
+        .map((a) => a.name)
+        .sort(),
+    ).toEqual(['Moss', 'Pip']);
   });
 
   it('shows the majordomo only the start of a task it wrote', async () => {
