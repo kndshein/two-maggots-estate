@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.0 — A page for each room, the Majordomo's latest message about it, and agents' questions as questions
 
 - **A page for each room.** Click a room's name in the sidebar (or pick it in **Ctrl+K**) to open its page. It shows what's **Waiting on you** in the room, then its issues:
   - **In flight** (so many of its limit): each issue with its agent, whether it's planning or working, its project, status, priority and due date, and its pull requests (from Linear and from GitHub on the agent's branch). **Done** finishes the issue's time as the Majordomo's `issue_done` does, and the Majordomo logs it in Harvest. **Stop counting** frees its place in the room.
