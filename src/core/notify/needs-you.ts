@@ -238,6 +238,7 @@ export class NeedsYouService {
           ...(event.title ? { title: event.title } : {}),
           ...(event.reason ? { reason: event.reason } : {}),
           ...(event.plan ? { plan: true } : {}),
+          ...(event.questions ? { questions: event.questions } : {}),
         });
         break;
       case 'error':
@@ -481,6 +482,9 @@ export class NeedsYouService {
   private noticeFor(item: NeedsYouItem, name: string): Notice {
     switch (item.kind) {
       case 'permission':
+        if (item.questions) {
+          return { title: `${name} has a question`, body: plainText(item.questions[0]!.question, 200) };
+        }
         return {
           title: `${name} needs you`,
           body: `Wants to use ${item.tool}. Allow or deny it in the app.`,

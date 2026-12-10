@@ -47,9 +47,21 @@ export const FAKE_PROMPTS = {
   backgroundEndsFirst: 'FAKE: start a quick background reviewer',
   /** Starts a reviewer in the background, then its turn fails. */
   backgroundThenError: 'FAKE: start a background reviewer, then fail',
+  /** Asks the person two questions (AskUserQuestion), then says what it was told. */
+  question: 'FAKE: ask the person',
   /** Reports the tokens its turn used (with a subagent's model) and a compaction. */
   tokens: 'FAKE: use some tokens',
 } as const;
+
+/** The questions FAKE_PROMPTS.question asks. */
+export const FAKE_QUESTIONS = [
+  {
+    question: 'Which database?',
+    header: 'Database',
+    options: [{ label: 'Postgres', description: 'The usual' }, { label: 'SQLite' }],
+  },
+  { question: 'Which checks?', options: [{ label: 'Lint' }, { label: 'Tests' }], multiSelect: true },
+];
 
 /** The background task FAKE_PROMPTS.background starts. */
 export const FAKE_REVIEWER = { id: 'task-reviewer', description: 'Review the change' };
@@ -180,6 +192,29 @@ export class FakeSession implements AgentSession {
         ok: false,
         summary: 'Permission denied',
         blocked: 'Force-push',
+      });
+      return this.endTurn('success');
+    }
+    if (text.startsWith(FAKE_PROMPTS.question)) {
+      const requestId = randomUUID();
+      const input = { questions: FAKE_QUESTIONS };
+      const request = {
+        requestId,
+        tool: 'AskUserQuestion',
+        input,
+        personOnly: 'it needs your own answer',
+        questions: FAKE_QUESTIONS,
+      };
+      const decision = this.opts.onPermission({ ...request, agentId: this.opts.agentId });
+      this.emit({ kind: 'permission_request', ...request });
+      this.setStatus('waiting_permission');
+      const d = await decision;
+      this.emit({
+        kind: 'assistant_text',
+        text:
+          d.behavior === 'allow'
+            ? `Told: ${JSON.stringify((d.updatedInput as { answers?: unknown }).answers)}`
+            : 'Not answered.',
       });
       return this.endTurn('success');
     }

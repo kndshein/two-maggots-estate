@@ -101,6 +101,31 @@ describe('AgentManager', () => {
     expect(() => manager.respondPermission(requestId, { behavior: 'allow' })).toThrow(/no longer open/);
   });
 
+  it('takes answers to an agent’s questions, never a bare allow', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(agent.id, FAKE_PROMPTS.question);
+    await until(() => manager.openPermissions(agent.id).length === 1);
+    const [open] = manager.openPermissions(agent.id);
+    expect(() => manager.respondPermission(open!.requestId, { behavior: 'allow' })).toThrow(
+      /answer them, or skip/,
+    );
+    expect(() => manager.answerQuestion(open!.requestId, ['Postgres'])).toThrow(/one answer per question/);
+    manager.answerQuestion(open!.requestId, ['SQLite', 'Tests']);
+    await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+    expect(transcript(agent.id)).toContainEqual({
+      type: 'assistant',
+      text: 'Told: {"Which database?":"SQLite","Which checks?":"Tests"}',
+    });
+    // The person answered in the app: no note says someone else did.
+    expect(transcript(agent.id).some((b) => b.type === 'note')).toBe(false);
+
+    await manager.send(agent.id, PROMPTS.toolAllow);
+    await until(() => manager.openPermissions(agent.id).length === 1);
+    expect(() => manager.answerQuestion(manager.openPermissions(agent.id)[0]!.requestId, ['x'])).toThrow(
+      /not a question/,
+    );
+  });
+
   it('refuses to start agents when the login check failed', async () => {
     login = { ok: false, detail: 'Logged in with an API key' };
     const agent = await manager.create({ roomId, name: 'Pip' });
