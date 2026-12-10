@@ -1,18 +1,25 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentManager, type WorkerHooks } from '../../src/core/agents/agent-manager';
-import { createRepos, openDatabase, type Repos } from '../../src/core/db';
+import { createRepos, openDatabase } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import { slug } from '../../src/core/rooms/worktrees';
 import { FAKE_PROMPTS, FAKE_REVIEWER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
+// Each git command is a new process, which on Windows costs ~50ms idle and
+// several times that while the rest of the suite runs alongside. So repos are
+// built once per file and copied for each test, and only the code under test
+// runs git.
+
 const git = (cwd: string, ...args: string[]) =>
-  execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', windowsHide: true });
+  execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', windowsHide: true, stdio: 'pipe' });
+
+const IDENTITY = ['-c', 'user.name=t', '-c', 'user.email=t@t'];
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
   const end = Date.now() + ms;
@@ -21,6 +28,26 @@ async function until(pred: () => boolean, ms = 2000): Promise<void> {
     await new Promise((r) => setTimeout(r, 5));
   }
 }
+
+/** Windows may still hold a file a just-ended git process had open. */
+const removeDir = (path: string) =>
+  rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+
+// Undone after each test, last first, so a setup that failed halfway cleans up what it made.
+let undo: (() => unknown)[] = [];
+afterEach(async () => {
+  const steps = undo.reverse();
+  undo = [];
+  const errors: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (err) {
+      errors.push(err);
+    }
+  }
+  if (errors.length) throw errors[0];
+});
 
 let hasGit = true;
 try {
@@ -37,221 +64,307 @@ describe('slug', () => {
   });
 });
 
-describe.skipIf(!hasGit)('worktrees', () => {
-  let dir: string;
-  let repo: string;
-  let repos: Repos;
+const workerHooks = (calls: string[]): WorkerHooks => ({
+  session: (agent) => ({
+    appTools: [{ name: 'dev_server', description: 'Runs it.', input: {}, run: async () => '' }],
+    shellGuard: () => 'Use dev_server.',
+    prompt: ` Hello ${agent.name}.`,
+  }),
+  leftovers: (id, text) => calls.push(`leftovers ${id} ${text}`),
+  aroundBranch: async (id, fn) => {
+    calls.push(`stop ${id}`);
+    try {
+      return await fn();
+    } finally {
+      calls.push(`restart ${id}`);
+    }
+  },
+  releaseWorktree: async (id) => {
+    calls.push(`release ${id}`);
+  },
+  roomRemoved: async (id) => {
+    calls.push(`room ${id}`);
+  },
+  ended: (id) => calls.push(`ended ${id}`),
+});
+
+describe('worker hooks (dev servers and leftovers)', () => {
+  let calls: string[];
+  let engine: FakeEngine;
   let manager: AgentManager;
   let roomId: string;
 
+  // No worktrees here, so no git: a room folder with a .git folder is enough.
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'estate-wt-'));
-    repo = join(dir, 'repo');
-    mkdirSync(repo);
-    git(repo, 'init', '-q', '-b', 'main');
-    git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init');
-    repos = createRepos(openDatabase(':memory:'));
+    const dir = mkdtempSync(join(tmpdir(), 'estate-hooks-'));
+    undo.push(() => removeDir(dir));
+    mkdirSync(join(dir, 'repo', '.git'), { recursive: true });
+    const repos = createRepos(openDatabase(':memory:'));
+    undo.push(() => repos.db.close());
     const rooms = new RoomRegistry(repos.rooms);
-    roomId = rooms.createRepoRoom({ path: repo, name: 'Workshop' }).id;
+    roomId = rooms.createRepoRoom({ path: join(dir, 'repo'), name: 'Workshop' }).id;
+    calls = [];
+    engine = new FakeEngine({ mcpTools: true });
     manager = new AgentManager({
       repos,
       rooms,
       hub: new EventHub(),
-      engines: { claude: new FakeEngine() },
+      engines: { claude: engine },
       loginStatus: () => ({ ok: true, detail: 'ok' }),
-      worktreesDir: join(dir, 'worktrees'),
     });
+    undo.push(() => manager.shutdown());
+    manager.setWorkerHooks(workerHooks(calls));
   });
 
-  afterEach(async () => {
-    await manager.shutdown();
-    repos.db.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  it('gives each agent in a repo room its own worktree and branch', async () => {
+  it('gives a worker its tools, shell guard and prompt line, and passes on what its session left running', async () => {
     const a = await manager.create({ roomId, name: 'Pip' });
-    const b = await manager.create({ roomId, name: 'Pip' });
-    expect(a.branch).toBe('estate/pip');
-    expect(b.branch).toBe('estate/pip-2');
-    expect(a.worktreePath).toBe(join(dir, 'worktrees', roomId, 'pip'));
-    expect(existsSync(join(a.worktreePath!, '.git'))).toBe(true);
-    expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('estate/pip');
+    await manager.send(a.id, PROMPTS.hello);
+    await until(() => engine.started.length === 1);
+    const opts = engine.started[0]!;
+    expect(opts.appTools?.map((t) => t.name)).toEqual(['dev_server']);
+    expect(opts.shellGuard?.('npm run dev')).toBe('Use dev_server.');
+    expect(opts.systemPromptAppend).toContain(' Hello Pip.');
+    opts.onLeftovers?.('Stopped PID 9.');
+    expect(calls).toContain(`leftovers ${a.id} Stopped PID 9.`);
   });
 
-  it('asks before archiving an agent with uncommitted changes, and keeps its branch', async () => {
+  it('tells the hooks a room is going once its agents have stopped', async () => {
+    await manager.create({ roomId, name: 'Pip' });
+    await manager.removeRoom(roomId);
+    expect(calls).toEqual([`room ${roomId}`]);
+  });
+
+  it('a failed turn stops its background work, and its ending is passed on', async () => {
     const a = await manager.create({ roomId, name: 'Pip' });
-    writeFileSync(join(a.worktreePath!, 'notes.txt'), 'hi');
-    expect(await manager.uncommitted(a.id)).toEqual(['notes.txt']);
-    await expect(manager.archive(a.id)).rejects.toThrow(/uncommitted changes in 1 file/);
-    expect(existsSync(a.worktreePath!)).toBe(true);
-    await manager.archive(a.id, { discardChanges: true });
-    expect(existsSync(a.worktreePath!)).toBe(false);
-    expect(git(repo, 'branch', '--list', 'estate/pip').trim()).toContain('estate/pip');
+    await manager.send(a.id, FAKE_PROMPTS.backgroundThenError);
+    await until(() => engine.sessions[0]?.stoppedBackground.length === 1);
+    expect(engine.sessions[0]!.stoppedBackground).toEqual([FAKE_REVIEWER.id]);
+    await until(() => calls.includes(`ended ${a.id}`));
+    expect(manager.backgroundTasks(a.id)).toEqual([]);
+  });
+});
+
+describe.skipIf(!hasGit)('worktrees', () => {
+  /** Holds `plain/repo` (one commit on main) and `remote/{repo,origin.git}`. */
+  let fixtures: string;
+  let dir: string;
+  let repo: string;
+  let manager: AgentManager;
+  let roomId: string;
+
+  beforeAll(() => {
+    fixtures = mkdtempSync(join(tmpdir(), 'estate-wt-fixtures-'));
+    // Only the person's own git config is left out; the system one holds Git for Windows' core.fscache.
+    const globalConfig = join(fixtures, 'gitconfig');
+    writeFileSync(globalConfig, '');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', globalConfig);
+
+    const plain = join(fixtures, 'plain', 'repo');
+    mkdirSync(plain, { recursive: true });
+    git(plain, 'init', '-q', '-b', 'main');
+    git(plain, ...IDENTITY, 'commit', '-q', '--allow-empty', '-m', 'init');
+
+    // On the remote: an issue branch with a commit, and main two commits on.
+    // The repo last fetched main one commit on, before the issue branch was
+    // pushed, so a test only sees the newer commits if the code fetches them.
+    // Its local main is still at init.
+    const remote = join(fixtures, 'remote');
+    const local = join(remote, 'repo');
+    cpSync(plain, local, { recursive: true });
+    git(remote, 'init', '-q', '--bare', '-b', 'main', 'origin.git');
+    const commitOn = (parent: string, msg: string) =>
+      git(local, ...IDENTITY, 'commit-tree', 'HEAD^{tree}', '-p', parent, '-m', msg).trim();
+    const issueWork = commitOn('HEAD', 'remote issue work');
+    const lastFetched = commitOn('HEAD', 'main as last fetched');
+    const mainMoved = commitOn(lastFetched, 'main moved on');
+    // By path, not remote name, so the push doesn't update the repo's remote-tracking refs.
+    git(
+      local,
+      'push',
+      '-q',
+      '../origin.git',
+      `${issueWork}:refs/heads/papa/grn-7-remote`,
+      `${mainMoved}:refs/heads/main`,
+    );
+    // Relative, so it still points at the copy's own origin.git.
+    git(local, 'remote', 'add', 'origin', '../origin.git');
+    git(local, 'update-ref', 'refs/remotes/origin/main', lastFetched);
+    git(local, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
   });
 
-  it('removes a clean worktree on archive', async () => {
-    const a = await manager.create({ roomId, name: 'Pip' });
-    await manager.archive(a.id);
-    expect(existsSync(a.worktreePath!)).toBe(false);
+  afterAll(() => {
+    vi.unstubAllEnvs();
+    if (fixtures) removeDir(fixtures);
   });
 
-  describe("switching to a Linear issue's branch", () => {
-    const commit = (cwd: string, msg: string) =>
-      git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', msg);
-
-    it('creates the branch, drops the unused estate branch, and records it', async () => {
-      const a = await manager.create({ roomId, name: 'Pip' });
-      const after = await manager.useBranch(a.id, 'papa/grn-42-build-header');
-      expect(after.branch).toBe('papa/grn-42-build-header');
-      expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('papa/grn-42-build-header');
-      // estate/pip had nothing of its own, so it's gone.
-      expect(git(repo, 'branch', '--list', 'estate/pip').trim()).toBe('');
-    });
-
-    it('keeps the estate branch if it has commits of its own', async () => {
-      const a = await manager.create({ roomId, name: 'Pip' });
-      commit(a.worktreePath!, 'work on the estate branch');
-      git(repo, 'branch', 'papa/grn-1-x', 'main');
-      await manager.useBranch(a.id, 'papa/grn-1-x');
-      expect(git(repo, 'branch', '--list', 'estate/pip').trim()).toContain('estate/pip');
-    });
-
-    it('uses the branch from the remote when it is there, from its default branch otherwise', async () => {
-      const origin = join(dir, 'origin.git');
-      git(dir, 'clone', '-q', '--bare', repo, origin);
-      git(repo, 'remote', 'add', 'origin', origin);
-      // On the remote: an issue branch with a commit, and main moved on.
-      const other = join(dir, 'other');
-      git(dir, 'clone', '-q', origin, other);
-      git(other, 'switch', '-q', '-c', 'papa/grn-7-remote');
-      commit(other, 'remote issue work');
-      git(other, 'push', '-q', 'origin', 'papa/grn-7-remote');
-      git(other, 'switch', '-q', 'main');
-      commit(other, 'main moved on');
-      git(other, 'push', '-q', 'origin', 'main');
-      git(repo, 'fetch', '-q', 'origin');
-      git(repo, 'remote', 'set-head', 'origin', 'main');
-
-      const a = await manager.create({ roomId, name: 'Pip' });
-      await manager.useBranch(a.id, 'papa/grn-7-remote');
-      expect(git(a.worktreePath!, 'log', '-1', '--format=%s').trim()).toBe('remote issue work');
-
-      const b = await manager.create({ roomId, name: 'Moss' });
-      await manager.useBranch(b.id, 'papa/grn-8-new');
-      expect(git(b.worktreePath!, 'log', '-1', '--format=%s').trim()).toBe('main moved on');
-      // Not tracking main: its own upstream comes with its first push.
-      expect(() => git(b.worktreePath!, 'rev-parse', '--abbrev-ref', '@{upstream}')).toThrow();
-    });
-
-    it("without a remote, starts a new issue branch from main, not from the worktree's other issue", async () => {
-      const a = await manager.create({ roomId, name: 'Pip' });
-      await manager.useBranch(a.id, 'papa/grn-1-first');
-      commit(a.worktreePath!, 'unmerged work on GRN-1');
-      await manager.useBranch(a.id, 'papa/grn-2-second');
-      expect(git(a.worktreePath!, 'log', '--format=%s')).not.toContain('unmerged work on GRN-1');
-    });
-
-    it('refuses with uncommitted changes, or a branch another agent is on', async () => {
-      const a = await manager.create({ roomId, name: 'Pip' });
-      const b = await manager.create({ roomId, name: 'Moss' });
-      writeFileSync(join(a.worktreePath!, 'wip.txt'), 'x');
-      await expect(manager.useBranch(a.id, 'papa/grn-9')).rejects.toThrow(/uncommitted changes \(wip.txt\)/);
-      expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('estate/pip');
-      await manager.useBranch(b.id, 'papa/grn-9');
-      rmSync(join(a.worktreePath!, 'wip.txt'));
-      await expect(manager.useBranch(a.id, 'papa/grn-9')).rejects.toThrow(
-        /Moss already works on papa\/grn-9/,
-      );
-    });
-  });
-
-  describe('worker hooks (dev servers and leftovers)', () => {
-    let calls: string[];
-    let engine: FakeEngine;
-
-    const hooks = (): WorkerHooks => ({
-      session: (agent) => ({
-        appTools: [{ name: 'dev_server', description: 'Runs it.', input: {}, run: async () => '' }],
-        shellGuard: () => 'Use dev_server.',
-        prompt: ` Hello ${agent.name}.`,
-      }),
-      leftovers: (id, text) => calls.push(`leftovers ${id} ${text}`),
-      aroundBranch: async (id, fn) => {
-        calls.push(`stop ${id}`);
-        try {
-          return await fn();
-        } finally {
-          calls.push(`restart ${id}`);
-        }
-      },
-      releaseWorktree: async (id) => {
-        calls.push(`release ${id}`);
-      },
-      roomRemoved: async (id) => {
-        calls.push(`room ${id}`);
-      },
-      ended: (id) => calls.push(`ended ${id}`),
-    });
-
-    beforeEach(async () => {
-      await manager.shutdown();
-      calls = [];
-      engine = new FakeEngine({ mcpTools: true });
+  /** A fresh copy of a fixture as a repo room, with a manager that makes worktrees. */
+  function useRepo(fixture: 'plain' | 'remote') {
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), 'estate-wt-'));
+      undo.push(() => removeDir(dir));
+      cpSync(join(fixtures, fixture), dir, { recursive: true });
+      repo = join(dir, 'repo');
+      const repos = createRepos(openDatabase(':memory:'));
+      undo.push(() => repos.db.close());
       const rooms = new RoomRegistry(repos.rooms);
+      roomId = rooms.createRepoRoom({ path: repo, name: 'Workshop' }).id;
       manager = new AgentManager({
         repos,
         rooms,
         hub: new EventHub(),
-        engines: { claude: engine },
+        engines: { claude: new FakeEngine() },
         loginStatus: () => ({ ok: true, detail: 'ok' }),
         worktreesDir: join(dir, 'worktrees'),
       });
-      manager.setWorkerHooks(hooks());
+      undo.push(() => manager.shutdown());
     });
+  }
 
-    it('gives a worker its tools, shell guard and prompt line, and passes on what its session left running', async () => {
+  const commit = (cwd: string, msg: string) =>
+    git(cwd, ...IDENTITY, 'commit', '-q', '--allow-empty', '-m', msg);
+  const lastCommit = (cwd: string) => git(cwd, 'log', '-1', '--format=%s').trim();
+  const upstream = (cwd: string) => git(cwd, 'rev-parse', '--abbrev-ref', '@{upstream}').trim();
+
+  describe('in a repo room', () => {
+    useRepo('plain');
+
+    it('gives each agent in a repo room its own worktree and branch', async () => {
       const a = await manager.create({ roomId, name: 'Pip' });
-      await manager.send(a.id, PROMPTS.hello);
-      await until(() => engine.started.length === 1);
-      const opts = engine.started[0]!;
-      expect(opts.appTools?.map((t) => t.name)).toEqual(['dev_server']);
-      expect(opts.shellGuard?.('npm run dev')).toBe('Use dev_server.');
-      expect(opts.systemPromptAppend).toContain(' Hello Pip.');
-      opts.onLeftovers?.('Stopped PID 9.');
-      expect(calls).toContain(`leftovers ${a.id} Stopped PID 9.`);
+      const b = await manager.create({ roomId, name: 'Pip' });
+      expect(a.branch).toBe('estate/pip');
+      expect(b.branch).toBe('estate/pip-2');
+      expect(a.worktreePath).toBe(join(dir, 'worktrees', roomId, 'pip'));
+      expect(existsSync(join(a.worktreePath!, '.git'))).toBe(true);
+      expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('estate/pip');
     });
 
-    it('stops the dev server around a branch switch, and starts it again even if the switch fails', async () => {
+    it('asks before archiving an agent with uncommitted changes, and keeps its branch', async () => {
       const a = await manager.create({ roomId, name: 'Pip' });
-      await manager.useBranch(a.id, 'papa/grn-1-x');
-      expect(calls).toEqual([`stop ${a.id}`, `restart ${a.id}`]);
-      writeFileSync(join(a.worktreePath!, 'wip.txt'), 'x');
-      calls = [];
-      await expect(manager.useBranch(a.id, 'papa/grn-2-y')).rejects.toThrow(/uncommitted/);
-      expect(calls).toEqual([`stop ${a.id}`, `restart ${a.id}`]);
+      writeFileSync(join(a.worktreePath!, 'notes.txt'), 'hi');
+      expect(await manager.uncommitted(a.id)).toEqual(['notes.txt']);
+      await expect(manager.archive(a.id)).rejects.toThrow(/uncommitted changes in 1 file/);
+      expect(existsSync(a.worktreePath!)).toBe(true);
+      await manager.archive(a.id, { discardChanges: true });
+      expect(existsSync(a.worktreePath!)).toBe(false);
+      expect(git(repo, 'branch', '--list', 'estate/pip').trim()).toContain('estate/pip');
     });
 
-    it('releases the worktree before removing it on archive', async () => {
+    it('removes a clean worktree on archive', async () => {
       const a = await manager.create({ roomId, name: 'Pip' });
       await manager.archive(a.id);
-      expect(calls).toEqual([`release ${a.id}`]);
       expect(existsSync(a.worktreePath!)).toBe(false);
     });
 
-    it('tells the hooks a room is going once its agents have stopped', async () => {
-      await manager.create({ roomId, name: 'Pip' });
-      await manager.removeRoom(roomId);
-      expect(calls).toEqual([`room ${roomId}`]);
+    describe('with worker hooks', () => {
+      let calls: string[];
+
+      beforeEach(() => {
+        calls = [];
+        manager.setWorkerHooks(workerHooks(calls));
+      });
+
+      it('stops the dev server around a branch switch, and starts it again even if the switch fails', async () => {
+        const a = await manager.create({ roomId, name: 'Pip' });
+        await manager.useBranch(a.id, 'papa/grn-1-x');
+        expect(calls).toEqual([`stop ${a.id}`, `restart ${a.id}`]);
+        writeFileSync(join(a.worktreePath!, 'wip.txt'), 'x');
+        calls.length = 0;
+        await expect(manager.useBranch(a.id, 'papa/grn-2-y')).rejects.toThrow(/uncommitted/);
+        expect(calls).toEqual([`stop ${a.id}`, `restart ${a.id}`]);
+      });
+
+      it('releases the worktree before removing it on archive', async () => {
+        const a = await manager.create({ roomId, name: 'Pip' });
+        await manager.archive(a.id);
+        expect(calls).toEqual([`release ${a.id}`]);
+        expect(existsSync(a.worktreePath!)).toBe(false);
+      });
+    });
+  });
+
+  describe("switching to a Linear issue's branch", () => {
+    describe('in a repo with no remote', () => {
+      useRepo('plain');
+
+      it('creates the branch, drops the unused estate branch, and records it', async () => {
+        const a = await manager.create({ roomId, name: 'Pip' });
+        const after = await manager.useBranch(a.id, 'papa/grn-42-build-header');
+        expect(after.branch).toBe('papa/grn-42-build-header');
+        expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('papa/grn-42-build-header');
+        // estate/pip had nothing of its own, so it's gone.
+        expect(git(repo, 'branch', '--list', 'estate/pip').trim()).toBe('');
+      });
+
+      it('keeps the estate branch if it has commits of its own', async () => {
+        const a = await manager.create({ roomId, name: 'Pip' });
+        commit(a.worktreePath!, 'work on the estate branch');
+        git(repo, 'branch', 'papa/grn-1-x', 'main');
+        await manager.useBranch(a.id, 'papa/grn-1-x');
+        expect(git(repo, 'branch', '--list', 'estate/pip').trim()).toContain('estate/pip');
+      });
+
+      it("starts a new issue branch from main, not from the worktree's other issue", async () => {
+        const a = await manager.create({ roomId, name: 'Pip' });
+        await manager.useBranch(a.id, 'papa/grn-1-first');
+        commit(a.worktreePath!, 'unmerged work on GRN-1');
+        await manager.useBranch(a.id, 'papa/grn-2-second');
+        expect(git(a.worktreePath!, 'log', '--format=%s')).not.toContain('unmerged work on GRN-1');
+      });
+
+      it('refuses with uncommitted changes, or a branch another agent is on', async () => {
+        const a = await manager.create({ roomId, name: 'Pip' });
+        const b = await manager.create({ roomId, name: 'Moss' });
+        writeFileSync(join(a.worktreePath!, 'wip.txt'), 'x');
+        await expect(manager.useBranch(a.id, 'papa/grn-9')).rejects.toThrow(
+          /uncommitted changes \(wip.txt\)/,
+        );
+        expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('estate/pip');
+        await manager.useBranch(b.id, 'papa/grn-9');
+        rmSync(join(a.worktreePath!, 'wip.txt'));
+        await expect(manager.useBranch(a.id, 'papa/grn-9')).rejects.toThrow(
+          /Moss already works on papa\/grn-9/,
+        );
+      });
     });
 
-    it('a failed turn stops its background work, and its ending is passed on', async () => {
-      const a = await manager.create({ roomId, name: 'Pip' });
-      await manager.send(a.id, FAKE_PROMPTS.backgroundThenError);
-      await until(() => engine.sessions[0]?.stoppedBackground.length === 1);
-      expect(engine.sessions[0]!.stoppedBackground).toEqual([FAKE_REVIEWER.id]);
-      await until(() => calls.includes(`ended ${a.id}`));
-      expect(manager.backgroundTasks(a.id)).toEqual([]);
+    describe('in a repo with a remote', () => {
+      useRepo('remote');
+
+      it("uses the remote's branch when it is there, tracking it", async () => {
+        const a = await manager.create({ roomId, name: 'Pip' });
+        await manager.useBranch(a.id, 'papa/grn-7-remote');
+        expect(lastCommit(a.worktreePath!)).toBe('remote issue work');
+        expect(upstream(a.worktreePath!)).toBe('origin/papa/grn-7-remote');
+      });
+
+      it("starts a new branch from the remote's default branch otherwise", async () => {
+        const a = await manager.create({ roomId, name: 'Pip' });
+        await manager.useBranch(a.id, 'papa/grn-8-new');
+        expect(lastCommit(a.worktreePath!)).toBe('main moved on');
+        // Not tracking main: its own upstream comes with its first push.
+        expect(() => upstream(a.worktreePath!)).toThrow();
+      });
+
+      it("starts from the remote's default branch it last fetched when the remote can't be reached", async () => {
+        removeDir(join(dir, 'origin.git'));
+        const a = await manager.create({ roomId, name: 'Pip' });
+        await manager.useBranch(a.id, 'papa/grn-7-remote');
+        expect(lastCommit(a.worktreePath!)).toBe('main as last fetched');
+        expect(() => upstream(a.worktreePath!)).toThrow();
+      });
+
+      it("refuses, rather than making a new branch, when the remote has it but it can't be fetched", async () => {
+        // A ref lock left by another git process makes the fetch fail.
+        const lockDir = join(repo, '.git', 'refs', 'remotes', 'origin', 'papa');
+        mkdirSync(lockDir, { recursive: true });
+        writeFileSync(join(lockDir, 'grn-7-remote.lock'), '');
+        const a = await manager.create({ roomId, name: 'Pip' });
+        await expect(manager.useBranch(a.id, 'papa/grn-7-remote')).rejects.toThrow(
+          /Couldn't switch to papa\/grn-7-remote/,
+        );
+        expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('estate/pip');
+        expect(git(repo, 'branch', '--list', 'papa/grn-7-remote').trim()).toBe('');
+      });
     });
   });
 });

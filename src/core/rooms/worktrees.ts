@@ -62,9 +62,26 @@ export async function addWorktree(opts: {
   throw new Error(`Couldn't find a free worktree name for ${opts.agentName}.`);
 }
 
-async function remoteBranchExists(repo: string, remote: string, branch: string): Promise<boolean> {
-  // The full ref: a bare name would also match `refs/heads/<x>/<branch>`.
-  return (await git(repo, ['ls-remote', remote, `refs/heads/${branch}`]).catch(() => '')).trim() !== '';
+/**
+ * Fetches `branch` from the remote into its remote-tracking ref, in one round
+ * trip when it's there. False if the remote doesn't have it or can't be
+ * reached. A fetch that fails while the remote does have it (a timeout
+ * mid-download, a held lock) throws: going on would make a new branch of the
+ * same name without the remote's work on it.
+ */
+async function fetchRemoteBranch(repo: string, remote: string, branch: string): Promise<boolean> {
+  // The full ref: a bare name could also match a tag. `+` as in git's own default refspec.
+  const ref = `refs/heads/${branch}`;
+  try {
+    await git(repo, ['fetch', remote, `+${ref}:refs/remotes/${remote}/${branch}`]);
+    return true;
+  } catch (err) {
+    // git's usual answer for a missing branch. Translated or other failures are checked below.
+    if (/couldn't find remote ref/.test((err as { stderr?: string }).stderr ?? '')) return false;
+    const listed = await git(repo, ['ls-remote', remote, ref]).catch(() => '');
+    if (listed.trim()) throw err;
+    return false;
+  }
 }
 
 /** The remote's default branch (like `origin/main`), or null if it can't tell. */
@@ -121,8 +138,7 @@ export async function switchWorktreeBranch(opts: {
     } else {
       const remotes = (await git(repo, ['remote'])).split(/\r?\n/).filter(Boolean);
       const remote = remotes.includes('origin') ? 'origin' : remotes[0];
-      if (remote && (await remoteBranchExists(repo, remote, branch))) {
-        await git(repo, ['fetch', remote, branch]);
+      if (remote && (await fetchRemoteBranch(repo, remote, branch))) {
         await git(worktree, ['switch', '-c', branch, '--track', `${remote}/${branch}`]);
       } else {
         if (remote) await git(repo, ['fetch', remote]).catch(() => undefined);
