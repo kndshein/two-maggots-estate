@@ -3,24 +3,29 @@
 
 import { create } from 'zustand';
 
-export type Panel = 'needs-you' | 'time' | 'settings';
+export type Panel = 'needs-you' | 'time' | 'settings' | 'room';
 
 interface ViewState {
   /** A panel showing in place of the selected agent's chat, if any. */
   panel: Panel | null;
+  /** The room whose page shows, with the 'room' panel. */
+  roomId: string | null;
   /** The add-room dialog, or the add-agent form for a room. */
   adding: { kind: 'room' } | { kind: 'agent'; roomId: string } | null;
   palette: boolean;
-  show(panel: Panel | null): void;
+  show(panel: Exclude<Panel, 'room'> | null): void;
+  showRoom(roomId: string): void;
   add(adding: ViewState['adding']): void;
   setPalette(open: boolean): void;
 }
 
 export const useView = create<ViewState>((set) => ({
   panel: null,
+  roomId: null,
   adding: null,
   palette: false,
-  show: (panel) => set({ panel }),
+  show: (panel) => set({ panel, roomId: null }),
+  showRoom: (roomId) => set({ panel: 'room', roomId }),
   add: (adding) => set({ adding }),
   setPalette: (palette) => set({ palette }),
 }));

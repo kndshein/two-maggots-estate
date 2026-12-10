@@ -97,6 +97,8 @@ function RoomItem({ room }: { room: Room }) {
   const panelOpen = useView((s) => s.panel !== null);
   const adding = useView((s) => s.adding?.kind === 'agent' && s.adding.roomId === room.id);
   const add = useView((s) => s.add);
+  const showRoom = useView((s) => s.showRoom);
+  const pageOpen = useView((s) => s.panel === 'room' && s.roomId === room.id);
 
   const remove = () => {
     const what = agents.length
@@ -108,9 +110,14 @@ function RoomItem({ room }: { room: Room }) {
   return (
     <li className="room">
       <div className="room-head">
-        <span className="room-sign" title={room.path}>
+        <button
+          className={`room-sign ${pageOpen ? 'selected' : ''}`}
+          title={`${room.path}\nOpen this room’s page: its issues in flight, queued and up next`}
+          aria-pressed={pageOpen}
+          onClick={() => showRoom(room.id)}
+        >
           {room.name}
-        </span>
+        </button>
         <RoomCount roomId={room.id} />
         <span className="room-kind">{room.kind}</span>
         <button className="icon" title="Remove room" aria-label={`Remove ${room.name}`} onClick={remove}>

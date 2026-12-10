@@ -14,6 +14,7 @@ import { ClaudeEngine } from '../core/engines/claude/engine';
 import type { EngineId, EngineInfo, LoginStatus } from '../core/engines/types';
 import { EventHub } from '../core/events/event-hub';
 import { LeadService } from '../core/lead/lead-service';
+import { LinearService, type SecretStore } from '../core/linear/linear-service';
 import { NeedsYouService, type Notice } from '../core/notify/needs-you';
 import { TimeKeeper } from '../core/time/time-keeper';
 import { realFolder, RoomRegistry } from '../core/rooms/room-registry';
@@ -39,6 +40,7 @@ export interface App {
   time: TimeKeeper;
   terminals: TerminalService;
   devServers: DevServerService;
+  linear: LinearService;
   logins(): EngineLogin[];
   refreshLogins(): Promise<EngineLogin[]>;
   close(): Promise<void>;
@@ -57,6 +59,10 @@ export function createApp(opts: {
   processes?: ProcessScanner;
   /** Finds Node installs for dev servers; tests pass a fake. */
   node?: NodeFinder;
+  /** Keeps the Linear sign-in (encrypted, in the app). Default: in memory only. */
+  linearSecrets?: SecretStore;
+  /** Opens a page in the person's browser (Linear's sign-in). */
+  openBrowser?: (url: string) => Promise<void>;
 }): App {
   // Full real path, so agents' worktrees and the majordomo's folder never use Windows short names.
   mkdirSync(opts.dataDir, { recursive: true });
@@ -238,6 +244,20 @@ export function createApp(opts: {
     },
   });
 
+  let linearSecret: string | null = null;
+  const linear = new LinearService({
+    secrets: opts.linearSecrets ?? {
+      read: () => linearSecret,
+      write: (v) => {
+        linearSecret = v;
+      },
+    },
+    openBrowser:
+      opts.openBrowser ??
+      (() => Promise.reject(new Error('Signing in to Linear needs a browser, which isn’t available here.'))),
+    changed: (state) => hub.publish({ type: 'linear-changed', linear: state }),
+  });
+
   agents.onUsage((engine, usage) => loginBoard.reported(engine, usage));
   agents.onTurnEnd((agentId) => {
     const engine = repos.agents.get(agentId)?.engine;
@@ -255,6 +275,7 @@ export function createApp(opts: {
     time,
     terminals,
     devServers,
+    linear,
     logins: () => loginBoard.list(),
     refreshLogins: () => loginBoard.refreshAll(),
     async close() {
@@ -266,6 +287,7 @@ export function createApp(opts: {
       // First, and at once: a server left running would hold its port and lock its worktree.
       devServers.stopAll();
       needsYou.close();
+      await linear.close();
       await agents.shutdown();
       repos.db.close();
     },

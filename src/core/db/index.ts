@@ -2,6 +2,7 @@
 
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
+import type { LinearSource } from '../../shared/linear';
 import {
   DEFAULT_PERMISSION_MODE,
   type AgentStatus,
@@ -96,6 +97,8 @@ interface RoomRow {
   dev_command: string | null;
   dev_node: string | null;
   dev_port: number | null;
+  linear_kind: LinearSource['kind'] | null;
+  linear_id: string | null;
   created_at: number;
 }
 
@@ -168,6 +171,7 @@ export class RoomRepo {
       repos: repos.filter((x) => x.room_id === r.id).map((x) => x.repo_path),
       issueLimit: r.issue_limit,
       dev: { command: r.dev_command, node: r.dev_node, port: r.dev_port },
+      linear: r.linear_kind && r.linear_id ? { kind: r.linear_kind, id: r.linear_id } : null,
       createdAt: r.created_at,
     }));
   }
@@ -190,9 +194,19 @@ export class RoomRepo {
 
   update(
     id: string,
-    patch: { name?: string; repos?: string[]; issueLimit?: number | null; dev?: Partial<RoomDevConfig> },
+    patch: {
+      name?: string;
+      repos?: string[];
+      issueLimit?: number | null;
+      dev?: Partial<RoomDevConfig>;
+      linear?: LinearSource | null;
+    },
   ): Room {
     this.db.transaction(() => {
+      if (patch.linear !== undefined)
+        this.db
+          .prepare('UPDATE rooms SET linear_kind = ?, linear_id = ? WHERE id = ?')
+          .run(patch.linear?.kind ?? null, patch.linear?.id ?? null, id);
       if (patch.name !== undefined)
         this.db.prepare('UPDATE rooms SET name = ? WHERE id = ?').run(patch.name, id);
       if (patch.issueLimit !== undefined)

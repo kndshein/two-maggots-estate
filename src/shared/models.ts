@@ -1,5 +1,6 @@
 // Records as the UI sees them. Produced by src/core/db repositories.
 
+import type { LinearSource } from './linear';
 import type { AgentStatus, EngineId, PermissionMode, ShownPermission, TokenCounts } from './agent-events';
 
 export type RoomKind = 'repo' | 'workspace';
@@ -16,6 +17,8 @@ export interface Room {
   issueLimit: number | null;
   /** How its dev server runs: the person's overrides, null where worked out from the worktree. */
   dev: RoomDevConfig;
+  /** Where its Linear issues come from, set on its page. Null: none yet. */
+  linear: LinearSource | null;
   createdAt: number;
 }
 

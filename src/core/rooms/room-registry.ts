@@ -1,6 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import type { RoomRepo } from '../db';
+import type { LinearSource } from '../../shared/linear';
 import type { Room, RoomDevConfig } from '../../shared/models';
 import { roomDevPatch } from '../../shared/dev-servers';
 import { roomLimitOverride } from '../../shared/settings';
@@ -61,7 +62,13 @@ export class RoomRegistry {
 
   update(
     id: string,
-    patch: { name?: string; repos?: string[]; issueLimit?: number | null; dev?: Partial<RoomDevConfig> },
+    patch: {
+      name?: string;
+      repos?: string[];
+      issueLimit?: number | null;
+      dev?: Partial<RoomDevConfig>;
+      linear?: LinearSource | null;
+    },
   ): Room {
     const room = this.repo.get(id);
     if (!room) throw new Error('That room no longer exists.');
@@ -77,6 +84,7 @@ export class RoomRegistry {
       issueLimit: patch.issueLimit,
       repos: patch.repos && this.validateRepos(patch.repos),
       dev: patch.dev && this.validateDev(room, patch.dev),
+      linear: patch.linear,
     });
   }
 

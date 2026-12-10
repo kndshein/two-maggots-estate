@@ -94,6 +94,7 @@ describe('DevServerService', () => {
       path: join(dir, id),
       repos: [],
       issueLimit: null,
+      linear: null,
       createdAt: 0,
       dev: { command: null, node: null, port: null, ...dev },
     }) as Room;

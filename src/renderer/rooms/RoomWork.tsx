@@ -1,7 +1,7 @@
 // A room's issues in flight (planned or worked on, and plans with no issue yet)
 // against its limit, as a badge on its sign in the sidebar. Acting on them
-// (starting queued work, reordering, Stop counting) goes through the Majordomo
-// until the room pages exist; Done is in the Time tab.
+// (starting queued work, reordering, Done, Stop counting) is on the room's
+// page (RoomPage), or through the majordomo.
 
 import type { RoomLoad } from '../../shared/models';
 import { useRooms } from '../store/rooms';

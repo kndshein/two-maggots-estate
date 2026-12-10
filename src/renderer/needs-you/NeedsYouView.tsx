@@ -104,7 +104,8 @@ function CrewCard({ item }: { item: Extract<NeedsYouItem, { kind: 'crew' }> }) {
   );
 }
 
-function Item({ item }: { item: NeedsYouItem }) {
+/** One item, as the Needs-you panel and a room's page show it. */
+export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
   const agent = useAgents((s) => s.agents.find((a) => a.id === item.agentId));
   const room = useRooms((s) => s.rooms.find((r) => r.id === agent?.roomId));
   const select = useAgents((s) => s.select);
@@ -179,7 +180,7 @@ export function NeedsYouView() {
       ) : (
         <ul className="ny-list">
           {items.map((i) => (
-            <Item key={i.id} item={i} />
+            <NeedsYouCard key={i.id} item={i} />
           ))}
         </ul>
       )}
