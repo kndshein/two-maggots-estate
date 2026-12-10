@@ -26,6 +26,7 @@ import {
   type RoomLoad,
 } from './models';
 import { SETTING_KEYS, roomLimitOverride, type SettingKey, type Settings } from './settings';
+import type { LinearSignIn, LinearSourceOption, PrLink, RoomIssues } from './linear';
 import { roomDevPatch, type DevServerInfo, type DevSetupInfo } from './dev-servers';
 
 const id = z.string().min(1).max(100);
@@ -53,7 +54,25 @@ export const schemas = {
     issueLimit: roomLimitOverride.optional(),
     /** Its dev server's command, Node and port; null: what the room's files say. */
     dev: roomDevPatch.optional(),
+    /** Where its Linear issues come from; null: none. */
+    linear: z
+      .object({ kind: z.enum(['initiative', 'project']), id: z.string().trim().min(1).max(100) })
+      .nullable()
+      .optional(),
   }),
+  /** Linear sign-in (the app's own, read only): where it stands. */
+  'linear.status': z.object({}),
+  /** Opens Linear's sign-in in the browser; resolves once signed in. */
+  'linear.signIn': z.object({}),
+  'linear.signOut': z.object({}),
+  /** Initiatives and open projects, for a room's source. */
+  'linear.sources': z.object({}),
+  /** A room's open issues from its source; `refresh`: not from the last minute's fetch. */
+  'linear.roomIssues': z.object({ roomId: id, refresh: z.boolean().optional() }),
+  /** Pull requests for a room's issues in flight, by issue id. */
+  'linear.prs': z.object({ roomId: id }),
+  /** Asks the majordomo, as the person, to plan an issue in a room. */
+  'rooms.planIssue': z.object({ roomId: id, issueId: id, title: z.string().max(500) }),
   /** Each room's issues in flight against its limit, and its queue. */
   'rooms.load': z.object({}),
   /** Starts queued work now; `anyway` (confirmed by the person) goes over the room's limit. */
@@ -173,6 +192,13 @@ export interface Outputs {
   'rooms.update': Room;
   'rooms.remove': void;
   'rooms.load': RoomLoad[];
+  'linear.status': LinearSignIn;
+  'linear.signIn': void;
+  'linear.signOut': void;
+  'linear.sources': LinearSourceOption[];
+  'linear.roomIssues': RoomIssues;
+  'linear.prs': Record<string, PrLink[]>;
+  'rooms.planIssue': void;
   'queue.start': void;
   'queue.drop': void;
   'queue.move': void;
@@ -243,6 +269,8 @@ export type AppEvent =
   /** The majordomo's queue changed. */
   | { type: 'queue-changed'; agentId: string; queued: QueuedMessage[] }
   | { type: 'login-changed'; logins: EngineLogin[] }
+  /** The app's Linear sign-in changed. */
+  | { type: 'linear-changed'; linear: LinearSignIn }
   /** A setting changed (`key`); `settings` has them all. */
   | { type: 'settings-changed'; key: SettingKey; settings: Settings }
   /** Time kept per open issue changed. */

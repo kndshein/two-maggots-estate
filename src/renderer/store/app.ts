@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { EngineLogin, OpenTerminal, UpdateStatus } from '../../shared/ipc';
+import type { LinearSignIn } from '../../shared/linear';
 import type { DevServerInfo } from '../../shared/dev-servers';
 import type { IssueTime, LongRunningWork } from '../../shared/models';
 
@@ -17,6 +18,8 @@ interface AppState {
   update: UpdateStatus | null;
   /** A restart to update is under way, from wherever it was clicked. */
   restarting: boolean;
+  /** The app's own Linear sign-in; null until main says. */
+  linear: LinearSignIn | null;
   /** Last error to show in the toast, if any. */
   error: string | null;
   setLogins(logins: EngineLogin[]): void;
@@ -26,6 +29,7 @@ interface AppState {
   setLongRunning(longRunning: LongRunningWork[]): void;
   setUpdate(update: UpdateStatus): void;
   setRestarting(restarting: boolean): void;
+  setLinear(linear: LinearSignIn): void;
   showError(error: string | null): void;
 }
 
@@ -37,6 +41,7 @@ export const useAppState = create<AppState>((set) => ({
   longRunning: [],
   update: null,
   restarting: false,
+  linear: null,
   error: null,
   setLogins: (logins) => set({ logins }),
   setIssueTimes: (issueTimes) => set({ issueTimes }),
@@ -45,6 +50,7 @@ export const useAppState = create<AppState>((set) => ({
   setLongRunning: (longRunning) => set({ longRunning }),
   setUpdate: (update) => set({ update }),
   setRestarting: (restarting) => set({ restarting }),
+  setLinear: (linear) => set({ linear }),
   showError: (error) => set({ error }),
 }));
 

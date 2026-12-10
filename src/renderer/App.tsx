@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ChatView } from './chat/ChatView';
 import { CommandPalette } from './CommandPalette';
+import { RoomPage } from './rooms/RoomPage';
 import { Sidebar } from './rooms/Sidebar';
 import { StatusBar } from './StatusBar';
 import { useAgents } from './store/agents';
@@ -119,6 +120,7 @@ function Toast() {
 
 function Main() {
   const panel = useView((s) => s.panel);
+  const roomId = useView((s) => s.roomId);
   const agent = useAgents((s) => s.agents.find((a) => a.id === s.selectedId));
   const hasRooms = useRooms((s) => s.rooms.length > 0);
   const hasAgents = useAgents((s) => s.agents.length > 0);
@@ -126,6 +128,7 @@ function Main() {
   if (panel === 'needs-you') return <NeedsYouView />;
   if (panel === 'time') return <TimeView />;
   if (panel === 'settings') return <SettingsView />;
+  if (panel === 'room' && roomId) return <RoomPage key={roomId} roomId={roomId} />;
   if (agent) return <ChatView key={agent.id} agent={agent} />;
   return (
     <section className="main-empty">

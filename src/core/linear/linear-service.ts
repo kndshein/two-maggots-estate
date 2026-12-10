@@ -1,0 +1,524 @@
+// The app's own read-only line to Linear (ME-101): Linear's hosted MCP server,
+// signed in once in the browser (OAuth with PKCE, the client registered on the
+// fly). No API key, and no Claude tokens: it keeps working when the Claude
+// limit runs out. Issues are kept in memory only, for a minute at a time.
+
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { auth, UnauthorizedError, type OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
+import type {
+  OAuthClientInformationMixed,
+  OAuthClientMetadata,
+  OAuthTokens,
+} from '@modelcontextprotocol/sdk/shared/auth.js';
+import { OAuthError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import type {
+  LinearIssue,
+  LinearSignIn,
+  LinearSource,
+  LinearSourceOption,
+  LinearStatusType,
+  PrLink,
+  RoomIssues,
+} from '../../shared/linear';
+
+export const LINEAR_MCP_URL = 'https://mcp.linear.app/mcp';
+/** Read only: the app never changes anything in Linear (the majordomo does, with its own tools). */
+const SCOPE = 'read';
+const SIGN_IN_TIMEOUT_MS = 5 * 60_000;
+const ISSUES_FRESH_MS = 60_000;
+/** Pages of issues per project, at most: plenty for a quarter's work. */
+const MAX_PAGES = 8;
+
+/** Where the sign-in is kept between runs (encrypted by the OS, in the app). */
+export interface SecretStore {
+  read(): string | null;
+  write(value: string | null): void;
+}
+
+interface Saved {
+  client?: OAuthClientInformationMixed;
+  /** The redirect the client was registered with: a new one registers again. */
+  redirectUrl?: string;
+  tokens?: OAuthTokens;
+}
+
+export interface LinearDeps {
+  secrets: SecretStore;
+  /** Opens the sign-in page in the person's browser. */
+  openBrowser(url: string): Promise<void>;
+  /** The sign-in state changed. */
+  changed(state: LinearSignIn): void;
+}
+
+type ToolArgs = Record<string, unknown>;
+
+export class LinearService {
+  private saved: Saved;
+  private state: LinearSignIn;
+  private client: Client | null = null;
+  private connecting: Promise<Client> | null = null;
+  private signingIn: Promise<void> | null = null;
+  /** Ends the sign-in under way, if any, so signing out isn't undone by it. */
+  private abortSignIn: ((err: Error) => void) | null = null;
+  /**
+   * Calls go one at a time. When the access token expires, each call in flight
+   * would refresh it on its own with the same refresh token; Linear may rotate
+   * it, so the second refresh would fail and sign the person out.
+   */
+  private queue: Promise<unknown> = Promise.resolve();
+  private issues = new Map<string, { at: number; issues: LinearIssue[] }>();
+  private sources: LinearSourceOption[] | null = null;
+
+  constructor(private readonly deps: LinearDeps) {
+    this.saved = parseSaved(deps.secrets.read());
+    this.state = this.saved.tokens ? { state: 'signed-in' } : { state: 'signed-out' };
+  }
+
+  status(): LinearSignIn {
+    return this.state;
+  }
+
+  /**
+   * Opens Linear's sign-in page and waits for the browser to come back to a
+   * one-off local address with the code. Resolves once signed in.
+   */
+  signIn(): Promise<void> {
+    this.signingIn ??= this.runSignIn().finally(() => {
+      this.signingIn = null;
+    });
+    return this.signingIn;
+  }
+
+  async signOut(): Promise<void> {
+    if (this.signingIn) {
+      this.abortSignIn?.(new Error('Signed out instead.'));
+      await this.signingIn.catch(() => undefined);
+    }
+    await this.disconnect();
+    this.saved = {};
+    this.persist();
+    this.issues.clear();
+    this.sources = null;
+    this.setState({ state: 'signed-out' });
+  }
+
+  /** Initiatives and open projects, for a room's source. */
+  async listSources(): Promise<LinearSourceOption[]> {
+    const [initiatives, projects] = await Promise.all([
+      this.paged('list_initiatives', { fields: ['id', 'name'], limit: 250 }, 'initiatives'),
+      this.paged('list_projects', { fields: ['id', 'name', 'initiatives', 'status'], limit: 50 }, 'projects'),
+    ]);
+    this.sources = [
+      ...initiatives.map((i) => ({ kind: 'initiative' as const, id: str(i.id), name: str(i.name) })),
+      ...projects
+        .filter((p) => !closedProject(p))
+        .map((p) => ({
+          kind: 'project' as const,
+          id: str(p.id),
+          name: str(p.name),
+          under: names(p.initiatives) || undefined,
+        })),
+    ].sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
+    return this.sources;
+  }
+
+  /** A source's open issues: from memory if fetched in the last minute, unless `refresh`. */
+  async roomIssues(source: LinearSource | null, refresh = false): Promise<RoomIssues> {
+    if (!source) return { state: 'no-source' };
+    if (this.state.state !== 'signed-in') return { state: 'signed-out' };
+    const key = `${source.kind}:${source.id}`;
+    try {
+      let hit = this.issues.get(key);
+      if (!hit || refresh || Date.now() - hit.at > ISSUES_FRESH_MS) {
+        hit = { at: Date.now(), issues: await this.fetchIssues(source) };
+        this.issues.set(key, hit);
+      }
+      // A refresh also picks up a renamed or new source.
+      if (refresh) this.sources = null;
+      return {
+        state: 'ok',
+        sourceName: await this.sourceName(source),
+        issues: hit.issues,
+        fetchedAt: hit.at,
+      };
+    } catch (err) {
+      if (this.state.state !== 'signed-in') return { state: 'signed-out' };
+      return { state: 'error', error: message(err) };
+    }
+  }
+
+  /**
+   * Pull requests for issues in flight: the issue's Linear attachments, and
+   * whatever `gh` finds on its agent's branch (a PR Linear hasn't linked yet).
+   */
+  async prLinks(items: Array<{ issueId: string; branch: string | null; cwd: string | null }>) {
+    const out: Record<string, PrLink[]> = {};
+    await Promise.all(
+      items.map(async (it) => {
+        const [linked, own] = await Promise.all([
+          this.state.state === 'signed-in' ? this.attachments(it.issueId).catch(() => []) : [],
+          it.branch && it.cwd ? ghPrs(it.branch, it.cwd) : [],
+        ]);
+        const seen = new Set<string>();
+        out[it.issueId] = [...own, ...linked].filter((p) => !seen.has(p.url) && seen.add(p.url));
+      }),
+    );
+    return out;
+  }
+
+  async close(): Promise<void> {
+    await this.disconnect();
+  }
+
+  /** The source's name as Linear has it now; its id if the list can't be read. */
+  private async sourceName(source: LinearSource): Promise<string> {
+    const list = this.sources ?? (await this.listSources().catch(() => []));
+    return list.find((s) => s.kind === source.kind && s.id === source.id)?.name ?? source.id;
+  }
+
+  private async attachments(issueId: string): Promise<PrLink[]> {
+    const res = await this.call('get_issue', { id: issueId, fields: ['id', 'attachments'] });
+    const list = Array.isArray(res.attachments) ? (res.attachments as Record<string, unknown>[]) : [];
+    return list
+      .filter((a) => /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+/.test(str(a.url)))
+      .map((a) => ({ url: str(a.url), title: str(a.title) || str(a.url) }));
+  }
+
+  private async fetchIssues(source: LinearSource): Promise<LinearIssue[]> {
+    const projects =
+      source.kind === 'project'
+        ? [source.id]
+        : (
+            await this.paged(
+              'list_projects',
+              { initiative: source.id, fields: ['id', 'status'], limit: 50 },
+              'projects',
+            )
+          )
+            .filter((p) => !closedProject(p))
+            .map((p) => str(p.id));
+    const lists = await Promise.all(
+      projects.map((project) =>
+        this.paged(
+          'list_issues',
+          {
+            project,
+            limit: 250,
+            fields: [
+              'id',
+              'title',
+              'url',
+              'gitBranchName',
+              'project',
+              'status',
+              'statusType',
+              'priority',
+              'dueDate',
+            ],
+          },
+          'issues',
+        ),
+      ),
+    );
+    return lists.flat().map(toIssue);
+  }
+
+  /** Every page of a list tool's results, up to MAX_PAGES. */
+  private async paged(tool: string, args: ToolArgs, key: string): Promise<Record<string, unknown>[]> {
+    const out: Record<string, unknown>[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const res = await this.call(tool, cursor ? { ...args, cursor } : args);
+      if (Array.isArray(res[key])) out.push(...(res[key] as Record<string, unknown>[]));
+      if (res.hasNextPage !== true || typeof res.cursor !== 'string') break;
+      cursor = res.cursor;
+    }
+    return out;
+  }
+
+  private call(tool: string, args: ToolArgs): Promise<Record<string, unknown>> {
+    const run = this.queue.then(() => this.callNow(tool, args));
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async callNow(tool: string, args: ToolArgs): Promise<Record<string, unknown>> {
+    if (this.state.state !== 'signed-in') throw new Error('Not signed in to Linear.');
+    let res: Awaited<ReturnType<Client['callTool']>>;
+    try {
+      res = await (await this.connect()).callTool({ name: tool, arguments: args });
+    } catch (err) {
+      await this.disconnect();
+      if (signInRefused(err)) {
+        this.setState({
+          state: 'expired',
+          error: 'Linear no longer accepts the app’s sign-in. Sign in again.',
+        });
+      }
+      throw err;
+    }
+    const text = (res.content as Array<{ type: string; text?: string }> | undefined)
+      ?.filter((c) => c.type === 'text')
+      .map((c) => c.text ?? '')
+      .join('');
+    // The tool's own error (an issue that isn't there, say): the connection and sign-in are fine.
+    if (res.isError) throw new Error(`Linear: ${text || 'the request failed'}`);
+    return JSON.parse(text || '{}') as Record<string, unknown>;
+  }
+
+  private connect(): Promise<Client> {
+    if (this.client) return Promise.resolve(this.client);
+    this.connecting ??= (async () => {
+      const client = new Client({ name: 'Two Maggots Estate', version: '1' });
+      const transport = new StreamableHTTPClientTransport(new URL(LINEAR_MCP_URL), {
+        authProvider: new Provider(this, this.saved.redirectUrl, null),
+      });
+      await client.connect(transport);
+      this.client = client;
+      return client;
+    })().finally(() => {
+      this.connecting = null;
+    });
+    return this.connecting;
+  }
+
+  private async disconnect(): Promise<void> {
+    // A connection still being made would land after this and be used.
+    await this.connecting?.catch(() => undefined);
+    const c = this.client;
+    this.client = null;
+    await c?.close().catch(() => undefined);
+  }
+
+  private async runSignIn(): Promise<void> {
+    await this.disconnect();
+    const before = this.state;
+    this.setState({ state: 'signing-in' });
+    const state = randomBytes(16).toString('hex');
+    let resolveCode!: (code: string) => void;
+    let rejectCode!: (err: Error) => void;
+    const code = new Promise<string>((res, rej) => {
+      resolveCode = res;
+      rejectCode = rej;
+    });
+    // It can end (timed out, signed out) before anything waits on it.
+    code.catch(() => undefined);
+    this.abortSignIn = rejectCode;
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname !== '/callback') {
+        res.writeHead(404).end();
+        return;
+      }
+      const ours = url.searchParams.get('state') === state;
+      const ok = ours && url.searchParams.get('code');
+      res.writeHead(ok ? 200 : 400, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(
+        `<!doctype html><meta charset="utf-8"><title>Two Maggots Estate</title><body style="font-family:sans-serif;padding:3em">${
+          ok
+            ? 'Signed in to Linear. You can close this tab and go back to Two Maggots Estate.'
+            : 'Linear sign-in didn’t finish. Go back to Two Maggots Estate and try again.'
+        }</body>`,
+      );
+      if (ok) resolveCode(url.searchParams.get('code') as string);
+      // Only Linear knows the state: anything else calling here can't end the sign-in.
+      else if (ours)
+        rejectCode(new Error(url.searchParams.get('error_description') ?? 'Linear sign-in was cancelled.'));
+    });
+    const timer = setTimeout(
+      () => rejectCode(new Error('Linear sign-in timed out: nothing came back from the browser.')),
+      SIGN_IN_TIMEOUT_MS,
+    );
+    try {
+      await new Promise<void>((res, rej) => server.once('error', rej).listen(0, '127.0.0.1', res));
+      const redirect = `http://127.0.0.1:${(server.address() as AddressInfo).port}/callback`;
+      // A fresh sign-in: old tokens aren't offered (they're why it's signing in again).
+      this.saved = { client: this.saved.client, redirectUrl: this.saved.redirectUrl };
+      const provider = new Provider(this, redirect, state, (url) => this.deps.openBrowser(url.href));
+      const first = await auth(provider, { serverUrl: LINEAR_MCP_URL, scope: SCOPE });
+      if (first === 'REDIRECT') {
+        await auth(provider, { serverUrl: LINEAR_MCP_URL, scope: SCOPE, authorizationCode: await code });
+      }
+      if (!this.saved.tokens) throw new Error('Linear didn’t hand over a sign-in.');
+      this.issues.clear();
+      this.sources = null;
+      this.setState({ state: 'signed-in' });
+    } catch (err) {
+      this.setState(before.state === 'signing-in' ? { state: 'signed-out' } : before);
+      throw new Error(`Couldn’t sign in to Linear: ${message(err)}`, { cause: err });
+    } finally {
+      this.abortSignIn = null;
+      clearTimeout(timer);
+      server.close();
+    }
+  }
+
+  /** For Provider. */
+  get savedNow(): Saved {
+    return this.saved;
+  }
+
+  save(patch: Partial<Saved>): void {
+    this.saved = { ...this.saved, ...patch };
+    this.persist();
+  }
+
+  private persist(): void {
+    this.deps.secrets.write(Object.keys(this.saved).length ? JSON.stringify(this.saved) : null);
+  }
+
+  private setState(state: LinearSignIn): void {
+    this.state = state;
+    this.deps.changed(state);
+  }
+}
+
+/** The SDK's view of the sign-in: what's saved, and (while signing in) the browser step. */
+class Provider implements OAuthClientProvider {
+  private verifier = '';
+
+  constructor(
+    private readonly svc: LinearService,
+    private readonly redirect: string | undefined,
+    private readonly stateValue: string | null,
+    private readonly openBrowser?: (url: URL) => Promise<void>,
+  ) {}
+
+  get redirectUrl(): string | undefined {
+    return this.redirect;
+  }
+
+  get clientMetadata(): OAuthClientMetadata {
+    return {
+      client_name: 'Two Maggots Estate',
+      redirect_uris: this.redirect ? [this.redirect] : [],
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+      scope: SCOPE,
+    };
+  }
+
+  state(): string {
+    return this.stateValue ?? '';
+  }
+
+  clientInformation(): OAuthClientInformationMixed | undefined {
+    const s = this.svc.savedNow;
+    return s.redirectUrl === this.redirect ? s.client : undefined;
+  }
+
+  saveClientInformation(client: OAuthClientInformationMixed): void {
+    this.svc.save({ client, redirectUrl: this.redirect });
+  }
+
+  tokens(): OAuthTokens | undefined {
+    return this.svc.savedNow.tokens;
+  }
+
+  saveTokens(tokens: OAuthTokens): void {
+    this.svc.save({ tokens });
+  }
+
+  async redirectToAuthorization(url: URL): Promise<void> {
+    // Outside a sign-in the person didn't ask for one: they choose when to go to the browser.
+    if (!this.openBrowser) throw new UnauthorizedError('Sign in to Linear again.');
+    await this.openBrowser(url);
+  }
+
+  saveCodeVerifier(verifier: string): void {
+    this.verifier = verifier;
+  }
+
+  codeVerifier(): string {
+    return this.verifier;
+  }
+
+  invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery'): void {
+    if (scope === 'all' || scope === 'tokens') this.svc.save({ tokens: undefined });
+    if (scope === 'all' || scope === 'client') this.svc.save({ client: undefined, redirectUrl: undefined });
+  }
+}
+
+/** Pull requests `gh` finds for a branch, in the folder of its repo. None if gh isn't there or fails. */
+function ghPrs(branch: string, cwd: string): Promise<PrLink[]> {
+  return new Promise((resolve) => {
+    execFile(
+      'gh',
+      ['pr', 'list', '--head', branch, '--state', 'all', '--limit', '5', '--json', 'url,title,state'],
+      { cwd, timeout: 15_000, windowsHide: true },
+      (err, stdout) => {
+        if (err) return resolve([]);
+        try {
+          const list = JSON.parse(stdout) as Array<{ url: string; title: string; state: string }>;
+          resolve(list.map((p) => ({ url: p.url, title: p.title, state: p.state })));
+        } catch {
+          resolve([]);
+        }
+      },
+    );
+  });
+}
+
+const STATUS_TYPES: LinearStatusType[] = [
+  'triage',
+  'backlog',
+  'unstarted',
+  'started',
+  'completed',
+  'canceled',
+];
+
+export function toIssue(r: Record<string, unknown>): LinearIssue {
+  const type = str(r.statusType) as LinearStatusType;
+  const priority = r.priority as { value?: unknown } | number | null | undefined;
+  return {
+    id: str(r.id),
+    title: str(r.title),
+    url: str(r.url),
+    branch: str(r.gitBranchName) || null,
+    project: typeof r.project === 'string' ? r.project : null,
+    status: str(r.status),
+    statusType: STATUS_TYPES.includes(type) ? type : 'backlog',
+    priority: Number(typeof priority === 'object' && priority ? priority.value : priority) || 0,
+    dueDate: typeof r.dueDate === 'string' ? r.dueDate : null,
+  };
+}
+
+function closedProject(p: Record<string, unknown>): boolean {
+  const type = (p.status as { type?: unknown } | undefined)?.type;
+  return type === 'completed' || type === 'canceled';
+}
+
+function names(list: unknown): string {
+  return Array.isArray(list) ? list.map((x) => str((x as { name?: unknown }).name)).join(', ') : '';
+}
+
+/** Linear turned the sign-in down, rather than the network or the server failing. */
+function signInRefused(err: unknown): boolean {
+  return (
+    err instanceof UnauthorizedError ||
+    err instanceof OAuthError ||
+    (err instanceof StreamableHTTPError && err.code === 401)
+  );
+}
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+function parseSaved(raw: string | null): Saved {
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw) as Saved;
+  } catch {
+    return {};
+  }
+}

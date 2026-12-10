@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **A page for each room.** Click a room's name in the sidebar (or pick it in **Ctrl+K**) to open its page. It shows what's **Waiting on you** in the room, then its issues:
+  - **In flight** (so many of its limit): each issue with its agent, whether it's planning or working, its project, status, priority and due date, and its pull requests (from Linear and from GitHub on the agent's branch). **Done** finishes the issue's time as the Majordomo's `issue_done` does, and the Majordomo logs it in Harvest. **Stop counting** frees its place in the room.
+  - **Queued**: work waiting for space, with **Start** (or **Start anyway** when the room is full), **↑**/**↓** to reorder and **Drop**.
+  - **Up next**: the room's open Linear issues not already in flight or queued, in the order they'd be worked on: issues already started in Linear first, then Todo, Backlog and Triage, each by priority, then due date. **Start** asks the Majordomo to plan the issue in the room.
+- **The app reads Linear itself.** **Sign in with Linear** on a room's page opens Linear in your browser once; the app then reads issues read-only through Linear's own MCP server, with no API key and no tokens spent. The sign-in is kept encrypted on this computer. Each room picks its Linear initiative or project on its page. Issues aren't stored: they're read when you open the page (at most once a minute, or on **Refresh**). Signed out, a room's page shows In flight and Queued only.
+
 ## 0.15.0 — Dev servers in the sidebar, a crew per room, Update now, and time while agents wait
 
 - **Update now.** **Settings** has a new **Updates** section, at the top: the version you're running, and **Update now**, which checks GitHub for a newer release right away. It downloads with a progress bar (so many of so many MB), then offers **Restart to update**; it never restarts by itself. With nothing newer it says you're on the newest version, and when it can't check (offline, say) or the download fails, it says why, with **Try again**. **Update now** is in **Ctrl+K** too (while no check or download is under way), and so is **Restart to update** once an update is ready.

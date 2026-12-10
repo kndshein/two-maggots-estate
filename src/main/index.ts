@@ -9,6 +9,7 @@ import { showNotice } from './notifier';
 import { carryOverLegacyData, LEGACY_DIR_NAME } from './legacy-data';
 import { appUserModelId } from './app-id';
 import { startUpdates } from './updates';
+import { linearSecrets } from './linear-secrets';
 
 app.setAppUserModelId(appUserModelId(app.isPackaged));
 
@@ -78,6 +79,8 @@ function run(): void {
   app.whenReady().then(() => {
     core = createApp({
       dataDir: app.getPath('userData'),
+      linearSecrets: linearSecrets(app.getPath('userData')),
+      openBrowser: (url) => shell.openExternal(url),
       spawnPty,
       notify: (notice) => showNotice(notice, (agentId) => core?.hub.publish({ type: 'open-agent', agentId })),
       terminalData: (id, data) => {

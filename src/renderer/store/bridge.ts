@@ -27,6 +27,9 @@ export function handleEvent(e: AppEvent): void {
     case 'login-changed':
       useAppState.getState().setLogins(e.logins);
       break;
+    case 'linear-changed':
+      useAppState.getState().setLinear(e.linear);
+      break;
     case 'time-changed':
       useAppState.getState().setIssueTimes(e.issues);
       break;
@@ -103,6 +106,10 @@ export function connect(): () => void {
     useRooms.getState().setLoad(load);
     useAgents.getState().setAgents(agents);
     if (logins.length > 0) useAppState.getState().setLogins(logins);
+  });
+  void attempt(async () => {
+    const linear = await estate.invoke('linear.status', {});
+    if (!useAppState.getState().linear) useAppState.getState().setLinear(linear);
   });
   // On its own, so Settings and the do-not-disturb note don't wait on (or fail with) the rest.
   void attempt(async () => {

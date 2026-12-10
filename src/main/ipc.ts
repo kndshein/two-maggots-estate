@@ -6,6 +6,7 @@ import { INVOKE_CHANNEL } from '../shared/channels';
 import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/ipc';
 import type { EngineId, PermissionMode } from '../shared/agent-events';
 import type { RoomDevConfig } from '../shared/models';
+import type { LinearSource } from '../shared/linear';
 import { midnight } from '../shared/days';
 import { setBadge } from './notifier';
 import { checkForUpdate, restartToUpdate, updateStatus } from './updates';
@@ -15,6 +16,11 @@ type Handlers = { [C in Channel]: (input: never) => Outputs[C] | Promise<Outputs
 
 function handlers(app: App): Handlers {
   const { agents, rooms, hub, repos } = app;
+  const roomOf = (id: string) => {
+    const room = rooms.get(id);
+    if (!room) throw new Error('That room no longer exists.');
+    return room;
+  };
   const publishRooms = () => hub.publish({ type: 'rooms-changed', rooms: rooms.list() });
 
   const h = {
@@ -35,6 +41,7 @@ function handlers(app: App): Handlers {
       repos?: string[];
       issueLimit?: number | null;
       dev?: Partial<RoomDevConfig>;
+      linear?: LinearSource | null;
     }) => {
       const room = rooms.update(input.id, input);
       publishRooms();
@@ -45,6 +52,31 @@ function handlers(app: App): Handlers {
       publishRooms();
     },
     'rooms.load': () => app.lead.roomLoad(),
+    'linear.status': () => app.linear.status(),
+    'linear.signIn': () => app.linear.signIn(),
+    'linear.signOut': () => app.linear.signOut(),
+    'linear.sources': () => app.linear.listSources(),
+    'linear.roomIssues': (input: { roomId: string; refresh?: boolean }) =>
+      app.linear.roomIssues(roomOf(input.roomId).linear, input.refresh),
+    'linear.prs': (input: { roomId: string }) => {
+      roomOf(input.roomId);
+      return app.linear.prLinks(
+        repos.delegations.issuesInFlight(input.roomId).flatMap((f) => {
+          if (!f.issue) return [];
+          const worker = agents.get(f.workerAgentId);
+          // The issue's own branch, where its work goes; the agent's may be another issue's by now.
+          const branch = f.issue.branch ?? worker?.branch ?? null;
+          return [{ issueId: f.issue.id, branch, cwd: worker?.worktreePath ?? null }];
+        }),
+      );
+    },
+    'rooms.planIssue': async (input: { roomId: string; issueId: string; title: string }) => {
+      const room = roomOf(input.roomId);
+      const lead = agents.lead();
+      if (!lead) throw new Error('There is no majordomo to ask.');
+      const title = input.title.trim() ? ` “${input.title.trim()}”` : '';
+      await agents.send(lead.id, `Plan ${input.issueId}${title} in ${room.name}.`);
+    },
     'queue.start': async (input: { id: string; anyway?: boolean }) => {
       await app.lead.startQueued(input.id, { by: 'person', anyway: input.anyway });
     },

@@ -38,7 +38,7 @@ function Palette({ onClose }: { onClose: () => void }) {
   const rooms = useRooms((s) => s.rooms);
   const updateReady = useAppState((s) => s.update?.state === 'ready');
   const updateCheckable = useAppState((s) => canCheck(s.update));
-  const { show, add } = useView.getState();
+  const { show, showRoom, add } = useView.getState();
   const [query, setQuery] = useState('');
   const [at, setAt] = useState(0);
   const list = useRef<HTMLUListElement>(null);
@@ -80,6 +80,7 @@ function Palette({ onClose }: { onClose: () => void }) {
       ...(updateReady
         ? [{ label: 'Restart to update', hint: 'Action', run: () => void restartToUpdate() }]
         : []),
+      ...rooms.map((r) => ({ label: r.name, hint: 'Room page', run: () => showRoom(r.id) })),
       { label: 'Add a room', hint: 'Action', run: () => add({ kind: 'room' }) },
       ...rooms.map((r) => ({
         label: `Add an agent to ${r.name}`,
@@ -90,7 +91,7 @@ function Palette({ onClose }: { onClose: () => void }) {
         },
       })),
     ];
-  }, [agents, rooms, updateReady, updateCheckable, select, show, add]);
+  }, [agents, rooms, updateReady, updateCheckable, select, show, showRoom, add]);
 
   const shown = commands.filter((c) => matches(`${c.label} ${c.hint ?? ''}`, query));
   const current = Math.min(at, Math.max(0, shown.length - 1));

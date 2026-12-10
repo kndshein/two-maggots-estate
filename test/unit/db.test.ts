@@ -41,6 +41,7 @@ describe('database', () => {
       { name: '011_plans_in_flight.sql' },
       { name: '012_crew_offers.sql' },
       { name: '013_dev_servers.sql' },
+      { name: '014_room_linear_source.sql' },
     ]);
   });
 
@@ -188,6 +189,15 @@ describe('database', () => {
     expect(room.repos).toEqual(['/w/a', '/w/b']);
     const updated = repos.rooms.update(room.id, { name: 'Library', repos: ['/w/c'] });
     expect(updated).toMatchObject({ name: 'Library', repos: ['/w/c'] });
+  });
+
+  it("stores and clears a room's Linear source", () => {
+    const room = repos.rooms.create({ name: 'R', kind: 'repo', path: '/r' });
+    expect(room.linear).toBeNull();
+    const linked = repos.rooms.update(room.id, { linear: { kind: 'project', id: 'P-ME-23' } });
+    expect(linked.linear).toEqual({ kind: 'project', id: 'P-ME-23' });
+    expect(repos.rooms.update(room.id, { name: 'S' }).linear).toEqual({ kind: 'project', id: 'P-ME-23' });
+    expect(repos.rooms.update(room.id, { linear: null }).linear).toBeNull();
   });
 
   it('stores agents, sessions and status, and resets status on start', () => {
