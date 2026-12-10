@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Agents' questions show as questions.** When an agent asks you something (Claude Code's AskUserQuestion), its chat and **Needs you** show each question with its options and what they mean, instead of an Allow or Deny prompt for the tool. Choose an option, several where the question allows it, or type your own answer, then **Answer** (or **Send answers** for several questions); **Skip** leaves it unanswered. A single question with one choice answers as soon as you click an option. **Needs you** labels it **Has a question**, and its notification says what the agent asks. The Majordomo's own questions (`ask_papa`) use the same form.
+- **The Majordomo hears agents' questions and can pass on your answer.** When an agent on a task the Majordomo handed out asks you something, the Majordomo is told the questions as they're asked, and `list_agents` and `check` list them. If you already gave the answer in its chat, it passes it on with the new `pass_on_answer`, quoting your words: the quote has to be in a message you sent it since the agent's task began, word for word (case and spacing aside), and an answer that isn't one of the options has to be your words too. Otherwise it tells you the agent is waiting. The agent's chat notes the answer it passed on, with your quote. It never answers a question on its own judgment, and `answer_permission` still can't answer one.
+
 ## 0.15.0 — Dev servers in the sidebar, a crew per room, Update now, and time while agents wait
 
 - **Update now.** **Settings** has a new **Updates** section, at the top: the version you're running, and **Update now**, which checks GitHub for a newer release right away. It downloads with a progress bar (so many of so many MB), then offers **Restart to update**; it never restarts by itself. With nothing newer it says you're on the newest version, and when it can't check (offline, say) or the download fails, it says why, with **Try again**. **Update now** is in **Ctrl+K** too (while no check or download is under way), and so is **Restart to update** once an update is ready.

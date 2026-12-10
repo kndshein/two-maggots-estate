@@ -715,6 +715,36 @@ describe('ClaudeEngine options', () => {
     });
   });
 
+  it('marks an AskUserQuestion prompt with its questions, and sends the answers back', async () => {
+    const query = fakeClaudeQuery();
+    const asked: PermissionRequest[] = [];
+    await new ClaudeEngine({ query }).start({
+      agentId: 'a1',
+      cwd: process.cwd(),
+      onPermission: async (req) => {
+        asked.push(req);
+        return { behavior: 'allow', updatedInput: { ...(req.input as object), answers: { 'Which?': 'A' } } };
+      },
+    });
+    const canUseTool = query.calls[0]!.canUseTool!;
+    const input = { questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }] };
+    const ctx = {
+      signal: new AbortController().signal,
+      toolUseID: 't',
+      requiresUserInteraction: true,
+    } as never;
+    await expect(canUseTool('AskUserQuestion', input, ctx)).resolves.toEqual({
+      behavior: 'allow',
+      updatedInput: { ...input, answers: { 'Which?': 'A' } },
+    });
+    expect(asked[0]).toMatchObject({
+      questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }],
+      personOnly: 'it needs your own answer',
+    });
+    await canUseTool('Bash', { command: 'ls' }, ctx);
+    expect(asked[1]).not.toHaveProperty('questions');
+  });
+
   it('keeps Linear and Harvest out of auto mode’s classifier, before anything is sent', async () => {
     const query = fakeClaudeQuery();
     const engine = new ClaudeEngine({ query });

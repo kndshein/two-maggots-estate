@@ -1,13 +1,40 @@
 import { useEffect, useState } from 'react';
 import type { PermissionContext } from '../../shared/models';
+import type { Question } from '../../shared/questions';
 import { toolFile } from '../../shared/tool-input';
 import { attempt } from '../store/app';
 import type { PendingPermission } from '../store/chat';
 import { estate } from '../estate';
 import { describePermission } from './permission-format';
+import { QuestionForm } from './QuestionForm';
 import { DiffView } from './ToolCard';
 
+/** An agent's questions (AskUserQuestion): answered, or skipped (denied). */
+function QuestionPrompt({ p, questions }: { p: PendingPermission; questions: Question[] }) {
+  return (
+    <QuestionForm
+      questions={questions}
+      onAnswer={(answers) =>
+        attempt(() => estate.invoke('permissions.answer', { requestId: p.requestId, answers }))
+      }
+      onSkip={() =>
+        attempt(() =>
+          estate.invoke('permissions.respond', {
+            requestId: p.requestId,
+            decision: { behavior: 'deny', message: 'The person skipped the question.' },
+          }),
+        )
+      }
+    />
+  );
+}
+
 export function PermissionPrompt({ p }: { p: PendingPermission }) {
+  if (p.questions) return <QuestionPrompt p={p} questions={p.questions} />;
+  return <ToolPrompt p={p} />;
+}
+
+function ToolPrompt({ p }: { p: PendingPermission }) {
   const [busy, setBusy] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
   // Undefined while main is asked; null if it couldn't say.

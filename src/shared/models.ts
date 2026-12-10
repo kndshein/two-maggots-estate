@@ -1,6 +1,6 @@
 // Records as the UI sees them. Produced by src/core/db repositories.
 
-import type { AgentStatus, EngineId, PermissionMode, PermissionRequest, TokenCounts } from './agent-events';
+import type { AgentStatus, EngineId, PermissionMode, ShownPermission, TokenCounts } from './agent-events';
 
 export type RoomKind = 'repo' | 'workspace';
 
@@ -225,10 +225,7 @@ export interface Delegation {
 
 /** What a Needs-you item is about. */
 export type NeedsYouPayload =
-  | ({ kind: 'permission' } & Pick<
-      PermissionRequest,
-      'requestId' | 'tool' | 'input' | 'title' | 'reason' | 'plan'
-    >)
+  | ({ kind: 'permission' } & ShownPermission)
   | { kind: 'question'; question: string; options?: string[] }
   | { kind: 'error'; message: string }
   | { kind: 'done'; summary: string }

@@ -106,6 +106,22 @@ describe('NeedsYouService', () => {
     expect(kinds()).toEqual(['done']);
   });
 
+  it('lists an agent’s questions as a question, with what it asks', async () => {
+    const pip = await agents.create({ roomId, name: 'Pip' });
+    await agents.send(pip.id, FAKE_PROMPTS.question);
+    await until(() => kinds().includes('permission'));
+    expect(notices[0]).toMatchObject({
+      title: 'Pip has a question',
+      body: 'Which database?',
+      agentId: pip.id,
+    });
+    const item = needsYou.list()[0];
+    if (item?.kind !== 'permission') throw new Error('expected a permission');
+    expect(item.questions?.map((q) => q.question)).toEqual(['Which database?', 'Which checks?']);
+    agents.answerQuestion(item.requestId, ['Postgres', 'Lint']);
+    await until(() => !kinds().includes('permission'));
+  });
+
   it('adds a finished item, but not for the agent the person is looking at', async () => {
     const pip = await agents.create({ roomId, name: 'Pip' });
     needsYou.setViewing(pip.id, true);

@@ -1,12 +1,8 @@
 import { create } from 'zustand';
-import type { PermissionRequest } from '../../shared/agent-events';
+import type { ShownPermission } from '../../shared/agent-events';
 import type { ChatMessage, QueuedMessage } from '../../shared/models';
 
-/** An open prompt, as the chat and Needs-you show it. */
-export type PendingPermission = Pick<
-  PermissionRequest,
-  'requestId' | 'tool' | 'input' | 'title' | 'reason' | 'plan'
->;
+export type PendingPermission = ShownPermission;
 
 interface ChatState {
   /** Persisted transcript per agent, in order. */
