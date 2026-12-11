@@ -170,6 +170,39 @@ describe('AgentManager', () => {
     expect(engine.started[1]?.systemPromptAppend).toContain('You: pong');
   });
 
+  it('recaps the last eight things said before the new message, each cut at 1,500 characters, leaving out tools and notes', async () => {
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    const add = (body: Parameters<Repos['messages']['add']>[1]) => repos.messages.add(agent.id, body);
+    add({ type: 'user', text: 'too old to show' });
+    add({ type: 'assistant', text: 'also too old' });
+    add({ type: 'user', text: 'Look at the header.', from: 'Majordomo' });
+    add({ type: 'tool', toolUseId: 't1', tool: 'Bash', input: { command: 'ls' }, startedAt: 1 });
+    add({ type: 'assistant', text: 'x'.repeat(1600) });
+    add({ type: 'note', text: 'The app did something.' });
+    add({ type: 'user', text: 'Is it done?' });
+    add({ type: 'assistant', text: 'Yes.' });
+    add({ type: 'turn_end', result: 'success' });
+    add({ type: 'user', text: 'One more.' });
+    add({ type: 'assistant', text: 'Sure.' });
+    add({ type: 'user', text: 'Thanks' });
+    await manager.send(agent.id, PROMPTS.hello);
+    const prompt = engine.started[0]?.systemPromptAppend ?? '';
+    const recap = prompt.slice(prompt.indexOf('\n\nYour earlier conversation'));
+    expect(recap).toBe(
+      [
+        "\n\nYour earlier conversation was in a session that can't be resumed here. This is how it ended:",
+        'You: also too old',
+        'Majordomo: Look at the header.',
+        `You: ${'x'.repeat(1500)}…`,
+        'The person: Is it done?',
+        'You: Yes.',
+        'The person: One more.',
+        'You: Sure.',
+        'The person: Thanks',
+      ].join('\n\n'),
+    );
+  });
+
   it('keeps the tokens each turn used, for the Time tab', async () => {
     const agent = await manager.create({ roomId, name: 'Pip' });
     await manager.send(agent.id, FAKE_PROMPTS.tokens);

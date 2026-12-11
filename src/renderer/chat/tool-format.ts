@@ -1,44 +1,13 @@
-// Short labels for tool calls: "Edit src/app.ts", "Bash npm test".
+// How the chat shows tool calls: durations, and small diffs for edit tools.
+// The one-line labels ("Edit src/app.ts", "Bash npm test") are shared with the
+// majordomo's read_chat, so they live in shared/tool-input.
 
-import { toolFile } from '../../shared/tool-input';
-
-export { toolFile };
+export { toolFile, toolTarget } from '../../shared/tool-input';
 
 function str(input: unknown, key: string): string | undefined {
   if (!input || typeof input !== 'object') return undefined;
   const v = (input as Record<string, unknown>)[key];
   return typeof v === 'string' ? v : undefined;
-}
-
-function shortPath(p: string): string {
-  const parts = p.split(/[\\/]/).filter(Boolean);
-  return parts.length > 3 ? `…/${parts.slice(-3).join('/')}` : parts.join('/');
-}
-
-function clip(s: string, max = 80): string {
-  const one = s.replace(/\s+/g, ' ').trim();
-  return one.length > max ? `${one.slice(0, max)}…` : one;
-}
-
-/** The thing a tool call acts on, for the collapsed one-line card. */
-export function toolTarget(tool: string, input: unknown): string {
-  const file = toolFile(input);
-  if (file) return shortPath(file);
-  const command = str(input, 'CommandLine');
-  if (command) return clip(command);
-  switch (tool) {
-    case 'Bash':
-      return clip(str(input, 'command') ?? '');
-    case 'Grep':
-    case 'Glob':
-      return clip(str(input, 'pattern') ?? '');
-    case 'WebFetch':
-      return clip(str(input, 'url') ?? '');
-    case 'WebSearch':
-      return clip(str(input, 'query') ?? '');
-    default:
-      return clip(str(input, 'description') ?? str(input, 'path') ?? str(input, 'prompt') ?? '');
-  }
 }
 
 export function formatDuration(ms: number): string {
