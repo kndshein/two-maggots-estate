@@ -638,16 +638,17 @@ export class LeadService {
     ];
   }
 
-  /**
-   * Answers an agent's questions with what the person told the majordomo. The
-   * quote and every answer that isn't an option must be in the person's own
-   * messages, word for word, so only the person's answer gets through.
-   */
   /** The agent's task under way, if it has one. */
   private runningDelegation(agentId: string): Delegation | undefined {
     return this.deps.repos.delegations.list({ workerAgentId: agentId, status: 'running' })[0];
   }
 
+  /**
+   * Answers an agent's questions with what the person told the majordomo, so
+   * only the person's answer gets through. The quote must be in the person's
+   * own messages, word for word, from the one that led to the agent's task (or
+   * question) on; each answer, an option's label too, must be in the quote.
+   */
   private passOnAnswer(requestId: string, answers: string[], quote: string): OpenPermission {
     const { agents } = this.deps;
     const p = agents.openPermissions().find((o) => o.requestId === requestId);
