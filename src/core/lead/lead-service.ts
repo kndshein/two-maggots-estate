@@ -218,6 +218,8 @@ export class LeadService {
   private claimed = new Set<string>();
   /** Per room and engine, new agents being made for its crew: they count toward it already. */
   private making = new Map<string, number>();
+  /** Names (lower case) of agents being made: not in the list until their worktree is made. */
+  private naming = new Set<string>();
   /**
    * Issues being handed out per room: switching branches and creating agents
    * take a while, and a second delegate meanwhile mustn't take the same space.
@@ -1456,13 +1458,20 @@ export class LeadService {
   private async handOver(args: DelegateArgs, ctx: Checked & { queued?: QueuedWork }): Promise<string> {
     const { agents, repos } = this.deps;
     const { phase, engine, lead, room, existing, goalId } = ctx;
-    let worker: Agent =
-      existing ??
-      (await agents.create({
-        roomId: (room as Room).id,
-        name: args.name?.trim() || this.freeName(),
-        engine,
-      }));
+    let worker: Agent;
+    if (existing) worker = existing;
+    else {
+      const name = args.name?.trim() || this.freeName();
+      // Held from the pick (no await between) until made, so a hand-out alongside picks another.
+      const key = name.toLowerCase();
+      const mine = !this.naming.has(key);
+      if (mine) this.naming.add(key);
+      try {
+        worker = await agents.create({ roomId: (room as Room).id, name, engine });
+      } finally {
+        if (mine) this.naming.delete(key);
+      }
+    }
     // Work on an issue happens on Linear's branch for it.
     let branchNote = '';
     if (phase === 'work' && args.issue?.branch && worker.branch !== args.issue.branch) {
@@ -2442,7 +2451,7 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
   }
 
   private freeName(): string {
-    const taken = new Set(this.deps.agents.list().map((a) => a.name.toLowerCase()));
+    const taken = new Set([...this.deps.agents.list().map((a) => a.name.toLowerCase()), ...this.naming]);
     const free = NAMES.find((n) => !taken.has(n.toLowerCase()));
     if (free) return free;
     for (let i = 2; ; i++) if (!taken.has(`helper ${i}`)) return `Helper ${i}`;

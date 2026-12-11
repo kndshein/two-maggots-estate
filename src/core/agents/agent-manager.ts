@@ -206,6 +206,8 @@ export class AgentManager {
   }> = [];
   /** Agents whose session is open in the terminal: chat can't drive it meanwhile. */
   private inTerminal = new Set<string>();
+  /** Branches being switched to, to the agent switching: held from the check until the switch is saved. */
+  private switchingTo = new Map<string, string>();
   /** The majordomo's tools; set once the lead service exists. */
   private leadTools: (() => AppTool[]) | null = null;
   /** The majordomo while its old session stops for a fresh one: messages wait in `held`. */
@@ -370,14 +372,27 @@ export class AgentManager {
     if (this.isBusy(agentId) || this.inTerminal.has(agentId)) {
       throw new Error(`${agent.name} is busy, so its branch can't change now.`);
     }
-    const holder = this.list().find((a) => a.id !== agentId && a.branch === branch && a.worktreePath);
-    if (holder) throw new Error(`${holder.name} already works on ${branch}; give the task to it instead.`);
-    const worktree = agent.worktreePath;
-    const switchBranch = () =>
-      switchWorktreeBranch({ repo: room.path, worktree, branch, oldBranch: agent.branch });
-    // On Windows a server running from the worktree locks files the switch rewrites.
-    await (this.hooks ? this.hooks.aroundBranch(agentId, switchBranch) : switchBranch());
-    this.deps.repos.agents.setWorktree(agentId, agent.worktreePath, branch);
+    // A second switch would start from the branch the first is leaving, and the last one saved would win.
+    if ([...this.switchingTo.values()].includes(agentId)) {
+      throw new Error(`${agent.name} is already switching branches. Try again when it's done.`);
+    }
+    const switching = this.switchingTo.get(branch);
+    const holder = switching
+      ? (this.deps.repos.agents.get(switching)?.name ?? 'Another agent')
+      : this.list().find((a) => a.id !== agentId && a.branch === branch && a.worktreePath)?.name;
+    if (holder) throw new Error(`${holder} already works on ${branch}; give the task to it instead.`);
+    // Held from the check (no await between) until saved, so a switch alongside sees it.
+    this.switchingTo.set(branch, agentId);
+    try {
+      const worktree = agent.worktreePath;
+      const switchBranch = () =>
+        switchWorktreeBranch({ repo: room.path, worktree, branch, oldBranch: agent.branch });
+      // On Windows a server running from the worktree locks files the switch rewrites.
+      await (this.hooks ? this.hooks.aroundBranch(agentId, switchBranch) : switchBranch());
+      this.deps.repos.agents.setWorktree(agentId, agent.worktreePath, branch);
+    } finally {
+      this.switchingTo.delete(branch);
+    }
     this.publishAgents();
     return this.requireAgent(agentId);
   }
