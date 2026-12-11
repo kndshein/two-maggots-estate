@@ -438,17 +438,12 @@ export class AgentManager {
   }
 
   lastReplyMessage(agentId: string): ChatMessage | undefined {
-    return this.deps.repos.messages.list(agentId).findLast((m) => m.body.type === 'assistant');
+    return this.deps.repos.messages.latest(agentId, 'reply');
   }
 
   /** When the person last wrote to it (not the majordomo or the app), if ever. */
   lastFromPerson(agentId: string): number | null {
-    const msgs = this.deps.repos.messages.list(agentId);
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const m = msgs[i];
-      if (m?.body.type === 'user' && !m.body.from) return m.createdAt;
-    }
-    return null;
+    return this.deps.repos.messages.latest(agentId, 'fromPerson')?.createdAt ?? null;
   }
 
   /** What its latest turn's error said, if that turn failed with one. */

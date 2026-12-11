@@ -10,8 +10,6 @@ export const PERSON = 'The person';
 export interface ChatEntry {
   /** Its message's id (a folded run's first): what read_chat pages back from and reads whole. */
   id: string;
-  /** Where that message is in the chat. */
-  index: number;
   at: number;
   /** `said`: a message (the person's or another sender's) or the agent's reply. `tools`: tool calls. */
   kind: 'said' | 'note' | 'error' | 'turn' | 'tools';
@@ -75,33 +73,32 @@ function foldedLine(run: ToolBody[]): string {
 
 export function chatEntries(messages: ChatMessage[], opts: EntryOptions): ChatEntry[] {
   const out: ChatEntry[] = [];
-  let run: { first: ChatMessage; index: number; bodies: ToolBody[] } | undefined;
+  let run: { first: ChatMessage; bodies: ToolBody[] } | undefined;
   const endRun = () => {
     if (!run) return;
     out.push({
       id: run.first.id,
-      index: run.index,
       at: run.first.createdAt,
       kind: 'tools',
       text: foldedLine(run.bodies),
     });
     run = undefined;
   };
-  messages.forEach((m, index) => {
+  for (const m of messages) {
     const b = m.body;
     if (b.type === 'tool') {
-      if (opts.tools === 'none') return;
+      if (opts.tools === 'none') continue;
       if (opts.tools === 'each') {
-        out.push({ id: m.id, index, at: m.createdAt, kind: 'tools', text: toolLine(b) });
-        return;
+        out.push({ id: m.id, at: m.createdAt, kind: 'tools', text: toolLine(b) });
+        continue;
       }
-      run ??= { first: m, index, bodies: [] };
+      run ??= { first: m, bodies: [] };
       run.bodies.push(b);
-      return;
+      continue;
     }
     // Anything else ends a run, shown or not: a turn's end splits two turns' tools.
     endRun();
-    const entry = { id: m.id, index, at: m.createdAt };
+    const entry = { id: m.id, at: m.createdAt };
     switch (b.type) {
       case 'user': {
         const who = b.from ? (opts.sender?.({ ...b, from: b.from }) ?? b.from) : PERSON;
@@ -127,7 +124,7 @@ export function chatEntries(messages: ChatMessage[], opts: EntryOptions): ChatEn
         });
         break;
     }
-  });
+  }
   endRun();
   return out;
 }

@@ -469,7 +469,7 @@ export class LeadService {
       {
         name: 'read_chat',
         description:
-          "Reads an agent's chat as it is stored, with what the person wrote to it directly, without changing it or disturbing the agent. agent: any agent's id or name, archived ones too (a name in use by a live agent means that one; search without agent gives each match's agentId), or \"majordomo\" for your own chat from earlier sessions. Gives its latest entries, oldest first; before (the older cursor it returns) pages further back. Tool calls between messages are folded into one line unless tools is true. Long messages are cut: message (an entry's id) reads one whole, and a tool call with its input (tools: true gives each call in a folded line its own id). search finds text in the agent's chat, or in every chat without agent, newest first (before pages these too). Read it rather than ask an agent to repeat itself.",
+          "Reads an agent's chat as it is stored, with what the person wrote to it directly, without changing it or disturbing the agent. agent: any agent's id or name, archived ones too (a name in use by a live agent means that one; search without agent gives each match's agentId), or \"majordomo\" for your own chat from earlier sessions. Gives its latest entries, oldest first; before (the older cursor it returns) pages further back. Tool calls between messages are folded into one line unless tools is true. Long messages are cut: message (an entry's id) reads one whole, and a tool call with its input (tools: true gives each call in a folded line its own id). search finds text written in the agent's chat (not the app's own labels, like failed), or in every chat without agent, newest first (before pages these too). Read it rather than ask an agent to repeat itself.",
         input: {
           agent: z.string().max(200).optional().describe('Agent id or name, or "majordomo".'),
           search: z.string().max(200).optional().describe('Text to find, in any case.'),
@@ -2519,7 +2519,6 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
     return {
       agent: { id: agent.id, name: agent.name },
       room: agent.role === 'lead' ? '(none: the majordomo)' : this.roomName(agent),
-      messages: this.deps.agents.messages(agent.id),
       labels: {
         self: agent.name,
         sender: (b) => senderLabel(b.from, b.fromAgentIds, all, rooms),
@@ -2532,13 +2531,13 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
     const search = args.search?.trim();
     const all = this.deps.repos.agents.list({ includeArchived: true });
     const rooms = this.deps.rooms.list();
+    const store = this.deps.repos.messages;
     if (!args.agent) {
       if (!search) throw new Error('Give agent to read its chat, or search to look through every chat.');
       if (args.message) throw new Error('Give agent with message.');
-      // The majordomo's own chat first, where matches at the same time tie.
-      const everyone = all.toSorted((a, b) => Number(b.role === 'lead') - Number(a.role === 'lead'));
       return searchChats(
-        everyone.map((a) => this.chatOf(a, all, rooms)),
+        store,
+        all.map((a) => this.chatOf(a, all, rooms)),
         search,
         { ...args, every: true },
       );
@@ -2560,9 +2559,9 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
               : {}),
           }),
     };
-    if (args.message) return { ...about, message: readMessage(chat, args.message) };
-    if (search) return { ...about, ...searchChats([chat], search, { ...args, every: false }) };
-    return { ...about, ...chatPage(chat, args) };
+    if (args.message) return { ...about, message: readMessage(store, chat, args.message) };
+    if (search) return { ...about, ...searchChats(store, [chat], search, { ...args, every: false }) };
+    return { ...about, ...chatPage(store, chat, args) };
   }
 
   private freeName(): string {

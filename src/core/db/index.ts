@@ -144,6 +144,11 @@ function toAgent(r: AgentRow): Agent {
   };
 }
 
+/** `text` for LIKE to match literally, with a backslash as its escape character. */
+function likeEscape(text: string): string {
+  return text.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
 function toMessage(r: MessageRow): ChatMessage {
   return {
     id: r.id,
@@ -320,6 +325,56 @@ export class MessageRepo {
       .prepare('SELECT * FROM messages WHERE agent_id = ? ORDER BY created_at, rowid')
       .all(agentId) as MessageRow[];
     return rows.map(toMessage);
+  }
+
+  get(id: string): ChatMessage | undefined {
+    const row = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as MessageRow | undefined;
+    return row && toMessage(row);
+  }
+
+  /**
+   * Newest first: up to `limit` of an agent's messages, or of every agent's
+   * with no `agentId`, before the message `before` (in the order list gives),
+   * holding each of `text` in their stored JSON, in any case for ASCII letters.
+   */
+  newest(opts: { agentId?: string; before?: string; text?: string[]; limit: number }): ChatMessage[] {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (opts.agentId !== undefined) {
+      where.push('agent_id = ?');
+      params.push(opts.agentId);
+    }
+    for (const text of opts.text ?? []) {
+      where.push("body_json LIKE ? ESCAPE '\\'");
+      // Encoded as it's stored, so quotes, backslashes and line breaks match.
+      params.push(`%${likeEscape(JSON.stringify(text).slice(1, -1))}%`);
+    }
+    if (opts.before !== undefined) {
+      where.push('(created_at, rowid) < (SELECT created_at, rowid FROM messages WHERE id = ?)');
+      params.push(opts.before);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      )
+      .all(...params, opts.limit) as MessageRow[];
+    return rows.map(toMessage);
+  }
+
+  /** An agent's latest message of a kind, without loading its chat. */
+  latest(agentId: string, kind: 'reply' | 'said' | 'fromPerson'): ChatMessage | undefined {
+    const type = "json_extract(body_json, '$.type')";
+    const which = {
+      reply: `${type} = 'assistant'`,
+      said: `${type} IN ('user', 'assistant')`,
+      fromPerson: `${type} = 'user' AND COALESCE(json_extract(body_json, '$.from'), '') = ''`,
+    }[kind];
+    const row = this.db
+      .prepare(
+        `SELECT * FROM messages WHERE agent_id = ? AND ${which} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(agentId) as MessageRow | undefined;
+    return row && toMessage(row);
   }
 
   add(agentId: string, body: MessageBody): ChatMessage {

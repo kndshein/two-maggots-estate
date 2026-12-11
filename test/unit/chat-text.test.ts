@@ -50,7 +50,7 @@ describe('an agent’s chat as text', () => {
       ['turn', undefined, 'The turn failed: Out of tokens.'],
     ]);
     // A folded run goes by its first call: paging back from it starts before the run.
-    expect(got[2]).toMatchObject({ id: chat[2]!.id, index: 2 });
+    expect(got[2]).toMatchObject({ id: chat[2]!.id });
   });
 
   it('lists tool calls one by one, or leaves them out', () => {

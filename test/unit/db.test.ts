@@ -42,6 +42,7 @@ describe('database', () => {
       { name: '012_crew_offers.sql' },
       { name: '013_dev_servers.sql' },
       { name: '014_room_linear_source.sql' },
+      { name: '015_messages_by_time.sql' },
     ]);
   });
 
