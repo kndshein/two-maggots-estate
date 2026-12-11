@@ -1,9 +1,10 @@
 // The majordomo's latest message about each room (ME-122), worked out from its
 // transcript as it stands, so nothing is stored and no tokens are spent. A turn
 // is about the rooms its data names: reports from agents, and the rooms, agents,
-// tasks and issues its app tools were called with. A reply that only names a
-// room in its text isn't tied to it, and nor are the app's notes: they come
-// between turns too, so would tie whatever turn came next.
+// tasks and issues its app tools were called with (but not an agent whose chat
+// it only read). A reply that only names a room in its text isn't tied to it,
+// and nor are the app's notes: they come between turns too, so would tie
+// whatever turn came next.
 
 import { APP_MCP_NAME } from '../engines/claude/engine';
 import type { Agent, ChatMessage, NeedsYouItem, RoomMessage } from '../../shared/models';
@@ -42,9 +43,18 @@ interface Turn {
   start: number;
   /** Undefined: still under way. */
   end: number | undefined;
+  /** It read an agent's chat (LOOKING_ONLY): it was about that, not the last message shown. */
+  looked: boolean;
 }
 
 const APP_TOOL = `mcp__${APP_MCP_NAME}__`;
+
+/**
+ * Tools that name an agent only to look at it: reading its chat isn't news
+ * about its room, so the reply isn't the room's latest message, and the
+ * person's message that led to it answers no room's wait.
+ */
+const LOOKING_ONLY = new Set(['read_chat']);
 
 /** The app's own tool, without the prefix the SDK names it with; others' (Linear's, say) aren't read. */
 function appTool(tool: string): string | undefined {
@@ -85,6 +95,7 @@ function splitTurns(messages: ChatMessage[], lookup: RoomLookup): Turn[] {
       person: [],
       start: m.createdAt,
       end: undefined,
+      looked: false,
     };
     const b = m.body;
     if (b.type === 'user' && !b.from) {
@@ -99,7 +110,8 @@ function splitTurns(messages: ChatMessage[], lookup: RoomLookup): Turn[] {
     } else if (b.type === 'tool') {
       const name = appTool(b.tool);
       if (name === undefined) continue;
-      for (const r of toolRooms(b.input, lookup)) turn.rooms.add(r);
+      if (LOOKING_ONLY.has(name)) turn.looked = true;
+      else for (const r of toolRooms(b.input, lookup)) turn.rooms.add(r);
       const q =
         name === 'ask_papa' && b.input && typeof b.input === 'object'
           ? str(b.input as Record<string, unknown>, 'question')
@@ -127,9 +139,9 @@ function turnOf(turns: Turn[], createdAt: number): Turn | undefined {
 /**
  * When the person last replied about each room: the rooms the turn their reply
  * led to is about or, once it has ended about none (a reply like "ok thanks",
- * which the majordomo needn't answer with a tool), those of the last message it
- * showed before they wrote it. One written while a report waited in the queue
- * doesn't answer what that report brought.
+ * which the majordomo needn't answer with a tool, nor read a chat for), those
+ * of the last message it showed before they wrote it. One written while a
+ * report waited in the queue doesn't answer what that report brought.
  */
 function lastAnswers(turns: Turn[]): Map<string, number> {
   const answered = new Map<string, number>();
@@ -140,7 +152,7 @@ function lastAnswers(turns: Turn[]): Map<string, number> {
   for (const t of turns) {
     for (const at of t.person) {
       const before = shown.findLast((s) => s.at < at);
-      const rooms = t.rooms.size || t.end === undefined ? t.rooms : (before?.rooms ?? []);
+      const rooms = t.rooms.size || t.end === undefined || t.looked ? t.rooms : (before?.rooms ?? []);
       for (const r of rooms) answered.set(r, Math.max(answered.get(r) ?? 0, at));
     }
   }

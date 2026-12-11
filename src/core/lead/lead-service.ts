@@ -59,8 +59,9 @@ import {
 } from '../../shared/models';
 import { crewSize, DEFAULT_ROOM_LIMIT, issueLimitOf } from '../../shared/settings';
 import type { Question } from '../../shared/questions';
-import { senders } from '../../shared/senders';
+import { senderLabel, senders } from '../../shared/senders';
 import type { TimeKeeper } from '../time/time-keeper';
+import { DEFAULT_LIMIT, MAX_LIMIT, chatPage, readMessage, searchChats, type Chat } from './chat-reader';
 import { BackgroundWatch, CHECK_EVERY_MS, type LongRunningWork } from '../agents/background-watch';
 
 export const MAX_AGENTS_PER_GOAL = 5;
@@ -156,6 +157,31 @@ const NOTE: Record<Delegation['phase'], string> = { plan: PLAN_NOTE, ask: ASK_NO
 /** What a hand-out of each phase is called. */
 const NOUN: Record<Delegation['phase'], string> = { plan: 'plan', ask: 'question', work: 'task' };
 const json = (v: unknown) => JSON.stringify(v, null, 2);
+const iso = (at: number | null) => (at === null ? null : new Date(at).toISOString());
+
+/** Finds a room or agent by id, or by a name only one has. */
+function byRef<T extends { id: string; name: string }>(
+  items: T[],
+  ref: string,
+  what: string,
+  list: string,
+): T {
+  const byId = items.find((x) => x.id === ref);
+  if (byId) return byId;
+  const named = items.filter((x) => x.name.toLowerCase() === ref.trim().toLowerCase());
+  if (named.length === 1 && named[0]) return named[0];
+  if (named.length > 1) throw new Error(`More than one ${what} is called "${ref}". Use its id.`);
+  throw new Error(`No ${what} called "${ref}". Use ${list} to see them.`);
+}
+
+interface ReadChatArgs {
+  agent?: string;
+  search?: string;
+  before?: string;
+  message?: string;
+  limit?: number;
+  tools?: boolean;
+}
 // Linear is only reachable through the majordomo's connector, so the app can only tell it.
 // Only if it hasn't started: rework after issue_done, or the person's own status, mustn't go back.
 const startsNow = (issue: IssueRef) =>
@@ -401,7 +427,7 @@ export class LeadService {
       {
         name: 'delegate',
         description:
-          "Hands a task to an agent. `phase: 'ask'` asks it a question about its room, to answer without changing anything (any engine, no issue; never counted toward a room's limit or queued). `phase: 'plan'` asks it to plan (any engine), or asks the agent that planned a question about its plan: it joins that plan. `phase: 'work'` (the default) has it do the work: Claude agents only, and only after the person has replied to a plan from that agent, or with `direct: true` for a short, direct command from the person. Give `agent` to use an existing one in its own room, or just `room` to have the app pick a free agent of that room's crew: one already on the issue's branch or that worked on the issue first. Each room keeps a crew of a Claude agent per issue it may have in flight and one Antigravity agent; the app makes a new one only while the crew is short, and refuses if none is free: wait, or ask the person whether to add one. Pass `name` (with `room`) to make a new agent anyway: only when the person asks for one. Agents stay in the room they were created in and never move: for another room, use an agent there or create one, and put what it needs to know in `task` (you can't read another agent's chat: collect its answers with full: true, and ask the person for the rest). Returns a delegation id. You get a message when the agent finishes. A plan or work on a new issue (or a plan with no issue) for a room that's full (its limit on issues in flight) is queued instead: the reply says so. A plan with no issue to an agent whose last plan had none counts as that plan; once the person replied to it, name the issue on the follow-up plan or work, and it counts as that issue from then.",
+          "Hands a task to an agent. `phase: 'ask'` asks it a question about its room, to answer without changing anything (any engine, no issue; never counted toward a room's limit or queued). `phase: 'plan'` asks it to plan (any engine), or asks the agent that planned a question about its plan: it joins that plan. `phase: 'work'` (the default) has it do the work: Claude agents only, and only after the person has replied to a plan from that agent, or with `direct: true` for a short, direct command from the person. Give `agent` to use an existing one in its own room, or just `room` to have the app pick a free agent of that room's crew: one already on the issue's branch or that worked on the issue first. Each room keeps a crew of a Claude agent per issue it may have in flight and one Antigravity agent; the app makes a new one only while the crew is short, and refuses if none is free: wait, or ask the person whether to add one. Pass `name` (with `room`) to make a new agent anyway: only when the person asks for one. Agents stay in the room they were created in and never move: for another room, use an agent there or create one, and put what it needs to know in `task` (read_chat shows what was said in another agent's chat). Returns a delegation id. You get a message when the agent finishes. A plan or work on a new issue (or a plan with no issue) for a room that's full (its limit on issues in flight) is queued instead: the reply says so. A plan with no issue to an agent whose last plan had none counts as that plan; once the person replied to it, name the issue on the follow-up plan or work, and it counts as that issue from then.",
         input: {
           task: z.string().min(1).max(20_000).describe('What to do, with enough context to do it alone.'),
           room: z.string().max(200).optional().describe('Room id or name.'),
@@ -439,6 +465,26 @@ export class LeadService {
           "A delegation's agent's branch, worktree and any files it left uncommitted, and its final answer if you haven't had it in a report. With full: true, the answer even if you have (for one the report says was cut).",
         input: { delegationId: z.string().min(1).max(100), full: z.boolean().optional() },
         run: async (a) => json(await this.collect(String(a.delegationId), { full: a.full === true })),
+      },
+      {
+        name: 'read_chat',
+        description:
+          "Reads an agent's chat as it is stored, with what the person wrote to it directly, without changing it or disturbing the agent. agent: any agent's id or name, archived ones too (a name in use by a live agent means that one; search without agent gives each match's agentId), or \"majordomo\" for your own chat from earlier sessions. Gives its latest entries, oldest first; before (the older cursor it returns) pages further back. Tool calls between messages are folded into one line unless tools is true. Long messages are cut: message (an entry's id) reads one whole, and a tool call with its input (tools: true gives each call in a folded line its own id). search finds text in the agent's chat, or in every chat without agent, newest first (before pages these too). Read it rather than ask an agent to repeat itself.",
+        input: {
+          agent: z.string().max(200).optional().describe('Agent id or name, or "majordomo".'),
+          search: z.string().max(200).optional().describe('Text to find, in any case.'),
+          before: z.string().max(100).optional().describe('The older cursor from the last read or search.'),
+          message: z.string().max(100).optional().describe("An entry's id, to read it whole (with agent)."),
+          limit: z
+            .number()
+            .int()
+            .min(1)
+            .max(MAX_LIMIT)
+            .optional()
+            .describe(`Entries at most. Default ${DEFAULT_LIMIT}.`),
+          tools: z.boolean().optional().describe('Each tool call on a line of its own.'),
+        },
+        run: async (a) => json(this.readChat(a as ReadChatArgs)),
       },
       {
         name: 'cancel',
@@ -1012,6 +1058,7 @@ export class LeadService {
         runningDelegationId: last?.status === 'running' ? last.id : null,
         background: this.deps.agents.backgroundTasks(a.id).map((t) => t.description),
         permissionPrompts: this.openPrompts(a.id),
+        personWroteAt: iso(this.deps.agents.lastFromPerson(a.id)),
       };
     });
   }
@@ -1072,10 +1119,22 @@ export class LeadService {
       );
     }
 
+    const lead = agents.lead();
+    const since = lead ? (agents.lastReplyMessage(lead.id)?.createdAt ?? null) : null;
+    const wrote = this.workers().filter((a) => {
+      const at = agents.lastFromPerson(a.id);
+      return at !== null && (since === null || at > since);
+    });
+    if (wrote.length) {
+      lines.push(
+        `The person wrote directly to ${senders(wrote.map((a) => `${a.name} (${this.roomName(a)})`))} since your last reply: read_chat shows what was said.`,
+      );
+    }
+
     return [
-      "\n\nThis is a fresh session. The person still sees the earlier chat, but you don't have it: if they refer to something in it you can't place, ask them.",
+      '\n\nThis is a fresh session. The person still sees the earlier chat, but you don\'t have it: if they refer to something in it you can\'t place, read it with read_chat (agent: "majordomo").',
       lines.length ? `What's under way now:\n${lines.join('\n')}` : 'Nothing is under way now.',
-      'For more, use list_rooms, list_agents, list_queue, check, and collect (with full: true for a plan or answer).',
+      'For more, use list_rooms, list_agents, list_queue, check, collect (with full: true for a plan or answer) and read_chat.',
     ].join('\n\n');
   }
 
@@ -2431,23 +2490,79 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
   }
 
   private findRoom(ref: string): Room {
-    const rooms = this.deps.rooms.list();
-    const byId = rooms.find((r) => r.id === ref);
-    if (byId) return byId;
-    const named = rooms.filter((r) => r.name.toLowerCase() === ref.trim().toLowerCase());
-    if (named.length === 1 && named[0]) return named[0];
-    if (named.length > 1) throw new Error(`More than one room is called "${ref}". Use its id.`);
-    throw new Error(`No room called "${ref}". Use list_rooms to see them.`);
+    return byRef(this.deps.rooms.list(), ref, 'room', 'list_rooms');
   }
 
   private findWorker(ref: string): Agent {
-    const workers = this.workers();
-    const byId = workers.find((a) => a.id === ref);
-    if (byId) return byId;
-    const named = workers.filter((a) => a.name.toLowerCase() === ref.trim().toLowerCase());
-    if (named.length === 1 && named[0]) return named[0];
-    if (named.length > 1) throw new Error(`More than one agent is called "${ref}". Use its id.`);
-    throw new Error(`No agent called "${ref}". Use list_agents to see them.`);
+    return byRef(this.workers(), ref, 'agent', 'list_agents');
+  }
+
+  /**
+   * Any agent whose chat read_chat may read: the majordomo, then workers in
+   * the list, then archived ones (their chats stay until their room goes).
+   */
+  private findChatAgent(ref: string): Agent {
+    const lead = this.deps.agents.lead();
+    if (lead && (ref === lead.id || ref.trim().toLowerCase() === 'majordomo')) return lead;
+    const named = (a: Agent) => a.id === ref || a.name.toLowerCase() === ref.trim().toLowerCase();
+    const live = this.workers();
+    const archived = this.deps.repos.agents
+      .list({ includeArchived: true })
+      .filter((a) => a.archivedAt !== null && a.role !== 'lead');
+    if (!live.some(named) && archived.some(named))
+      return byRef(archived, ref, 'archived agent', 'list_agents');
+    return byRef(live, ref, 'agent', 'list_agents');
+  }
+
+  /** `all` (archived agents too) and `rooms` name who a report in it is from. */
+  private chatOf(agent: Agent, all: Agent[], rooms: Room[]): Chat {
+    return {
+      agent: { id: agent.id, name: agent.name },
+      room: agent.role === 'lead' ? '(none: the majordomo)' : this.roomName(agent),
+      messages: this.deps.agents.messages(agent.id),
+      labels: {
+        self: agent.name,
+        sender: (b) => senderLabel(b.from, b.fromAgentIds, all, rooms),
+      },
+    };
+  }
+
+  /** read_chat: reads, and never writes to, the chats it's given. */
+  readChat(args: ReadChatArgs): unknown {
+    const search = args.search?.trim();
+    const all = this.deps.repos.agents.list({ includeArchived: true });
+    const rooms = this.deps.rooms.list();
+    if (!args.agent) {
+      if (!search) throw new Error('Give agent to read its chat, or search to look through every chat.');
+      if (args.message) throw new Error('Give agent with message.');
+      // The majordomo's own chat first, where matches at the same time tie.
+      const everyone = all.toSorted((a, b) => Number(b.role === 'lead') - Number(a.role === 'lead'));
+      return searchChats(
+        everyone.map((a) => this.chatOf(a, all, rooms)),
+        search,
+        { ...args, every: true },
+      );
+    }
+    if (args.message && (search || args.before)) throw new Error('Give message alone: it reads one message.');
+    const agent = this.findChatAgent(args.agent);
+    const chat = this.chatOf(agent, all, rooms);
+    const about = {
+      agent: agent.name,
+      agentId: agent.id,
+      room: chat.room,
+      engine: agent.engine,
+      ...(agent.archivedAt !== null
+        ? { archived: true }
+        : {
+            status: agent.status,
+            ...(this.deps.agents.isBusy(agent.id)
+              ? { working: "It's working now: what it is writing shows here once written." }
+              : {}),
+          }),
+    };
+    if (args.message) return { ...about, message: readMessage(chat, args.message) };
+    if (search) return { ...about, ...searchChats([chat], search, { ...args, every: false }) };
+    return { ...about, ...chatPage(chat, args) };
   }
 
   private freeName(): string {

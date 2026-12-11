@@ -150,6 +150,21 @@ describe('the majordomo’s latest message per room', () => {
     });
   });
 
+  it('doesn’t tie a turn that only read an agent’s chat to its room, nor take it as answering a wait', () => {
+    const msgs = [
+      report(['a2'], 1),
+      say('Yard has plans.', 2),
+      end(3),
+      person('What did Pip say to you?', 4),
+      tool('read_chat', { agent: 'Pip' }, 5),
+      say('Pip said the tests pass.', 6),
+      end(7),
+    ];
+    const got = run(msgs, { asks: [{ roomId: 'r2', at: 1 }] });
+    // Pip is in Hall (r1): no message there. Yard still waits on the person.
+    expect(got).toEqual([expect.objectContaining({ roomId: 'r2', waiting: true })]);
+  });
+
   it('times a reply by when it was written, so one queued behind a report doesn’t answer it', () => {
     const msgs = [
       report(['a2'], 1),

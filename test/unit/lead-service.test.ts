@@ -100,6 +100,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       'delegate',
       'check',
       'collect',
+      'read_chat',
       'cancel',
       'stop_background',
       'about_issue',
@@ -749,8 +750,128 @@ describe('LeadService (the majordomo’s tools)', () => {
     expect(briefing).toMatch(/fresh session/);
     expect(briefing).toMatch(/Rooms: .*Workshop: 0\/2 in flight/);
     expect(briefing).toContain(`- delegation ${delegationId(out)}: Wren, work on no issue: ${PROMPTS.long}`);
-    expect(briefing).toMatch(/list_rooms, list_agents, list_queue, check, and collect/);
+    expect(briefing).toMatch(/list_rooms, list_agents, list_queue, check, collect .* and read_chat/);
+    expect(briefing).not.toMatch(/wrote directly/);
     await lead.cancel(delegationId(out));
+  });
+
+  it('tells a fresh majordomo session whom the person wrote to directly since its last reply', async () => {
+    const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
+    const moss = await agents.create({ roomId: workshop.id, name: 'Moss' });
+    repos.messages.add(moss.id, { type: 'user', text: 'Before the reply.' });
+    await new Promise((r) => setTimeout(r, 5));
+    repos.messages.add(majordomo.id, { type: 'assistant', text: 'All quiet.' });
+    await new Promise((r) => setTimeout(r, 5));
+    repos.messages.add(pip.id, { type: 'user', text: 'Water the roses.' });
+    repos.messages.add(moss.id, { type: 'user', text: 'From the majordomo.', from: 'Majordomo' });
+    expect(lead.briefing()).toContain(
+      'The person wrote directly to Pip (Garden) since your last reply: read_chat shows what was said.',
+    );
+  });
+
+  describe('read_chat', () => {
+    const read = async (args: Record<string, unknown>) =>
+      JSON.parse(
+        await lead
+          .tools()
+          .find((t) => t.name === 'read_chat')!
+          .run(args),
+      ) as {
+        agent: string;
+        room: string;
+        engine: string;
+        archived?: boolean;
+        working?: string;
+        older: string | null;
+        entries: Array<{ id: string; kind: string; who?: string; text: string }>;
+        matches: Array<{ agent?: string; room?: string; who?: string; text: string }>;
+        message: { text: string };
+      };
+
+    it('reads an agent in a repo room, with what the person wrote to it directly, changing nothing', async () => {
+      const shed = repos.rooms.create({ name: 'Shed', kind: 'repo', path: join(dir, 'shed') });
+      const pip = await agents.create({ roomId: shed.id, name: 'Pip' });
+      await agents.send(pip.id, PROMPTS.hello);
+      await until(() => transcript(pip.id).some((b) => b.type === 'turn_end'));
+      const before = {
+        messages: transcript(pip.id),
+        starts: engine.started.length,
+        agent: agents.get(pip.id),
+      };
+
+      const got = await read({ agent: 'pip' });
+      expect(got).toMatchObject({ agent: 'Pip', room: 'Shed', engine: 'claude', older: null });
+      expect(got.entries.map((e) => [e.who, e.text])).toEqual([
+        ['The person', PROMPTS.hello],
+        ['Pip', 'pong'],
+      ]);
+      expect((await read({ agent: pip.id })).entries).toEqual(got.entries);
+      expect(lead.listAgents()[0]?.personWroteAt).toEqual(expect.any(String));
+
+      expect(transcript(pip.id)).toEqual(before.messages);
+      expect(engine.started).toHaveLength(before.starts);
+      expect(agents.get(pip.id)).toEqual(before.agent);
+    });
+
+    it('reads an agent at work without interrupting it', async () => {
+      const out = await lead.delegate({ direct: true, room: 'Workshop', name: 'Wren', task: PROMPTS.long });
+      const wren = agents.list().find((a) => a.name === 'Wren')!;
+      await until(() => agents.isBusy(wren.id));
+      const got = await read({ agent: 'Wren' });
+      expect(got.working).toMatch(/working now/);
+      expect(got.entries[0]).toMatchObject({ who: 'Majordomo', text: expect.stringContaining(PROMPTS.long) });
+      expect(agents.isBusy(wren.id)).toBe(true);
+      expect(repos.delegations.get(delegationId(out))?.status).toBe('running');
+      await lead.cancel(delegationId(out));
+    });
+
+    it('reads archived agents and the majordomo’s own chat, and says which agent it can’t tell', async () => {
+      const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
+      repos.messages.add(pip.id, { type: 'user', text: 'Old news.' });
+      await agents.archive(pip.id);
+      expect(await read({ agent: 'Pip' })).toMatchObject({
+        agent: 'Pip',
+        archived: true,
+        entries: [expect.objectContaining({ text: 'Old news.' })],
+      });
+      repos.messages.add(majordomo.id, { type: 'user', text: 'Earlier, to you.' });
+      expect((await read({ agent: 'majordomo' })).entries).toEqual([
+        expect.objectContaining({ who: 'The person', text: 'Earlier, to you.' }),
+      ]);
+      // A live Pip comes before the archived one.
+      const live = await agents.create({ roomId: workshop.id, name: 'Pip' });
+      expect(await read({ agent: 'Pip' })).toMatchObject({ agentId: live.id, room: 'Workshop' });
+      await agents.create({ roomId: garden.id, name: 'pip' });
+      await expect(read({ agent: 'Pip' })).rejects.toThrow(/More than one agent is called "Pip"/);
+      await expect(read({ agent: 'Nobody' })).rejects.toThrow(/No agent called "Nobody"/);
+      await expect(read({})).rejects.toThrow(/Give agent/);
+    });
+
+    it('searches one chat or every chat, newest first, and reads a cut message whole', async () => {
+      const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
+      const moss = await agents.create({ roomId: workshop.id, name: 'Moss' });
+      repos.messages.add(pip.id, { type: 'user', text: 'Where is the teapot?' });
+      await new Promise((r) => setTimeout(r, 5));
+      const long = repos.messages.add(moss.id, { type: 'assistant', text: `Teapot ${'x'.repeat(7000)}` });
+      repos.messages.add(moss.id, { type: 'assistant', text: 'Nothing here.' });
+
+      const every = await read({ search: 'TEAPOT' });
+      expect(every.matches.map((m) => [m.agent, m.room, m.who])).toEqual([
+        ['Moss', 'Workshop', 'Moss'],
+        ['Pip', 'Garden', 'The person'],
+      ]);
+      const one = await read({ agent: 'Pip', search: 'teapot' });
+      expect(one.matches).toEqual([expect.objectContaining({ text: 'Where is the teapot?' })]);
+      expect(one.matches[0]).not.toHaveProperty('agent');
+
+      const page = await read({ agent: 'Moss' });
+      expect(page.entries[0]?.text).toMatch(/\[cut at 2000 of 7007 characters: read_chat with message: /);
+      expect((await read({ agent: 'Moss', message: long.id })).message.text).toBe(
+        `Teapot ${'x'.repeat(7000)}`,
+      );
+      await expect(read({ agent: 'Moss', message: long.id, search: 'x' })).rejects.toThrow(/message alone/);
+      await expect(read({ message: long.id, search: 'x' })).rejects.toThrow(/Give agent with message/);
+    });
   });
 
   it('won’t give a busy agent more work, and cancels on request', async () => {
@@ -986,6 +1107,23 @@ describe('LeadService with more than one engine', () => {
       ['claude', true],
       ['antigravity', true],
     ]);
+  });
+
+  it('reads an Antigravity agent’s chat, in a workspace room, as it reads a Claude agent’s', async () => {
+    const garden = repos.rooms.list()[0]!;
+    const moss = await agents.create({ roomId: garden.id, name: 'Moss', engine: 'antigravity' });
+    await agents.send(moss.id, PROMPTS.hello);
+    await until(() => repos.messages.list(moss.id).some((m) => m.body.type === 'turn_end'));
+    const tool = lead.tools().find((t) => t.name === 'read_chat')!;
+    expect(JSON.parse(await tool.run({ agent: 'Moss' }))).toMatchObject({
+      agent: 'Moss',
+      room: 'Garden',
+      engine: 'antigravity',
+      entries: [
+        { kind: 'said', who: 'The person', text: PROMPTS.hello },
+        { kind: 'said', who: 'Moss', text: 'pong' },
+      ],
+    });
   });
 
   it("won't use an agent on a different engine, or one that isn't signed in", async () => {

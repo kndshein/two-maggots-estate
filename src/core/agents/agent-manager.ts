@@ -13,6 +13,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { DEFAULT_ENGINE_CAP, type EffortLevel } from '../../shared/settings';
 import { hasAnswers, withAnswers } from '../../shared/questions';
 import { toolFile } from '../../shared/tool-input';
+import { chatEntries, clip } from './chat-text';
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
@@ -98,6 +99,7 @@ Agents and rooms:
 - Rooms have a limit on issues in flight, and plan and delegate queue what would go over it. When the app tells you about queued work, do what its message says.
 - Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. Split big goals across agents when the parts are independent.
 - Don't poll: you get a message when an agent finishes (or all plans are in), with its answer (or each plan), whole unless it says it was cut.
+- read_chat reads any agent's chat, with what the person wrote to it directly, without disturbing it. When the person refers to something said in an agent's chat, or you need what an agent said, read it rather than asking the agent to repeat it. list_agents says when the person last wrote to each (personWroteAt).
 - Agents run in auto mode. When a tool permission prompt opens on a task you handed out, you get a message: see answer_permission. When an agent asks the person questions, you get them too: see pass_on_answer.
 - Coordinate rather than doing repo work yourself: for a question about a room's code that isn't about a plan (step 3), ask an agent there (delegate, phase: 'ask') rather than reading or searching it yourself. Your own folder is only a scratch space.
 - If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa: it notifies the person and waits for their answer.`;
@@ -431,12 +433,12 @@ export class AgentManager {
 
   /** Its last reply in chat, if any. */
   lastReply(agentId: string): string | null {
-    const msgs = this.deps.repos.messages.list(agentId);
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const b = msgs[i]?.body;
-      if (b?.type === 'assistant') return b.text;
-    }
-    return null;
+    const b = this.lastReplyMessage(agentId)?.body;
+    return b?.type === 'assistant' ? b.text : null;
+  }
+
+  lastReplyMessage(agentId: string): ChatMessage | undefined {
+    return this.deps.repos.messages.list(agentId).findLast((m) => m.body.type === 'assistant');
   }
 
   /** When the person last wrote to it (not the majordomo or the app), if ever. */
@@ -1407,17 +1409,12 @@ export class AgentManager {
     agentId: string,
     heading = "Your earlier conversation was in a session that can't be resumed here. This is how it ended:",
   ): string {
-    const msgs = this.deps.repos.messages
-      .list(agentId)
-      .map((m) => m.body)
-      .filter((b) => b.type === 'user' || b.type === 'assistant');
-    if (!msgs.some((b) => b.type === 'assistant')) return '';
-    const clip = (t: string) => (t.length > 1500 ? `${t.slice(0, 1500)}…` : t);
-    const lines = msgs.slice(-8).map((b) => {
-      if (b.type === 'assistant') return `You: ${clip(b.text)}`;
-      if (b.type === 'user') return `${b.from ?? 'The person'}: ${clip(b.text)}`;
-      return '';
-    });
+    const msgs = this.deps.repos.messages.list(agentId);
+    if (!msgs.some((m) => m.body.type === 'assistant')) return '';
+    const lines = chatEntries(msgs, { self: 'You', tools: 'none' })
+      .filter((e) => e.kind === 'said')
+      .slice(-8)
+      .map((e) => `${e.who}: ${clip(e.text, 1500)}`);
     return `\n\n${heading}\n\n${lines.join('\n\n')}`;
   }
 
