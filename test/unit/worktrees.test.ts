@@ -240,7 +240,7 @@ describe.skipIf(!hasGit)('worktrees', () => {
 
     it('gives each agent in a repo room its own worktree and branch', async () => {
       const a = await manager.create({ roomId, name: 'Pip' });
-      const b = await manager.create({ roomId, name: 'Pip' });
+      const b = await manager.create({ roomId, name: 'Pip!' });
       expect(a.branch).toBe('estate/pip');
       expect(b.branch).toBe('estate/pip-2');
       expect(a.worktreePath).toBe(join(dir, 'worktrees', roomId, 'pip'));
@@ -248,13 +248,22 @@ describe.skipIf(!hasGit)('worktrees', () => {
       expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('estate/pip');
     });
 
-    it('makes worktrees for two agents created at once with the same name', async () => {
+    it('makes worktrees for two agents created at once whose names make the same branch', async () => {
       const made = await Promise.all([
         manager.create({ roomId, name: 'Pip' }),
-        manager.create({ roomId, name: 'Pip' }),
+        manager.create({ roomId, name: 'Pip!' }),
       ]);
       expect(made.map((a) => a.branch).sort()).toEqual(['estate/pip', 'estate/pip-2']);
       for (const a of made) expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe(a.branch);
+    });
+
+    it('refuses a name while an agent with it is still being made', async () => {
+      const made = manager.create({ roomId, name: 'Pip' });
+      expect(manager.freeNames()[0]).toBe('Moss');
+      await expect(manager.create({ roomId, name: ' pip ' })).rejects.toThrow(/"pip" is being made/);
+      await made;
+      await expect(manager.create({ roomId, name: 'PIP' })).rejects.toThrow(/already been called "PIP"/);
+      expect(manager.list().map((a) => a.name)).toEqual(['Pip']);
     });
 
     it("checks for changes without rewriting the worktree's index (a commit there would find it locked)", async () => {

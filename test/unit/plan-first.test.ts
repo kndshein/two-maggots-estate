@@ -12,6 +12,8 @@ import type { Agent, IssueRef, MessageBody } from '../../src/shared/models';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
 import { FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
+import { toolCall } from '../fakes/tool-call';
+import { AGENT_NAMES } from '../../src/core/agents/names';
 
 async function until(pred: () => boolean, ms = 3000): Promise<void> {
   const end = Date.now() + ms;
@@ -210,6 +212,31 @@ describe('plan first, then Claude works', () => {
     );
   });
 
+  it('asks for names for the planners it has to make once the app’s own run out, before asking anyone', async () => {
+    const garden = repos.rooms.list()[0]!;
+    for (const name of AGENT_NAMES)
+      repos.agents.archive(repos.agents.create({ roomId: garden.id, name, engine: 'claude' }).id);
+    await expect(lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE })).rejects.toThrow(
+      /Make up 2 names no agent has had .* passing them as names\./,
+    );
+    // One that's taken doesn't count toward them.
+    await expect(
+      lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE, names: ['Quillwort', 'pip'] }),
+    ).rejects.toThrow(/Make up 2 names/);
+    expect(agents.list().filter((a) => a.role !== 'lead')).toEqual([]);
+    const call = toolCall();
+    const out = await lead
+      .tools()
+      .find((t) => t.name === 'plan')!
+      .run({ room: 'Garden', task: 'Add a footer', issue: ISSUE, names: ['Quillwort', 'Mossbell'] }, call);
+    expect(out).toMatch(/Asked for a plan from Quillwort \(Fake engine\)/);
+    expect(out).toMatch(/Asked for a plan from Mossbell \(Antigravity\)/);
+    expect(call.ids).toEqual({
+      roomIds: [garden.id],
+      agentIds: [worker('claude').id, worker('antigravity').id],
+    });
+  });
+
   const STARTS =
     /GRN-42 starts now: if it hasn't started in Linear \(unstarted or backlog\), set it to its team's started status\./g;
 
@@ -385,7 +412,7 @@ describe('plan first, then Claude works', () => {
     await until(() => repos.delegations.list().every((d) => d.reportedAt !== null));
     const pip = worker('claude');
     const askPapa = lead.tools().find((t) => t.name === 'ask_papa')!;
-    await askPapa.run({ question: 'Which Harvest project?' });
+    await askPapa.run({ question: 'Which Harvest project?' }, toolCall());
     await expect(lead.delegate({ agent: pip.id, task: 'Build it' })).rejects.toThrow(
       /seen a plan and replied/,
     );
@@ -587,7 +614,7 @@ describe('plan first, then Claude works', () => {
       );
       expect(repos.workQueue.list()).toEqual([]);
       const release = lead.tools().find((t) => t.name === 'release_issue')!;
-      await expect(release.run({})).rejects.toThrow(/Give issueId, or delegationId/);
+      await expect(release.run({}, toolCall())).rejects.toThrow(/Give issueId, or delegationId/);
     });
   });
 });

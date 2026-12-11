@@ -29,6 +29,7 @@ import {
   type ProcessScanner,
 } from '../../util/processes';
 import {
+  addAbout,
   DEFAULT_PERMISSION_MODE,
   statusForTool,
   type AgentEvent,
@@ -40,6 +41,7 @@ import {
   type PermissionMode,
   type StartOptions,
   type TerminalOptions,
+  type ToolAbout,
 } from '../types';
 import { resolveClaudeExecutable, runAuthStatus } from './cli';
 import { parseAuthStatus } from './login';
@@ -216,18 +218,35 @@ interface AppMcp {
   name: string;
   server: NonNullable<Options['mcpServers']>[string];
   allowed: string[];
+  /** What each call noted (ToolCall.about), by tool_use id, until its tool_end takes it. */
+  abouts: Map<string, ToolAbout>;
 }
 
 /** Serves the app's tools from an in-process MCP server. */
 async function appMcp(tools: AppTool[]): Promise<AppMcp> {
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
+  const abouts = new Map<string, ToolAbout>();
   const server = sdk.createSdkMcpServer({
     name: APP_MCP_NAME,
     alwaysLoad: true,
     tools: tools.map((t) =>
-      sdk.tool(t.name, t.description, t.input, async (args) => {
+      sdk.tool(t.name, t.description, t.input, async (args, extra) => {
+        // The CLI passes the call's tool_use id, which the mapper's tool_end carries too.
+        const id = (extra as { _meta?: Record<string, unknown> } | undefined)?._meta?.[
+          'claudecode/toolUseId'
+        ];
+        const call = {
+          about: (ids: ToolAbout) => {
+            if (typeof id !== 'string') return;
+            const into = abouts.get(id) ?? {};
+            addAbout(into, ids);
+            abouts.set(id, into);
+          },
+        };
         try {
-          return { content: [{ type: 'text' as const, text: await t.run(args as Record<string, unknown>) }] };
+          return {
+            content: [{ type: 'text' as const, text: await t.run(args as Record<string, unknown>, call) }],
+          };
         } catch (err) {
           return { content: [{ type: 'text' as const, text: (err as Error).message }], isError: true };
         }
@@ -238,6 +257,7 @@ async function appMcp(tools: AppTool[]): Promise<AppMcp> {
     name: APP_MCP_NAME,
     server,
     allowed: tools.filter((t) => !t.ask).map((t) => `mcp__${APP_MCP_NAME}__${t.name}`),
+    abouts,
   };
 }
 
@@ -376,6 +396,7 @@ class ClaudeSession implements AgentSession {
     this.stopTimeoutMs = cfg.stopTimeoutMs;
     this.processes = cfg.processes;
     this.leftoverGraceMs = cfg.leftoverGraceMs;
+    this.abouts = cfg.mcp?.abouts;
     this.kill = cfg.kill ?? killTree;
     this.mapper.wantMode = opts.permissionMode ?? DEFAULT_PERMISSION_MODE;
     this.mapper.resumed = Boolean(opts.resumeSessionId);
@@ -459,6 +480,8 @@ class ClaudeSession implements AgentSession {
   private readonly stopTimeoutMs: number;
   private readonly processes: ProcessScanner;
   private readonly leftoverGraceMs: number;
+  /** What the app's tool calls noted (AppMcp.abouts), for their tool_end. */
+  private readonly abouts?: Map<string, ToolAbout>;
   private readonly kill: KillTree;
   /** The Claude Code CLI's process, once started. */
   private cliPid: number | undefined;
@@ -468,8 +491,15 @@ class ClaudeSession implements AgentSession {
   private readonly connectorsAskFirst: Promise<void>;
 
   private emit(events: AgentEvent[]): void {
-    for (const ev of events) {
+    for (let ev of events) {
       if (ev.kind === 'session') this.resolveSessionId(ev.sessionId);
+      const about = ev.kind === 'tool_end' ? this.abouts?.get(ev.toolUseId) : undefined;
+      if (ev.kind === 'tool_end' && about) {
+        this.abouts?.delete(ev.toolUseId);
+        ev = { ...ev, about };
+      }
+      // A call cut off (an interrupt) can note ids after its tool_end went by: none will take them now.
+      if (ev.kind === 'turn_end') this.abouts?.clear();
       this.events.push(ev);
     }
   }

@@ -30,13 +30,39 @@ export interface BackgroundTask {
   description: string;
 }
 
+/**
+ * The agents and rooms an app tool call acted on, by id. A call's input names
+ * them the way the caller wrote them, and names can stop meaning the same
+ * thing (a room renamed, an archived agent's name); ids don't.
+ */
+export interface ToolAbout {
+  agentIds?: string[];
+  roomIds?: string[];
+}
+
+/** Adds ids to what a call noted, each once. */
+export function addAbout(into: ToolAbout, ids: ToolAbout): void {
+  for (const key of ['agentIds', 'roomIds'] as const) {
+    const add = ids[key]?.filter(Boolean) ?? [];
+    if (!add.length) continue;
+    into[key] = [...new Set([...(into[key] ?? []), ...add])];
+  }
+}
+
 export type AgentEvent =
   | { kind: 'session'; sessionId: string }
   /** With `partial: true`, `text` is a delta to append to the reply being typed. Without it, `text` is a whole text block. */
   | { kind: 'assistant_text'; text: string; partial?: boolean }
   | { kind: 'tool_start'; toolUseId: string; tool: string; input: unknown }
-  /** `blocked`: auto mode's classifier refused the call, and why. */
-  | { kind: 'tool_end'; toolUseId: string; ok: boolean; summary?: string; blocked?: string }
+  /** `blocked`: auto mode's classifier refused the call, and why. `about`: for app tools, what the call acted on. */
+  | {
+      kind: 'tool_end';
+      toolUseId: string;
+      ok: boolean;
+      summary?: string;
+      blocked?: string;
+      about?: ToolAbout;
+    }
   | ({ kind: 'permission_request' } & Omit<PermissionRequest, 'agentId'>)
   /** The engine stopped waiting on a prompt (say, Claude cancelled the call): it can't be answered any more. */
   | { kind: 'permission_cancelled'; requestId: string }

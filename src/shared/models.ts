@@ -1,7 +1,14 @@
 // Records as the UI sees them. Produced by src/core/db repositories.
 
 import type { LinearSource } from './linear';
-import type { AgentStatus, EngineId, PermissionMode, ShownPermission, TokenCounts } from './agent-events';
+import type {
+  AgentStatus,
+  EngineId,
+  PermissionMode,
+  ShownPermission,
+  TokenCounts,
+  ToolAbout,
+} from './agent-events';
 
 export type RoomKind = 'repo' | 'workspace';
 
@@ -77,7 +84,9 @@ export type MessageBody =
       so nothing stored goes stale; messages without it (older ones, the app's) show `from` alone. */
   | { type: 'user'; text: string; from?: string; fromAgentIds?: string[]; queuedAt?: number }
   | { type: 'assistant'; text: string }
-  | {
+  /** For app tools, `agentIds`/`roomIds` (see ToolAbout) are what the call acted on: the room page credits
+      calls by these, not by the names in `input`, which can come to mean someone else. */
+  | ({
       type: 'tool';
       toolUseId: string;
       tool: string;
@@ -88,7 +97,7 @@ export type MessageBody =
       blocked?: string;
       startedAt: number;
       endedAt?: number;
-    }
+    } & ToolAbout)
   | { type: 'turn_end'; result: 'success' | 'error' | 'interrupted'; text?: string }
   | { type: 'error'; message: string }
   /** Something the app did, such as handing the agent a task. Links to `agentId` if set. */
@@ -269,7 +278,10 @@ export type QueuedArgs =
       task: string;
       /** The agent to do it, or none: a new one in the room. */
       agent?: string;
+      /** The new agent's name, when the majordomo gave one. Counts as taken while it waits. */
       name?: string;
+      /** Names the majordomo gave for a new crew agent, once the app's own ran out. Count as taken while it waits. */
+      names?: string[];
       engine: EngineId;
       /** Absent: work. */
       phase?: Delegation['phase'];
@@ -279,7 +291,8 @@ export type QueuedArgs =
       /** The goal it was handed out under (the person's message then). */
       goalId: string;
     }
-  | { tool: 'plan'; task: string; issue?: IssueRef; goalId: string };
+  /** `names`: names the majordomo gave for planners the app has to make. Count as taken while it waits. */
+  | { tool: 'plan'; task: string; issue?: IssueRef; names?: string[]; goalId: string };
 
 /** Work (or a plan) waiting for space in its room's limit on issues in flight. */
 export interface QueuedWork {

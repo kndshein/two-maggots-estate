@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AgentManager } from '../../src/core/agents/agent-manager';
+import { AGENT_NAMES } from '../../src/core/agents/names';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import type { LoginStatus } from '../../src/core/engines/types';
 import { EventHub } from '../../src/core/events/event-hub';
@@ -57,6 +58,20 @@ describe('AgentManager', () => {
     const agent = await manager.create({ roomId, name: 'Pip' });
     expect(agent).toMatchObject({ name: 'Pip', engine: 'claude', status: 'idle' });
     expect(events.at(-1)).toMatchObject({ type: 'agents-changed' });
+  });
+
+  it('never gives a name twice, archived agents and the majordomo’s included, and names from its list in order', async () => {
+    expect(manager.freeNames().slice(0, 2)).toEqual(['Pip', 'Moss']);
+    const pip = await manager.create({ roomId, name: '  Pip ' });
+    expect(pip.name).toBe('Pip');
+    await manager.archive(pip.id);
+    await expect(manager.create({ roomId, name: 'pIP' })).rejects.toThrow(
+      'An agent has already been called "pIP", and names are never reused: pick another.',
+    );
+    await expect(manager.create({ roomId, name: 'MAJORDOMO' })).rejects.toThrow(/never reused/);
+    await expect(manager.create({ roomId, name: '   ' })).rejects.toThrow('An agent needs a name.');
+    expect(manager.freeNames()).toEqual(AGENT_NAMES.filter((n) => n !== 'Pip'));
+    expect(manager.nameTaken('Quillwort')).toBeNull();
   });
 
   it('starts a session in the room folder and persists the chat', async () => {

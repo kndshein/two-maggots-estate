@@ -42,7 +42,7 @@ import {
 } from '../agents/agent-manager';
 import type { Repos } from '../db';
 import type { DevServerService } from '../dev/dev-servers';
-import type { AppTool, EngineId } from '../engines/types';
+import type { AppTool, EngineId, ToolCall } from '../engines/types';
 import { AVAILABLE_ENGINES } from '../../shared/agent-events';
 import type { RoomRegistry } from '../rooms/room-registry';
 import { uncommittedFiles } from '../rooms/worktrees';
@@ -74,24 +74,20 @@ export const BACKGROUND_WAKE_MS = 5_000;
 /** How a task ended. */
 type EndedStatus = Exclude<Delegation['status'], 'running'>;
 
-const NAMES = [
-  'Pip',
-  'Moss',
-  'Fern',
-  'Wren',
-  'Bramble',
-  'Clover',
-  'Juniper',
-  'Hazel',
-  'Rowan',
-  'Sage',
-  'Tansy',
-  'Basil',
-  'Thistle',
-  'Marigold',
-  'Acorn',
-  'Willow',
-];
+/**
+ * Why no new agent can be made: the app's names have run out. `need`: how many
+ * agents the hand-out has to make.
+ */
+const noNames = (need: number) =>
+  `The app's own names for new agents have all been used, and names are never reused, so ${need === 1 ? 'the new agent this needs has no name' : `the ${need} new agents this needs have none`}. Make up ${need === 1 ? 'a name' : `${need} names`} no agent has had (short, like a plant's) and try again, passing ${need === 1 ? 'it' : 'them'} as names.`;
+
+const NAMES_INPUT = z
+  .array(z.string().trim().min(1).max(80))
+  .max(AVAILABLE_ENGINES.length)
+  .optional()
+  .describe(
+    'Names for agents the app has to make, used only once its own have run out (it says so). Each must be one no agent has had.',
+  );
 
 /** The agent queued work is for, if one. */
 const agentOf = (q: QueuedWork): string | undefined => (q.args.tool === 'plan' ? undefined : q.args.agent);
@@ -159,18 +155,23 @@ const NOUN: Record<Delegation['phase'], string> = { plan: 'plan', ask: 'question
 const json = (v: unknown) => JSON.stringify(v, null, 2);
 const iso = (at: number | null) => (at === null ? null : new Date(at).toISOString());
 
-/** Finds a room or agent by id, or by a name only one has. */
+/** Finds a room or agent by id, or by a name only one has. `describe` tells apart ones that share it. */
 function byRef<T extends { id: string; name: string }>(
   items: T[],
   ref: string,
   what: string,
   list: string,
+  describe: (x: T) => string = (x) => x.id,
 ): T {
   const byId = items.find((x) => x.id === ref);
   if (byId) return byId;
   const named = items.filter((x) => x.name.toLowerCase() === ref.trim().toLowerCase());
   if (named.length === 1 && named[0]) return named[0];
-  if (named.length > 1) throw new Error(`More than one ${what} is called "${ref}". Use its id.`);
+  if (named.length > 1) {
+    throw new Error(
+      `More than one ${what} is called "${ref}": ${named.map(describe).join('; ')}. Use its id.`,
+    );
+  }
   throw new Error(`No ${what} called "${ref}". Use ${list} to see them.`);
 }
 
@@ -198,6 +199,8 @@ interface DelegateArgs {
   direct?: boolean;
   /** Set by `plan` for the agents it asks together. */
   planGroup?: string;
+  /** Names the majordomo gave for agents the app has to make (unlike `name`, still the room's crew), once its own run out. */
+  names?: string[];
 }
 
 interface CheckOpts {
@@ -209,6 +212,8 @@ interface CheckOpts {
   anyway?: boolean;
   /** How many tasks it hands out under its goal (a plan round: one per engine). */
   tasks?: number;
+  /** The majordomo's tool call it's for: notes the agents and room it acts on. */
+  call?: ToolCall;
 }
 
 interface Checked {
@@ -244,8 +249,6 @@ export class LeadService {
   private claimed = new Set<string>();
   /** Per room and engine, new agents being made for its crew: they count toward it already. */
   private making = new Map<string, number>();
-  /** Names (lower case) of agents being made: not in the list until their worktree is made. */
-  private naming = new Set<string>();
   /**
    * Issues being handed out per room: switching branches and creating agents
    * take a while, and a second delegate meanwhile mustn't take the same space.
@@ -367,8 +370,15 @@ export class LeadService {
             .boolean()
             .optional()
             .describe('Start it anyway in a full room: only when the person asks for that in chat.'),
+          names: NAMES_INPUT,
         },
-        run: async (a) => this.startQueued(String(a.queuedId), { by: 'majordomo', anyway: a.force === true }),
+        run: async (a, call) =>
+          this.startQueued(String(a.queuedId), {
+            by: 'majordomo',
+            anyway: a.force === true,
+            names: a.names as string[] | undefined,
+            call,
+          }),
       },
       {
         name: 'move_queued',
@@ -377,8 +387,9 @@ export class LeadService {
           queuedId: z.string().min(1).max(100).describe('From list_queue.'),
           direction: z.enum(['up', 'down']),
         },
-        run: async (a) => {
+        run: async (a, call) => {
           const q = this.moveQueued(String(a.queuedId), a.direction === 'up' ? -1 : 1);
+          this.aboutQueued(call, q);
           return `${this.queuedName(q)} is now #${q.position} in its room's queue.`;
         },
       },
@@ -390,13 +401,14 @@ export class LeadService {
           issueId: z.string().min(1).max(40).optional().describe('Like GRN-42.'),
           delegationId: z.string().min(1).max(100).optional().describe('For a plan with no issue.'),
         },
-        run: async (a) => {
+        run: async (a, call) => {
           if (!a.issueId && !a.delegationId) {
             throw new Error('Give issueId, or delegationId for a plan with no issue.');
           }
           return this.release(
             a.issueId ? { issueId: String(a.issueId) } : { delegationId: String(a.delegationId) },
             'majordomo',
+            call,
           );
         },
       },
@@ -404,7 +416,7 @@ export class LeadService {
         name: 'drop_queued',
         description: "Drops queued work, when the person says they don't want it any more.",
         input: { queuedId: z.string().min(1).max(100).describe('From list_queue.') },
-        run: async (a) => this.dropQueued(String(a.queuedId), 'majordomo'),
+        run: async (a, call) => this.dropQueued(String(a.queuedId), 'majordomo', call),
       },
       {
         name: 'list_agents',
@@ -421,8 +433,9 @@ export class LeadService {
           task: z.string().min(1).max(20_000).describe('What to plan, with enough context to do it alone.'),
           room: z.string().max(200).describe('Room id or name.'),
           issue: issueInput,
+          names: NAMES_INPUT,
         },
-        run: async (a) => this.plan(a as Parameters<LeadService['plan']>[0]),
+        run: async (a, call) => this.plan(a as Parameters<LeadService['plan']>[0], { call }),
       },
       {
         name: 'delegate',
@@ -436,7 +449,10 @@ export class LeadService {
             .string()
             .max(80)
             .optional()
-            .describe('Makes a new agent with this name: only when the person asks for one.'),
+            .describe(
+              'Makes a new agent with this name: only when the person asks for one. Names are never reused: it must be one no agent has had.',
+            ),
+          names: NAMES_INPUT,
           engine: z
             .enum(AVAILABLE_ENGINES)
             .optional()
@@ -450,21 +466,27 @@ export class LeadService {
             .optional()
             .describe('Work without a plan: only for a short, direct command from the person.'),
         },
-        run: async (a) => this.delegate(a as unknown as DelegateArgs),
+        run: async (a, call) => this.delegate(a as unknown as DelegateArgs, call),
       },
       {
         name: 'check',
         description:
           "A delegation's status, the agent's latest reply, and any tool permission prompts it waits on.",
         input: { delegationId: z.string().min(1).max(100) },
-        run: async (a) => json(this.check(String(a.delegationId))),
+        run: async (a, call) => {
+          this.aboutDelegation(call, String(a.delegationId));
+          return json(this.check(String(a.delegationId)));
+        },
       },
       {
         name: 'collect',
         description:
           "A delegation's agent's branch, worktree and any files it left uncommitted, and its final answer if you haven't had it in a report. With full: true, the answer even if you have (for one the report says was cut).",
         input: { delegationId: z.string().min(1).max(100), full: z.boolean().optional() },
-        run: async (a) => json(await this.collect(String(a.delegationId), { full: a.full === true })),
+        run: async (a, call) => {
+          this.aboutDelegation(call, String(a.delegationId));
+          return json(await this.collect(String(a.delegationId), { full: a.full === true }));
+        },
       },
       {
         name: 'read_chat',
@@ -494,10 +516,15 @@ export class LeadService {
           delegationId: z.string().min(1).max(100).optional(),
           agent: z.string().max(200).optional().describe('Agent id or name.'),
         },
-        run: async (a) => {
-          if (a.delegationId) return this.cancel(String(a.delegationId));
+        run: async (a, call) => {
+          if (a.delegationId) {
+            this.aboutDelegation(call, String(a.delegationId));
+            return this.cancel(String(a.delegationId));
+          }
           if (!a.agent) throw new Error('Give delegationId, or agent.');
-          return this.cancel(this.runningTaskOf(this.findWorker(String(a.agent))).id);
+          const worker = this.findWorker(String(a.agent));
+          call.about({ agentIds: [worker.id] });
+          return this.cancel(this.runningTaskOf(worker).id);
         },
       },
       {
@@ -505,8 +532,9 @@ export class LeadService {
         description:
           'Stops the work an agent runs in the background (a long command, a watcher), with or without a task running. A task waiting on that work then ends as the agent picks up, or as it is.',
         input: { agent: z.string().max(200).describe('Agent id or name.') },
-        run: async (a) => {
+        run: async (a, call) => {
           const worker = this.findWorker(String(a.agent));
+          call.about({ agentIds: [worker.id] });
           const stopped = await this.deps.agents.stopBackground(worker.id);
           return stopped.length
             ? `Stopped ${worker.name}'s background work: ${stopped.join('; ')}.`
@@ -557,9 +585,10 @@ export class LeadService {
           allow: z.boolean(),
           reason: z.string().max(500).optional().describe('Why, for the agent and the person.'),
         },
-        run: async (a) => {
+        run: async (a, call) => {
           const requestId = String(a.requestId);
           const open = this.deps.agents.openPermissions().find((p) => p.requestId === requestId);
+          if (open) this.aboutAgent(call, open.agentId);
           if (open?.questions) {
             throw new Error(
               "That's a question for the person: pass their answer on with pass_on_answer if they gave it to you, or leave it to them.",
@@ -598,8 +627,11 @@ export class LeadService {
             .max(2_000)
             .describe("The person's words that give the answer, word for word."),
         },
-        run: async (a) => {
-          const p = this.passOnAnswer(String(a.requestId), a.answers as string[], String(a.quote));
+        run: async (a, call) => {
+          const requestId = String(a.requestId);
+          const open = this.deps.agents.openPermissions().find((p) => p.requestId === requestId);
+          if (open) this.aboutAgent(call, open.agentId);
+          const p = this.passOnAnswer(requestId, a.answers as string[], String(a.quote));
           return `Passed the person's answer on to ${p.agentName}.`;
         },
       },
@@ -670,8 +702,10 @@ export class LeadService {
         description:
           "Starts an agent's dev server (its worktree, so its branch) on its room's port, replacing the server that had that port, so the person sees that agent's work there. Waits until it answers and gives its URL. Use when the person asks to see an agent's work running.",
         input: { agent: z.string().max(200).describe('Agent id or name.') },
-        run: async (a) => {
-          const s = await dev.start(this.findWorker(String(a.agent)).id, 'switch');
+        run: async (a, call) => {
+          const worker = this.findWorker(String(a.agent));
+          call.about({ agentIds: [worker.id] });
+          const s = await dev.start(worker.id, 'switch');
           return `${s.agentName}'s dev server answers at ${s.url}.`;
         },
       },
@@ -682,20 +716,39 @@ export class LeadService {
           agent: z.string().max(200).optional().describe('Agent id or name.'),
           room: z.string().max(200).optional().describe('Room id or name.'),
         },
-        run: async (a) => {
+        run: async (a, call) => {
           if (a.agent) {
             const worker = this.findWorker(String(a.agent));
+            call.about({ agentIds: [worker.id] });
             if (!dev.get(worker.id)) return `${worker.name} has no dev server.`;
             await dev.stop(worker.id);
             return `Stopped ${worker.name}'s dev server.`;
           }
           if (!a.room) throw new Error('Give agent or room.');
           const room = this.findRoom(String(a.room));
+          call.about({ roomIds: [room.id] });
           await dev.stopRoom(room.id);
           return `Stopped the dev servers in ${room.name}.`;
         },
       },
     ];
+  }
+
+  /** Notes the agent a call acts on: a worker (the majordomo's own prompts are in no room). */
+  private aboutAgent(call: ToolCall, agentId: string): void {
+    if (agentId !== this.deps.agents.lead()?.id) call.about({ agentIds: [agentId] });
+  }
+
+  /** Notes the agent a call about a delegation acts on. */
+  private aboutDelegation(call: ToolCall, id: string): void {
+    const d = this.deps.repos.delegations.get(id);
+    if (d) call.about({ agentIds: [d.workerAgentId] });
+  }
+
+  /** Notes the room queued work waits in, and the agent it's for. */
+  private aboutQueued(call: ToolCall | undefined, q: QueuedWork): void {
+    const agent = agentOf(q);
+    call?.about({ roomIds: [q.roomId], ...(agent ? { agentIds: [agent] } : {}) });
   }
 
   /** The agent's task under way, for cancelling it by the agent's name. */
@@ -882,22 +935,34 @@ export class LeadService {
    */
   async startQueued(
     id: string,
-    opts: { by: 'person' | 'majordomo' | 'app'; anyway?: boolean },
+    opts: { by: 'person' | 'majordomo' | 'app'; anyway?: boolean; names?: string[]; call?: ToolCall },
   ): Promise<string> {
     const { agents, repos } = this.deps;
     const q = repos.workQueue.get(id);
     if (!q) throw new Error('That queued work is gone: it was started or dropped.');
+    this.aboutQueued(opts.call, q);
     if (this.starting.has(id)) throw new Error('That queued work is already starting.');
     const room = this.deps.rooms.get(q.roomId);
     if (!room) throw new Error('Its room no longer exists.');
     this.starting.add(id);
     let out: string;
     try {
-      const how = { goalId: q.args.goalId, queued: q, anyway: opts.anyway };
+      const how = { goalId: q.args.goalId, queued: q, anyway: opts.anyway, call: opts.call };
       out =
         q.args.tool === 'plan'
-          ? await this.plan({ task: q.args.task, room: q.roomId, issue: q.args.issue }, how)
-          : await this.dispatch(this.argsOf(q.roomId, q.args), how);
+          ? await this.plan(
+              {
+                task: q.args.task,
+                room: q.roomId,
+                issue: q.args.issue,
+                names: [...(q.args.names ?? []), ...(opts.names ?? [])],
+              },
+              how,
+            )
+          : await this.dispatch(
+              { ...this.argsOf(q.roomId, q.args), names: [...(q.args.names ?? []), ...(opts.names ?? [])] },
+              how,
+            );
       // Its queue changed: the majordomo hears about what's next now, even if it heard of it before.
       this.announced.delete(q.roomId);
     } finally {
@@ -917,9 +982,10 @@ export class LeadService {
     return out;
   }
 
-  dropQueued(id: string, by: 'person' | 'majordomo'): string {
+  dropQueued(id: string, by: 'person' | 'majordomo', call?: ToolCall): string {
     const q = this.deps.repos.workQueue.get(id);
     if (!q || this.starting.has(id)) throw new Error('That queued work is gone: it was started or dropped.');
+    this.aboutQueued(call, q);
     this.deps.repos.workQueue.remove(id);
     this.announced.delete(q.roomId);
     const room = this.deps.rooms.get(q.roomId)?.name ?? 'its room';
@@ -952,7 +1018,11 @@ export class LeadService {
    * handed out again. A plan with no issue (named by any of its delegations)
    * leaves it for good.
    */
-  release(ref: { issueId: string } | { delegationId: string }, by: 'person' | 'majordomo'): string {
+  release(
+    ref: { issueId: string } | { delegationId: string },
+    by: 'person' | 'majordomo',
+    call?: ToolCall,
+  ): string {
     const { repos } = this.deps;
     const inFlight = repos.delegations.issuesInFlight();
     let f: InFlightIssue | undefined;
@@ -962,11 +1032,13 @@ export class LeadService {
     } else {
       const d = repos.delegations.get(ref.delegationId);
       if (!d) throw new Error(`No delegation ${ref.delegationId}.`);
+      call?.about({ agentIds: [d.workerAgentId] });
       f = inFlight.find((x) =>
         d.issue ? x.issue?.id === d.issue.id : d.draft !== null && x.draft === d.draft,
       );
       if (!f) throw new Error(`Delegation ${ref.delegationId} isn't part of anything in flight.`);
     }
+    call?.about({ roomIds: [f.roomId] });
     const what = this.flightName(f);
     if (f.issue) repos.issueTime.release(f.issue, Date.now());
     else repos.delegations.releaseDraft(f.draft as string);
@@ -1138,8 +1210,8 @@ export class LeadService {
     ].join('\n\n');
   }
 
-  delegate(args: DelegateArgs): Promise<string> {
-    return this.dispatch(args, {});
+  delegate(args: DelegateArgs, call?: ToolCall): Promise<string> {
+    return this.dispatch(args, { call });
   }
 
   /**
@@ -1158,6 +1230,7 @@ export class LeadService {
           task: args.task,
           ...(ok.existing ? { agent: ok.existing.id } : {}),
           ...(name ? { name } : {}),
+          ...(args.names?.length ? { names: args.names } : {}),
           engine: ok.engine,
           ...(ok.phase === 'plan' ? { phase: 'plan' as const } : {}),
           ...(args.issue ? { issue: args.issue } : {}),
@@ -1189,7 +1262,7 @@ export class LeadService {
         }));
         this.checkGoalAgents(ok.goalId, existing, opts.queued?.id);
       }
-      return await this.handOver(args, { ...ok, existing, queued: opts.queued });
+      return await this.handOver(args, { ...ok, existing, queued: opts.queued, call: opts.call });
     } finally {
       if (existing) this.claimed.delete(existing.id);
       making?.();
@@ -1251,6 +1324,7 @@ export class LeadService {
     }
     const room = args.room ? this.findRoom(args.room) : undefined;
     const existing = args.agent ? this.findWorker(args.agent) : undefined;
+    opts.call?.about({ roomIds: room ? [room.id] : [], agentIds: existing ? [existing.id] : [] });
     if (!existing && !room) {
       throw new Error('Say which room the task is for (room), or which agent should do it (agent).');
     }
@@ -1264,6 +1338,12 @@ export class LeadService {
       throw new Error(
         `${existing.name} runs on ${this.engineName(existing.engine)}, not ${this.engineName(args.engine)}. Leave out agent to have a new ${this.engineName(args.engine)} agent do it.`,
       );
+    }
+    const name = args.name?.trim();
+    if (!existing && name) {
+      // Queued work's own name is its to take.
+      const taken = agents.nameTaken(name, { queuedId: opts.queued?.id });
+      if (taken) throw new Error(taken);
     }
     if (!existing && args.engine) {
       const engine = this.deps.agents.engines().find((e) => e.id === args.engine);
@@ -1484,6 +1564,7 @@ export class LeadService {
       room: roomId,
       agent: a.agent,
       name: a.name,
+      names: a.names,
       engine: a.engine,
       phase: a.phase ?? 'work',
       issue: a.issue,
@@ -1514,23 +1595,25 @@ export class LeadService {
       .join('\n');
   }
 
-  private async handOver(args: DelegateArgs, ctx: Checked & { queued?: QueuedWork }): Promise<string> {
+  private async handOver(
+    args: DelegateArgs,
+    ctx: Checked & { queued?: QueuedWork; call?: ToolCall },
+  ): Promise<string> {
     const { agents, repos } = this.deps;
     const { phase, engine, lead, room, existing, goalId } = ctx;
-    let worker: Agent;
-    if (existing) worker = existing;
-    else {
-      const name = args.name?.trim() || this.freeName();
-      // Held from the pick (no await between) until made, so a hand-out alongside picks another.
-      const key = name.toLowerCase();
-      const mine = !this.naming.has(key);
-      if (mine) this.naming.add(key);
-      try {
-        worker = await agents.create({ roomId: (room as Room).id, name, engine });
-      } finally {
-        if (mine) this.naming.delete(key);
-      }
-    }
+    const queuedId = ctx.queued?.id;
+    // Picked and taken with no await between (create holds it), so a hand-out alongside picks another.
+    let worker =
+      existing ??
+      (await agents.create(
+        {
+          roomId: (room as Room).id,
+          name: args.name?.trim() || this.newName(args.names, queuedId),
+          engine,
+        },
+        { queuedId },
+      ));
+    ctx.call?.about({ agentIds: [worker.id] });
     // Work on an issue happens on Linear's branch for it.
     let branchNote = '';
     if (phase === 'work' && args.issue?.branch && worker.branch !== args.issue.branch) {
@@ -1619,8 +1702,12 @@ export class LeadService {
    * Asks a Claude and an Antigravity agent in the room to plan the task, each
    * on its own: free agents of its crew (crewAgent).
    */
-  async plan(args: { task: string; room: string; issue?: IssueRef }, opts: CheckOpts = {}): Promise<string> {
+  async plan(
+    args: { task: string; room: string; issue?: IssueRef; names?: string[] },
+    opts: CheckOpts = {},
+  ): Promise<string> {
     const room = this.findRoom(args.room);
+    opts.call?.about({ roomIds: [room.id] });
     const planGroup = randomUUID();
     // The round counts once in the room: as its issue, or as a draft (its group) with none.
     const counted = {
@@ -1645,11 +1732,17 @@ export class LeadService {
           tool: 'plan',
           task: args.task,
           ...(args.issue ? { issue: args.issue } : {}),
+          ...(args.names?.length ? { names: args.names } : {}),
           goalId: opts.goalId ?? (lead ? this.goalId(lead.id) : 'none'),
         },
         { room, who: 'planners', full: wait === 'full' },
       );
     }
+    // Before anyone is asked, so a round doesn't go out with one planner of two.
+    // Best-effort: names aren't held until each planner is made, so two plans racing for the
+    // last free names can leave one short partway (askAll then reports what it couldn't ask).
+    const short = this.namesShort(room, args.issue, args.names, opts.queued?.id);
+    if (short) throw new Error(short);
     const starts = this.starts(room, args.issue);
     const out: string[] = [];
     let asked = 0;
@@ -1674,7 +1767,7 @@ export class LeadService {
   }
 
   private async askAll(
-    args: { task: string; issue?: IssueRef },
+    args: { task: string; issue?: IssueRef; names?: string[] },
     room: Room,
     planGroup: string,
     out: string[],
@@ -1700,6 +1793,7 @@ export class LeadService {
               phase: 'plan',
               issue: args.issue,
               planGroup,
+              names: args.names,
             },
             opts,
           ),
@@ -1835,6 +1929,45 @@ export class LeadService {
     if (why) throw new Error(why);
     // Counted from now, with no await between: a hand-out alongside sees the crew this one makes.
     return { making: this.startMaking(room, engine) };
+  }
+
+  /**
+   * Why a plan round in the room can't name the planners it has to make (the
+   * ready engines with no crew agent free, where one may be added), or null.
+   */
+  private namesShort(
+    room: Room,
+    issue: IssueRef | undefined,
+    spare: string[] | undefined,
+    queuedId: string | undefined,
+  ): string | null {
+    const need = this.deps.agents
+      .engines()
+      .filter((e) => e.ready && (AVAILABLE_ENGINES as readonly EngineId[]).includes(e.id))
+      .filter(
+        (e) => !this.freeCrew(room, e.id, issue, false).length && this.noCrewFree(room, e.id) === null,
+      ).length;
+    if (!need) return null;
+    const free = new Set(
+      [...this.deps.agents.freeNames({ queuedId }), ...this.spareFree(spare, queuedId)].map((n) =>
+        n.toLowerCase(),
+      ),
+    );
+    return free.size >= need ? null : noNames(need);
+  }
+
+  /** The majordomo's spare names no agent has (nameTaken). */
+  private spareFree(spare: string[] | undefined, queuedId: string | undefined): string[] {
+    return (spare ?? [])
+      .map((n) => n.trim())
+      .filter((n) => n && !this.deps.agents.nameTaken(n, { queuedId }));
+  }
+
+  /** A new agent's name: the app's own next free one, else one the majordomo gave; throws if none is free. */
+  private newName(spare: string[] | undefined, queuedId: string | undefined): string {
+    const name = this.deps.agents.freeNames({ queuedId })[0] ?? this.spareFree(spare, queuedId)[0];
+    if (!name) throw new Error(noNames(1));
+    return name;
   }
 
   /**
@@ -2494,7 +2627,12 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
   }
 
   private findWorker(ref: string): Agent {
-    return byRef(this.workers(), ref, 'agent', 'list_agents');
+    return byRef(this.workers(), ref, 'agent', 'list_agents', (a) => this.agentLine(a));
+  }
+
+  /** An agent told apart from others of its name (older ones, from before names were never reused). */
+  private agentLine(a: Agent): string {
+    return `${a.id} in ${this.roomName(a)}${a.archivedAt ? `, archived ${iso(a.archivedAt)}` : ''}`;
   }
 
   /**
@@ -2510,8 +2648,8 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
       .list({ includeArchived: true })
       .filter((a) => a.archivedAt !== null && a.role !== 'lead');
     if (!live.some(named) && archived.some(named))
-      return byRef(archived, ref, 'archived agent', 'list_agents');
-    return byRef(live, ref, 'agent', 'list_agents');
+      return byRef(archived, ref, 'archived agent', 'list_agents', (a) => this.agentLine(a));
+    return byRef(live, ref, 'agent', 'list_agents', (a) => this.agentLine(a));
   }
 
   /** `all` (archived agents too) and `rooms` name who a report in it is from. */
@@ -2562,13 +2700,6 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
     if (args.message) return { ...about, message: readMessage(store, chat, args.message) };
     if (search) return { ...about, ...searchChats(store, [chat], search, { ...args, every: false }) };
     return { ...about, ...chatPage(store, chat, args) };
-  }
-
-  private freeName(): string {
-    const taken = new Set([...this.deps.agents.list().map((a) => a.name.toLowerCase()), ...this.naming]);
-    const free = NAMES.find((n) => !taken.has(n.toLowerCase()));
-    if (free) return free;
-    for (let i = 2; ; i++) if (!taken.has(`helper ${i}`)) return `Helper ${i}`;
   }
 
   private requireTime(): TimeKeeper {

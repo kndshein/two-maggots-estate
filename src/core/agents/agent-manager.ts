@@ -14,6 +14,7 @@ import { DEFAULT_ENGINE_CAP, type EffortLevel } from '../../shared/settings';
 import { hasAnswers, withAnswers } from '../../shared/questions';
 import { toolFile } from '../../shared/tool-input';
 import { chatEntries, clip } from './chat-text';
+import { AGENT_NAMES } from './names';
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
@@ -96,6 +97,8 @@ Linear and Harvest (the person's rules are in their CLAUDE.md):
 
 Agents and rooms:
 - Use list_rooms and list_agents to see what there is.
+- Talking to the person, call agents by name, never by id. A new agent never gets a name any agent has had, so a name means one agent (only some older ones share a name: the app then asks for the id).
+- The app names the agents it makes from its own list. When that runs out, plan, delegate or start_queued refuses and asks you to make up names: make up short ones (plants, like the others) that no agent has had, and pass them as names.
 - Rooms have a limit on issues in flight, and plan and delegate queue what would go over it. When the app tells you about queued work, do what its message says.
 - Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. Split big goals across agents when the parts are independent.
 - Don't poll: you get a message when an agent finishes (or all plans are in), with its answer (or each plan), whole unless it says it was cut.
@@ -230,6 +233,8 @@ export class AgentManager {
   private background = new Map<string, { tasks: BackgroundTask[]; ended: string[] }>();
   /** Event pumps still running, so shutdown can wait for their last events. */
   private pumps = new Set<Promise<void>>();
+  /** Names (lower case) of agents being made: not in the database until their worktree is made. */
+  private naming = new Set<string>();
   private closing = false;
 
   constructor(private readonly deps: AgentManagerDeps) {}
@@ -539,31 +544,87 @@ export class AgentManager {
     return this.deps.repos.messages.list(agentId);
   }
 
-  /** Creates an agent; in a repo room it gets its own worktree and branch. */
-  async create(input: { roomId: string; name: string; model?: string; engine?: EngineId }): Promise<Agent> {
+  /**
+   * Why `name` can't be a new agent's, or null. Names are never reused, so the
+   * person and the majordomo can go by name alone: one an agent has ever had
+   * (archived ones too, but not those of a removed room, which went with it),
+   * the majordomo's, one being made, or one queued work will make
+   * (`queuedId`: that queued work's own don't count).
+   */
+  nameTaken(name: string, opts: { queuedId?: string } = {}): string | null {
+    const n = name.trim();
+    if (!n) return 'An agent needs a name.';
+    const why = this.takenNames(opts).get(n.toLowerCase());
+    if (why === 'agent')
+      return `An agent has already been called "${n}", and names are never reused: pick another.`;
+    if (why === 'making') return `An agent called "${n}" is being made: pick another name.`;
+    if (why === 'queued') return `Queued work will make an agent called "${n}": pick another name.`;
+    return null;
+  }
+
+  /** The app's own names for new agents still free (nameTaken), in order. */
+  freeNames(opts: { queuedId?: string } = {}): string[] {
+    const taken = this.takenNames(opts);
+    return AGENT_NAMES.filter((n) => !taken.has(n.toLowerCase()));
+  }
+
+  /** Names (lower case) a new agent can't have, and why (see nameTaken). */
+  private takenNames(opts: { queuedId?: string }): Map<string, 'agent' | 'making' | 'queued'> {
+    const { repos } = this.deps;
+    const taken = new Map<string, 'agent' | 'making' | 'queued'>();
+    for (const q of repos.workQueue.list()) {
+      if (q.id === opts.queuedId) continue;
+      for (const n of [...(q.args.names ?? []), ...(q.args.tool === 'plan' ? [] : [q.args.name ?? ''])]) {
+        if (n.trim()) taken.set(n.trim().toLowerCase(), 'queued');
+      }
+    }
+    for (const n of this.naming) taken.set(n, 'making');
+    taken.set(MAJORDOMO_NAME.toLowerCase(), 'agent');
+    for (const a of repos.agents.list({ includeArchived: true })) taken.set(a.name.toLowerCase(), 'agent');
+    return taken;
+  }
+
+  /**
+   * Creates an agent; in a repo room it gets its own worktree and branch.
+   * `queuedId`: the queued work it's made for, whose names it may take.
+   */
+  async create(
+    input: { roomId: string; name: string; model?: string; engine?: EngineId },
+    opts: { queuedId?: string } = {},
+  ): Promise<Agent> {
     const room = this.deps.rooms.get(input.roomId);
     if (!room) throw new Error('That room no longer exists.');
     const engine = input.engine ?? 'claude';
     if (!this.deps.engines[engine]) throw new Error(`${engine} isn't available.`);
-    const worktree =
-      room.kind === 'repo' && this.deps.worktreesDir
-        ? await addWorktree({
-            repo: room.path,
-            root: this.deps.worktreesDir,
-            roomId: room.id,
-            agentName: input.name,
-          })
-        : null;
-    const agent = this.deps.repos.agents.create({
-      roomId: input.roomId,
-      name: input.name,
-      engine,
-      model: input.model || null,
-      permissionMode: this.deps.newAgentMode?.(),
-    });
-    if (worktree) this.deps.repos.agents.setWorktree(agent.id, worktree.path, worktree.branch);
-    this.publishAgents();
-    return this.requireAgent(agent.id);
+    const name = input.name.trim();
+    const taken = this.nameTaken(name, opts);
+    if (taken) throw new Error(taken);
+    // Held from the check (no await between) until it's in the database, so a create alongside can't take it too.
+    const key = name.toLowerCase();
+    this.naming.add(key);
+    try {
+      const worktree =
+        room.kind === 'repo' && this.deps.worktreesDir
+          ? await addWorktree({
+              repo: room.path,
+              root: this.deps.worktreesDir,
+              roomId: room.id,
+              agentName: name,
+            })
+          : null;
+      const agent = this.deps.repos.agents.create({
+        roomId: input.roomId,
+        name,
+        engine,
+        model: input.model || null,
+        permissionMode: this.deps.newAgentMode?.(),
+      });
+      if (worktree) this.deps.repos.agents.setWorktree(agent.id, worktree.path, worktree.branch);
+      this.publishAgents();
+      return this.requireAgent(agent.id);
+    } finally {
+      this.naming.delete(key);
+    }
   }
 
   /**
@@ -1296,6 +1357,8 @@ export class AgentManager {
           ok: event.ok,
           summary: event.summary,
           ...(event.blocked !== undefined ? { blocked: event.blocked } : {}),
+          ...(event.about?.agentIds?.length ? { agentIds: event.about.agentIds } : {}),
+          ...(event.about?.roomIds?.length ? { roomIds: event.about.roomIds } : {}),
           endedAt: Date.now(),
         };
         repos.messages.updateBody(msg.id, body);

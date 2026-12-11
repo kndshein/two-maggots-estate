@@ -1,4 +1,7 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { describe, expect, it } from 'vitest';
 import { ClaudeEngine, connectorSettings, personOnly } from '../../../src/core/engines/claude/engine';
 import { parseAuthStatus } from '../../../src/core/engines/claude/login';
@@ -590,6 +593,61 @@ describe('ClaudeEngine options', () => {
     expect(opts.mcpServers?.estate).toMatchObject({ type: 'sdk', name: 'estate' });
     expect(opts.allowedTools).toEqual(['mcp__estate__list_rooms']);
     expect(opts.permissionMode).toBe('auto');
+    await session.stop();
+  });
+
+  it('puts what an app tool call noted on its tool_end, by its tool_use id', async () => {
+    const query = fakeClaudeQuery();
+    const session = await new ClaudeEngine({ query }).start({
+      agentId: 'lead',
+      cwd: process.cwd(),
+      appTools: [
+        {
+          name: 'delegate',
+          description: 'Hands out a task.',
+          input: {},
+          run: async (_args, call) => {
+            call.about({ agentIds: ['a1', 'a1'], roomIds: ['r1'] });
+            call.about({ agentIds: ['a2'], roomIds: [] });
+            return 'ok';
+          },
+        },
+      ],
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    const events: AgentEvent[] = [];
+    void (async () => {
+      for await (const e of session.events) events.push(e);
+    })();
+    const server = query.calls[0]!.mcpServers?.estate as { instance: McpServer };
+    const [client, served] = InMemoryTransport.createLinkedPair();
+    await server.instance.connect(served);
+    const mcp = new Client({ name: 'test', version: '1' });
+    await mcp.connect(client);
+    await mcp.callTool({ name: 'delegate', arguments: {}, _meta: { 'claudecode/toolUseId': 't1' } });
+    const result = (id: string) => ({
+      type: 'user',
+      ...base,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] },
+    });
+    const q = query.queries[0]!;
+    q.push(result('t1'));
+    q.push(result('t2'));
+    // Taken once: the same id again carries nothing.
+    q.push(result('t1'));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(events.filter((e) => e.kind === 'tool_end')).toEqual([
+      {
+        kind: 'tool_end',
+        toolUseId: 't1',
+        ok: true,
+        summary: 'ok',
+        about: { agentIds: ['a1', 'a2'], roomIds: ['r1'] },
+      },
+      { kind: 'tool_end', toolUseId: 't2', ok: true, summary: 'ok' },
+      { kind: 'tool_end', toolUseId: 't1', ok: true, summary: 'ok' },
+    ]);
+    await mcp.close();
     await session.stop();
   });
 

@@ -10,6 +10,8 @@ import type { Agent, IssueRef } from '../../src/shared/models';
 import { FakeEngine } from '../fakes/fake-engine';
 import { noProcesses } from '../fakes/fake-processes';
 import { PROMPTS } from '../fakes/scripts';
+import { toolCall } from '../fakes/tool-call';
+import { AGENT_NAMES } from '../../src/core/agents/names';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
   const end = Date.now() + ms;
@@ -93,7 +95,7 @@ describe('issues in flight per room', () => {
     app.lead
       .tools()
       .find((t) => t.name === name)!
-      .run(args);
+      .run(args, toolCall());
   const toMajordomo = () =>
     app.repos.messages
       .list(app.agents.lead()!.id)
@@ -293,6 +295,67 @@ describe('issues in flight per room', () => {
       toMajordomo().some((t) => t.startsWith('The person started queued work on ME-2 in Garden.')),
     );
     await expect(app.lead.startQueued(q, { by: 'person' })).rejects.toThrow(/gone/);
+  });
+
+  it('counts a name queued work will give as taken, except by that work', async () => {
+    app.settings.set('rooms.issueLimit', 1);
+    await finished(await work(pip, 1));
+    const q = queuedId(
+      await app.lead.delegate({
+        direct: true,
+        room: garden,
+        name: 'Quillwort',
+        task: PROMPTS.hello,
+        issue: issue(2),
+      }),
+    );
+    // A taken name is refused, not queued.
+    await expect(
+      app.lead.delegate({ direct: true, room: garden, name: 'pip', task: PROMPTS.hello, issue: issue(3) }),
+    ).rejects.toThrow(/never reused/);
+    await expect(
+      app.lead.delegate({
+        direct: true,
+        room: garden,
+        name: 'quillwort',
+        task: PROMPTS.hello,
+        issue: issue(3),
+      }),
+    ).rejects.toThrow(/Queued work will make an agent called "quillwort"/);
+    await expect(app.agents.create({ roomId: shed, name: 'Quillwort' })).rejects.toThrow(
+      /Queued work will make/,
+    );
+    await app.time.done('ME-1', 'majordomo');
+    const out = await app.lead.startQueued(q, { by: 'person' });
+    expect(out).toMatch(/^Delegated to Quillwort/);
+    await finished(out);
+  });
+
+  it('takes a name when starting queued work once the app’s own ran out while it waited', async () => {
+    app.settings.set('rooms.issueLimit', 1);
+    await finished(await work(pip, 1));
+    const q = queuedId(
+      await app.lead.delegate({ direct: true, room: garden, task: PROMPTS.hello, issue: issue(2) }),
+    );
+    for (const name of AGENT_NAMES.slice(2)) {
+      app.repos.agents.archive(app.repos.agents.create({ roomId: shed, name, engine: 'claude' }).id);
+    }
+    await app.time.done('ME-1', 'majordomo');
+    // No crew left: it has to make an agent.
+    await app.agents.archive(pip.id);
+    await app.agents.archive(moss.id);
+    await expect(app.lead.startQueued(q, { by: 'majordomo' })).rejects.toThrow(
+      /Make up a name no agent has had/,
+    );
+    const call = toolCall();
+    const out = await app.lead
+      .tools()
+      .find((t) => t.name === 'start_queued')!
+      .run({ queuedId: q, names: ['Mossbell'] }, call);
+    expect(out).toMatch(/^Delegated to Mossbell/);
+    const mossbell = app.agents.list().find((a) => a.name === 'Mossbell')!;
+    expect(call.ids).toEqual({ roomIds: [garden], agentIds: [mossbell.id] });
+    await finished(out);
   });
 
   it('starts anyway over a full room only when asked to, and never over an engine’s cap', async () => {
@@ -519,7 +582,7 @@ describe('issues in flight per room', () => {
       await expect(toRoom()).rejects.toThrow(
         /Garden keeps 2 .* agents \(its crew\), and none is free for this: Pip is working; .* is working\. .*pass name/,
       );
-      expect(workerOf(await toRoom(undefined, PROMPTS.hello, 'Fern'))).toBe('Fern');
+      expect(workerOf(await toRoom(undefined, PROMPTS.hello, 'Quillwort'))).toBe('Quillwort');
       await app.lead.cancel(delegationId(busy));
       await app.lead.cancel(delegationId(made));
     });

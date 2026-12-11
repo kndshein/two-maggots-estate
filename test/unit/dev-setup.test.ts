@@ -9,6 +9,7 @@ import { DEV_SERVER_PROMPT, devServerTool, workerSession } from '../../src/core/
 import type { DevServerService } from '../../src/core/dev/dev-servers';
 import type { DevServerInfo } from '../../src/shared/dev-servers';
 import type { Agent, Room } from '../../src/shared/models';
+import { toolCall } from '../fakes/tool-call';
 
 const noDev = { command: null, node: null, port: null };
 
@@ -182,14 +183,14 @@ describe('a worker’s dev-server tool', () => {
     };
     const tool = devServerTool(devServers as unknown as DevServerService, 'a');
     expect(tool.ask).toBe(true);
-    expect(await tool.run({ action: 'start' })).toBe(
+    expect(await tool.run({ action: 'start' }, toolCall())).toBe(
       'Your dev server answers at http://localhost:4322/ (port 4322, Node 22.12.0, "npm run dev -- --port 4322").',
     );
     expect(devServers.start).toHaveBeenCalledWith('a', 'self');
-    expect(await tool.run({ action: 'stop' })).toBe('You have no dev server running.');
+    expect(await tool.run({ action: 'stop' }, toolCall())).toBe('You have no dev server running.');
     expect(devServers.stop).not.toHaveBeenCalled();
     devServers.get.mockReturnValue({ ...info, status: 'crashed', error: 'It exited with code 1.' });
-    expect(await tool.run({ action: 'status' })).toMatch(
+    expect(await tool.run({ action: 'status' }, toolCall())).toMatch(
       /is stopped: It exited with code 1\..*\nline 1\nline 2$/s,
     );
   });

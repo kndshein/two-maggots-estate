@@ -1,8 +1,9 @@
 // The majordomo's latest message about each room (ME-122), worked out from its
 // transcript as it stands, so nothing is stored and no tokens are spent. A turn
-// is about the rooms its data names: reports from agents, and the rooms, agents,
-// tasks and issues its app tools were called with (but not an agent whose chat
-// it only read). A reply that only names a room in its text isn't tied to it,
+// is about the rooms its data names: reports from agents, and the rooms and
+// agents its app tool calls acted on, by the ids saved with each call (but not
+// an agent whose chat it only read), or for an issue alone, where it was handed
+// out. A reply that only names a room in its text isn't tied to it,
 // and nor are the app's notes: they come between turns too, so would tie
 // whatever turn came next.
 
@@ -11,11 +12,10 @@ import type { Agent, ChatMessage, NeedsYouItem, RoomMessage } from '../../shared
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
 
-/** Resolves what a tool call or report names to a room id, as things stand now. */
+/** Resolves the ids a tool call or report saved to a room id, as things stand now (undefined: it's gone). */
 export interface RoomLookup {
-  room(ref: string): string | undefined;
-  agentRoom(ref: string): string | undefined;
-  delegationRoom(id: string): string | undefined;
+  room(id: string): string | undefined;
+  agentRoom(id: string): string | undefined;
   issueRoom(issueId: string): string | undefined;
 }
 
@@ -66,21 +66,16 @@ function str(input: Record<string, unknown>, key: string): string | undefined {
   return typeof v === 'string' && v ? v : undefined;
 }
 
-function toolRooms(input: unknown, lookup: RoomLookup): string[] {
-  if (!input || typeof input !== 'object') return [];
-  const i = input as Record<string, unknown>;
-  const found: Array<string | undefined> = [];
-  const room = str(i, 'room');
-  const agent = str(i, 'agent');
-  const delegationId = str(i, 'delegationId');
+function toolRooms(b: Extract<ChatMessage['body'], { type: 'tool' }>, lookup: RoomLookup): string[] {
+  const found = [...(b.roomIds ?? []).map(lookup.room), ...(b.agentIds ?? []).map(lookup.agentRoom)];
+  const i = b.input && typeof b.input === 'object' ? (b.input as Record<string, unknown>) : {};
+  // Only a call about an issue alone (about_issue, issue_done) goes by where the issue was handed out:
+  // one naming a room, agent or task saved what it acted on, if anything.
+  const alone = !b.roomIds && !b.agentIds && !str(i, 'room') && !str(i, 'agent') && !str(i, 'delegationId');
   const issueId =
     str(i, 'issueId') ??
     (typeof i.issue === 'object' && i.issue ? str(i.issue as Record<string, unknown>, 'id') : undefined);
-  if (room) found.push(lookup.room(room));
-  if (agent) found.push(lookup.agentRoom(agent));
-  if (delegationId) found.push(lookup.delegationRoom(delegationId));
-  // A new agent in a room is named by the room; an issue alone (about_issue, issue_done) by where it was handed out.
-  if (issueId && !room && !agent && !delegationId) found.push(lookup.issueRoom(issueId));
+  if (alone && issueId) found.push(lookup.issueRoom(issueId));
   return found.filter((r): r is string => !!r);
 }
 
@@ -111,7 +106,7 @@ function splitTurns(messages: ChatMessage[], lookup: RoomLookup): Turn[] {
       const name = appTool(b.tool);
       if (name === undefined) continue;
       if (LOOKING_ONLY.has(name)) turn.looked = true;
-      else for (const r of toolRooms(b.input, lookup)) turn.rooms.add(r);
+      else for (const r of toolRooms(b, lookup)) turn.rooms.add(r);
       const q =
         name === 'ask_papa' && b.input && typeof b.input === 'object'
           ? str(b.input as Record<string, unknown>, 'question')
@@ -198,26 +193,15 @@ function bodyText(m: ChatMessage): string {
   return m.body.type === 'assistant' ? m.body.text : '';
 }
 
-/** Looks names up the way the majordomo's tools do: by id, or by a name only one has. */
-function byRef<T extends { id: string; name: string }>(items: T[], ref: string): T | undefined {
-  const byId = items.find((x) => x.id === ref);
-  if (byId) return byId;
-  const named = items.filter((x) => x.name.toLowerCase() === ref.trim().toLowerCase());
-  return named.length === 1 ? named[0] : undefined;
-}
-
 export function repoLookup(repos: Repos): RoomLookup {
-  const rooms = repos.rooms.list();
+  const rooms = new Set(repos.rooms.list().map((r) => r.id));
+  // Archived agents still count: the call was about their room.
   const all = repos.agents.list({ includeArchived: true }).filter((a) => a.role !== 'lead');
-  const live = all.filter((a) => !a.archivedAt);
-  const roomOf = (a: Agent | undefined) =>
-    a?.roomId && rooms.some((r) => r.id === a.roomId) ? a.roomId : undefined;
+  const roomOf = (a: Agent | undefined) => (a?.roomId && rooms.has(a.roomId) ? a.roomId : undefined);
   let issueRooms: Map<string, string> | undefined;
   return {
-    room: (ref) => byRef(rooms, ref)?.id,
-    // Agents the tools could name then may be archived now: those still count.
-    agentRoom: (ref) => roomOf(byRef(live, ref) ?? byRef(all, ref)),
-    delegationRoom: (id) => roomOf(all.find((a) => a.id === repos.delegations.get(id)?.workerAgentId)),
+    room: (id) => (rooms.has(id) ? id : undefined),
+    agentRoom: (id) => roomOf(all.find((a) => a.id === id)),
     issueRoom: (issueId) => {
       if (!issueRooms) {
         issueRooms = new Map();
