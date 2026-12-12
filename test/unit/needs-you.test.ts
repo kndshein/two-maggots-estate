@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentManager, APP_SENDER } from '../../src/core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
@@ -290,13 +290,46 @@ describe('NeedsYouService', () => {
     });
 
     it('a turn the person starts in a running task is still the task’s', async () => {
-      const { pip } = await handOut(PROMPTS.long);
+      const { pip, session } = await handOut(PROMPTS.long);
       await until(() => agents.isBusy(pip.id));
       await agents.send(pip.id, PROMPTS.hello);
-      await until(() => transcriptOf(pip.id).filter((b) => b.type === 'turn_end').length === 2, 10_000);
+      session.finishLong();
+      await until(() => transcriptOf(pip.id).filter((b) => b.type === 'turn_end').length === 2);
       await settle();
       expect(itemsFor(pip.id)).toEqual([]);
-    }, 15_000);
+    });
+
+    it('a message the person sends in the millisecond its task ends is still the task’s', async () => {
+      const { pip, session } = await handOut(PROMPTS.long);
+      await until(() => agents.isBusy(pip.id));
+      // One clock reading for the message and the task's end: which came first decides.
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+      try {
+        await agents.send(pip.id, PROMPTS.hello);
+        session.finishLong();
+        await until(() => transcriptOf(pip.id).filter((b) => b.type === 'turn_end').length === 2);
+      } finally {
+        clock.mockRestore();
+      }
+      await settle();
+      expect(itemsFor(pip.id)).toEqual([]);
+    });
+
+    it('a message that couldn’t be sent as its task ended leaves what follows the task’s', async () => {
+      const { pip, session } = await handOut(PROMPTS.long);
+      await until(() => agents.isBusy(pip.id));
+      // The task ends while the message goes out, then the send fails: it becomes a note.
+      session.send = async () => {
+        session.finishLong();
+        await until(() => taskOf(pip.id)?.status !== 'running');
+        throw new Error('This session has ended');
+      };
+      await expect(agents.send(pip.id, PROMPTS.hello)).rejects.toThrow(/ended/);
+      ownTurn(session, { kind: 'turn_end', result: 'success' });
+      await until(() => toMajordomo('Pip').some((t) => t.includes('said more after its task was reported')));
+      await settle();
+      expect(itemsFor(pip.id)).toEqual([]);
+    });
 
     it('once the person writes to it after the cap, it’s theirs: an item, and the majordomo isn’t told', async () => {
       checkEveryMs = 40;

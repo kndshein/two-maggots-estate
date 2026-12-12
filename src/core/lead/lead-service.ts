@@ -294,12 +294,12 @@ export class LeadService {
     }
   >();
   /**
-   * Workers whose task ended (done, reported at a background check, failed or cancelled), with when
-   * and how. Until the person writes to one or it's handed new work, what it
+   * Workers whose task ended (done, reported at a background check, failed or cancelled), with how,
+   * and where the person's latest message to it stood then. Until the person writes to one or it's handed new work, what it
    * does next (a turn it starts by itself, an error) is still that task's, and
    * goes to the majordomo: see hears.
    */
-  private ended = new Map<string, { at: number; status: EndedStatus }>();
+  private ended = new Map<string, { personSaid: number; status: EndedStatus }>();
 
   constructor(
     private readonly deps: {
@@ -2645,15 +2645,18 @@ export class LeadService {
   }
 
   private endedTask(agentId: string, status: EndedStatus): void {
-    this.ended.set(agentId, { at: Date.now(), status });
+    this.ended.set(agentId, { personSaid: this.deps.agents.lastFromPersonSeq(agentId), status });
   }
 
-  /** Its ended task, unless the person has written to it since: what follows is theirs. */
+  /**
+   * Its ended task, unless the person has written to it since: what follows is theirs.
+   * By message order, not time: one stored before the task ended came first, even in the
+   * same millisecond. And one that wasn't sent after all (it became a note) leaves the task's.
+   */
   private endedFor(agentId: string) {
     const e = this.ended.get(agentId);
     if (!e) return undefined;
-    const wrote = this.deps.agents.lastFromPerson(agentId);
-    return wrote === null || wrote < e.at ? e : undefined;
+    return this.deps.agents.lastFromPersonSeq(agentId) > e.personSaid ? undefined : e;
   }
 
   /** How its task ended, for a message about what came after. */

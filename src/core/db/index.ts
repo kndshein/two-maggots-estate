@@ -376,9 +376,14 @@ export class MessageRepo {
 
   /**
    * An agent's latest message of a kind, without loading its chat. `roomId`:
-   * only a reply about that room (the majordomo's tell_papa messages).
+   * only a reply about that room (the majordomo's tell_papa messages). `seq`
+   * grows with each message stored, so it orders two within one millisecond.
    */
-  latest(agentId: string, kind: 'reply' | 'said' | 'fromPerson', roomId?: string): ChatMessage | undefined {
+  latest(
+    agentId: string,
+    kind: 'reply' | 'said' | 'fromPerson',
+    roomId?: string,
+  ): (ChatMessage & { seq: number }) | undefined {
     const type = "json_extract(body_json, '$.type')";
     const which = {
       reply: `${type} = 'assistant'`,
@@ -388,10 +393,10 @@ export class MessageRepo {
     const room = roomId === undefined ? '' : " AND json_extract(body_json, '$.roomId') = ?";
     const row = this.db
       .prepare(
-        `SELECT * FROM messages WHERE agent_id = ? AND ${which}${room} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        `SELECT rowid AS seq, * FROM messages WHERE agent_id = ? AND ${which}${room} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       )
-      .get(agentId, ...(roomId === undefined ? [] : [roomId])) as MessageRow | undefined;
-    return row && toMessage(row);
+      .get(agentId, ...(roomId === undefined ? [] : [roomId])) as (MessageRow & { seq: number }) | undefined;
+    return row && { ...toMessage(row), seq: row.seq };
   }
 
   /**

@@ -46,6 +46,7 @@ describe('plan first, then Claude works', () => {
   /** Asks of the name model wait on it; `asking`: one is waiting or done. */
   let modelGate: Promise<void>;
   let asking: boolean;
+  let claude: FakeEngine;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'estate-plan-'));
@@ -65,7 +66,7 @@ describe('plan first, then Claude works', () => {
       rooms,
       hub: new EventHub(),
       engines: {
-        claude: new FakeEngine(),
+        claude: (claude = new FakeEngine()),
         antigravity: new AntigravityEngine({ transport: fakeAcpAgent(), unsafeSettings: () => undefined }),
       },
       loginStatus: (engine) =>
@@ -555,8 +556,12 @@ describe('plan first, then Claude works', () => {
     await lead.plan({ room: 'Garden', task: PROMPTS.long });
     const moss = worker('antigravity');
     const mossTask = repos.delegations.list({ workerAgentId: moss.id })[0]!;
-    await lead.cancel(mossTask.id);
-    await until(() => fromWorkers().length >= 1, 8000);
+    const pipSession = claude.sessions[claude.started.findIndex((o) => o.agentId === worker('claude').id)]!;
+    const cancelling = lead.cancel(mossTask.id);
+    // Pip's plan ends a tick after the cancel, as Moss's interrupt goes through.
+    pipSession.finishLong();
+    await cancelling;
+    await until(() => fromWorkers().length >= 1);
     await new Promise((r) => setTimeout(r, 100));
     expect(fromWorkers().filter((b) => /The plans are in/.test(b.text))).toHaveLength(1);
   });

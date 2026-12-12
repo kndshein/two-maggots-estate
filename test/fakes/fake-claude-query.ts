@@ -151,7 +151,10 @@ export class FakeQuery implements QueryLike {
     }
 
     if (text.startsWith(PROMPTS.long)) {
-      for (let i = 1; i <= 400; i++) {
+      // Until interrupted, closed or aborted, so a test never waits out a count
+      // of timer ticks (Windows rounds each up to about 15ms).
+      for (let i = 1; ; i++) {
+        if (this.out.isClosed || this.options.abortController?.signal.aborted) return;
         if (this.interrupted) {
           this.out.push(this.result(false));
           return;
@@ -159,8 +162,6 @@ export class FakeQuery implements QueryLike {
         this.out.push(this.delta(`${i}\n`));
         await this.tick();
       }
-      this.out.push(this.result(true));
-      return;
     }
 
     const reply = text.startsWith(PROMPTS.hello) ? 'pong' : `echo: ${text}`;
