@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.18.0 — A message per room from the Majordomo, decisions answered from Needs you, and "Waiting" only while a decision is open
+
+- **A room waits on you only while a decision is open.** A room shows **Waiting** only while a decision about it is open in **Needs you**. The app no longer guesses from the chat, so a room stops waiting as soon as its decision closes, and writing about something else doesn't clear it. A decision opens when:
+  - the Majordomo compares plans for an issue;
+  - it leaves something to you in a message about a room;
+  - it asks you a question with `ask_papa`, which can now be about one or more rooms;
+  - the app asks whether to start queued work now that a slot is free. That message now names its room.
+
+  A decision closes when:
+  - the Majordomo quotes your answer with its new `decided` tool, word for word, from what you wrote after the question;
+  - what it was about moves on: the work is handed out or finished, the queued work is started or dropped, the room fills up, or the room is removed;
+  - you click **Dismiss**.
+
+  Open **Plans are ready** items become decisions about no room on update. Decisions open even when the Majordomo's turn is interrupted or fails, and a newer question about the same thing replaces the older one without a second notification. A fresh Majordomo session is told which decisions are open.
+
+- **One message per room.** The Majordomo writes each room's news (a report, plans compared, a question) as its own chat message, labelled with the room and shown on the room's page as its latest message. On update, older replies about exactly one room get that room's label once. After that, a room's latest message comes only from labelled messages. The room page no longer shows the same message twice when it's also the waiting decision's.
+- **Answer decisions from Needs you.** Each decision shows the Majordomo's message, folded when it's long, with a box to answer in that keeps half-typed answers until the decision closes. Your answer goes to the Majordomo's chat as your own message, with "Answering: <question> · <room>" above it, and waits in the queue if the Majordomo is busy. Taking it back from the queue puts it back in the box. The card shows when you answered and stays until the Majordomo closes the decision.
+  - An answer on a card goes with that decision only.
+  - One chat message, or one `ask_papa` answer, can settle several decisions across rooms, part of one, or none. The Majordomo closes each one it settled and leaves the rest open.
+  - If the app closes before a queued answer goes, or it can't be sent, it shows as **Not sent** in the chat, and the card puts your words back in its box.
+- **Jump to what's waiting.** In the sidebar, a room with open decisions shows a **Waiting** button (**Waiting 2** for two). It jumps to the message that asks you, then to the next one on each click. The Majordomo's own entry shows one for decisions about no room. Decisions the app raises jump to the message that raised them, like the report of plans or the "A slot is free" notice.
+- **Time.** An answer from Needs you counts toward the decision's issue, as a chat message does, from when you wrote it. An answer that settles decisions on two issues counts toward both.
+
 ## 0.17.0 — The Majordomo reads every agent's chat, agent names are never reused, and worktrees that don't collide
 
 - **The Majordomo reads every agent's chat.** Its new `read_chat` tool reads any agent's chat as it's stored, including what you wrote to the agent yourself, without writing to the chat or interrupting the agent. It reads archived agents too, and its own chat from earlier sessions, so a fresh Majordomo session looks there instead of asking you.
