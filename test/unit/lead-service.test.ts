@@ -1348,6 +1348,20 @@ describe('LeadService (the majordomo’s tools)', () => {
     await expect(lead.delegate({ agent: 'Nobody', task: 'x' })).rejects.toThrow(/No agent called/);
   });
 
+  it('finds a room by its name whatever the case, spacing or Unicode form, and tells apart ones from before names were unique', async () => {
+    const cafe = repos.rooms.create({ name: 'Café Two', kind: 'repo', path: join(dir, 'cafe') });
+    await agents.create({ roomId: garden.id, name: 'Pip' });
+    // Found, it gets as far as the agent being in another room. Decomposed é, as in a macOS folder name.
+    await expect(lead.delegate({ room: '  café   TWO ', agent: 'Pip', task: 'x' })).rejects.toThrow(
+      'Pip lives in Garden, not Café Two',
+    );
+    const twin = repos.rooms.create({ name: 'café two', kind: 'repo', path: join(dir, 'cafe2') });
+    const err = await lead.delegate({ room: 'Café Two', task: 'x' }).catch((e: Error) => e.message);
+    expect(err).toContain('More than one room is called "Café Two"');
+    expect(err).toContain(`${cafe.id} (${cafe.path})`);
+    expect(err).toContain(`${twin.id} (${twin.path})`);
+  });
+
   describe('telling the majordomo what the app did', () => {
     const fromApp = () =>
       transcript(majordomo.id).filter((b) => b.type === 'user' && b.from === 'Two Maggots Estate');

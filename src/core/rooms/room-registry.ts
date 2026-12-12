@@ -4,6 +4,7 @@ import type { RoomRepo } from '../db';
 import type { LinearSource } from '../../shared/linear';
 import type { Room, RoomDevConfig } from '../../shared/models';
 import { roomDevPatch } from '../../shared/dev-servers';
+import { nameKey } from '../../shared/name-key';
 import { roomLimitOverride } from '../../shared/settings';
 
 /** A git repo root has `.git` (a folder, or a file in a worktree). */
@@ -32,7 +33,7 @@ function samePath(a: string, b: string): boolean {
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-/** Validates folders before rooms are stored. */
+/** Validates rooms before they're stored: their folders, names, repos, limits and dev servers. */
 export class RoomRegistry {
   constructor(private readonly repo: RoomRepo) {}
 
@@ -50,14 +51,14 @@ export class RoomRegistry {
       throw new Error(`${path} isn't a git repo (no .git folder). Pick the repo's root folder.`);
     }
     this.assertNotTaken(path);
-    return this.repo.create({ kind: 'repo', path, name: input.name ?? basename(path) });
+    return this.repo.create({ kind: 'repo', path, name: this.newName(input.name, path) });
   }
 
   createWorkspaceRoom(input: { path: string; name?: string; repos?: string[] }): Room {
     const path = assertFolder(input.path);
     this.assertNotTaken(path);
     const repos = this.validateRepos(input.repos ?? []);
-    return this.repo.create({ kind: 'workspace', path, name: input.name ?? basename(path), repos });
+    return this.repo.create({ kind: 'workspace', path, name: this.newName(input.name, path), repos });
   }
 
   update(
@@ -79,8 +80,11 @@ export class RoomRegistry {
       const parsed = roomLimitOverride.safeParse(patch.issueLimit);
       if (!parsed.success) throw new Error(`${room.name}'s limit: ${parsed.error.issues[0]?.message}`);
     }
+    const name = patch.name?.trim();
+    // Only a new name is checked: a room that shares one from before (ME-136) can keep it.
+    if (name !== undefined && nameKey(name) !== nameKey(room.name)) this.assertNameFree(name);
     return this.repo.update(id, {
-      name: patch.name,
+      name,
       issueLimit: patch.issueLimit,
       repos: patch.repos && this.validateRepos(patch.repos),
       dev: patch.dev && this.validateDev(room, patch.dev),
@@ -122,5 +126,31 @@ export class RoomRegistry {
   private assertNotTaken(path: string): void {
     const existing = this.repo.list().find((r) => samePath(r.path, path));
     if (existing) throw new Error(`"${existing.name}" already uses that folder.`);
+  }
+
+  /** A new room's name: the one typed, else its folder's; refused if another room has it. */
+  private newName(typed: string | undefined, path: string): string {
+    const name = typed?.trim();
+    if (name) {
+      this.assertNameFree(name);
+      return name;
+    }
+    const folderName = basename(path).trim();
+    if (this.nameHolder(folderName)) {
+      throw new Error(
+        `Another room is already called "${folderName}" (this folder's name). Type a different name for this one.`,
+      );
+    }
+    return folderName;
+  }
+
+  /** Rooms are found by name (LeadService.findRoom), so no two may share one. */
+  private assertNameFree(name: string): void {
+    if (this.nameHolder(name))
+      throw new Error(`Another room is already called "${name}": pick another name.`);
+  }
+
+  private nameHolder(name: string): Room | undefined {
+    return this.repo.list().find((r) => nameKey(r.name) === nameKey(name));
   }
 }
