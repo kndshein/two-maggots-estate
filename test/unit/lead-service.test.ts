@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentManager } from '../../src/core/agents/agent-manager';
 import { AGENT_NAMES } from '../../src/core/agents/names';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
@@ -391,6 +391,24 @@ describe('LeadService (the majordomo’s tools)', () => {
     const gist = `${task.slice(0, 200)}…`;
     expect(lead.listAgents()[0]?.task).toBe(gist);
     expect(lead.check(delegationId(out)).task).toBe(gist);
+  });
+
+  it("tells the agent, and the majordomo to pass on, when its branch couldn't come from the remote", async () => {
+    const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
+    const note = "The remote couldn't be reached (offline), so me-9-x is the remote's copy as last fetched.";
+    // The switch itself is tested with real git (worktrees.test.ts): here, only what's said about it.
+    const useBranch = vi.spyOn(agents, 'useBranch').mockImplementation(async (id, branch) => {
+      repos.agents.setWorktree(id, null, branch);
+      return { agent: agents.get(id)!, note };
+    });
+    const issue = { id: 'ME-9', title: 'X', url: 'https://linear.app/x/issue/ME-9', branch: 'me-9-x' };
+    const out = await lead.delegate({ direct: true, agent: 'pip', task: PROMPTS.hello, issue });
+    expect(useBranch).toHaveBeenCalledWith(pip.id, 'me-9-x');
+    expect(out).toContain(`${note} Pip has been told; tell the person.`);
+    const task = transcript(pip.id).find((b) => b.type === 'user');
+    expect(task && 'text' in task ? task.text : '').toContain(
+      `Linear's branch for ME-9. ${note} Once it can be reached, merge in any work the remote has on it before you push.`,
+    );
   });
 
   it('reports a task with its branch, and says when its answer was cut', async () => {
