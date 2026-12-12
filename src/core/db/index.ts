@@ -29,6 +29,7 @@ import {
   type Room,
   type RoomDevConfig,
   type RoomKind,
+  type RepoWorktree,
   type TokenReport,
   type TokenTotals,
   TOKEN_USE_KEEP_DAYS,
@@ -139,7 +140,7 @@ interface MessageRow {
   created_at: number;
 }
 
-function toAgent(r: AgentRow): Agent {
+function toAgent(r: AgentRow, repoWorktrees: RepoWorktree[]): Agent {
   return {
     id: r.id,
     roomId: r.room_id,
@@ -151,6 +152,7 @@ function toAgent(r: AgentRow): Agent {
     status: r.status,
     worktreePath: r.worktree_path,
     branch: r.branch,
+    repoWorktrees,
     permissionMode: r.permission_mode,
     createdAt: r.created_at,
     archivedAt: r.archived_at,
@@ -268,12 +270,42 @@ export class AgentRepo {
     const sql = opts.includeArchived
       ? 'SELECT * FROM agents ORDER BY created_at'
       : 'SELECT * FROM agents WHERE archived_at IS NULL ORDER BY created_at';
-    return (this.db.prepare(sql).all() as AgentRow[]).map(toAgent);
+    const worktrees = this.repoWorktreeRows();
+    return (this.db.prepare(sql).all() as AgentRow[]).map((r) => toAgent(r, worktrees(r.id)));
   }
 
   get(id: string): Agent | undefined {
     const row = this.db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as AgentRow | undefined;
-    return row && toAgent(row);
+    return row && toAgent(row, this.repoWorktreeRows(id)(id));
+  }
+
+  /** Agents' worktrees of attached repos, looked up by agent. */
+  private repoWorktreeRows(agentId?: string): (id: string) => RepoWorktree[] {
+    const rows = (
+      agentId
+        ? this.db
+            .prepare('SELECT * FROM agent_repo_worktrees WHERE agent_id = ? ORDER BY repo_path')
+            .all(agentId)
+        : this.db.prepare('SELECT * FROM agent_repo_worktrees ORDER BY repo_path').all()
+    ) as { agent_id: string; repo_path: string; path: string }[];
+    return (id) => rows.filter((r) => r.agent_id === id).map((r) => ({ repo: r.repo_path, path: r.path }));
+  }
+
+  /** Records `worktrees`, after forgetting those of the repos in `forget`, all or nothing. */
+  addRepoWorktrees(agentId: string, worktrees: RepoWorktree[], forget: string[] = []): void {
+    const insert = this.db.prepare(
+      'INSERT INTO agent_repo_worktrees (agent_id, repo_path, path) VALUES (?, ?, ?)',
+    );
+    this.db.transaction(() => {
+      for (const repo of forget) this.removeRepoWorktree(agentId, repo);
+      for (const w of worktrees) insert.run(agentId, w.repo, w.path);
+    })();
+  }
+
+  removeRepoWorktree(agentId: string, repo: string): void {
+    this.db
+      .prepare('DELETE FROM agent_repo_worktrees WHERE agent_id = ? AND repo_path = ?')
+      .run(agentId, repo);
   }
 
   create(input: {

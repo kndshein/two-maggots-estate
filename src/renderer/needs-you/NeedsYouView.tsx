@@ -2,7 +2,7 @@
 // Permission prompts here work the same as in chat.
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { NeedsYouItem } from '../../shared/models';
+import { agentWorktrees, type NeedsYouItem } from '../../shared/models';
 import { inDoNotDisturb } from '../../shared/settings';
 import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
@@ -83,13 +83,15 @@ function CrewCard({ item }: { item: Extract<NeedsYouItem, { kind: 'crew' }> }) {
     <div className="ny-body">
       <p>
         {item.room.name} has more agents than its crew needs. Archive {agents.map((a) => a.name).join(', ')}?{' '}
-        {/* A workspace room's agents have no worktree of their own. */}
-        {!agents.some((a) => a.worktreePath)
+        {/* No worktree, nothing to say goes: a workspace agent before any repo was attached, say. */}
+        {!agents.some((a) => agentWorktrees(a).length)
           ? one
             ? 'Its chat is kept.'
             : 'Their chats are kept.'
           : one
-            ? 'Its worktree is removed; its branch, commits and chat are kept.'
+            ? agentWorktrees(agents[0]!).length > 1
+              ? 'Its worktrees are removed; their branches and commits, and its chat, are kept.'
+              : 'Its worktree is removed; its branch, commits and chat are kept.'
             : 'Their worktrees are removed; their branches, commits and chats are kept.'}
       </p>
       <div className="ny-actions">

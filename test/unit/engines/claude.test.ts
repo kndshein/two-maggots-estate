@@ -670,6 +670,22 @@ describe('ClaudeEngine options', () => {
     await session.stop();
   });
 
+  it('gives the session the attached repos’ worktrees as extra folders and reads their CLAUDE.md; none: neither', async () => {
+    const query = fakeClaudeQuery();
+    const allow = async () => ({ behavior: 'allow' as const });
+    await new ClaudeEngine({ query }).start({
+      agentId: 'a1',
+      cwd: process.cwd(),
+      addDirs: ['C:\\wt\\api'],
+      onPermission: allow,
+    });
+    await new ClaudeEngine({ query }).start({ agentId: 'a2', cwd: process.cwd(), onPermission: allow });
+    expect(query.calls[0]?.additionalDirectories).toEqual(['C:\\wt\\api']);
+    expect(query.calls[0]?.env?.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD).toBe('1');
+    expect(query.calls[1]?.additionalDirectories).toBeUndefined();
+    expect(query.calls[1]?.env?.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD).toBeUndefined();
+  });
+
   it('starts on the model and effort given, and switches them mid-session (unset: the defaults)', async () => {
     const query = fakeClaudeQuery();
     const session = await new ClaudeEngine({ query }).start({
@@ -861,10 +877,30 @@ describe('ClaudeEngine options', () => {
     expect(engine.terminalCommand({ cwd: '.', sessionId: 's1', permissionMode: 'plan' })).toEqual({
       file: 'claude',
       args: ['--permission-mode', 'plan', '--resume', 's1'],
+      env: {},
     });
     expect(engine.terminalCommand({ cwd: '.' })).toEqual({
       file: 'claude',
       args: ['--permission-mode', 'auto'],
+      env: {},
+    });
+  });
+
+  it('opens the TUI with the attached repos’ worktrees as extra folders, reading their CLAUDE.md', () => {
+    const engine = new ClaudeEngine();
+    expect(
+      engine.terminalCommand({ cwd: '.', addDirs: ['C:\\wt\\r1\\pip\\my app', 'C:\\wt\\r1\\pip\\api'] }),
+    ).toEqual({
+      file: 'claude',
+      args: [
+        '--permission-mode',
+        'auto',
+        '--add-dir',
+        'C:\\wt\\r1\\pip\\my app',
+        '--add-dir',
+        'C:\\wt\\r1\\pip\\api',
+      ],
+      env: { CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1' },
     });
   });
 

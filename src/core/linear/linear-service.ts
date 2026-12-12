@@ -157,18 +157,19 @@ export class LinearService {
 
   /**
    * Pull requests for issues in flight: the issue's Linear attachments, and
-   * whatever `gh` finds on its agent's branch (a PR Linear hasn't linked yet).
+   * whatever `gh` finds on its branch (a PR Linear hasn't linked yet) in each
+   * of `cwds`, its agent's worktrees (one per repo it works in).
    */
-  async prLinks(items: Array<{ issueId: string; branch: string | null; cwd: string | null }>) {
+  async prLinks(items: Array<{ issueId: string; branch: string | null; cwds: string[] }>) {
     const out: Record<string, PrLink[]> = {};
     await Promise.all(
       items.map(async (it) => {
-        const [linked, own] = await Promise.all([
+        const [linked, ...own] = await Promise.all([
           this.state.state === 'signed-in' ? this.attachments(it.issueId).catch(() => []) : [],
-          it.branch && it.cwd ? ghPrs(it.branch, it.cwd) : [],
+          ...(it.branch ? it.cwds.map((cwd) => ghPrs(it.branch!, cwd)) : []),
         ]);
         const seen = new Set<string>();
-        out[it.issueId] = [...own, ...linked].filter((p) => !seen.has(p.url) && seen.add(p.url));
+        out[it.issueId] = [...own.flat(), ...linked].filter((p) => !seen.has(p.url) && seen.add(p.url));
       }),
     );
     return out;

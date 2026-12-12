@@ -1,7 +1,8 @@
 // The limit on issues in flight per room, as the app wires it: what counts,
 // the queue, the message telling the majordomo a slot is free, and restarts.
 
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -671,6 +672,37 @@ describe('issues in flight per room', () => {
       await finished(again);
       expect(workerOf(again)).toBe('Pip');
       expect(workers()).toHaveLength(2);
+    });
+
+    it('passes over a workspace agent with uncommitted changes in a worktree it would switch to the issue’s branch', async () => {
+      const repo = join(dir, 'garden', 'app');
+      mkdirSync(repo);
+      const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
+      git('init', '-q', '-b', 'main');
+      git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'start');
+      writeFileSync(join(repo, 'wip.txt'), 'x');
+      app.rooms.update(garden, { repos: [repo] });
+      // Pip's worktree of the repo, as its last session left it (the repo itself stands in for it).
+      app.repos.agents.addRepoWorktrees(pip.id, [{ repo, path: repo }]);
+      // Pip, the older, would be first: it's passed over, as it would have to switch.
+      const onBranch = await app.lead.delegate({
+        direct: true,
+        room: garden,
+        task: PROMPTS.hello,
+        issue: { ...issue(1), branch: 'me-1-x' },
+      });
+      await finished(onBranch);
+      expect(workerOf(onBranch)).toBe('Moss');
+      // Once the repo is detached, the worktree stays only for its changes and isn't switched: no bar.
+      app.rooms.update(garden, { repos: [] });
+      const detached = await app.lead.delegate({
+        direct: true,
+        room: garden,
+        task: PROMPTS.hello,
+        issue: { ...issue(2), branch: 'me-2-x' },
+      });
+      await finished(detached);
+      expect(workerOf(detached)).toBe('Pip');
     });
 
     it('makes an agent only while the crew is short, and refuses when none is free unless named', async () => {

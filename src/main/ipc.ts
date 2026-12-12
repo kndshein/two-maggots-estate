@@ -5,7 +5,7 @@ import { BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { INVOKE_CHANNEL } from '../shared/channels';
 import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/ipc';
 import type { EngineId, PermissionMode } from '../shared/agent-events';
-import type { RoomDevConfig } from '../shared/models';
+import { agentWorktrees, type RoomDevConfig } from '../shared/models';
 import type { LinearSource } from '../shared/linear';
 import { midnight } from '../shared/days';
 import { setBadge } from './notifier';
@@ -67,7 +67,7 @@ function handlers(app: App): Handlers {
           const worker = agents.get(f.workerAgentId);
           // The issue's own branch, where its work goes; the agent's may be another issue's by now.
           const branch = f.issue.branch ?? worker?.branch ?? null;
-          return [{ issueId: f.issue.id, branch, cwd: worker?.worktreePath ?? null }];
+          return [{ issueId: f.issue.id, branch, cwds: worker ? agentWorktrees(worker) : [] }];
         }),
       );
     },

@@ -35,6 +35,7 @@ describe("the Needs-you card's archive offer", () => {
     status,
     worktreePath: null,
     branch: null,
+    repoWorktrees: [],
     permissionMode: 'default',
     createdAt: 0,
     archivedAt: null,

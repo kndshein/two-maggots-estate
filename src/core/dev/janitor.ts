@@ -8,7 +8,7 @@ import {
   descendants,
   leftoversText,
   orphansUnder,
-  runsFrom,
+  runsFromAgent,
   stopTrees,
   type KillTree,
   type ProcessScanner,
@@ -60,7 +60,7 @@ export class Janitor {
     for (const root of roots) {
       // The top may be a shell, whose command line names no folder: its tree says whose it is.
       const tree = [root, ...descendants(root.pid, list)];
-      const agent = agents.find((a) => a.worktreePath && tree.some((p) => runsFrom(p, a.worktreePath!)));
+      const agent = agents.find((a) => tree.some((p) => runsFromAgent(p, a)));
       const res = await stopTrees(this.deps.scanner, [root], this.deps.kill ?? killTree);
       const text = leftoversText(
         res,

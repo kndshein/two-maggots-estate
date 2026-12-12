@@ -314,11 +314,12 @@ export class ClaudeEngine implements EngineInfo {
     }
   }
 
-  terminalCommand(opts: TerminalOptions): { file: string; args: string[] } {
+  terminalCommand(opts: TerminalOptions): { file: string; args: string[]; env: Record<string, string> } {
     // The agent's own mode: without it the CLI would start in the person's default.
     const args = ['--permission-mode', opts.permissionMode ?? DEFAULT_PERMISSION_MODE];
+    for (const dir of opts.addDirs ?? []) args.push('--add-dir', dir);
     if (opts.sessionId) args.push('--resume', opts.sessionId);
-    return { file: this.resolved ?? 'claude', args };
+    return { file: this.resolved ?? 'claude', args, env: addDirsEnv(opts.addDirs) };
   }
 
   /**
@@ -389,6 +390,14 @@ export class ClaudeEngine implements EngineInfo {
       kill: this.deps.kill,
     });
   }
+}
+
+/**
+ * Claude Code reads CLAUDE.md files only under cwd unless told to: an attached
+ * repo's own instructions apply to the agent's work in it too.
+ */
+function addDirsEnv(addDirs: string[] | undefined): Record<string, string> {
+  return addDirs?.length ? { CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1' } : {};
 }
 
 /** As the SDK's own local spawn, which a custom one replaces. */
@@ -469,7 +478,7 @@ class ClaudeSession implements AgentSession {
 
     const options: Options = {
       cwd: opts.cwd,
-      env: buildAgentEnv(),
+      env: buildAgentEnv(process.env, addDirsEnv(opts.addDirs)),
       abortController: this.abort,
       // Never omit this: without it Claude Code would pick the person's own
       // default mode. The mapper checks the CLI really runs in it.
@@ -500,6 +509,7 @@ class ClaudeSession implements AgentSession {
       },
     };
     if (opts.shellGuard) options.hooks = { PreToolUse: [shellGuardHook(opts.shellGuard)] };
+    if (opts.addDirs?.length) options.additionalDirectories = opts.addDirs;
     if (opts.model) options.model = opts.model;
     if (opts.effort) options.effort = opts.effort;
     if (opts.resumeSessionId) options.resume = opts.resumeSessionId;

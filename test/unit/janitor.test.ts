@@ -4,8 +4,19 @@ import { descendants, type ProcessInfo } from '../../src/core/util/processes';
 import type { Agent } from '../../src/shared/models';
 
 const WT = 'C:\\data\\worktrees';
-const pip = { id: 'a', name: 'Pip', worktreePath: `${WT}\\r1\\pip` } as Agent;
-const old = { id: 'b', name: 'Moss', worktreePath: `${WT}\\r1\\moss`, archivedAt: 5 } as Agent;
+const pip = {
+  id: 'a',
+  name: 'Pip',
+  worktreePath: `${WT}\\r1\\pip`,
+  repoWorktrees: [] as Agent['repoWorktrees'],
+} as Agent;
+const old = {
+  id: 'b',
+  name: 'Moss',
+  worktreePath: `${WT}\\r1\\moss`,
+  repoWorktrees: [] as Agent['repoWorktrees'],
+  archivedAt: 5,
+} as Agent;
 
 function setup(initial: ProcessInfo[], opts: { stubborn?: number[] } = {}) {
   let list = [...initial];

@@ -149,7 +149,7 @@ describe('LinearService', () => {
       if (refuse) throw new UnauthorizedError('nope');
       return { isError: true, content: [{ type: 'text', text: 'Issue ME-401 not found' }] };
     });
-    await expect(svc.prLinks([{ issueId: 'ME-401', branch: null, cwd: null }])).resolves.toEqual({
+    await expect(svc.prLinks([{ issueId: 'ME-401', branch: null, cwds: [] }])).resolves.toEqual({
       'ME-401': [],
     });
     await expect(svc.roomIssues({ kind: 'project', id: 'P-1' })).resolves.toMatchObject({ state: 'error' });

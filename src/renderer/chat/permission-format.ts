@@ -94,8 +94,18 @@ export function describePermission(
   const file = ctx?.file;
   const named = toolFile(input);
   // Outside its folder, the flag gives the full path; the summary just names the file.
-  const where = file ? (file.relative ?? file.path.split(/[\\/]/).pop()) : named;
-  if (file && file.relative === null) flags.push(`Outside its folder: ${file.path}`);
+  // A worktree's file is named with the repo, as the same path in the person's checkout would read alike.
+  const where = file
+    ? file.relative === null
+      ? file.path.split(/[\\/]/).pop()
+      : file.worktreeOf
+        ? `${file.relative} in its worktree of ${file.worktreeOf}`
+        : file.relative
+    : named;
+  // Inside its folder or not, the person's checkout isn't where it should change the repo.
+  if (file?.checkoutOf)
+    flags.push(`In your own checkout of ${file.checkoutOf}, not its worktree: ${file.path}`);
+  else if (file && file.relative === null) flags.push(`Outside its folder: ${file.path}`);
   if (named && ctx === null) flags.push('Couldn’t check whether this file is inside its folder');
 
   const diff = editDiff(tool, input);

@@ -411,6 +411,31 @@ describe('LeadService (the majordomo’s tools)', () => {
     );
   });
 
+  it("tells a workspace agent the issue's branch to switch its attached repos' worktrees to, and reports them", async () => {
+    const issue = { id: 'ME-9', title: 'X', url: 'https://linear.app/x/issue/ME-9', branch: 'me-9-x' };
+    const taskOf = (agentId: string) => {
+      const task = transcript(agentId).find((b) => b.type === 'user');
+      return task && 'text' in task ? task.text : '';
+    };
+    // No attached repos: nothing to switch.
+    const moss = await agents.create({ roomId: garden.id, name: 'Moss' });
+    const mossTask = delegationId(
+      await lead.delegate({ direct: true, agent: 'moss', task: PROMPTS.hello, issue }),
+    );
+    expect(taskOf(moss.id)).not.toContain("Linear's branch");
+    expect(await lead.collect(mossTask)).not.toHaveProperty('repoWorktrees');
+
+    const app = join(dir, 'garden', 'app');
+    mkdirSync(join(app, '.git'), { recursive: true });
+    new RoomRegistry(repos.rooms).update(garden.id, { repos: [app] });
+    const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
+    const id = delegationId(await lead.delegate({ direct: true, agent: 'pip', task: PROMPTS.hello, issue }));
+    expect(taskOf(pip.id)).toContain(`Linear's branch for ME-9 is "me-9-x".`);
+    const worktree = { repo: app, path: join(dir, 'worktrees', 'pip', 'app') };
+    repos.agents.addRepoWorktrees(pip.id, [worktree]);
+    expect(await lead.collect(id)).toMatchObject({ worktree: null, repoWorktrees: [worktree] });
+  });
+
   it('reports a task with its branch, and says when its answer was cut', async () => {
     const moss = await agents.create({ roomId: garden.id, name: 'Moss' });
     repos.agents.setWorktree(moss.id, null, 'me-1-water-the-plants');

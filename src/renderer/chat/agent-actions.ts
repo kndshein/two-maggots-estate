@@ -1,7 +1,7 @@
 // Agent actions used from more than one place: the chat header, the command
 // palette and the Needs-you offer to archive a room's agents beyond its crew.
 
-import type { Agent } from '../../shared/models';
+import { agentWorktrees, type Agent } from '../../shared/models';
 import { estate } from '../estate';
 import { attempt } from '../store/app';
 
@@ -13,8 +13,19 @@ export async function freshSession(agent: Agent): Promise<void> {
   if (ok) await attempt(() => estate.invoke('agents.freshSession', { id: agent.id }));
 }
 
-/** Git doesn't list ignored files as changes, but removing the worktree deletes them too. */
-const IGNORED_NOTE = '\n\nFiles git ignores in its worktree (like .env or node_modules) are deleted too.';
+/** Git doesn't list ignored files as changes, but removing a worktree deletes them too. */
+function ignoredNote(agent: Agent): string {
+  const n = agentWorktrees(agent).length;
+  if (n === 0) return '';
+  return `\n\nFiles git ignores in its ${n === 1 ? 'worktree' : 'worktrees'} (like .env or node_modules) are deleted too.`;
+}
+
+/** What archiving keeps: its branch, or those in its worktrees of attached repos. */
+function keptNote(agent: Agent): string {
+  if (agent.repoWorktrees.length === 1) return 'the branch in its worktree and any commits on it are kept';
+  if (agent.repoWorktrees.length) return 'the branches in its worktrees and any commits on them are kept';
+  return `its branch ${agent.branch ?? ''} and any commits on it are kept`;
+}
 
 /**
  * Archives the agent, asking first; and again, listing them, if its worktree
@@ -27,15 +38,16 @@ export async function archiveAgent(agent: Agent, opts: { confirmed?: boolean } =
   let discardChanges = false;
   if (files.length > 0) {
     const list = files.slice(0, 8).join('\n') + (files.length > 8 ? `\n…and ${files.length - 8} more` : '');
+    const one = agentWorktrees(agent).length === 1;
     const ok = window.confirm(
-      `${agent.name}'s worktree has uncommitted changes:\n\n${list}\n\nArchive anyway? The worktree and these changes are deleted. Its branch ${agent.branch ?? ''} and any commits on it are kept.${IGNORED_NOTE}`,
+      `${agent.name}'s ${one ? 'worktree has' : 'worktrees have'} uncommitted changes:\n\n${list}\n\nArchive anyway? ${one ? 'The worktree' : 'Its worktrees'} and these changes are deleted; ${keptNote(agent)}.${ignoredNote(agent)}`,
     );
     if (!ok) return false;
     discardChanges = true;
   } else if (
     !opts.confirmed &&
     !window.confirm(
-      `Archive ${agent.name}? Its chat is kept${agent.branch ? ` and its branch ${agent.branch} stays` : ''}.${agent.worktreePath ? IGNORED_NOTE : ''}`,
+      `Archive ${agent.name}? Its chat is kept${agent.branch ? ` and its branch ${agent.branch} stays` : ''}.${agent.repoWorktrees.length ? ` ${agent.repoWorktrees.length === 1 ? 'Its repo worktree is' : `Its ${agent.repoWorktrees.length} repo worktrees are`} removed; ${keptNote(agent)}.` : ''}${ignoredNote(agent)}`,
     )
   ) {
     return false;

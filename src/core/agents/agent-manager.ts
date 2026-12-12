@@ -21,10 +21,17 @@ import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
 import { APP_MCP_NAME } from '../engines/claude/engine';
 import type { EventHub } from '../events/event-hub';
-import type { RoomRegistry } from '../rooms/room-registry';
+import { isAttached, isRepoRoot, samePath, type RoomRegistry } from '../rooms/room-registry';
 import {
+  addRepoWorktree,
   addWorktree,
+  agentUncommitted,
+  currentBranch,
+  ignoredFiles,
+  removeEmptyParents,
+  repoLabel,
   removeWorktree,
+  undoWorktree,
   type SwitchedBranch,
   switchWorktreeBranch,
   uncommittedFiles,
@@ -48,11 +55,29 @@ import {
   roleForBody,
   type Agent,
   type ChatMessage,
+  type RepoWorktree,
   type MessageBody,
   type PermissionContext,
   type QueuedMessage,
   type Room,
 } from '../../shared/models';
+
+/** Tells a workspace agent about its worktrees of the room's attached repos, and how to use them. */
+async function repoWorktreesPrompt(worktrees: RepoWorktree[], room: Pick<Room, 'repos'>): Promise<string> {
+  if (!worktrees.length) return '';
+  const line = async (w: RepoWorktree) => {
+    const branch = await currentBranch(w.path);
+    return `\n- ${w.path}: your worktree of ${w.repo}${branch ? `, on the branch "${branch}"` : ''}`;
+  };
+  const attached = worktrees.filter((w) => isAttached(room, w.repo));
+  const kept = worktrees.filter((w) => !isAttached(room, w.repo));
+  // Kept only for its uncommitted changes (syncRepoWorktrees): not for new work.
+  const keptText = kept.length
+    ? `\n\nThese worktrees are of repos no longer attached to the room, and stay for now (removing them would delete uncommitted changes or files git ignores, or they couldn't be removed): leave them as they are unless the person asks you to finish or discard that work.${(await Promise.all(kept.map(line))).join('')}`
+    : '';
+  if (!attached.length) return keptText;
+  return `\n\nThe room has git repos attached. You have your own worktree of each, which you can work in besides this folder:${(await Promise.all(attached.map(line))).join('')}\nChange a repo only in your worktree of it, never in the repo's own folder: that's the person's checkout, and other agents may work in the same repo. For a task on a Linear issue, switch to the issue's branch in each of these worktrees you change, before changing anything: fetch it from the remote if it's there, else make it from the remote's default branch. If git says the branch is already checked out in another worktree (another agent's, or the person's), don't force it or work around it: say so in your reply.${keptText}`;
+}
 
 interface PendingPermission extends PermissionRequest {
   openedAt: number;
@@ -189,8 +214,12 @@ export interface WorkerHooks {
   leftovers(agentId: string, text: string): void;
   /** Runs `fn` (a branch switch) with the agent's dev server stopped, and starts it again after. */
   aroundBranch<T>(agentId: string, fn: () => Promise<T>): Promise<T>;
-  /** Before its worktree goes: what runs from it stops. */
-  releaseWorktree(agentId: string): Promise<void>;
+  /**
+   * Before its worktree goes: what runs from it stops. With `path`, one of its
+   * worktrees of attached repos, which no dev server runs from, so only what
+   * its ended sessions left running needs stopping.
+   */
+  releaseWorktree(agentId: string, path?: string): Promise<void>;
   /** The room's agents have stopped and it's about to go. */
   roomRemoved(roomId: string): Promise<void>;
   /** Its session or some of its background work ended: look for what that left running. */
@@ -293,6 +322,16 @@ export class AgentManager {
   private naming = new Set<string>();
   /** Standby names, one pool per kind of name (nameStyle). */
   private pools = new Map<string, NamePool>();
+  /** Agents whose attached-repo worktrees are being brought up to date (prepareRepoWorktrees). */
+  private preparing = new Map<string, Promise<RepoWorktree[]>>();
+  /**
+   * The notes syncRepoWorktrees last posted per agent about what still holds
+   * (a repo gone, a worktree kept): each is posted when it starts to hold, not
+   * at every session start.
+   */
+  private repoNotes = new Map<string, Set<string>>();
+  /** Agents being archived, or their room removed: their worktrees are going, so none are made for them. */
+  private archiving = new Set<string>();
   private closing = false;
 
   constructor(private readonly deps: AgentManagerDeps) {}
@@ -423,6 +462,168 @@ export class AgentManager {
   /** The room the agent is in (none for the majordomo). */
   roomOf(agent: Agent): Room | undefined {
     return agent.roomId ? this.deps.rooms.get(agent.roomId) : undefined;
+  }
+
+  /**
+   * Brings a workspace agent's worktrees in line with its room's attached repos
+   * (ME-90), before its session or terminal starts: makes the missing ones,
+   * removes clean ones of repos detached since, and keeps any with uncommitted
+   * changes, saying so in its chat. A repo whose folder is gone (or no longer a
+   * repo) is skipped, with a note. Making one fails: those just made are taken
+   * back. Returns the worktrees it works in.
+   */
+  private prepareRepoWorktrees(agent: Agent): Promise<RepoWorktree[]> {
+    if (this.archiving.has(agent.id)) return Promise.reject(this.goingError(agent));
+    const running = this.preparing.get(agent.id);
+    if (running) return running;
+    const preparing = this.syncRepoWorktrees(agent).finally(() => this.preparing.delete(agent.id));
+    this.preparing.set(agent.id, preparing);
+    return preparing;
+  }
+
+  /** Removes a worktree, and the folders above it that leaves empty. */
+  private async removeWorktree(repo: string, path: string): Promise<void> {
+    await removeWorktree(repo, path);
+    if (this.deps.worktreesDir) removeEmptyParents(path, this.deps.worktreesDir);
+  }
+
+  private async syncRepoWorktrees(agent: Agent): Promise<RepoWorktree[]> {
+    const room = this.roomOf(agent);
+    const root = this.deps.worktreesDir;
+    const { repoWorktrees: had } = this.requireAgent(agent.id);
+    if (!room || !root) return had;
+    /** What still holds, posted once (repoNotes). */
+    const notes: string[] = [];
+    /** What just happened, posted each time, once it has. */
+    const news: string[] = [];
+    const kept: RepoWorktree[] = [];
+    /** Repos whose worktree was deleted outside the app. */
+    const gone: string[] = [];
+    for (const w of had) {
+      if (isAttached(room, w.repo)) {
+        if (existsSync(w.path)) kept.push(w);
+        else {
+          // Deleted outside the app: made again below, and forgotten once that's done.
+          await this.removeWorktree(w.repo, w.path).catch(() => undefined);
+          gone.push(w.repo);
+        }
+        continue;
+      }
+      const files = await uncommittedFiles(w.path).catch(() => null);
+      // Ignored files (.env, node_modules) would go with it unasked: the archive dialog warns of them, this can't.
+      const ignored = files?.length === 0 ? await ignoredFiles(w.path).catch(() => null) : [];
+      const stays = `${w.repo} is no longer attached to ${room.name}, but ${agent.name}'s worktree of it at ${w.path}`;
+      const until = "so it stays until it's archived, or the changes are committed or discarded.";
+      if (files?.length === 0 && ignored?.length === 0) {
+        try {
+          await this.hooks?.releaseWorktree(agent.id, w.path);
+          await this.removeWorktree(w.repo, w.path);
+          this.deps.repos.agents.removeRepoWorktree(agent.id, w.repo);
+          continue;
+        } catch (err) {
+          notes.push(`${stays} couldn't be removed (${(err as Error).message}), so it stays for now.`);
+        }
+      } else if (!files) {
+        notes.push(`${stays} couldn't be checked for changes, ${until}`);
+      } else if (files.length) {
+        notes.push(`${stays} has uncommitted changes, ${until}`);
+      } else {
+        notes.push(
+          ignored
+            ? `${stays} has files git ignores (like ${ignored.slice(0, 3).join(', ')}), which removing it would delete, so it stays until it's archived.`
+            : `${stays} couldn't be checked for files git ignores, so it stays until it's archived.`,
+        );
+      }
+      kept.push(w);
+    }
+    const made: (RepoWorktree & { branch: string })[] = [];
+    try {
+      for (const repo of room.repos) {
+        if (!isRepoRoot(repo)) {
+          notes.push(
+            `${repo} is attached to ${room.name} but isn't a git repo there any more, so ${agent.name} works without it.`,
+          );
+          continue;
+        }
+        if ([...kept, ...made].some((w) => samePath(w.repo, repo))) continue;
+        const wt = await addRepoWorktree({ repo, root, roomId: room.id, agentName: agent.name });
+        made.push({ repo, ...wt });
+        if (gone.some((g) => samePath(g, repo))) {
+          news.push(
+            `${agent.name}'s worktree of ${repo} was gone, so a new one was made at ${wt.path} on the branch ${wt.branch}. Any commits on its old branch are still in the repo.`,
+          );
+        }
+      }
+      // In the try: if it fails, the worktrees just made go too, rather than stay unrecorded.
+      // The gone ones are forgotten only with it, so after a failure the next try sees them gone, and says so then.
+      this.deps.repos.agents.addRepoWorktrees(
+        agent.id,
+        made.map(({ repo, path }) => ({ repo, path })),
+        gone,
+      );
+    } catch (err) {
+      const left: typeof made = [];
+      await Promise.all(
+        made.map(async (m) => {
+          try {
+            await undoWorktree(m.repo, m);
+            removeEmptyParents(m.path, root);
+          } catch {
+            left.push(m);
+          }
+        }),
+      );
+      this.keepLeftovers(agent, left);
+      throw err;
+    } finally {
+      this.postRepoNotes(agent.id, notes);
+    }
+    for (const text of news) this.note(agent.id, text);
+    if (made.length || kept.length !== had.length) this.publishAgents();
+    const missing = (w: RepoWorktree) => isAttached(room, w.repo) && !isRepoRoot(w.repo);
+    return this.requireAgent(agent.id).repoWorktrees.filter((w) => !missing(w));
+  }
+
+  /**
+   * Worktrees made for the agent that couldn't be taken back after a later
+   * step failed: recorded as its own, so archiving it or removing the room
+   * removes them, rather than left on disk unknown. If even that fails, the
+   * person is told what to remove.
+   */
+  private keepLeftovers(agent: Agent, left: (RepoWorktree & { branch: string })[]): void {
+    if (!left.length) return;
+    let recorded = true;
+    try {
+      // A remade one replaces the record of the one that was gone.
+      this.deps.repos.agents.addRepoWorktrees(
+        agent.id,
+        left.map(({ repo, path }) => ({ repo, path })),
+        left.map((m) => m.repo),
+      );
+    } catch {
+      recorded = false;
+    }
+    for (const m of left) {
+      this.note(
+        agent.id,
+        recorded
+          ? `${agent.name}'s new worktree of ${m.repo} at ${m.path} couldn't be taken back after that failed, so it's kept as its worktree of that repo.`
+          : `${agent.name}'s new worktree of ${m.repo} at ${m.path} couldn't be taken back or recorded after that failed: remove that folder, and the branch ${m.branch} in ${m.repo}, if they're still there.`,
+      );
+    }
+    if (recorded) this.publishAgents();
+  }
+
+  private goingError(agent: Agent): Error {
+    return new Error(`${agent.name}'s worktrees are being removed.`);
+  }
+
+  /** Posts the notes that weren't posted last time, and remembers these for next time. */
+  private postRepoNotes(agentId: string, notes: string[]): void {
+    const before = this.repoNotes.get(agentId);
+    for (const text of notes) if (!before?.has(text)) this.note(agentId, text);
+    if (notes.length) this.repoNotes.set(agentId, new Set(notes));
+    else this.repoNotes.delete(agentId);
   }
 
   /**
@@ -1106,10 +1307,9 @@ export class AgentManager {
     this.publishAgents();
   }
 
-  /** Files with uncommitted changes in the agent's worktree, to ask before archiving. */
+  /** Files with uncommitted changes in the agent's worktrees, to ask before archiving. */
   async uncommitted(agentId: string): Promise<string[]> {
-    const agent = this.requireAgent(agentId);
-    return agent.worktreePath ? uncommittedFiles(agent.worktreePath) : [];
+    return agentUncommitted(this.requireAgent(agentId));
   }
 
   /**
@@ -1128,8 +1328,8 @@ export class AgentManager {
       );
     }
     if (this.isWaiting(agentId)) throw new Error(this.waitingMessage(agent, 'archiving it'));
-    if (agent.worktreePath && !opts.discardChanges) {
-      const files = await uncommittedFiles(agent.worktreePath);
+    if (!opts.discardChanges) {
+      const files = await agentUncommitted(agent);
       if (files.length > 0) {
         throw new Error(
           `${agent.name} has uncommitted changes in ${files.length} file${files.length === 1 ? '' : 's'}.`,
@@ -1139,13 +1339,29 @@ export class AgentManager {
     // It may have been given work (by the majordomo) while that check ran.
     if (this.isBusy(agentId) || this.resets.has(agentId))
       throw new Error(`${agent.name} just started working. Try again when it's done.`);
-    await this.stop(agentId);
-    // Its dev server, and anything else still running from the worktree, would keep it from going.
-    await this.hooks?.releaseWorktree(agentId);
-    const room = this.roomOf(agent);
-    if (agent.worktreePath && room) await removeWorktree(room.path, agent.worktreePath);
-    this.deps.repos.agents.setWorktree(agentId, null, agent.branch);
-    this.deps.repos.agents.archive(agentId);
+    // From here no new worktrees are made for it, so none is left behind by work handed to it meanwhile.
+    this.archiving.add(agentId);
+    try {
+      await this.stop(agentId);
+      // Already being made (for a session that started before): wait, so they're removed below.
+      await this.preparing.get(agentId)?.catch(() => undefined);
+      // Its dev server, and anything else still running from the worktree, would keep it from going.
+      await this.hooks?.releaseWorktree(agentId);
+      const room = this.roomOf(agent);
+      if (agent.worktreePath && room) await this.removeWorktree(room.path, agent.worktreePath);
+      this.deps.repos.agents.setWorktree(agentId, null, agent.branch);
+      // As now, not as read before stopping: a session starting meanwhile may have made some (prepareRepoWorktrees).
+      for (const w of this.requireAgent(agentId).repoWorktrees) {
+        // A repo gone from disk took its worktrees' git records with it, so git can't remove the
+        // folder; it stays, with whatever is in it, for the person to keep or delete.
+        if (isRepoRoot(w.repo)) await this.removeWorktree(w.repo, w.path);
+        this.deps.repos.agents.removeRepoWorktree(agentId, w.repo);
+      }
+      this.deps.repos.agents.archive(agentId);
+      this.repoNotes.delete(agentId);
+    } finally {
+      this.archiving.delete(agentId);
+    }
     this.publishAgents();
   }
 
@@ -1158,21 +1374,36 @@ export class AgentManager {
     const agents = this.deps.repos.agents.list({ includeArchived: true }).filter((a) => a.roomId === roomId);
     const inTerminal = agents.find((a) => this.inTerminal.has(a.id));
     if (inTerminal) throw new Error(`Close ${inTerminal.name}'s terminal first.`);
-    await Promise.all(agents.map((a) => this.stop(a.id)));
-    await this.hooks?.roomRemoved(roomId);
-    for (const a of agents) {
-      if (!a.worktreePath || !room) continue;
-      const dirty = await uncommittedFiles(a.worktreePath).catch(() => ['?']);
-      if (dirty.length === 0) await removeWorktree(room.path, a.worktreePath).catch(() => undefined);
+    // As with archive: no worktrees made for them while they go.
+    for (const a of agents) this.archiving.add(a.id);
+    try {
+      await Promise.all(agents.map((a) => this.stop(a.id)));
+      await Promise.all(agents.map((a) => this.preparing.get(a.id)?.catch(() => undefined)));
+      await this.hooks?.roomRemoved(roomId);
+      // Read again: a session starting meanwhile may have made worktrees (prepareRepoWorktrees).
+      const stopped = agents.map((a) => this.deps.repos.agents.get(a.id) ?? a);
+      const worktrees = stopped.flatMap((a) => [
+        ...(a.worktreePath && room ? [{ repo: room.path, path: a.worktreePath }] : []),
+        ...a.repoWorktrees,
+      ]);
+      for (const w of worktrees) {
+        const dirty = await uncommittedFiles(w.path).catch(() => ['?']);
+        if (dirty.length === 0) await this.removeWorktree(w.repo, w.path).catch(() => undefined);
+      }
+      this.deps.rooms.remove(roomId);
+    } finally {
+      for (const a of agents) {
+        this.archiving.delete(a.id);
+        this.repoNotes.delete(a.id);
+      }
     }
-    this.deps.rooms.remove(roomId);
     this.publishAgents();
   }
 
   /**
    * Where an open permission request would act, for the prompt: the agent's
-   * folder, and the file it names, relative to that folder (null if outside it)
-   * and whether it exists yet.
+   * folder, and the file it names, with where that is (PermissionContext) and
+   * whether it exists yet.
    */
   permissionContext(requestId: string): PermissionContext | null {
     const p = this.pending.get(requestId);
@@ -1185,9 +1416,40 @@ export class AgentManager {
     const named = toolFile(p.input);
     if (!cwd || !named) return { cwd, file: null };
     const path = resolvePath(cwd, named);
-    const rel = relative(cwd, path);
-    const inside = rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
-    return { cwd, file: { path, relative: inside ? rel : null, exists: existsSync(path) } };
+    const inside = (dir: string) => {
+      const rel = relative(dir, path);
+      return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel)) ? rel : null;
+    };
+    const exists = existsSync(path);
+    // Named with the repo: a path within the repo alone would read the same as one in the person's checkout.
+    for (const w of agent.repoWorktrees) {
+      const rel = inside(w.path);
+      if (rel !== null)
+        return {
+          cwd,
+          file: {
+            path,
+            relative: rel,
+            worktreeOf: repoLabel(
+              agent.repoWorktrees.map((o) => o.repo),
+              w.repo,
+            ),
+            exists,
+          },
+        };
+    }
+    // Often inside its folder too (a workspace folder holding the repos), so that alone wouldn't flag it.
+    const repos = this.roomOf(agent)?.repos ?? [];
+    const checkout = repos.find((r) => inside(r) !== null);
+    return {
+      cwd,
+      file: {
+        path,
+        relative: inside(cwd),
+        ...(checkout ? { checkoutOf: repoLabel(repos, checkout) } : {}),
+        exists,
+      },
+    };
   }
 
   /** Open permission prompts, oldest first: all of them, or one agent's. */
@@ -1221,7 +1483,9 @@ export class AgentManager {
    * Hands the agent's session to the terminal: interrupts and closes the chat
    * session so two processes never drive one session. Returns where to run it.
    */
-  async enterTerminal(agentId: string): Promise<{ agent: Agent; room: Room; cwd: string }> {
+  async enterTerminal(
+    agentId: string,
+  ): Promise<{ agent: Agent; room: Room; cwd: string; addDirs: string[] }> {
     const agent = this.requireAgent(agentId);
     if (agent.role === 'lead') throw new Error('The majordomo’s tools only work in chat.');
     const room = this.roomOf(agent);
@@ -1232,14 +1496,21 @@ export class AgentManager {
     // The terminal runs its own process: the chat's background work would end unseen.
     if (this.isWaiting(agentId)) throw new Error(this.waitingMessage(agent, 'opening its terminal'));
     this.inTerminal.add(agentId);
+    let worktrees: RepoWorktree[];
     try {
       await this.stop(agentId);
+      worktrees = await this.prepareRepoWorktrees(agent);
     } catch (err) {
       // Not handed over after all: chat keeps it.
       this.inTerminal.delete(agentId);
       throw err;
     }
-    return { agent: this.requireAgent(agentId), room, cwd: agent.worktreePath ?? room.path };
+    return {
+      agent: this.requireAgent(agentId),
+      room,
+      cwd: agent.worktreePath ?? room.path,
+      addDirs: worktrees.map((w) => w.path),
+    };
   }
 
   isInTerminal(agentId: string): boolean {
@@ -1417,6 +1688,7 @@ export class AgentManager {
     const existing = this.live.get(agent.id);
     if (existing) return existing.session;
     if (this.closing) return Promise.reject(new Error('Two Maggots Estate is closing.'));
+    if (this.archiving.has(agent.id)) return Promise.reject(this.goingError(agent));
 
     const engine = this.deps.engines[agent.engine];
     if (!engine) return Promise.reject(new Error(`${agent.engine} isn't available yet.`));
@@ -1428,6 +1700,8 @@ export class AgentManager {
     }
     let cwd: string;
     let prompt: string;
+    // A workspace agent's worktrees of attached repos: made (or tidied) just before it starts.
+    let repoWorktrees: () => Promise<RepoWorktree[]> = async () => [];
     let appTools: AppTool[] | undefined;
     let shellGuard: ((command: string) => string | null) | undefined;
     let config: { model?: string; effort?: EffortLevel } = { model: agent.model ?? undefined };
@@ -1444,6 +1718,7 @@ export class AgentManager {
       cwd = agent.worktreePath ?? room.path;
       const where = agent.branch ? ` on the git branch "${agent.branch}" (its own worktree)` : '';
       prompt = `You are "${agent.name}", one of several agents working in Two Maggots Estate, in the room "${room.name}"${where}. Tasks may come from the person or from the majordomo, which coordinates the agents.`;
+      repoWorktrees = () => this.prepareRepoWorktrees(agent);
       // Engines without app tools have no dev_server to be sent to.
       if (this.hooks && engine.capabilities.mcpTools) {
         const extras = this.hooks.session(agent);
@@ -1462,16 +1737,18 @@ export class AgentManager {
 
     // Some engines take a while to connect before their session hands out events.
     this.setStatus(agent.id, 'starting');
-    const live: LiveAgent = {
-      tools: new Map(),
-      config: JSON.stringify(config),
-      session: engine.start({
+    const start = async (): Promise<AgentSession> => {
+      const worktrees = await repoWorktrees();
+      return engine.start({
         agentId: agent.id,
         cwd,
+        addDirs: worktrees.length ? worktrees.map((w) => w.path) : undefined,
         ...config,
         resumeSessionId: agent.sessionId ?? undefined,
         permissionMode: agent.permissionMode,
-        systemPromptAppend: prompt,
+        // The room as now: prepareRepoWorktrees kept the worktrees against it.
+        systemPromptAppend:
+          prompt + (await repoWorktreesPrompt(worktrees, this.roomOf(agent) ?? { repos: [] })),
         recapIfFresh,
         appTools,
         shellGuard,
@@ -1481,7 +1758,12 @@ export class AgentManager {
           new Promise<PermissionDecision>((resolve) => {
             this.pending.set(req.requestId, { ...req, openedAt: Date.now(), resolve });
           }),
-      }),
+      });
+    };
+    const live: LiveAgent = {
+      tools: new Map(),
+      config: JSON.stringify(config),
+      session: start(),
     };
     this.live.set(agent.id, live);
     live.session.then(

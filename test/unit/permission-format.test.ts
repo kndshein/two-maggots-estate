@@ -35,6 +35,34 @@ describe('permission prompts in plain words', () => {
     expect(v.flags).toEqual(['Outside its folder: C:/Users/me/.bashrc']);
   });
 
+  it("names a file in its worktree of an attached repo with the repo, and flags one in the person's own checkout", () => {
+    const edit = { old_string: 'a', new_string: 'b' };
+    const own = describePermission(
+      'Edit',
+      { file_path: 'C:/wt/hall/pip/app/README.md', ...edit },
+      {
+        cwd: 'D:/work',
+        file: {
+          path: 'C:/wt/hall/pip/app/README.md',
+          relative: 'README.md',
+          worktreeOf: 'app',
+          exists: true,
+        },
+      },
+    );
+    expect(own).toMatchObject({ summary: 'Wants to edit README.md in its worktree of app', flags: [] });
+    const theirs = describePermission(
+      'Edit',
+      { file_path: 'D:/work/app/README.md', ...edit },
+      {
+        cwd: 'D:/work',
+        file: { path: 'D:/work/app/README.md', relative: 'app/README.md', checkoutOf: 'app', exists: true },
+      },
+    );
+    expect(theirs.summary).toBe('Wants to edit app/README.md');
+    expect(theirs.flags).toEqual(['In your own checkout of app, not its worktree: D:/work/app/README.md']);
+  });
+
   it('shows a command in full with its description, and flags risky ones', () => {
     const v = describePermission(
       'Bash',

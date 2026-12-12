@@ -10,10 +10,11 @@
 // config) is retried; others fail with git's error, and can be tried again.
 
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, rmdirSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { promisify } from 'node:util';
-import { realFolder } from './room-registry';
+import type { Agent } from '../../shared/models';
+import { isRepoRoot, realFolder } from './room-registry';
 
 const run = promisify(execFile);
 
@@ -100,24 +101,74 @@ export function addWorktree(opts: {
   roomId: string;
   agentName: string;
 }): Promise<{ path: string; branch: string }> {
-  return exclusive(opts.repo, async () => {
-    const base = slug(opts.agentName);
+  const base = slug(opts.agentName);
+  return makeWorktree(opts.repo, opts.agentName, (i) => {
+    const name = numbered(base, i);
+    return { path: join(opts.root, opts.roomId, name), branch: `estate/${name}` };
+  });
+}
+
+/** A taken name's next try: `pip`, then `pip-2`, `pip-3`… */
+function numbered(base: string, n: number): string {
+  return n === 1 ? base : `${base}-${n}`;
+}
+
+/**
+ * Adds a workspace agent's worktree of an attached repo:
+ * `<root>/<roomId>/<agent>/<repo folder's name>` on branch `estate/<agent>`,
+ * from the repo's current HEAD. Each gets a number on the end if taken (two
+ * attached repos with the same folder name, say), on its own.
+ */
+export function addRepoWorktree(opts: {
+  repo: string;
+  root: string;
+  roomId: string;
+  agentName: string;
+}): Promise<{ path: string; branch: string }> {
+  const agent = slug(opts.agentName);
+  const folder = slug(basename(opts.repo));
+  let pathN = 1;
+  let branchN = 1;
+  return makeWorktree(opts.repo, opts.agentName, async () => {
+    while (existsSync(join(opts.root, opts.roomId, agent, numbered(folder, pathN)))) pathN++;
+    while (await branchExists(opts.repo, `estate/${numbered(agent, branchN)}`)) branchN++;
+    const next = {
+      path: join(opts.root, opts.roomId, agent, numbered(folder, pathN)),
+      branch: `estate/${numbered(agent, branchN)}`,
+    };
+    // Taken outside the app since the check, either may be: the next try moves both on.
+    pathN++;
+    branchN++;
+    return next;
+  });
+}
+
+/**
+ * Runs `git worktree add` on a new branch at the first free place `candidate`
+ * names (its 1st, 2nd, ... try), skipping a folder or branch already taken.
+ */
+function makeWorktree(
+  repo: string,
+  agentName: string,
+  candidate: (i: number) => { path: string; branch: string } | Promise<{ path: string; branch: string }>,
+): Promise<{ path: string; branch: string }> {
+  return exclusive(repo, async () => {
     for (let i = 1; i < 100; i++) {
-      const name = i === 1 ? base : `${base}-${i}`;
-      const path = join(opts.root, opts.roomId, name);
-      const branch = `estate/${name}`;
-      if (existsSync(path) || (await branchExists(opts.repo, branch))) continue;
+      let made: { path: string; branch: string };
+      // The checks too: a repo git can't read fails at the first, and should read like the rest.
       try {
-        await git(opts.repo, ['worktree', 'add', path, '-b', branch]);
+        made = await candidate(i);
+        if (existsSync(made.path) || (await branchExists(repo, made.branch))) continue;
+        await git(repo, ['worktree', 'add', made.path, '-b', made.branch]);
       } catch (err) {
         // Taken since the check, outside the app (the folder or the branch): git checks both before making either.
         if (/already exists/.test(stderrOf(err))) continue;
         const detail = stderrOf(err).trim() || (err as Error).message;
-        throw new Error(`Couldn't make a worktree for ${opts.agentName}: ${detail}`, { cause: err });
+        throw new Error(`Couldn't make a worktree of ${repo} for ${agentName}: ${detail}`, { cause: err });
       }
-      return { path, branch };
+      return made;
     }
-    throw new Error(`Couldn't find a free worktree name for ${opts.agentName}.`);
+    throw new Error(`Couldn't find a free worktree name in ${repo} for ${agentName}.`);
   });
 }
 
@@ -340,11 +391,108 @@ export async function uncommittedFiles(path: string): Promise<string[]> {
     .filter(Boolean);
 }
 
+/**
+ * Files and folders git ignores in a worktree (like .env or node_modules):
+ * not changes, but removing the worktree deletes them too.
+ */
+export async function ignoredFiles(path: string): Promise<string[]> {
+  if (!existsSync(path)) return [];
+  const out = await git(path, [
+    '--no-optional-locks',
+    'status',
+    '--porcelain',
+    '--ignored',
+    '--untracked-files=normal',
+  ]);
+  return out
+    .split(/\r?\n/)
+    .filter((l) => l.startsWith('!! '))
+    .map((l) => l.slice(3).trim());
+}
+
+/** The branch the worktree is on ('' when detached, or if git can't say). */
+export async function currentBranch(path: string): Promise<string> {
+  return (await git(path, ['branch', '--show-current']).catch(() => '')).trim();
+}
+
+/**
+ * Deletes the folders a removed worktree leaves empty above it (its agent's,
+ * its room's), up to but not including `root`: git removes only the worktree's own.
+ */
+export function removeEmptyParents(path: string, root: string): void {
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    const rel = relative(root, dir);
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) return;
+    try {
+      rmdirSync(dir);
+    } catch {
+      return; // not empty (or gone): nothing above it is empty either
+    }
+  }
+}
+
+/**
+ * Takes back a worktree just made (addRepoWorktree): the folder,
+ * and its new branch, which has nothing on it yet. Throws if the folder can't
+ * be removed (a file in it held open, say): then the branch stays too, as the
+ * worktree is still on it, and the caller has to keep track of both.
+ */
+export function undoWorktree(repo: string, made: { path: string; branch: string }): Promise<void> {
+  return exclusive(repo, async () => {
+    await git(repo, ['worktree', 'remove', '--force', made.path]);
+    await git(repo, ['branch', '-D', made.branch]).catch(() => undefined);
+  });
+}
+
+/**
+ * The agent's worktrees of attached repos that git can still read: one whose
+ * repo or folder is gone from disk can't be checked, and archiving can't
+ * remove it anyway (it stays on disk for the person).
+ */
+export function readableRepoWorktrees(agent: Pick<Agent, 'repoWorktrees'>): Agent['repoWorktrees'] {
+  return agent.repoWorktrees.filter((w) => isRepoRoot(w.repo) && existsSync(w.path));
+}
+
+/**
+ * How the person knows `repo`, one of `repos`: its folder name (not that of a
+ * worktree of it, which may be slugged or numbered), or its full path if
+ * another of `repos` has the same folder name.
+ */
+export function repoLabel(repos: string[], repo: string): string {
+  const name = basename(repo);
+  const same = repos.filter((r) => basename(r).toLowerCase() === name.toLowerCase());
+  return same.length > 1 ? repo : name;
+}
+
+/**
+ * Files with uncommitted changes in all the agent's worktrees, those of
+ * attached repos (readableRepoWorktrees) under repoLabel.
+ */
+export async function agentUncommitted(
+  agent: Pick<Agent, 'worktreePath' | 'repoWorktrees'>,
+): Promise<string[]> {
+  const lists = await Promise.all([
+    agent.worktreePath ? uncommittedFiles(agent.worktreePath) : [],
+    ...readableRepoWorktrees(agent).map(async (w) =>
+      (await uncommittedFiles(w.path)).map(
+        (f) =>
+          `${repoLabel(
+            agent.repoWorktrees.map((o) => o.repo),
+            w.repo,
+          )}/${f}`,
+      ),
+    ),
+  ]);
+  return lists.flat();
+}
+
 /** Removes a worktree folder. Its branch (and any commits on it) is kept. */
 export function removeWorktree(repo: string, path: string): Promise<void> {
   return exclusive(repo, async () => {
+    // Gone from disk, git still drops just this one's record: prune would drop those of the
+    // person's own worktrees that are only out of reach (on a drive not plugged in, say).
     if (!existsSync(path)) {
-      await git(repo, ['worktree', 'prune']).catch(() => undefined);
+      await git(repo, ['worktree', 'remove', '--force', path]).catch(() => undefined);
       return;
     }
     await git(repo, ['worktree', 'remove', '--force', path]);

@@ -29,8 +29,13 @@ function assertFolder(folder: string): string {
   return realFolder(full);
 }
 
-function samePath(a: string, b: string): boolean {
+export function samePath(a: string, b: string): boolean {
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/** Whether the repo is attached to the room. */
+export function isAttached(room: Pick<Room, 'repos'>, repo: string): boolean {
+  return room.repos.some((r) => samePath(r, repo));
 }
 
 /** Validates rooms before they're stored: their folders, names, repos, limits and dev servers. */
@@ -57,7 +62,7 @@ export class RoomRegistry {
   createWorkspaceRoom(input: { path: string; name?: string; repos?: string[] }): Room {
     const path = assertFolder(input.path);
     this.assertNotTaken(path);
-    const repos = this.validateRepos(input.repos ?? []);
+    const repos = this.validateRepos(input.repos ?? [], path);
     return this.repo.create({ kind: 'workspace', path, name: this.newName(input.name, path), repos });
   }
 
@@ -86,7 +91,7 @@ export class RoomRegistry {
     return this.repo.update(id, {
       name,
       issueLimit: patch.issueLimit,
-      repos: patch.repos && this.validateRepos(patch.repos),
+      repos: patch.repos && this.validateRepos(patch.repos, room.path),
       dev: patch.dev && this.validateDev(room, patch.dev),
       linear: patch.linear,
     });
@@ -115,12 +120,19 @@ export class RoomRegistry {
     this.repo.remove(id);
   }
 
-  private validateRepos(repos: string[]): string[] {
-    return repos.map((r) => {
+  /** Each attached repo once, by its real path: an agent gets one worktree of each (ME-90). */
+  private validateRepos(repos: string[], workspace: string): string[] {
+    const out: string[] = [];
+    for (const r of repos) {
       const full = assertFolder(r);
       if (!isRepoRoot(full)) throw new Error(`${full} isn't a git repo (no .git folder).`);
-      return full;
-    });
+      if (samePath(full, workspace)) {
+        throw new Error(`${full} is the workspace's own folder: agents already work in it.`);
+      }
+      if (out.some((o) => samePath(o, full))) throw new Error(`${full} is attached twice.`);
+      out.push(full);
+    }
+    return out;
   }
 
   private assertNotTaken(path: string): void {

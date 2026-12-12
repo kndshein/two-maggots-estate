@@ -88,16 +88,17 @@ export class TerminalService {
     const engineId = this.deps.agents.list().find((a) => a.id === agentId)?.engine;
     const blocked = engineId ? this.deps.engines[engineId]?.terminalBlocked?.() : undefined;
     if (blocked) throw new Error(blocked);
-    const { agent, cwd } = await this.deps.agents.enterTerminal(agentId);
+    const { agent, cwd, addDirs } = await this.deps.agents.enterTerminal(agentId);
     const engine = this.deps.engines[agent.engine];
     if (!engine) {
       this.deps.agents.leaveTerminal(agentId);
       throw new Error(`${agent.engine} isn't available yet.`);
     }
-    let cmd: { file: string; args: string[] };
+    let cmd: { file: string; args: string[]; env?: Record<string, string> };
     try {
       cmd = engine.terminalCommand({
         cwd,
+        addDirs,
         sessionId: agent.sessionId ?? undefined,
         model: agent.model ?? undefined,
         permissionMode: agent.permissionMode,
@@ -109,7 +110,12 @@ export class TerminalService {
     const { file, args } = ptyCommand(cmd.file, cmd.args);
     let pty: PtyLike;
     try {
-      pty = this.deps.spawn(file, args, { cwd, cols: size.cols, rows: size.rows, env: buildAgentEnv() });
+      pty = this.deps.spawn(file, args, {
+        cwd,
+        cols: size.cols,
+        rows: size.rows,
+        env: buildAgentEnv(process.env, cmd.env),
+      });
     } catch (err) {
       this.deps.agents.leaveTerminal(agentId);
       throw new Error(`Couldn't start the terminal: ${(err as Error).message}`, { cause: err });

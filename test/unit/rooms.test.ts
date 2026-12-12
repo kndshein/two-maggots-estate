@@ -66,6 +66,28 @@ describe('RoomRegistry', () => {
     );
   });
 
+  it('refuses a repo attached twice, however it is written', () => {
+    const ws = folder('ws');
+    const a = folder('ws/a', 'dir');
+    expect(() => rooms.createWorkspaceRoom({ path: ws, repos: [a, join(a, '..', 'a')] })).toThrow(
+      `${a} is attached twice.`,
+    );
+    if (process.platform === 'win32') {
+      expect(() => rooms.createWorkspaceRoom({ path: ws, repos: [a, a.toUpperCase()] })).toThrow(
+        /attached twice/,
+      );
+    }
+    const room = rooms.createWorkspaceRoom({ path: ws, repos: [a] });
+    expect(() => rooms.update(room.id, { repos: [a, `${a}/`] })).toThrow(/attached twice/);
+  });
+
+  it("refuses attaching the workspace's own folder", () => {
+    const ws = folder('ws', 'dir');
+    expect(() => rooms.createWorkspaceRoom({ path: ws, repos: [ws] })).toThrow(/the workspace's own folder/);
+    const room = rooms.createWorkspaceRoom({ path: ws });
+    expect(() => rooms.update(room.id, { repos: [join(ws, '.')] })).toThrow(/the workspace's own folder/);
+  });
+
   it('refuses two rooms on the same folder', () => {
     const p = folder('r', 'dir');
     rooms.createRepoRoom({ path: p });

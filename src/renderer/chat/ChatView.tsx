@@ -30,6 +30,9 @@ const NO_MESSAGES: ChatMessage[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
 const NO_ROOMS: Room[] = [];
 
+/** A path's last folder, on either platform's separators. */
+const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+
 /** Within this many pixels of the end, the transcript counts as at the bottom and follows new output. */
 const NEAR_BOTTOM = 40;
 
@@ -377,6 +380,17 @@ export function ChatView({ agent }: { agent: Agent }) {
                 </code>
               </>
             )}
+            {agent.repoWorktrees.length > 0 && (
+              <>
+                {' · '}
+                <span
+                  title={agent.repoWorktrees.map((w) => `${w.path}\n  a worktree of ${w.repo}`).join('\n')}
+                >
+                  {agent.repoWorktrees.length} repo{' '}
+                  {agent.repoWorktrees.length === 1 ? 'worktree' : 'worktrees'}
+                </span>
+              </>
+            )}
             {' · '}
             <span className={`status status-${agent.status}`}>
               {terminal ? 'In the terminal' : STATUS_LABEL[agent.status]}
@@ -515,7 +529,11 @@ export function ChatView({ agent }: { agent: Agent }) {
                 <>
                   <p>Say hello to {agent.name}.</p>
                   <p className="hint">
-                    It works in {agent.worktreePath ?? room?.path ?? 'its room'}.{' '}
+                    It works in {agent.worktreePath ?? room?.path ?? 'its room'}
+                    {!agent.worktreePath && room?.repos.length
+                      ? `, and in its own worktrees of the attached repos (${room.repos.map(folderName).join(', ')})`
+                      : ''}
+                    .{' '}
                     {agent.permissionMode === 'auto'
                       ? 'Auto mode checks its tool calls and asks you when it can’t tell.'
                       : 'It asks before running tools.'}

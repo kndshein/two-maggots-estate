@@ -63,8 +63,11 @@ export interface EngineInfo {
     resume: boolean;
     mcpTools: boolean; // can be the lead / receive app MCP tools
   };
-  /** Command + args to open the real TUI in a PTY, resuming a session if given. */
-  terminalCommand(opts: TerminalOptions): { file: string; args: string[] };
+  /**
+   * Command + args to open the real TUI in a PTY, resuming a session if given,
+   * and any environment variables it needs on top of the agents' own.
+   */
+  terminalCommand(opts: TerminalOptions): { file: string; args: string[]; env?: Record<string, string> };
   /** Why the terminal can't open now, if it can't. Checked before chat hands its session over. */
   terminalBlocked?(): string | undefined;
   start(opts: StartOptions): Promise<AgentSession>;
@@ -72,6 +75,8 @@ export interface EngineInfo {
 
 export interface TerminalOptions {
   cwd: string;
+  /** Folders it works in besides cwd: a workspace agent's worktrees of attached repos. */
+  addDirs?: string[];
   sessionId?: string;
   /** The agent's model and permission mode, for engines whose TUI would otherwise use the person's own defaults. */
   model?: string;
@@ -81,6 +86,8 @@ export interface TerminalOptions {
 export interface StartOptions {
   agentId: string;
   cwd: string; // room folder or the agent's worktree
+  /** Folders it works in besides cwd: a workspace agent's worktrees of attached repos. */
+  addDirs?: string[];
   model?: string;
   /** How hard it thinks, for engines that take it. Unset: the model's default. */
   effort?: EffortLevel;

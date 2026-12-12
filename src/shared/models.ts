@@ -51,19 +51,48 @@ export interface Agent {
   /** Its own git worktree and branch, for agents in repo rooms. */
   worktreePath: string | null;
   branch: string | null;
+  /**
+   * Its worktrees of a workspace room's attached repos, made before its session
+   * starts. Includes one of a repo detached since, while it has uncommitted changes.
+   */
+  repoWorktrees: RepoWorktree[];
   permissionMode: PermissionMode;
   createdAt: number;
   archivedAt: number | null;
 }
 
+export interface RepoWorktree {
+  /** The repo, as the room's `repos` names it. */
+  repo: string;
+  path: string;
+}
+
+/** Every worktree the agent works in: its own (repo rooms), then those of attached repos. */
+export function agentWorktrees(agent: Pick<Agent, 'worktreePath' | 'repoWorktrees'>): string[] {
+  return [...(agent.worktreePath ? [agent.worktreePath] : []), ...agent.repoWorktrees.map((w) => w.path)];
+}
+
 /**
  * Where an open permission request would act: the agent's folder, and the file
- * the tool names, relative to that folder (null when outside it) and whether
- * it exists yet.
+ * the tool names and whether it exists yet.
  */
 export interface PermissionContext {
   cwd: string | null;
-  file: { path: string; relative: string | null; exists: boolean } | null;
+  file: {
+    path: string;
+    /**
+     * Within the agent's folder, or within its worktree of an attached repo
+     * (`worktreeOf`, that repo's folder name); null when in neither.
+     */
+    relative: string | null;
+    worktreeOf?: string;
+    /**
+     * In an attached repo's own folder (the person's checkout), not its
+     * worktree of it: that repo's folder name. May be within its folder too.
+     */
+    checkoutOf?: string;
+    exists: boolean;
+  } | null;
 }
 
 /** A message waiting in the majordomo's queue. `from` is null for the person's own. */
