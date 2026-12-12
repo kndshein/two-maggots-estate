@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.17.0 — The Majordomo reads every agent's chat, agent names are never reused, and worktrees that don't collide
+
+- **The Majordomo reads every agent's chat.** Its new `read_chat` tool reads any agent's chat as it's stored, including what you wrote to the agent yourself, without writing to the chat or interrupting the agent. It reads archived agents too, and its own chat from earlier sessions, so a fresh Majordomo session looks there instead of asking you.
+  - It gives the latest messages first and can page further back. Tool calls fold into one line unless it asks for them one by one. The latest message is cut at 6,000 characters, older ones at 2,000, and each read stops at 16,000; reading one message by itself gives it whole, up to 40,000.
+  - It can search one chat or every chat, newest first. It matches what was written, not text that only appears in a tool's hidden input or the app's own labels.
+  - A turn that only reads a room's chats doesn't count as about that room on its page, so it doesn't change the room's latest message or clear its **Waiting on you**.
+  - `list_agents` shows when you last wrote to each agent, and the Majordomo is told which agents you wrote to directly since its last reply.
+- **Agents are told apart by id, and names are never reused.** A new agent can't take a name any agent has had, archived ones included, nor one held by queued work; only names from a removed room come free again. **New agent** says so if you type a used name (in any case), and keeps the form open. The Majordomo's tool cards now store the ids of the agents and rooms each call was about, and older turns are filled in once on update, so an old name always points at the right agent. The Majordomo still calls agents by name when talking to you.
+- **Where new names come from.** Every agent the app names itself takes the next unused name from its built-in list of plant names, then from 100 standby names that Claude Haiku makes up ahead of time in the same style. Standby names are kept across restarts and topped up in the background, only on a Claude subscription login, never API billing. Making an agent waits on Haiku only when no standby name is left; if that fails too (offline, say), it fails with a plain error saying to try again in a few minutes, while the app keeps retrying (after 1 minute, doubling up to 30, and at once when Claude signs in). The Majordomo no longer makes up names, though it can still pass one you asked for.
+- **A plan always goes to two planners.** Before asking either, a plan gets both: a free agent of the room's crew, or a name for a new one. If either can't be had, the whole plan fails with that same retryable error: neither planner is asked and nothing counts toward the room's limit. An engine that isn't ready still lets the plan go to the other, saying so, as before.
+- **Worktrees don't collide.** All of a repo's worktrees share its git folder, where git fails rather than waits on a lock. Now:
+  - The app adds, switches and removes a room's worktrees one at a time, so agents made or switched at once no longer fail on each other, and two hand-outs at once no longer give new agents the same name.
+  - Checking an agent's worktree for changes no longer touches its index, so an agent's commit at that moment no longer fails with "index.lock exists".
+  - If two agents are switched to the same issue's branch at once, the second says the first already works on it.
+  - Switching to an issue's branch that's on GitHub takes one fetch instead of two, and the branch always tracks its remote branch, even when git's config was busy.
+  - The remote's default branch is found more reliably: an `origin/HEAD` pointing at a deleted branch is skipped, and a branch like `main/sub` is no longer taken for `main`.
+
 ## 0.16.0 — A page for each room, the Majordomo's latest message about it, and agents' questions as questions
 
 - **A page for each room.** Click a room's name in the sidebar (or pick it in **Ctrl+K**) to open its page. It shows what's **Waiting on you** in the room, then its issues:
