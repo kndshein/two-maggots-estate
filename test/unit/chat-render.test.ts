@@ -102,13 +102,102 @@ describe('Markdown in chat', () => {
     expect(html).toContain('[image: a cat]');
   });
 
-  it('opens links outside the app and drops script links', () => {
-    expect(md('[docs](https://example.com)')).toContain(
-      '<a href="https://example.com" target="_blank" rel="noreferrer">docs</a>',
+  const link = (href: string, text = href) =>
+    `<a href="${href}" target="_blank" rel="noreferrer">${text}</a>`;
+
+  it('opens http and https links outside the app, in all three forms', () => {
+    expect(md('[docs](https://example.com)')).toContain(link('https://example.com/', 'docs'));
+    expect(md('[app](http://localhost:4321/a)')).toContain(link('http://localhost:4321/a', 'app'));
+    expect(md('see <http://localhost:4321/b> now')).toContain(link('http://localhost:4321/b'));
+    expect(md('see http://example.com/c now')).toContain(link('http://example.com/c'));
+    expect(md('see www.example.com now')).toContain(link('http://www.example.com/', 'www.example.com'));
+    expect(md('see http://127.0.0.1:3000/x now')).toContain(link('http://127.0.0.1:3000/x'));
+    expect(md('[upper](HTTPS://Example.com/Path)')).toContain(link('https://example.com/Path', 'upper'));
+    expect(md('[v6](http://[::1]:4321/a)')).toContain(link('http://[::1]:4321/a', 'v6'));
+    expect(md('see <http://[::1]:4321/b> now')).toContain(link('http://[::1]:4321/b'));
+    expect(md('[v6](http://me@[::1]:4321/c)')).toContain(link('http://me@[::1]:4321/c', 'v6'));
+    // What shows as the link is what opens, not the loose form the page would resolve against itself.
+    expect(md('[loose](http:example.com/x)')).toContain(link('http://example.com/x', 'loose'));
+  });
+
+  it('links bare localhost URLs, [::1] included', () => {
+    expect(md('open http://localhost:4321/x now')).toContain(link('http://localhost:4321/x'));
+    expect(md('open https://localhost:4321/x now')).toContain(link('https://localhost:4321/x'));
+    expect(md('open http://[::1]:4321/x now')).toContain(link('http://[::1]:4321/x'));
+    expect(md('open HTTPS://[::1]/x now')).toContain(link('https://[::1]/x', 'HTTPS://[::1]/x'));
+    expect(md('http://localhost')).toContain(link('http://localhost/', 'http://localhost'));
+    expect(md('http://[::1]')).toContain(link('http://[::1]/', 'http://[::1]'));
+    expect(md('at http://localhost:4321/a/b?q=1&r=2#top.')).toContain(
+      link('http://localhost:4321/a/b?q=1&amp;r=2#top'),
     );
-    expect(md('[x](javascript:alert(1))')).not.toContain('javascript:');
-    // Only https links can open; others are plain text rather than dead links.
-    expect(md('[site](http://example.com)')).not.toContain('<a');
-    expect(md('[site](http://example.com)')).toContain('site');
+    expect(md('at http://[::1]:4321/a/b?q=1&r=2#top.')).toContain(
+      link('http://[::1]:4321/a/b?q=1&amp;r=2#top'),
+    );
+  });
+
+  it('leaves trailing punctuation and unbalanced brackets out of a bare localhost link', () => {
+    for (const host of ['localhost', '[::1]']) {
+      const url = `http://${host}:4321/x`;
+      expect(md(`Open ${url}.`)).toContain(`${link(url)}.`);
+      expect(md(`Open ${url}, then`)).toContain(`${link(url)}, then`);
+      expect(md(`Is it ${url}?!`)).toContain(`${link(url)}?!`);
+      expect(md(`(see ${url})`)).toContain(`(see ${link(url)})`);
+      expect(md(`see ${url}/wiki/a_(b) ok`)).toContain(link(`${url}/wiki/a_(b)`));
+      expect(md(`"${url}"`)).toContain(`&quot;${link(url)}&quot;`);
+      expect(md(`see ${url}]`)).toContain(`${link(url)}]`);
+      expect(md(`see ${url}&b;`)).toContain(`${link(url)}&amp;b;`);
+      expect(md(`*${url}*`)).toContain(`<em>${link(url)}</em>`);
+    }
+  });
+
+  it('leaves a trailing character reference out of a bare localhost link', () => {
+    // Only localhost: [::1]'s plugin sees text after `&amp;` is already decoded to `&`.
+    expect(md('see http://localhost:4321/x&amp;.')).toContain(`${link('http://localhost:4321/x')}&amp;.`);
+  });
+
+  it('links only real bare [::1] URLs', () => {
+    for (const text of [
+      'see http://[::1]x now',
+      'see http://[::1]:x now',
+      'see xhttp://[::1]/ now',
+      'see http://[::2]/ now',
+    ]) {
+      expect(md(text), text).not.toContain('<a');
+    }
+  });
+
+  it('shows a standalone autolink paragraph as a link, not as escaped HTML', () => {
+    expect(md('<http://localhost:4321/x>')).toBe(
+      `<div class="md"><p>${link('http://localhost:4321/x')}</p></div>`,
+    );
+  });
+
+  it('keeps URLs in code as code', () => {
+    expect(md('run `curl http://localhost:4321/x`')).toContain('<code>curl http://localhost:4321/x</code>');
+    expect(md('run `curl http://[::1]:4321/x`')).toContain('<code>curl http://[::1]:4321/x</code>');
+    expect(md('```\nhttp://localhost:4321/x\nhttp://[::1]:4321/x\nhttps://example.com\n```')).not.toContain(
+      '<a',
+    );
+    // Already a link: not linked again inside its label.
+    expect(md('[http://[::1]:4321/x](http://localhost:4321/y)')).toBe(
+      `<div class="md"><p>${link('http://localhost:4321/y', 'http://[::1]:4321/x')}</p></div>`,
+    );
+  });
+
+  it('shows links of other schemes as plain text rather than dead links', () => {
+    for (const text of [
+      '[x](javascript:alert(1))',
+      '[x](file:///C:/Windows/win.ini)',
+      '[x](ftp://example.com/a)',
+      '[x](mailto:a@example.com)',
+      'mail a@example.com',
+      'Co-Authored-By: Claude <noreply@anthropic.com>',
+      '[x](vscode://file/C:/a)',
+    ]) {
+      const html = md(text);
+      expect(html, text).not.toContain('<a');
+      expect(html, text).not.toContain('javascript:');
+    }
+    expect(md('[site](ftp://example.com)')).toContain('site');
   });
 });

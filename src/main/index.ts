@@ -10,6 +10,7 @@ import { carryOverLegacyData, LEGACY_DIR_NAME } from './legacy-data';
 import { appUserModelId } from './app-id';
 import { startUpdates } from './updates';
 import { linearSecrets } from './linear-secrets';
+import { externalLink } from '../shared/links';
 
 app.setAppUserModelId(appUserModelId(app.isPackaged));
 
@@ -45,7 +46,9 @@ function createWindow(): BrowserWindow {
 
   // Links open in the person's browser, never inside the app.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('https://')) void shell.openExternal(url);
+    const link = externalLink(url);
+    if (link)
+      shell.openExternal(link).catch((err) => console.error('[estate] could not open link', link, err));
     return { action: 'deny' };
   });
   win.webContents.on('will-navigate', (e, url) => {
