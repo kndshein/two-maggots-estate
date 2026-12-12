@@ -76,6 +76,11 @@ export class NamePool {
     return names[i];
   }
 
+  /** Puts back a name taken (take) but not given, unless the pool has filled up since. */
+  giveBack(name: string): void {
+    if (this.list().length < this.size) this.deps.repo.add(this.deps.style.key, [name]);
+  }
+
   /**
    * Tops the pool up in the background, if it's short. After a failure it
    * waits for its retry, unless `now` (what failed has changed: a sign-in).
@@ -97,10 +102,12 @@ export class NamePool {
    */
   whenAny(): Promise<void> {
     if (this.list().length) return Promise.resolve();
-    const any = new Promise<void>((resolve, reject) => this.waiters.push({ resolve, reject }));
-    // Its failure reaches the waiters; the log is for the background.
-    this.refill().catch(() => undefined);
-    return any;
+    return new Promise<void>((resolve, reject) => {
+      // Told after the first batch; and by how the refill ends, as one already
+      // ending (its waiters told) may be the one shared.
+      this.waiters.push({ resolve, reject });
+      this.refill().then(resolve, reject);
+    });
   }
 
   /** Tops the pool up; one at a time (a call alongside shares it). Rejects with why it couldn't. */

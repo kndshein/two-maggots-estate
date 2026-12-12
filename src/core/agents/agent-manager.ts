@@ -87,6 +87,13 @@ const BUSY = new Set<AgentStatus>([
   'waiting_permission',
 ]);
 
+/** A name held for a new agent (AgentManager.holdName): no one else gets it until released. */
+export interface HeldName {
+  readonly name: string;
+  /** Lets it go; a standby name no agent got goes back on standby. Only the first call counts. */
+  release(): void;
+}
+
 export type TurnResult = 'success' | 'error' | 'interrupted';
 
 const MAJORDOMO_PROMPT = `You are the majordomo of Two Maggots Estate: you run a household of coding agents for the person you're talking to. Each agent works in a room (a git repo, where it gets its own worktree and branch, or a workspace folder). Agents run on Claude or Antigravity.
@@ -600,11 +607,62 @@ export class AgentManager {
     return pool;
   }
 
-  /** A free name for a new agent of the engine: the app's own next, else one on standby; none if both ran out. */
-  private pickName(engine: EngineId, opts: { queuedId?: string }): string | undefined {
+  /**
+   * A free name for a new agent of the engine: the app's own next, else one on
+   * standby (`pool`: which, to give it back unused); none if both ran out.
+   */
+  private pickName(
+    engine: EngineId,
+    opts: { queuedId?: string },
+  ): { name: string; pool?: NamePool } | undefined {
     const taken = this.takenNames(opts);
     const free = (n: string) => !taken.has(n.trim().toLowerCase());
-    return nameStyle(engine).list.find(free) ?? this.namePool(engine).take(free);
+    const own = nameStyle(engine).list.find(free);
+    if (own) return { name: own };
+    const pool = this.namePool(engine);
+    const name = pool.take(free);
+    return name ? { name, pool } : undefined;
+  }
+
+  /**
+   * Holds a free name for a new agent of the engine (pickName), waiting on a
+   * model only when none is on standby; throws if none can be had. Held, no
+   * one else gets it until it's released: create with it (which releases it),
+   * or release it unused. A plan holds a name for each planner it may make
+   * before asking either, so it never goes out to one for want of a name.
+   */
+  async holdName(engine: EngineId, opts: { queuedId?: string } = {}): Promise<HeldName> {
+    let picked = this.pickName(engine, opts);
+    if (!picked) {
+      await this.namePool(engine)
+        .whenAny()
+        .catch((err: Error) => {
+          throw new Error(noNameFree(err.message), { cause: err });
+        });
+      picked = this.pickName(engine, opts);
+      if (!picked) throw new Error(noNameFree('none of those made up were free'));
+    }
+    return this.hold(picked.name, picked.pool);
+  }
+
+  /**
+   * Marks a name as being given (takenNames), until released. Picked with no
+   * await since its check, so a create alongside can't take it too. A standby
+   * name released unused (no agent has it) goes back on standby.
+   */
+  private hold(name: string, pool?: NamePool): HeldName {
+    const key = name.toLowerCase();
+    this.naming.add(key);
+    let held = true;
+    return {
+      name,
+      release: () => {
+        if (!held) return;
+        held = false;
+        this.naming.delete(key);
+        if (pool && !this.nameTaken(name)) pool.giveBack(name);
+      },
+    };
   }
 
   /** Names (lower case) a new agent can't have, and why (see nameTaken). */
@@ -624,43 +682,32 @@ export class AgentManager {
 
   /**
    * Creates an agent; in a repo room it gets its own worktree and branch.
-   * Without a name it gets the app's next free one (pickName), waiting on a
-   * model only when none is on standby. `queuedId`: the queued work it's made
-   * for, whose name it may take.
+   * Without a name it gets the app's next free one (holdName), or `held`, one
+   * held for it, which it releases either way. `queuedId`: the queued work
+   * it's made for, whose name it may take.
    */
   async create(
     input: { roomId: string; name?: string; model?: string; engine?: EngineId },
-    opts: { queuedId?: string } = {},
+    opts: { queuedId?: string; held?: HeldName } = {},
   ): Promise<Agent> {
-    const engine = input.engine ?? 'claude';
-    if (!this.deps.engines[engine]) throw new Error(`${engine} isn't available.`);
-    const gone = () => new Error('That room no longer exists.');
-    // Before picking too, so a standby name isn't spent on it.
-    if (!this.deps.rooms.get(input.roomId)) throw gone();
-    let name = input.name?.trim();
-    if (name) {
-      const taken = this.nameTaken(name, opts);
-      if (taken) throw new Error(taken);
-    } else {
-      name = this.pickName(engine, opts);
-      if (!name) {
-        await this.namePool(engine)
-          .whenAny()
-          .catch((err: Error) => {
-            throw new Error(noNameFree(err.message), { cause: err });
-          });
-        name = this.pickName(engine, opts);
-        if (!name) throw new Error(noNameFree('none of those made up were free'));
-      }
-    }
-    // Again after any wait for a name. A picked name lost here, or to a failed
-    // worktree, is harmless: never given, and the pool tops up.
-    const room = this.deps.rooms.get(input.roomId);
-    if (!room) throw gone();
-    // Checked or picked with no await since, and held until it's in the database, so a create alongside can't take it too.
-    const key = name.toLowerCase();
-    this.naming.add(key);
+    let held = opts.held;
     try {
+      const engine = input.engine ?? 'claude';
+      if (!this.deps.engines[engine]) throw new Error(`${engine} isn't available.`);
+      const gone = () => new Error('That room no longer exists.');
+      // Before picking too, so it doesn't wait on a model for nothing.
+      if (!this.deps.rooms.get(input.roomId)) throw gone();
+      const typed = input.name?.trim();
+      if (!held && typed) {
+        const taken = this.nameTaken(typed, opts);
+        if (taken) throw new Error(taken);
+        held = this.hold(typed);
+      }
+      held ??= await this.holdName(engine, opts);
+      const { name } = held;
+      // Again after any wait for a name.
+      const room = this.deps.rooms.get(input.roomId);
+      if (!room) throw gone();
       const worktree =
         room.kind === 'repo' && this.deps.worktreesDir
           ? await addWorktree({
@@ -681,7 +728,8 @@ export class AgentManager {
       this.publishAgents();
       return this.requireAgent(agent.id);
     } finally {
-      this.naming.delete(key);
+      // Its name is the agent's now; if it wasn't made, a standby name goes back.
+      held?.release();
     }
   }
 

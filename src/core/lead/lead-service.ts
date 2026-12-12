@@ -37,6 +37,7 @@ import {
   APP_SENDER,
   MAJORDOMO_NAME,
   type AgentManager,
+  type HeldName,
   type OpenPermission,
   type TurnResult,
 } from '../agents/agent-manager';
@@ -197,6 +198,19 @@ interface CheckOpts {
   tasks?: number;
   /** The majordomo's tool call it's for: notes the agents and room it acts on. */
   call?: ToolCall;
+  /** A plan's planner, got before any was asked (askAll): used instead of finding one. */
+  planner?: CrewPick;
+}
+
+/**
+ * Who does a task for a room (crewAgent): a free agent of its crew, claimed,
+ * or a new one, counted toward the crew until `making` is called, and its
+ * name if already held.
+ */
+interface CrewPick {
+  agent?: Agent;
+  making?: () => void;
+  held?: HeldName;
 }
 
 interface Checked {
@@ -1219,16 +1233,31 @@ export class LeadService {
     try {
       // For the room, not an agent: a free one of its crew (claimed), else a new one while it's short.
       // What it counts as stays a new task's (countedAs without it): it was picked, not asked for.
+      let held: HeldName | undefined;
       if (!existing && !name) {
-        ({ agent: existing, making } = await this.crewAgent(ok.room as Room, ok.engine, {
+        ({
+          agent: existing,
+          making,
+          held,
+        } = opts.planner ??
+        (await this.crewAgent(ok.room as Room, ok.engine, {
           issue: args.issue,
           work: ok.phase === 'work',
-        }));
+        })));
+        // A planner picked before the plan's other waits: it may have been given something since, or archived.
+        const picked = opts.planner?.agent;
+        if (picked) {
+          const why = this.deps.agents.get(picked.id)
+            ? this.notFree(picked, this.queuedFor(), true)
+            : 'archived';
+          if (why) throw new Error(`${picked.name} is ${why} now.`);
+        }
         this.checkGoalAgents(ok.goalId, existing, opts.queued?.id);
       }
-      return await this.handOver(args, { ...ok, existing, queued: opts.queued, call: opts.call });
+      return await this.handOver(args, { ...ok, existing, held, queued: opts.queued, call: opts.call });
     } finally {
-      if (existing) this.claimed.delete(existing.id);
+      // A plan's planner is the plan's to let go (askAll): another hand-out may claim it after this one.
+      if (existing && existing !== opts.planner?.agent) this.claimed.delete(existing.id);
       making?.();
       release?.();
     }
@@ -1560,17 +1589,17 @@ export class LeadService {
 
   private async handOver(
     args: DelegateArgs,
-    ctx: Checked & { queued?: QueuedWork; call?: ToolCall },
+    ctx: Checked & { queued?: QueuedWork; call?: ToolCall; held?: HeldName },
   ): Promise<string> {
     const { agents, repos } = this.deps;
     const { phase, engine, lead, room, existing, goalId } = ctx;
     const queuedId = ctx.queued?.id;
-    // No name: create picks one (and holds it), so a hand-out alongside gets another.
+    // No name: create picks one (and holds it), so a hand-out alongside gets another; or takes the one held for it.
     let worker =
       existing ??
       (await agents.create(
         { roomId: (room as Room).id, ...(args.name?.trim() ? { name: args.name } : {}), engine },
-        { queuedId },
+        { queuedId, held: ctx.held },
       ));
     ctx.call?.about({ agentIds: [worker.id] });
     // Work on an issue happens on Linear's branch for it.
@@ -1724,32 +1753,50 @@ export class LeadService {
     asked: () => void,
     opts: CheckOpts,
   ): Promise<void> {
-    for (const engine of AVAILABLE_ENGINES) {
-      const ready = this.deps.agents.engines().find((e) => e.id === engine);
-      if (!ready?.ready) {
-        out.push(
-          `${ready?.name ?? engine} isn't ready (${ready?.detail ?? 'not set up'}), so it isn't planning.`,
-        );
-        continue;
+    const planners = new Map<EngineId, { name: string; planner: CrewPick }>();
+    try {
+      for (const engine of AVAILABLE_ENGINES) {
+        const ready = this.deps.agents.engines().find((e) => e.id === engine);
+        if (!ready?.ready) {
+          out.push(
+            `${ready?.name ?? engine} isn't ready (${ready?.detail ?? 'not set up'}), so it isn't planning.`,
+          );
+          continue;
+        }
+        try {
+          // For the room: a free crew agent of the engine plans it, else a new one.
+          planners.set(engine, {
+            name: ready.name,
+            planner: await this.crewAgent(room, engine, { issue: args.issue, work: false }),
+          });
+        } catch (err) {
+          out.push(`${ready.name} couldn't be asked: ${(err as Error).message}`);
+        }
       }
-      try {
-        out.push(
-          // For the room: a free crew agent of the engine plans it (dispatch).
-          await this.dispatch(
-            {
-              task: args.task,
-              room: room.id,
-              engine,
-              phase: 'plan',
-              issue: args.issue,
-              planGroup,
-            },
-            opts,
-          ),
-        );
-        asked();
-      } catch (err) {
-        out.push(`${ready.name} couldn't be asked: ${(err as Error).message}`);
+      // Every new planner's name before any is asked: with one missing (offline,
+      // none on standby) the whole plan fails, rather than go out to one planner.
+      for (const [engine, { planner }] of planners) {
+        if (!planner.agent) planner.held = await this.deps.agents.holdName(engine);
+      }
+      for (const [engine, { name, planner }] of planners) {
+        try {
+          out.push(
+            await this.dispatch(
+              { task: args.task, room: room.id, engine, phase: 'plan', issue: args.issue, planGroup },
+              { ...opts, planner },
+            ),
+          );
+          asked();
+        } catch (err) {
+          out.push(`${name} couldn't be asked: ${(err as Error).message}`);
+        }
+      }
+    } finally {
+      // Any not used: an agent not given the plan, or a name no agent got.
+      for (const { planner } of planners.values()) {
+        if (planner.agent) this.claimed.delete(planner.agent.id);
+        planner.making?.();
+        planner.held?.release();
       }
     }
   }
@@ -1776,7 +1823,11 @@ export class LeadService {
   private startMaking(room: Room, engine: EngineId): () => void {
     const key = `${room.id}:${engine}`;
     this.making.set(key, (this.making.get(key) ?? 0) + 1);
+    let counted = true;
+    // Once only: a plan's planner is let go by its hand-out and by the plan (askAll).
     return () => {
+      if (!counted) return;
+      counted = false;
       const n = (this.making.get(key) ?? 1) - 1;
       if (n > 0) this.making.set(key, n);
       else this.making.delete(key);
@@ -1853,7 +1904,7 @@ export class LeadService {
     room: Room,
     engine: EngineId,
     task: { issue?: IssueRef; work: boolean },
-  ): Promise<{ agent?: Agent; making?: () => void }> {
+  ): Promise<CrewPick> {
     const dirty = new Map<string, string>();
     for (const a of this.freeCrew(room, engine, task.issue, task.work)) {
       // Taken or archived meanwhile, while an earlier one's changes were checked.

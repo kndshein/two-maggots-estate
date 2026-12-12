@@ -40,6 +40,10 @@ describe('plan first, then Claude works', () => {
   let answer: string;
   /** What the majordomo's replies compared plans for (Needs-you hears this). */
   let comparing: string[];
+  let nameModel: ReturnType<typeof fakeNameModel>;
+  /** Asks of the name model wait on it; `asking`: one is waiting or done. */
+  let modelGate: Promise<void>;
+  let asking: boolean;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'estate-plan-'));
@@ -48,6 +52,9 @@ describe('plan first, then Claude works', () => {
     agyReady = true;
     answer = 'Go with Pip.';
     comparing = [];
+    nameModel = fakeNameModel();
+    modelGate = Promise.resolve();
+    asking = false;
     const rooms = new RoomRegistry(repos.rooms);
     rooms.createWorkspaceRoom({ path: join(dir, 'garden'), name: 'Garden' });
     agents = new AgentManager({
@@ -63,7 +70,14 @@ describe('plan first, then Claude works', () => {
           ? { ok: false, detail: 'Not signed in.' }
           : { ok: true, detail: 'ok' },
       leadDir: join(dir, 'majordomo'),
-      names: { ask: fakeNameModel().ask, size: 2 },
+      names: {
+        ask: async (prompt, system) => {
+          asking = true;
+          await modelGate;
+          return nameModel.ask(prompt, system);
+        },
+        size: 2,
+      },
     });
     lead = new LeadService({
       agents,
@@ -230,6 +244,52 @@ describe('plan first, then Claude works', () => {
     expect(call.ids).toEqual({
       roomIds: [garden.id],
       agentIds: [worker('claude').id, worker('antigravity').id],
+    });
+  });
+
+  describe('with the app’s own names all used, offline, and one name on standby', () => {
+    let garden: string;
+    beforeEach(() => {
+      garden = repos.rooms.list()[0]!.id;
+      for (const name of AGENT_NAMES)
+        repos.agents.archive(repos.agents.create({ roomId: garden, name, engine: 'claude' }).id);
+      repos.namePool.add('plants', ['Quillwort']);
+      nameModel.fail = new Error('fetch failed');
+    });
+
+    it('fails the whole plan when a planner can’t get a name, asking neither and counting nothing', async () => {
+      await expect(lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE })).rejects.toThrow(
+        /^No name is free for a new agent: .*\(fetch failed\)/,
+      );
+      expect(agents.list().filter((a) => a.role !== 'lead')).toEqual([]);
+      expect(repos.delegations.list({})).toEqual([]);
+      expect(repos.delegations.issuesInFlight(garden)).toEqual([]);
+      // The name held for the first planner is back on standby for next time.
+      expect(repos.namePool.list('plants')).toEqual(['Quillwort']);
+    });
+
+    it('still plans with free crew agents, which need no name', async () => {
+      repos.agents.create({ roomId: garden, name: 'Quillwort', engine: 'claude' });
+      repos.agents.create({ roomId: garden, name: 'Sundew', engine: 'antigravity' });
+      const out = await lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE });
+      expect(out).toMatch(/Asked for a plan from Quillwort \(Fake engine\)/);
+      expect(out).toMatch(/Asked for a plan from Sundew \(Antigravity\)/);
+    });
+
+    it('doesn’t hand the plan to a crew agent archived while the other planner’s name was being made', async () => {
+      repos.namePool.remove('plants', ['Quillwort']);
+      nameModel.fail = undefined;
+      const crew = repos.agents.create({ roomId: garden, name: 'Quillwort', engine: 'claude' });
+      let openGate = () => undefined as void;
+      modelGate = new Promise((r) => (openGate = r));
+      const plan = lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE });
+      await until(() => asking);
+      await agents.archive(crew.id);
+      openGate();
+      const out = await plan;
+      expect(out).toMatch(/Fake engine couldn't be asked: Quillwort is archived now\./);
+      expect(out).toMatch(/Asked for a plan from Made[a-z]+ \(Antigravity\)/);
+      expect(repos.delegations.list({}).map((d) => d.workerAgentId)).toEqual([worker('antigravity').id]);
     });
   });
 
