@@ -261,6 +261,11 @@ async function appMcp(tools: AppTool[]): Promise<AppMcp> {
   };
 }
 
+/** For the app's quick one-off asks (quickReply): the cheapest model that does them well. */
+export const QUICK_MODEL = 'haiku';
+/** A quick ask that takes longer than this has gone wrong. */
+const QUICK_TIMEOUT_MS = 60_000;
+
 async function sdkQuery(): Promise<QueryFn> {
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
   return (params) => sdk.query(params);
@@ -313,6 +318,60 @@ export class ClaudeEngine implements EngineInfo {
     const args = ['--permission-mode', opts.permissionMode ?? DEFAULT_PERMISSION_MODE];
     if (opts.sessionId) args.push('--resume', opts.sessionId);
     return { file: this.resolved ?? 'claude', args };
+  }
+
+  /**
+   * One reply from a small model, with no tools, no settings files and nothing
+   * saved: for the app's own small asks (standby names, NamePool). Runs on the
+   * person's login like the agents (buildAgentEnv), never API billing; the
+   * caller checks that login is a subscription first, as for agents.
+   * `signal` stops it.
+   */
+  async quickReply(prompt: string, system: string, signal?: AbortSignal): Promise<string> {
+    const query = this.deps.query ?? (await sdkQuery());
+    const executable = this.deps.query ? null : await this.resolveExecutable();
+    if (!this.deps.query && !executable) throw new Error('the Claude Code CLI isn’t installed');
+    const abort = new AbortController();
+    let late = false;
+    const timer = setTimeout(() => {
+      late = true;
+      abort.abort();
+    }, QUICK_TIMEOUT_MS);
+    timer.unref?.();
+    const stop = () => abort.abort();
+    if (signal?.aborted) stop();
+    signal?.addEventListener('abort', stop, { once: true });
+    const options: Options = {
+      model: QUICK_MODEL,
+      systemPrompt: system,
+      tools: [],
+      maxTurns: 1,
+      persistSession: false,
+      settingSources: [],
+      env: buildAgentEnv(),
+      abortController: abort,
+      spawnClaudeCodeProcess: this.deps.spawn ?? spawnCli,
+    };
+    if (executable) options.pathToClaudeCodeExecutable = executable;
+    async function* ask(): AsyncGenerator<SDKUserMessage> {
+      yield { type: 'user', message: { role: 'user', content: prompt }, parent_tool_use_id: null };
+    }
+    try {
+      for await (const m of query({ prompt: ask(), options })) {
+        if (m.type !== 'result') continue;
+        if (m.subtype === 'success' && !m.is_error) return m.result;
+        throw new Error(`the model couldn’t answer (${m.subtype === 'success' ? m.result : m.subtype})`);
+      }
+      throw new Error('the model ended without answering');
+    } catch (err) {
+      if (late) throw new Error(`the model took over ${QUICK_TIMEOUT_MS / 1000} seconds`, { cause: err });
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+      // Ends the CLI if it's still running.
+      abort.abort();
+    }
   }
 
   async start(opts: StartOptions): Promise<AgentSession> {

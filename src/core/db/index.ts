@@ -1101,6 +1101,36 @@ export class DevServerRepo {
   }
 }
 
+/** Standby names for new agents, per kind of name (NameStyle.key), oldest first. */
+export class NamePoolRepo {
+  constructor(private readonly db: Db) {}
+
+  list(style: string): string[] {
+    return (
+      this.db
+        .prepare('SELECT name FROM name_pool WHERE style = ? ORDER BY added_at, rowid')
+        .all(style) as Array<{
+        name: string;
+      }>
+    ).map((r) => r.name);
+  }
+
+  /** Adds those not already there (case aside); returns how many were. */
+  add(style: string, names: string[], at = Date.now()): number {
+    const insert = this.db.prepare(
+      'INSERT OR IGNORE INTO name_pool (style, name, added_at) VALUES (?, ?, ?)',
+    );
+    return this.db.transaction(() => names.reduce((n, name) => n + insert.run(style, name, at).changes, 0))();
+  }
+
+  remove(style: string, names: string[]): void {
+    const del = this.db.prepare('DELETE FROM name_pool WHERE style = ? AND name = ?');
+    this.db.transaction(() => {
+      for (const name of names) del.run(style, name);
+    })();
+  }
+}
+
 export interface Repos {
   db: Db;
   devServers: DevServerRepo;
@@ -1108,6 +1138,7 @@ export interface Repos {
   delegations: DelegationRepo;
   issueTime: IssueTimeRepo;
   workQueue: WorkQueueRepo;
+  namePool: NamePoolRepo;
   rooms: RoomRepo;
   agents: AgentRepo;
   messages: MessageRepo;
@@ -1122,6 +1153,7 @@ export function createRepos(db: Db): Repos {
     delegations: new DelegationRepo(db),
     issueTime: new IssueTimeRepo(db),
     workQueue: new WorkQueueRepo(db),
+    namePool: new NamePoolRepo(db),
     needsYou: new NeedsYouRepo(db),
     rooms: new RoomRepo(db),
     agents: new AgentRepo(db),

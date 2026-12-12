@@ -14,7 +14,8 @@ import { DEFAULT_ENGINE_CAP, type EffortLevel } from '../../shared/settings';
 import { hasAnswers, withAnswers } from '../../shared/questions';
 import { toolFile } from '../../shared/tool-input';
 import { chatEntries, clip } from './chat-text';
-import { AGENT_NAMES } from './names';
+import { NamePool, type NamePoolDeps } from './name-pool';
+import { nameStyle } from './names';
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
@@ -63,6 +64,14 @@ interface LiveAgent {
 
 export const MAJORDOMO_NAME = 'Majordomo';
 
+/** Every source of names came up empty: plain, and says it sorts itself out. */
+function noNameFree(why: string): string {
+  return (
+    `No name is free for a new agent: the app's own have all been used, none are on standby, and making more failed (${why}). ` +
+    'Names are never reused, so it can’t be made yet. The app keeps trying to make more by itself: try again in a few minutes.'
+  );
+}
+
 /** Between messages that go to the majordomo as one turn. */
 const TOGETHER = '\n\n---\n\n';
 
@@ -98,7 +107,6 @@ Linear and Harvest (the person's rules are in their CLAUDE.md):
 Agents and rooms:
 - Use list_rooms and list_agents to see what there is.
 - Talking to the person, call agents by name, never by id. A new agent never gets a name any agent has had, so a name means one agent (only some older ones share a name: the app then asks for the id).
-- The app names the agents it makes from its own list. When that runs out, plan, delegate or start_queued refuses and asks you to make up names: make up short ones (plants, like the others) that no agent has had, and pass them as names.
 - Rooms have a limit on issues in flight, and plan and delegate queue what would go over it. When the app tells you about queued work, do what its message says.
 - Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. Split big goals across agents when the parts are independent.
 - Don't poll: you get a message when an agent finishes (or all plans are in), with its answer (or each plan), whole unless it says it was cut.
@@ -169,6 +177,8 @@ export interface AgentManagerDeps {
   leadDir?: string;
   /** The majordomo's model and effort (the person's settings); unset: the defaults. */
   leadConfig?: () => { model?: string; effort?: EffortLevel };
+  /** Making up standby names once the app's own run out (NamePool); tests set a small pool and short waits. */
+  names?: Pick<NamePoolDeps, 'ask' | 'size' | 'retryMs'>;
 }
 
 function callEach<A extends unknown[]>(listeners: Array<(...args: A) => void>, ...args: A): void {
@@ -235,6 +245,8 @@ export class AgentManager {
   private pumps = new Set<Promise<void>>();
   /** Names (lower case) of agents being made: not in the database until their worktree is made. */
   private naming = new Set<string>();
+  /** Standby names, one pool per kind of name (nameStyle). */
+  private pools = new Map<string, NamePool>();
   private closing = false;
 
   constructor(private readonly deps: AgentManagerDeps) {}
@@ -562,10 +574,37 @@ export class AgentManager {
     return null;
   }
 
-  /** The app's own names for new agents still free (nameTaken), in order. */
-  freeNames(opts: { queuedId?: string } = {}): string[] {
+  /**
+   * Starts filling every engine's standby names (NamePool), so they're ready
+   * before they're needed; at once, even if a failed try is waiting to retry.
+   */
+  warmNames(): void {
+    for (const engine of Object.keys(this.deps.engines) as EngineId[])
+      this.namePool(engine).refillSoon({ now: true });
+  }
+
+  /** The standby names for an engine's kind of name, made on first use. */
+  private namePool(engine: EngineId): NamePool {
+    const style = nameStyle(engine);
+    let pool = this.pools.get(style.key);
+    if (!pool) {
+      pool = new NamePool({
+        repo: this.deps.repos.namePool,
+        style,
+        ...this.deps.names,
+        taken: () => new Set(this.takenNames({}).keys()),
+        log: (m) => console.warn(`[estate] ${m}`),
+      });
+      this.pools.set(style.key, pool);
+    }
+    return pool;
+  }
+
+  /** A free name for a new agent of the engine: the app's own next, else one on standby; none if both ran out. */
+  private pickName(engine: EngineId, opts: { queuedId?: string }): string | undefined {
     const taken = this.takenNames(opts);
-    return AGENT_NAMES.filter((n) => !taken.has(n.toLowerCase()));
+    const free = (n: string) => !taken.has(n.trim().toLowerCase());
+    return nameStyle(engine).list.find(free) ?? this.namePool(engine).take(free);
   }
 
   /** Names (lower case) a new agent can't have, and why (see nameTaken). */
@@ -574,9 +613,8 @@ export class AgentManager {
     const taken = new Map<string, 'agent' | 'making' | 'queued'>();
     for (const q of repos.workQueue.list()) {
       if (q.id === opts.queuedId) continue;
-      for (const n of [...(q.args.names ?? []), ...(q.args.tool === 'plan' ? [] : [q.args.name ?? ''])]) {
-        if (n.trim()) taken.set(n.trim().toLowerCase(), 'queued');
-      }
+      const n = q.args.tool === 'plan' ? '' : (q.args.name?.trim() ?? '');
+      if (n) taken.set(n.toLowerCase(), 'queued');
     }
     for (const n of this.naming) taken.set(n, 'making');
     taken.set(MAJORDOMO_NAME.toLowerCase(), 'agent');
@@ -586,20 +624,40 @@ export class AgentManager {
 
   /**
    * Creates an agent; in a repo room it gets its own worktree and branch.
-   * `queuedId`: the queued work it's made for, whose names it may take.
+   * Without a name it gets the app's next free one (pickName), waiting on a
+   * model only when none is on standby. `queuedId`: the queued work it's made
+   * for, whose name it may take.
    */
   async create(
-    input: { roomId: string; name: string; model?: string; engine?: EngineId },
+    input: { roomId: string; name?: string; model?: string; engine?: EngineId },
     opts: { queuedId?: string } = {},
   ): Promise<Agent> {
-    const room = this.deps.rooms.get(input.roomId);
-    if (!room) throw new Error('That room no longer exists.');
     const engine = input.engine ?? 'claude';
     if (!this.deps.engines[engine]) throw new Error(`${engine} isn't available.`);
-    const name = input.name.trim();
-    const taken = this.nameTaken(name, opts);
-    if (taken) throw new Error(taken);
-    // Held from the check (no await between) until it's in the database, so a create alongside can't take it too.
+    const gone = () => new Error('That room no longer exists.');
+    // Before picking too, so a standby name isn't spent on it.
+    if (!this.deps.rooms.get(input.roomId)) throw gone();
+    let name = input.name?.trim();
+    if (name) {
+      const taken = this.nameTaken(name, opts);
+      if (taken) throw new Error(taken);
+    } else {
+      name = this.pickName(engine, opts);
+      if (!name) {
+        await this.namePool(engine)
+          .whenAny()
+          .catch((err: Error) => {
+            throw new Error(noNameFree(err.message), { cause: err });
+          });
+        name = this.pickName(engine, opts);
+        if (!name) throw new Error(noNameFree('none of those made up were free'));
+      }
+    }
+    // Again after any wait for a name. A picked name lost here, or to a failed
+    // worktree, is harmless: never given, and the pool tops up.
+    const room = this.deps.rooms.get(input.roomId);
+    if (!room) throw gone();
+    // Checked or picked with no await since, and held until it's in the database, so a create alongside can't take it too.
     const key = name.toLowerCase();
     this.naming.add(key);
     try {
@@ -1049,6 +1107,7 @@ export class AgentManager {
   async shutdown(): Promise<void> {
     this.closing = true;
     this.queue = [];
+    for (const pool of this.pools.values()) pool.close();
     const lead = this.lead();
     for (const h of this.held.splice(0)) {
       // The person's words aren't lost: they stay in the chat, marked unsent.

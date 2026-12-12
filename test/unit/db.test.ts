@@ -44,6 +44,7 @@ describe('database', () => {
       { name: '014_room_linear_source.sql' },
       { name: '015_messages_by_time.sql' },
       { name: '016_agent_ids.sql' },
+      { name: '017_name_pool.sql' },
     ]);
   });
 

@@ -14,6 +14,7 @@ import { FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 import { toolCall } from '../fakes/tool-call';
 import { AGENT_NAMES } from '../../src/core/agents/names';
+import { fakeNameModel } from '../fakes/fake-names';
 
 async function until(pred: () => boolean, ms = 3000): Promise<void> {
   const end = Date.now() + ms;
@@ -62,6 +63,7 @@ describe('plan first, then Claude works', () => {
           ? { ok: false, detail: 'Not signed in.' }
           : { ok: true, detail: 'ok' },
       leadDir: join(dir, 'majordomo'),
+      names: { ask: fakeNameModel().ask, size: 2 },
     });
     lead = new LeadService({
       agents,
@@ -212,25 +214,19 @@ describe('plan first, then Claude works', () => {
     );
   });
 
-  it('asks for names for the planners it has to make once the app’s own run out, before asking anyone', async () => {
+  it('names the planners it makes from standby once the app’s own run out, made up when none are left', async () => {
     const garden = repos.rooms.list()[0]!;
     for (const name of AGENT_NAMES)
       repos.agents.archive(repos.agents.create({ roomId: garden.id, name, engine: 'claude' }).id);
-    await expect(lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE })).rejects.toThrow(
-      /Make up 2 names no agent has had .* passing them as names\./,
-    );
-    // One that's taken doesn't count toward them.
-    await expect(
-      lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE, names: ['Quillwort', 'pip'] }),
-    ).rejects.toThrow(/Make up 2 names/);
-    expect(agents.list().filter((a) => a.role !== 'lead')).toEqual([]);
+    // One on standby (and one given since, passed over): the other planner's is made up.
+    repos.namePool.add('plants', ['Pip', 'Quillwort']);
     const call = toolCall();
     const out = await lead
       .tools()
       .find((t) => t.name === 'plan')!
-      .run({ room: 'Garden', task: 'Add a footer', issue: ISSUE, names: ['Quillwort', 'Mossbell'] }, call);
+      .run({ room: 'Garden', task: 'Add a footer', issue: ISSUE }, call);
     expect(out).toMatch(/Asked for a plan from Quillwort \(Fake engine\)/);
-    expect(out).toMatch(/Asked for a plan from Mossbell \(Antigravity\)/);
+    expect(out).toMatch(/Asked for a plan from Made[a-z]+ \(Antigravity\)/);
     expect(call.ids).toEqual({
       roomIds: [garden.id],
       agentIds: [worker('claude').id, worker('antigravity').id],

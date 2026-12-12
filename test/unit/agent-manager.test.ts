@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AgentManager } from '../../src/core/agents/agent-manager';
 import { AGENT_NAMES } from '../../src/core/agents/names';
+import { fakeNameModel, madeUpName } from '../fakes/fake-names';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import type { LoginStatus } from '../../src/core/engines/types';
 import { EventHub } from '../../src/core/events/event-hub';
@@ -60,8 +61,7 @@ describe('AgentManager', () => {
     expect(events.at(-1)).toMatchObject({ type: 'agents-changed' });
   });
 
-  it('never gives a name twice, archived agents and the majordomo’s included, and names from its list in order', async () => {
-    expect(manager.freeNames().slice(0, 2)).toEqual(['Pip', 'Moss']);
+  it('never gives a name twice, archived agents and the majordomo’s included', async () => {
     const pip = await manager.create({ roomId, name: '  Pip ' });
     expect(pip.name).toBe('Pip');
     await manager.archive(pip.id);
@@ -69,9 +69,115 @@ describe('AgentManager', () => {
       'An agent has already been called "pIP", and names are never reused: pick another.',
     );
     await expect(manager.create({ roomId, name: 'MAJORDOMO' })).rejects.toThrow(/never reused/);
-    await expect(manager.create({ roomId, name: '   ' })).rejects.toThrow('An agent needs a name.');
-    expect(manager.freeNames()).toEqual(AGENT_NAMES.filter((n) => n !== 'Pip'));
     expect(manager.nameTaken('Quillwort')).toBeNull();
+    // Blank is no name: it gets the app's next.
+    expect((await manager.create({ roomId, name: '   ' })).name).toBe('Moss');
+  });
+
+  describe('names it picks', () => {
+    let model: ReturnType<typeof fakeNameModel>;
+    const managers: AgentManager[] = [];
+    const named = (names: AgentManager['deps']['names'] = {}) => {
+      const m = new AgentManager({
+        repos,
+        rooms: new RoomRegistry(repos.rooms),
+        hub,
+        engines: { claude: engine },
+        loginStatus: () => login,
+        names: { ask: model.ask, size: 3, ...names },
+      });
+      managers.push(m);
+      return m;
+    };
+    /** As if every one of the app's own names had been given. */
+    const useUpList = () => {
+      for (const name of AGENT_NAMES)
+        if (!repos.agents.list({ includeArchived: true }).some((a) => a.name === name))
+          repos.agents.archive(repos.agents.create({ roomId, name, engine: 'claude' }).id);
+    };
+
+    beforeEach(() => {
+      model = fakeNameModel();
+    });
+
+    afterEach(async () => {
+      for (const m of managers.splice(0)) await m.shutdown();
+    });
+
+    it('takes the app’s own in order, then standby names, then makes more, never one taken', async () => {
+      const m = named();
+      expect((await m.create({ roomId })).name).toBe('Pip');
+      await m.create({ roomId, name: 'Moss' });
+      expect((await m.create({ roomId })).name).toBe('Fern');
+      expect(model.asks).toEqual([]);
+      useUpList();
+      // None on standby yet: it waits for the model this once.
+      expect((await m.create({ roomId })).name).toBe(madeUpName(0));
+      await until(() => repos.namePool.list('plants').length === 3);
+      // On standby, but given by hand meanwhile: passed over for the next.
+      await m.create({ roomId, name: madeUpName(1) });
+      expect((await m.create({ roomId })).name).toBe(madeUpName(2));
+      expect(repos.namePool.list('plants')).not.toContain(madeUpName(1));
+    });
+
+    it('gives agents made at once different names, from standby or made up', async () => {
+      const m = named();
+      useUpList();
+      const fresh = await Promise.all([m.create({ roomId }), m.create({ roomId }), m.create({ roomId })]);
+      expect(new Set(fresh.map((a) => a.name)).size).toBe(3);
+      await until(() => repos.namePool.list('plants').length === 3);
+      const more = await Promise.all([m.create({ roomId }), m.create({ roomId }), m.create({ roomId })]);
+      expect(new Set([...fresh, ...more].map((a) => a.name)).size).toBe(6);
+    });
+
+    it('fills standby names at startup and keeps them across a restart', async () => {
+      named().warmNames();
+      await until(() => repos.namePool.list('plants').length === 3);
+      const waiting = repos.namePool.list('plants');
+      const asked = model.asks.length;
+      useUpList();
+      const after = named({ ask: undefined });
+      expect((await after.create({ roomId })).name).toBe(waiting[0]);
+      expect(model.asks.length).toBe(asked);
+    });
+
+    it('says plainly when no name can be had, and keeps trying to make more', async () => {
+      let online = false;
+      model = fakeNameModel((count, call) => {
+        if (!online) throw new Error('fetch failed');
+        return [madeUpName(call * 10), madeUpName(call * 10 + 1), madeUpName(call * 10 + 2)].slice(0, count);
+      });
+      const m = named({ retryMs: { first: 20, max: 20 } });
+      useUpList();
+      const before = repos.agents.list({ includeArchived: true }).length;
+      await expect(m.create({ roomId })).rejects.toThrow(
+        "No name is free for a new agent: the app's own have all been used, none are on standby, and making more failed (fetch failed). Names are never reused, so it can’t be made yet. The app keeps trying to make more by itself: try again in a few minutes.",
+      );
+      expect(repos.agents.list({ includeArchived: true })).toHaveLength(before);
+      online = true;
+      await until(() => repos.namePool.list('plants').length === 3);
+      expect((await m.create({ roomId })).name).toMatch(/^Made/);
+    });
+
+    it('makes the agent once the first names come, even if making the rest fails', async () => {
+      model = fakeNameModel((_count, call) => {
+        if (call > 0) throw new Error('fetch failed');
+        return [madeUpName(0)];
+      });
+      const m = named({ retryMs: { first: 60_000, max: 60_000 } });
+      useUpList();
+      expect((await m.create({ roomId })).name).toBe(madeUpName(0));
+    });
+
+    it('without a model, says so once the app’s own and the standby ones run out', async () => {
+      const m = named({ ask: undefined });
+      useUpList();
+      await expect(m.create({ roomId })).rejects.toThrow(
+        /making more failed \(nothing is set up to make them up\)/,
+      );
+      // A name given by hand still works.
+      expect((await m.create({ roomId, name: 'Quillwort' })).name).toBe('Quillwort');
+    });
   });
 
   it('starts a session in the room folder and persists the chat', async () => {

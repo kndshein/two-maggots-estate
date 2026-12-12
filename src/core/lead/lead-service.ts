@@ -74,21 +74,6 @@ export const BACKGROUND_WAKE_MS = 5_000;
 /** How a task ended. */
 type EndedStatus = Exclude<Delegation['status'], 'running'>;
 
-/**
- * Why no new agent can be made: the app's names have run out. `need`: how many
- * agents the hand-out has to make.
- */
-const noNames = (need: number) =>
-  `The app's own names for new agents have all been used, and names are never reused, so ${need === 1 ? 'the new agent this needs has no name' : `the ${need} new agents this needs have none`}. Make up ${need === 1 ? 'a name' : `${need} names`} no agent has had (short, like a plant's) and try again, passing ${need === 1 ? 'it' : 'them'} as names.`;
-
-const NAMES_INPUT = z
-  .array(z.string().trim().min(1).max(80))
-  .max(AVAILABLE_ENGINES.length)
-  .optional()
-  .describe(
-    'Names for agents the app has to make, used only once its own have run out (it says so). Each must be one no agent has had.',
-  );
-
 /** The agent queued work is for, if one. */
 const agentOf = (q: QueuedWork): string | undefined => (q.args.tool === 'plan' ? undefined : q.args.agent);
 
@@ -199,8 +184,6 @@ interface DelegateArgs {
   direct?: boolean;
   /** Set by `plan` for the agents it asks together. */
   planGroup?: string;
-  /** Names the majordomo gave for agents the app has to make (unlike `name`, still the room's crew), once its own run out. */
-  names?: string[];
 }
 
 interface CheckOpts {
@@ -370,15 +353,9 @@ export class LeadService {
             .boolean()
             .optional()
             .describe('Start it anyway in a full room: only when the person asks for that in chat.'),
-          names: NAMES_INPUT,
         },
         run: async (a, call) =>
-          this.startQueued(String(a.queuedId), {
-            by: 'majordomo',
-            anyway: a.force === true,
-            names: a.names as string[] | undefined,
-            call,
-          }),
+          this.startQueued(String(a.queuedId), { by: 'majordomo', anyway: a.force === true, call }),
       },
       {
         name: 'move_queued',
@@ -433,7 +410,6 @@ export class LeadService {
           task: z.string().min(1).max(20_000).describe('What to plan, with enough context to do it alone.'),
           room: z.string().max(200).describe('Room id or name.'),
           issue: issueInput,
-          names: NAMES_INPUT,
         },
         run: async (a, call) => this.plan(a as Parameters<LeadService['plan']>[0], { call }),
       },
@@ -452,7 +428,6 @@ export class LeadService {
             .describe(
               'Makes a new agent with this name: only when the person asks for one. Names are never reused: it must be one no agent has had.',
             ),
-          names: NAMES_INPUT,
           engine: z
             .enum(AVAILABLE_ENGINES)
             .optional()
@@ -936,7 +911,7 @@ export class LeadService {
    */
   async startQueued(
     id: string,
-    opts: { by: 'person' | 'majordomo' | 'app'; anyway?: boolean; names?: string[]; call?: ToolCall },
+    opts: { by: 'person' | 'majordomo' | 'app'; anyway?: boolean; call?: ToolCall },
   ): Promise<string> {
     const { agents, repos } = this.deps;
     const q = repos.workQueue.get(id);
@@ -951,19 +926,8 @@ export class LeadService {
       const how = { goalId: q.args.goalId, queued: q, anyway: opts.anyway, call: opts.call };
       out =
         q.args.tool === 'plan'
-          ? await this.plan(
-              {
-                task: q.args.task,
-                room: q.roomId,
-                issue: q.args.issue,
-                names: [...(q.args.names ?? []), ...(opts.names ?? [])],
-              },
-              how,
-            )
-          : await this.dispatch(
-              { ...this.argsOf(q.roomId, q.args), names: [...(q.args.names ?? []), ...(opts.names ?? [])] },
-              how,
-            );
+          ? await this.plan({ task: q.args.task, room: q.roomId, issue: q.args.issue }, how)
+          : await this.dispatch(this.argsOf(q.roomId, q.args), how);
       // Its queue changed: the majordomo hears about what's next now, even if it heard of it before.
       this.announced.delete(q.roomId);
     } finally {
@@ -1231,7 +1195,6 @@ export class LeadService {
           task: args.task,
           ...(ok.existing ? { agent: ok.existing.id } : {}),
           ...(name ? { name } : {}),
-          ...(args.names?.length ? { names: args.names } : {}),
           engine: ok.engine,
           ...(ok.phase === 'plan' ? { phase: 'plan' as const } : {}),
           ...(args.issue ? { issue: args.issue } : {}),
@@ -1565,7 +1528,6 @@ export class LeadService {
       room: roomId,
       agent: a.agent,
       name: a.name,
-      names: a.names,
       engine: a.engine,
       phase: a.phase ?? 'work',
       issue: a.issue,
@@ -1603,15 +1565,11 @@ export class LeadService {
     const { agents, repos } = this.deps;
     const { phase, engine, lead, room, existing, goalId } = ctx;
     const queuedId = ctx.queued?.id;
-    // Picked and taken with no await between (create holds it), so a hand-out alongside picks another.
+    // No name: create picks one (and holds it), so a hand-out alongside gets another.
     let worker =
       existing ??
       (await agents.create(
-        {
-          roomId: (room as Room).id,
-          name: args.name?.trim() || this.newName(args.names, queuedId),
-          engine,
-        },
+        { roomId: (room as Room).id, ...(args.name?.trim() ? { name: args.name } : {}), engine },
         { queuedId },
       ));
     ctx.call?.about({ agentIds: [worker.id] });
@@ -1703,10 +1661,7 @@ export class LeadService {
    * Asks a Claude and an Antigravity agent in the room to plan the task, each
    * on its own: free agents of its crew (crewAgent).
    */
-  async plan(
-    args: { task: string; room: string; issue?: IssueRef; names?: string[] },
-    opts: CheckOpts = {},
-  ): Promise<string> {
+  async plan(args: { task: string; room: string; issue?: IssueRef }, opts: CheckOpts = {}): Promise<string> {
     const room = this.findRoom(args.room);
     opts.call?.about({ roomIds: [room.id] });
     const planGroup = randomUUID();
@@ -1733,17 +1688,11 @@ export class LeadService {
           tool: 'plan',
           task: args.task,
           ...(args.issue ? { issue: args.issue } : {}),
-          ...(args.names?.length ? { names: args.names } : {}),
           goalId: opts.goalId ?? (lead ? this.goalId(lead.id) : 'none'),
         },
         { room, who: 'planners', full: wait === 'full' },
       );
     }
-    // Before anyone is asked, so a round doesn't go out with one planner of two.
-    // Best-effort: names aren't held until each planner is made, so two plans racing for the
-    // last free names can leave one short partway (askAll then reports what it couldn't ask).
-    const short = this.namesShort(room, args.issue, args.names, opts.queued?.id);
-    if (short) throw new Error(short);
     const starts = this.starts(room, args.issue);
     const out: string[] = [];
     let asked = 0;
@@ -1768,7 +1717,7 @@ export class LeadService {
   }
 
   private async askAll(
-    args: { task: string; issue?: IssueRef; names?: string[] },
+    args: { task: string; issue?: IssueRef },
     room: Room,
     planGroup: string,
     out: string[],
@@ -1794,7 +1743,6 @@ export class LeadService {
               phase: 'plan',
               issue: args.issue,
               planGroup,
-              names: args.names,
             },
             opts,
           ),
@@ -1930,45 +1878,6 @@ export class LeadService {
     if (why) throw new Error(why);
     // Counted from now, with no await between: a hand-out alongside sees the crew this one makes.
     return { making: this.startMaking(room, engine) };
-  }
-
-  /**
-   * Why a plan round in the room can't name the planners it has to make (the
-   * ready engines with no crew agent free, where one may be added), or null.
-   */
-  private namesShort(
-    room: Room,
-    issue: IssueRef | undefined,
-    spare: string[] | undefined,
-    queuedId: string | undefined,
-  ): string | null {
-    const need = this.deps.agents
-      .engines()
-      .filter((e) => e.ready && (AVAILABLE_ENGINES as readonly EngineId[]).includes(e.id))
-      .filter(
-        (e) => !this.freeCrew(room, e.id, issue, false).length && this.noCrewFree(room, e.id) === null,
-      ).length;
-    if (!need) return null;
-    const free = new Set(
-      [...this.deps.agents.freeNames({ queuedId }), ...this.spareFree(spare, queuedId)].map((n) =>
-        n.toLowerCase(),
-      ),
-    );
-    return free.size >= need ? null : noNames(need);
-  }
-
-  /** The majordomo's spare names no agent has (nameTaken). */
-  private spareFree(spare: string[] | undefined, queuedId: string | undefined): string[] {
-    return (spare ?? [])
-      .map((n) => n.trim())
-      .filter((n) => n && !this.deps.agents.nameTaken(n, { queuedId }));
-  }
-
-  /** A new agent's name: the app's own next free one, else one the majordomo gave; throws if none is free. */
-  private newName(spare: string[] | undefined, queuedId: string | undefined): string {
-    const name = this.deps.agents.freeNames({ queuedId })[0] ?? this.spareFree(spare, queuedId)[0];
-    if (!name) throw new Error(noNames(1));
-    return name;
   }
 
   /**

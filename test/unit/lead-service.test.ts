@@ -16,6 +16,7 @@ import { fakeAcpAgent } from '../fakes/fake-acp-agent';
 import { FAKE_PROMPTS, FAKE_QUESTIONS, FAKE_REVIEWER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 import { toolCall } from '../fakes/tool-call';
+import { fakeNameModel, madeUpName } from '../fakes/fake-names';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
   const end = Date.now() + ms;
@@ -56,6 +57,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       engines: { claude: engine },
       loginStatus: () => ({ ok: loginOk, detail: loginOk ? 'ok' : 'logged out' }),
       leadDir: join(dir, 'majordomo'),
+      names: { ask: fakeNameModel().ask, size: 2 },
     });
     checkEveryMs = 60_000;
     wakeMs = 30;
@@ -433,7 +435,7 @@ describe('LeadService (the majordomo’s tools)', () => {
         .find((t) => t.name === name)!
         .run(args, call);
 
-    it('never reuses a name, and asks the majordomo for one once the app’s own run out', async () => {
+    it('never reuses a name, and once the app’s own run out names agents from standby, made up when none are', async () => {
       const pip = await agents.create({ roomId: workshop.id, name: 'Pip' });
       await agents.archive(pip.id);
       await expect(
@@ -445,22 +447,18 @@ describe('LeadService (the majordomo’s tools)', () => {
       for (const name of AGENT_NAMES.slice(1)) {
         repos.agents.archive(repos.agents.create({ roomId: workshop.id, name, engine: 'claude' }).id);
       }
-      await expect(run('delegate', { direct: true, room: 'Garden', task: PROMPTS.hello })).rejects.toThrow(
-        /Make up a name no agent has had .* passing it as names\./,
-      );
-      expect(lead.listAgents()).toEqual([]);
-      // A name already had is passed over; the first unused one names the crew agent.
-      const out = await run('delegate', {
-        direct: true,
-        room: 'Garden',
-        names: ['pip', 'Quillwort'],
-        task: PROMPTS.hello,
-      });
+      // None on standby yet: made up then and there.
+      const out = await run('delegate', { direct: true, room: 'Garden', task: PROMPTS.hello });
       await until(() => lead.check(delegationId(out)).status === 'done');
-      expect(lead.listAgents().map((a) => a.name)).toEqual(['Quillwort']);
-      // It's the room's crew, so the next task goes to it instead of asking for another name.
+      expect(lead.listAgents().map((a) => a.name)).toEqual([madeUpName(0)]);
+      // It's the room's crew, so the next task goes to it instead of a new agent.
       const again = await run('delegate', { direct: true, room: 'Garden', task: PROMPTS.hello });
-      expect(lead.check(delegationId(again)).agent).toBe('Quillwort');
+      expect(lead.check(delegationId(again)).agent).toBe(madeUpName(0));
+      // A new agent elsewhere gets the next on standby.
+      await until(() => repos.namePool.list('plants').length === 2);
+      const next = repos.namePool.list('plants')[0];
+      const there = await run('delegate', { direct: true, room: 'Workshop', task: PROMPTS.hello });
+      expect(lead.check(delegationId(there)).agent).toBe(next);
     });
 
     it('notes the ids of the agents and rooms each call is about', async () => {

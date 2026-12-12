@@ -259,11 +259,13 @@ describe.skipIf(!hasGit)('worktrees', () => {
 
     it('refuses a name while an agent with it is still being made', async () => {
       const made = manager.create({ roomId, name: 'Pip' });
-      expect(manager.freeNames()[0]).toBe('Moss');
       await expect(manager.create({ roomId, name: ' pip ' })).rejects.toThrow(/"pip" is being made/);
+      // One the app names itself passes it over too.
+      const next = manager.create({ roomId });
       await made;
       await expect(manager.create({ roomId, name: 'PIP' })).rejects.toThrow(/already been called "PIP"/);
-      expect(manager.list().map((a) => a.name)).toEqual(['Pip']);
+      expect((await next).name).toBe('Moss');
+      expect(manager.list().map((a) => a.name)).toEqual(['Pip', 'Moss']);
     });
 
     it("checks for changes without rewriting the worktree's index (a commit there would find it locked)", async () => {

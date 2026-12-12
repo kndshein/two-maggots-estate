@@ -280,8 +280,6 @@ export type QueuedArgs =
       agent?: string;
       /** The new agent's name, when the majordomo gave one. Counts as taken while it waits. */
       name?: string;
-      /** Names the majordomo gave for a new crew agent, once the app's own ran out. Count as taken while it waits. */
-      names?: string[];
       engine: EngineId;
       /** Absent: work. */
       phase?: Delegation['phase'];
@@ -291,8 +289,7 @@ export type QueuedArgs =
       /** The goal it was handed out under (the person's message then). */
       goalId: string;
     }
-  /** `names`: names the majordomo gave for planners the app has to make. Count as taken while it waits. */
-  | { tool: 'plan'; task: string; issue?: IssueRef; names?: string[]; goalId: string };
+  | { tool: 'plan'; task: string; issue?: IssueRef; goalId: string };
 
 /** Work (or a plan) waiting for space in its room's limit on issues in flight. */
 export interface QueuedWork {
