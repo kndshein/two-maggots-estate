@@ -1,4 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
+// @ts-expect-error: node-pty ships no types for this file; it's the function its Windows agent joins arguments with.
+import { argsToCommandLine } from 'node-pty/lib/windowsPtyAgent';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -155,5 +158,32 @@ describe('ptyCommand', () => {
       file: 'claude',
       args: ['--resume', 'x'],
     });
+  });
+});
+
+describe.runIf(process.platform === 'win32')('the terminal’s command line on Windows', () => {
+  // As node-pty joins it (its own function), then as the program reads it back.
+  const argvFrom = (file: string, args: string[]) => {
+    const cmd = ptyCommand(file, args, 'win32');
+    const line = (argsToCommandLine(cmd.file, cmd.args) as string).slice(
+      argsToCommandLine(cmd.file, []).length + 1,
+    );
+    const out = spawnSync(cmd.file, [line], {
+      windowsVerbatimArguments: true,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    return JSON.parse(out.stdout) as string[];
+  };
+  const dir = 'C:\\Users\\Some One\\AppData\\Roaming\\Two Maggots Estate\\worktrees\\r1\\pip\\my api';
+  // `--` so node leaves --add-dir to the script, as claude would take it.
+  const args = ['-e', 'console.log(JSON.stringify(process.argv.slice(1)))', '--', '--add-dir', dir];
+
+  it('keeps a folder with spaces as one argument, for an executable run directly', () => {
+    expect(argvFrom(process.execPath, args)).toEqual(['--add-dir', dir]);
+  });
+
+  it('and for a script run through cmd.exe', () => {
+    expect(argvFrom('node', args)).toEqual(['--add-dir', dir]);
   });
 });

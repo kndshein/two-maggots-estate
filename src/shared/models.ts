@@ -51,9 +51,25 @@ export interface Agent {
   /** Its own git worktree and branch, for agents in repo rooms. */
   worktreePath: string | null;
   branch: string | null;
+  /**
+   * Its worktrees of a workspace room's attached repos, made before its session
+   * starts. Includes one of a repo detached since, while it has uncommitted changes.
+   */
+  repoWorktrees: RepoWorktree[];
   permissionMode: PermissionMode;
   createdAt: number;
   archivedAt: number | null;
+}
+
+export interface RepoWorktree {
+  /** The repo, as the room's `repos` names it. */
+  repo: string;
+  path: string;
+}
+
+/** Every worktree the agent works in: its own (repo rooms), then those of attached repos. */
+export function agentWorktrees(agent: Pick<Agent, 'worktreePath' | 'repoWorktrees'>): string[] {
+  return [...(agent.worktreePath ? [agent.worktreePath] : []), ...agent.repoWorktrees.map((w) => w.path)];
 }
 
 /**

@@ -46,10 +46,11 @@ import type { Repos } from '../db';
 import type { DevServerService } from '../dev/dev-servers';
 import type { AppTool, EngineId, ToolCall } from '../engines/types';
 import { AVAILABLE_ENGINES } from '../../shared/agent-events';
-import type { RoomRegistry } from '../rooms/room-registry';
-import { uncommittedFiles } from '../rooms/worktrees';
+import { isAttached, type RoomRegistry } from '../rooms/room-registry';
+import { agentUncommitted, currentBranch, readableRepoWorktrees, uncommittedFiles } from '../rooms/worktrees';
 import {
   inFlightKey,
+  agentWorktrees,
   type Agent,
   type ChatMessage,
   type Decision,
@@ -1862,6 +1863,9 @@ export class LeadService {
       fallback = used.note;
       if (worker.branch === args.issue.branch) {
         branchNote = `\n\nYour worktree is now on the branch "${worker.branch}", Linear's branch for ${args.issue.id}.${fallback ? ` ${fallback} Once it can be reached, merge in any work the remote has on it before you push.` : ''}`;
+      } else if (!worker.worktreePath && agents.roomOf(worker)?.repos.length) {
+        // A workspace agent switches its attached repos' worktrees itself (ME-90).
+        branchNote = `\n\nLinear's branch for ${args.issue.id} is "${args.issue.branch}": switch to it in each of your worktrees of the room's attached repos you change.`;
       }
     }
 
@@ -2165,13 +2169,13 @@ export class LeadService {
       // Taken or archived meanwhile, while an earlier one's changes were checked.
       if (!this.deps.agents.get(a.id) || this.notFree(a, this.queuedFor())) continue;
       const branch = task.work ? task.issue?.branch : undefined;
-      if (!branch || !a.worktreePath || a.branch === branch) {
+      if (!branch || !agentWorktrees(a).length || a.branch === branch) {
         this.claimed.add(a.id);
         return { agent: a };
       }
       // Held while its changes are checked, so no other hand-out takes it.
       this.claimed.add(a.id);
-      const files = await uncommittedFiles(a.worktreePath).catch(() => null);
+      const files = await this.switchBlockers(a, room, branch).catch(() => null);
       // It may have been given something else meanwhile (the person wrote to it, say), or archived.
       if (files?.length === 0 && this.deps.agents.get(a.id) && !this.notFree(a, this.queuedFor(), true)) {
         return { agent: a };
@@ -2184,6 +2188,21 @@ export class LeadService {
     if (why) throw new Error(why);
     // Counted from now, with no await between: a hand-out alongside sees the crew this one makes.
     return { making: this.startMaking(room, engine) };
+  }
+
+  /**
+   * Uncommitted files in the worktrees the agent would switch to `branch`: its
+   * own, or a workspace agent's worktrees of attached repos not on it yet (one
+   * of a repo detached since stays only for its changes, and isn't switched).
+   */
+  private async switchBlockers(a: Agent, room: Room, branch: string): Promise<string[]> {
+    if (a.worktreePath) return uncommittedFiles(a.worktreePath);
+    const lists = await Promise.all(
+      readableRepoWorktrees(a)
+        .filter((w) => isAttached(room, w.repo))
+        .map(async (w) => ((await currentBranch(w.path)) === branch ? [] : uncommittedFiles(w.path))),
+    );
+    return lists.flat();
   }
 
   /**
@@ -2316,9 +2335,8 @@ export class LeadService {
           : (d.resultText ?? (worker ? this.deps.agents.lastReply(worker.id) : null)),
       branch: worker?.branch ?? null,
       worktree: worker?.worktreePath ?? null,
-      uncommittedFiles: worker?.worktreePath
-        ? await uncommittedFiles(worker.worktreePath).catch(() => [])
-        : [],
+      ...(worker?.repoWorktrees.length ? { repoWorktrees: worker.repoWorktrees } : {}),
+      uncommittedFiles: worker ? await agentUncommitted(worker).catch(() => []) : [],
     };
   }
 

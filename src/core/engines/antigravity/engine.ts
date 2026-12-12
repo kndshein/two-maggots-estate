@@ -62,6 +62,16 @@ export const ANTIGRAVITY_FLAVOUR: Omit<AcpFlavour, 'handshakeTimeoutMs'> = {
   signInHint: SIGN_IN,
 };
 
+/** agy takes extra workspace folders per process, for both `agy acp` and the TUI. */
+function addDirArgs(addDirs: string[] | undefined): string[] {
+  return (addDirs ?? []).flatMap((dir) => ['--add-dir', dir]);
+}
+
+/** How `agy acp` is started for a session. */
+export function acpArgs(opts: Pick<StartOptions, 'addDirs'>): string[] {
+  return ['acp', '--disable-telemetry', ...addDirArgs(opts.addDirs)];
+}
+
 export class AntigravityEngine implements EngineInfo {
   readonly id = 'antigravity' as const;
   readonly displayName = 'Antigravity';
@@ -122,6 +132,7 @@ export class AntigravityEngine implements EngineInfo {
       '--settings',
       JSON.stringify({ agentMode: TERMINAL_MODE[opts.permissionMode ?? DEFAULT_PERMISSION_MODE] }),
     ];
+    args.push(...addDirArgs(opts.addDirs));
     if (opts.model) args.push('--model', opts.model);
     if (opts.sessionId) args.push('--conversation', opts.sessionId);
     return { file: this.resolved ?? 'agy', args };
@@ -137,7 +148,7 @@ export class AntigravityEngine implements EngineInfo {
     } else {
       const exe = await this.resolveExecutable();
       if (!exe) throw new Error(`Antigravity CLI (agy) not found on PATH. ${SIGN_IN}`);
-      transport = processTransport(exe, ['acp', '--disable-telemetry'], {
+      transport = processTransport(exe, acpArgs(opts), {
         cwd: opts.cwd,
         env: buildAgentEnv(),
         stopTimeoutMs: this.deps.stopTimeoutMs ?? 5_000,

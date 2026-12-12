@@ -16,7 +16,7 @@
 import { APP_SENDER, type AgentManager } from '../agents/agent-manager';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
-import { uncommittedFiles } from '../rooms/worktrees';
+import { agentUncommitted } from '../rooms/worktrees';
 import type { AppEvent } from '../../shared/ipc';
 import type {
   Agent,
@@ -542,7 +542,7 @@ export class NeedsYouService {
       this.spare(crew, roomId)
         .flatMap((g) => g.agents)
         .map(async (a) => {
-          const files = a.worktreePath ? await uncommittedFiles(a.worktreePath).catch(() => null) : [];
+          const files = await agentUncommitted(a).catch(() => null);
           if (files?.length !== 0) dirty.add(a.id);
           checked.add(a.id);
         }),

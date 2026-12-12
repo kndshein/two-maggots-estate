@@ -2,6 +2,7 @@
 // the cleanup moments, never on a timer.
 
 import { execFile } from 'node:child_process';
+import { agentWorktrees, type Agent } from '../../shared/models';
 
 export interface ProcessInfo {
   pid: number;
@@ -162,9 +163,15 @@ export function runsFrom(p: ProcessInfo, dir: string): boolean {
   return d.length > 0 && norm(p.commandLine).includes(`${d}/`);
 }
 
+/** Whether the process runs from any of the agent's worktrees (agentWorktrees). */
+export function runsFromAgent(p: ProcessInfo, agent: Pick<Agent, 'worktreePath' | 'repoWorktrees'>): boolean {
+  return agentWorktrees(agent).some((dir) => runsFrom(p, dir));
+}
+
 /**
- * Whether the text names something inside an agent's worktree under
- * `worktreesDir` (laid out room/agent/, both slugs), not just a worktree's folder.
+ * Whether the text names something below a room/agent/ folder under
+ * `worktreesDir` (both slugs), not just that folder: a file in a repo room
+ * agent's worktree, or a workspace agent's worktree of an attached repo.
  */
 function namesInside(text: string, worktreesDir: string): boolean {
   const d = `${norm(worktreesDir).replace(/\/$/, '')}/`;

@@ -5,12 +5,13 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentManager, type WorkerHooks } from '../../src/core/agents/agent-manager';
 import { createRepos, openDatabase } from '../../src/core/db';
@@ -297,6 +298,9 @@ describe.skipIf(!hasGit)('worktrees', () => {
       const a = await manager.create({ roomId, name: 'Pip' });
       await manager.archive(a.id);
       expect(existsSync(a.worktreePath!)).toBe(false);
+      // Nor the room's folder, which held only it.
+      expect(existsSync(dirname(a.worktreePath!))).toBe(false);
+      expect(existsSync(join(dir, 'worktrees'))).toBe(true);
     });
 
     describe('with worker hooks', () => {
@@ -323,6 +327,217 @@ describe.skipIf(!hasGit)('worktrees', () => {
         expect(calls).toEqual([`release ${a.id}`]);
         expect(existsSync(a.worktreePath!)).toBe(false);
       });
+    });
+  });
+
+  describe('in a workspace room with attached repos', () => {
+    let engine: FakeEngine;
+    let rooms: RoomRegistry;
+    let repos: ReturnType<typeof createRepos>;
+    let ws: string;
+    let app: string;
+    let api: string;
+
+    beforeEach(() => {
+      // Full path: rooms store folders that way (no Windows short names).
+      dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'estate-wt-')));
+      undo.push(() => removeDir(dir));
+      ws = join(dir, 'ws');
+      app = join(ws, 'app');
+      // A space, as the terminal's command line has to quote.
+      api = join(ws, 'my api');
+      cpSync(join(fixtures, 'plain', 'repo'), app, { recursive: true });
+      cpSync(join(fixtures, 'plain', 'repo'), api, { recursive: true });
+      repos = createRepos(openDatabase(':memory:'));
+      undo.push(() => repos.db.close());
+      rooms = new RoomRegistry(repos.rooms);
+      roomId = rooms.createWorkspaceRoom({ path: ws, name: 'Hall', repos: [app, api] }).id;
+      engine = new FakeEngine();
+      manager = new AgentManager({
+        repos,
+        rooms,
+        hub: new EventHub(),
+        engines: { claude: engine },
+        loginStatus: () => ({ ok: true, detail: 'ok' }),
+        worktreesDir: join(dir, 'worktrees'),
+      });
+      undo.push(() => manager.shutdown());
+    });
+
+    const wt = (agent: string, folder: string) => join(dir, 'worktrees', roomId, agent, folder);
+    const notes = (agentId: string) =>
+      repos.messages.list(agentId).flatMap((m) => (m.body.type === 'note' ? [m.body.text] : []));
+    /** Starts its session (where worktrees are brought up to date) and waits for the turn to end. */
+    async function startSession(agentId: string) {
+      const before = engine.started.length;
+      const turns = () => repos.messages.list(agentId).filter((m) => m.body.type === 'turn_end').length;
+      const ended = turns();
+      await manager.send(agentId, PROMPTS.hello);
+      await until(() => engine.started.length > before && turns() > ended && !manager.isBusy(agentId));
+      return engine.started.at(-1)!;
+    }
+
+    it('gives a workspace agent its own worktree of each attached repo when its session starts, and tells it about them', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      expect(a.worktreePath).toBeNull();
+      expect(a.repoWorktrees).toEqual([]);
+      const opts = await startSession(a.id);
+      expect(opts.cwd).toBe(ws);
+      expect(opts.addDirs).toEqual([wt('pip', 'app'), wt('pip', 'my-api')]);
+      expect(manager.get(a.id)?.repoWorktrees).toEqual([
+        { repo: app, path: wt('pip', 'app') },
+        { repo: api, path: wt('pip', 'my-api') },
+      ]);
+      expect(git(wt('pip', 'my-api'), 'branch', '--show-current').trim()).toBe('estate/pip');
+      expect(opts.systemPromptAppend).toContain(
+        `- ${wt('pip', 'app')}: your worktree of ${app}, on the branch "estate/pip"`,
+      );
+      expect(opts.systemPromptAppend).toContain(
+        "switch to the issue's branch in each of these worktrees you change",
+      );
+      // The next session reuses them.
+      await manager.stop(a.id);
+      expect((await startSession(a.id)).addDirs).toEqual([wt('pip', 'app'), wt('pip', 'my-api')]);
+    });
+
+    it('numbers a branch the repo already has (another room’s agent’s), and a folder another agent with the same name has', async () => {
+      // As a repo room's agent called Pip would have it.
+      git(app, 'branch', 'estate/pip');
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await startSession(a.id);
+      expect(git(wt('pip', 'app'), 'branch', '--show-current').trim()).toBe('estate/pip-2');
+      expect(git(wt('pip', 'my-api'), 'branch', '--show-current').trim()).toBe('estate/pip');
+      const b = await manager.create({ roomId, name: 'Pip!' });
+      expect((await startSession(b.id)).addDirs).toEqual([wt('pip', 'app-2'), wt('pip', 'my-api-2')]);
+      expect(git(wt('pip', 'app-2'), 'branch', '--show-current').trim()).toBe('estate/pip-3');
+    });
+
+    it('hands the terminal the worktrees too', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      const entered = await manager.enterTerminal(a.id);
+      expect(entered).toMatchObject({ cwd: ws, addDirs: [wt('pip', 'app'), wt('pip', 'my-api')] });
+      manager.leaveTerminal(a.id);
+    });
+
+    it('removes a clean worktree of a repo detached since, and keeps one with changes, saying so', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      const b = await manager.create({ roomId, name: 'Moss' });
+      await startSession(a.id);
+      await startSession(b.id);
+      writeFileSync(join(wt('moss', 'my-api'), 'wip.txt'), 'x');
+      rooms.update(roomId, { repos: [app] });
+      await manager.stop(a.id);
+      await manager.stop(b.id);
+      expect((await startSession(a.id)).addDirs).toEqual([wt('pip', 'app')]);
+      expect(existsSync(wt('pip', 'my-api'))).toBe(false);
+      expect(manager.get(a.id)?.repoWorktrees.map((w) => w.repo)).toEqual([app]);
+      // The branch stays, as with an archived agent's.
+      expect(git(api, 'branch', '--list', 'estate/pip').trim()).toContain('estate/pip');
+      expect(notes(a.id)).toEqual([]);
+
+      const opts = await startSession(b.id);
+      expect(opts.addDirs).toEqual([wt('moss', 'app'), wt('moss', 'my-api')]);
+      // Told it's kept for its changes, not as a repo to switch to an issue's branch.
+      const [attached, kept] = opts.systemPromptAppend!.split('no longer attached to the room');
+      expect(attached).toContain(wt('moss', 'app'));
+      expect(attached).not.toContain(wt('moss', 'my-api'));
+      expect(kept).toContain(`- ${wt('moss', 'my-api')}: your worktree of ${api}`);
+      expect(notes(b.id)).toEqual([
+        `${api} is no longer attached to Hall, but Moss's worktree of it at ${wt('moss', 'my-api')} has uncommitted changes, so it stays until it's archived, or the changes are committed or discarded.`,
+      ]);
+      expect(await manager.uncommitted(b.id)).toEqual(['my-api/wip.txt']);
+    });
+
+    it('makes again a worktree deleted outside the app', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await startSession(a.id);
+      removeDir(wt('pip', 'app'));
+      await manager.stop(a.id);
+      expect((await startSession(a.id)).addDirs?.slice().sort()).toEqual([
+        wt('pip', 'app'),
+        wt('pip', 'my-api'),
+      ]);
+      expect(git(wt('pip', 'app'), 'branch', '--show-current').trim()).toBe('estate/pip-2');
+    });
+
+    it('works without an attached repo whose folder is gone, saying so', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      removeDir(api);
+      expect((await startSession(a.id)).addDirs).toEqual([wt('pip', 'app')]);
+      expect(notes(a.id)).toEqual([
+        `${api} is attached to Hall but isn't a git repo there any more, so Pip works without it.`,
+      ]);
+      // Archiving it doesn't trip over the repo that's gone.
+      await manager.archive(a.id);
+      expect(existsSync(wt('pip', 'app'))).toBe(false);
+    });
+
+    it('archives an agent whose attached repo was deleted after its worktree was made', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await startSession(a.id);
+      removeDir(api);
+      expect(await manager.uncommitted(a.id)).toEqual([]);
+      await manager.archive(a.id);
+      expect(existsSync(wt('pip', 'app'))).toBe(false);
+      expect(repos.agents.get(a.id)?.archivedAt).toBeTruthy();
+    });
+
+    it("takes back the worktrees it made if one can't be made, and starts no session", async () => {
+      const broken = join(ws, 'broken');
+      mkdirSync(broken);
+      // Passes as a repo (it has .git), but git can't open it.
+      writeFileSync(join(broken, '.git'), 'gitdir: nowhere');
+      rooms.update(roomId, { repos: [app, broken] });
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await expect(manager.enterTerminal(a.id)).rejects.toThrow(
+        /Couldn't make a worktree of .*broken for Pip/,
+      );
+      expect(existsSync(wt('pip', 'app'))).toBe(false);
+      expect(existsSync(join(dir, 'worktrees', roomId))).toBe(false);
+      expect(existsSync(join(dir, 'worktrees'))).toBe(true);
+      expect(git(app, 'branch', '--list', 'estate/pip').trim()).toBe('');
+      expect(manager.get(a.id)?.repoWorktrees).toEqual([]);
+      expect(manager.isInTerminal(a.id)).toBe(false);
+    });
+
+    it('asks before archiving an agent with changes in any of its worktrees, then removes them all', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await startSession(a.id);
+      writeFileSync(join(wt('pip', 'app'), 'wip.txt'), 'x');
+      await expect(manager.archive(a.id)).rejects.toThrow(/uncommitted changes in 1 file/);
+      const b = await manager.create({ roomId, name: 'Moss' });
+      await startSession(b.id);
+      await manager.archive(a.id, { discardChanges: true });
+      expect(existsSync(wt('pip', 'app'))).toBe(false);
+      expect(existsSync(wt('pip', 'my-api'))).toBe(false);
+      // Its folder goes too, but not the room's, which still holds Moss's.
+      expect(existsSync(dirname(wt('pip', 'app')))).toBe(false);
+      expect(existsSync(wt('moss', 'app'))).toBe(true);
+      expect(repos.agents.get(a.id)?.repoWorktrees).toEqual([]);
+    });
+
+    it('removes the clean worktrees with the room, and keeps one with changes', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await startSession(a.id);
+      writeFileSync(join(wt('pip', 'app'), 'wip.txt'), 'x');
+      await manager.removeRoom(roomId);
+      expect(existsSync(join(wt('pip', 'app'), 'wip.txt'))).toBe(true);
+      expect(existsSync(wt('pip', 'my-api'))).toBe(false);
+    });
+
+    it('names a file in a worktree of an attached repo under the worktree folder’s name, in a permission prompt', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      const opts = await startSession(a.id);
+      const ask = (requestId: string, file_path: string) =>
+        void opts.onPermission({ requestId, tool: 'Edit', input: { file_path }, agentId: a.id });
+      ask('r1', join(wt('pip', 'my-api'), 'src', 'x.ts'));
+      ask('r2', join(ws, 'notes.md'));
+      ask('r3', join(dir, 'elsewhere.txt'));
+      expect(manager.permissionContext('r1')?.file).toMatchObject({
+        relative: join('my-api', 'src', 'x.ts'),
+      });
+      expect(manager.permissionContext('r2')?.file).toMatchObject({ relative: 'notes.md' });
+      expect(manager.permissionContext('r3')?.file).toMatchObject({ relative: null });
     });
   });
 

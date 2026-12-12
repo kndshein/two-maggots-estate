@@ -88,6 +88,7 @@ describe('database', () => {
       { name: '015_messages_by_time.sql' },
       { name: '016_agent_ids.sql' },
       { name: '017_name_pool.sql' },
+      { name: '018_agent_repo_worktrees.sql' },
     ]);
   });
 
@@ -281,6 +282,26 @@ describe('database', () => {
     expect(room.repos).toEqual(['/w/a', '/w/b']);
     const updated = repos.rooms.update(room.id, { name: 'Library', repos: ['/w/c'] });
     expect(updated).toMatchObject({ name: 'Library', repos: ['/w/c'] });
+  });
+
+  it("stores an agent's worktrees of attached repos, and drops them with the agent", () => {
+    const room = repos.rooms.create({ name: 'Hall', kind: 'workspace', path: '/w', repos: ['/w/a', '/w/b'] });
+    const agent = repos.agents.create({ roomId: room.id, name: 'Pip', engine: 'claude' });
+    expect(repos.agents.get(agent.id)?.repoWorktrees).toEqual([]);
+    repos.agents.addRepoWorktrees(agent.id, [
+      { repo: '/w/a', path: '/wt/pip/a' },
+      { repo: '/w/b', path: '/wt/pip/b' },
+    ]);
+    repos.agents.removeRepoWorktree(agent.id, '/w/a');
+    expect(repos.agents.get(agent.id)?.repoWorktrees).toEqual([{ repo: '/w/b', path: '/wt/pip/b' }]);
+    expect(repos.agents.list().find((a) => a.id === agent.id)?.repoWorktrees).toEqual([
+      { repo: '/w/b', path: '/wt/pip/b' },
+    ]);
+    // Detaching the repo leaves the row: the worktree may still have changes.
+    repos.rooms.update(room.id, { repos: [] });
+    expect(repos.agents.get(agent.id)?.repoWorktrees).toHaveLength(1);
+    repos.rooms.remove(room.id);
+    expect(repos.db.prepare('SELECT COUNT(*) AS n FROM agent_repo_worktrees').get()).toEqual({ n: 0 });
   });
 
   it("stores and clears a room's Linear source", () => {

@@ -197,7 +197,7 @@ describe('a worker’s dev-server tool', () => {
 
   it('adds the prompt line and guard only for a room that gets a server', () => {
     const room = { id: 'r', path: dir, dev: noDev } as Room;
-    const agent = { id: 'a', worktreePath: dir } as Agent;
+    const agent = { id: 'a', worktreePath: dir, repoWorktrees: [] as Agent['repoWorktrees'] } as Agent;
     const svc = {} as DevServerService;
     const none = workerSession(svc, agent, () => room);
     expect(none.prompt).toBe('');

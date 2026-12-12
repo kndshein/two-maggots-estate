@@ -99,7 +99,14 @@ describe('DevServerService', () => {
       dev: { command: null, node: null, port: null, ...dev },
     }) as Room;
   const agent = (id: string, name: string, roomId = 'r1', wt: string | null = makeWorktree(id)): Agent =>
-    ({ id, name, roomId, role: 'worker', worktreePath: wt }) as Agent;
+    ({
+      id,
+      name,
+      roomId,
+      role: 'worker',
+      worktreePath: wt,
+      repoWorktrees: [] as Agent['repoWorktrees'],
+    }) as Agent;
 
   const build = (over: Partial<DevServerDeps> = {}) =>
     new DevServerService({

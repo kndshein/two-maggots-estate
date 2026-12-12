@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { processTransport } from '../../../src/core/engines/acp/process-transport';
-import { AntigravityEngine } from '../../../src/core/engines/antigravity/engine';
+import { AntigravityEngine, acpArgs } from '../../../src/core/engines/antigravity/engine';
 import { parseUsage, unsafeSettings } from '../../../src/core/engines/antigravity/login';
 import type {
   AgentEvent,
@@ -114,6 +114,30 @@ describe('Antigravity sign-in check', () => {
     expect(engine.terminalCommand({ cwd: '.', permissionMode: 'default' }).args).toEqual([
       '--settings',
       '{"agentMode":""}',
+    ]);
+  });
+});
+
+describe('Antigravity extra folders', () => {
+  it('passes the attached repos’ worktrees to the session and the terminal', () => {
+    const dirs = ['C:\\wt\\r1\\pip\\my app', 'C:\\wt\\r1\\pip\\api'];
+    expect(acpArgs({ addDirs: dirs })).toEqual([
+      'acp',
+      '--disable-telemetry',
+      '--add-dir',
+      dirs[0],
+      '--add-dir',
+      dirs[1],
+    ]);
+    expect(acpArgs({})).toEqual(['acp', '--disable-telemetry']);
+    const engine = new AntigravityEngine({ unsafeSettings: () => undefined });
+    expect(engine.terminalCommand({ cwd: '.', addDirs: dirs }).args).toEqual([
+      '--settings',
+      '{"agentMode":"auto"}',
+      '--add-dir',
+      dirs[0],
+      '--add-dir',
+      dirs[1],
     ]);
   });
 });

@@ -15,7 +15,7 @@ import {
   describeProcess,
   descendants,
   orphansUnder,
-  runsFrom,
+  runsFromAgent,
   startsMatch,
   stopTrees,
   STOP_IT_YOURSELF,
@@ -456,7 +456,7 @@ export class DevServerService {
 
   /** The agent whose worktree a process runs from. */
   private agentRunning(p: ProcessInfo): Agent | undefined {
-    return this.deps.agents.list().find((a) => a.worktreePath && runsFrom(p, a.worktreePath));
+    return this.deps.agents.list().find((a) => runsFromAgent(p, a));
   }
 
   /** Ports other rooms have, which a side-by-side or fresh port must skip. */
