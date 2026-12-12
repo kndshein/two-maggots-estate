@@ -7,7 +7,7 @@ import { EventHub } from '../../src/core/events/event-hub';
 import { RoomMessages, repoLookup, roomMessages, type RoomLookup } from '../../src/core/lead/room-messages';
 import type { AppEvent } from '../../src/shared/ipc';
 import type { ToolAbout } from '../../src/shared/agent-events';
-import type { ChatMessage, MessageBody, NeedsYouItem } from '../../src/shared/models';
+import type { ChatMessage, MessageBody } from '../../src/shared/models';
 
 let n = 0;
 function msg(body: MessageBody, createdAt: number): ChatMessage {
@@ -32,11 +32,8 @@ const HALL = { roomIds: ['r1'] };
 const YARD = { roomIds: ['r2'] };
 const PIP = { agentIds: ['a1'] };
 
-function run(
-  messages: ChatMessage[],
-  extra: { asks?: Array<{ roomId: string; at: number }>; questions?: number[] } = {},
-) {
-  return roomMessages({ messages, lookup, asks: extra.asks ?? [], questions: extra.questions ?? [] });
+function run(messages: ChatMessage[]) {
+  return roomMessages({ messages, lookup });
 }
 
 describe('the majordomo’s latest message per room', () => {
@@ -46,7 +43,7 @@ describe('the majordomo’s latest message per room', () => {
     const last = say('Bramble is planning it.', 4);
     const got = run([person('Plan ME-1', 1), plan, first, last, end(5)]);
     expect(got).toEqual([
-      { roomId: 'r1', messageId: last.id, text: 'Bramble is planning it.', createdAt: 4, waiting: false },
+      { roomId: 'r1', messageId: last.id, text: 'Bramble is planning it.', createdAt: 4 },
     ]);
   });
 
@@ -118,123 +115,39 @@ describe('the majordomo’s latest message per room', () => {
     expect(run([tool('delegate', { task: 'x', agent: 'pip' }, 1, PIP), now])[0]?.messageId).toBe(now.id);
   });
 
-  it('waits on the person from a room’s ask until they reply about the room', () => {
-    const msgs = [
-      report(['a1'], 1),
-      say('Plans are in.', 2),
-      end(3),
-      report(['a2'], 4),
-      say('Done.', 5),
-      end(6),
-    ];
-    expect(run(msgs).map((m) => m.waiting)).toEqual([false, false]);
-    expect(run(msgs, { asks: [{ roomId: 'r2', at: 4 }] }).map((m) => m.waiting)).toEqual([false, true]);
-    // A reply after Yard's message, leading to a turn about Yard, leaves Hall waiting.
-    const other = [
-      ...msgs,
-      person('And Yard?', 7),
-      tool('check', { room: 'Yard' }, 8, YARD),
-      say('Fine.', 9),
-      end(10),
-    ];
-    expect(run(other, { asks: [{ roomId: 'r1', at: 1 }] }).map((m) => m.waiting)).toEqual([true, false]);
-    // Asked again after the reply: waits again.
-    expect(run(other, { asks: [{ roomId: 'r2', at: 11 }] }).map((m) => m.waiting)).toEqual([false, true]);
-  });
-
-  it('counts a reply to the majordomo’s last message, which needs no tool, as about its rooms', () => {
-    const msgs = [
-      report(['a2'], 1),
-      say('Plans are in.', 2),
-      end(3),
-      person('ok thanks', 4),
-      say('👍', 5),
-      end(6),
-    ];
-    expect(run(msgs, { asks: [{ roomId: 'r2', at: 1 }] })[0]).toMatchObject({ roomId: 'r2', waiting: false });
-    // A turn with no reply isn't what they answered: the last one shown is.
-    const quiet = [
-      ...msgs.slice(0, 3),
-      tool('check', { room: 'Hall' }, 3.5, HALL),
-      end(3.6),
-      ...msgs.slice(3),
-    ];
-    expect(run(quiet, { asks: [{ roomId: 'r2', at: 1 }] })[0]).toMatchObject({
-      roomId: 'r2',
-      waiting: false,
-    });
-  });
-
-  it('doesn’t tie a turn that only read an agent’s chat to its room, nor take it as answering a wait', () => {
-    const msgs = [
-      report(['a2'], 1),
-      say('Yard has plans.', 2),
-      end(3),
-      person('What did Pip say to you?', 4),
-      tool('read_chat', { agent: 'Pip' }, 5),
-      say('Pip said the tests pass.', 6),
-      end(7),
-    ];
-    const got = run(msgs, { asks: [{ roomId: 'r2', at: 1 }] });
-    // Pip is in Hall (r1): no message there. Yard still waits on the person.
-    expect(got).toEqual([expect.objectContaining({ roomId: 'r2', waiting: true })]);
-  });
-
-  it('times a reply by when it was written, so one queued behind a report doesn’t answer it', () => {
-    const msgs = [
-      report(['a2'], 1),
-      say('Yard is done.', 2),
-      end(3),
-      // Hall's plans came in while "ok thanks" (about Yard) waited in the queue.
-      report(['a1'], 4),
-      say('Hall’s plans are in.', 5),
-      end(6),
-      person('ok thanks', 7, 3.5),
-      say('👍', 8),
-      end(9),
-    ];
-    expect(run(msgs, { asks: [{ roomId: 'r1', at: 4 }] }).map((m) => m.waiting)).toEqual([true, false]);
-  });
-
-  it('waits for the turn a reply leads to before taking it as about the last message', () => {
-    const msgs = [report(['a2'], 1), say('Plans are in.', 2), end(3), person('Go with B for Hall', 4)];
-    expect(run(msgs, { asks: [{ roomId: 'r2', at: 1 }] })[0]?.waiting).toBe(true);
-    const later = [...msgs, tool('delegate', { task: 'B', room: 'Hall' }, 5, HALL)];
-    expect(run(later, { asks: [{ roomId: 'r2', at: 1 }] })[0]).toMatchObject({ roomId: 'r2', waiting: true });
-  });
-
-  it('clears a room’s wait when the reply leads to a turn about it', () => {
-    const msgs = [
-      report(['a2'], 1),
-      say('Yard has plans.', 2),
-      end(3),
-      report(['a1'], 4),
-      say('Hall is done.', 5),
-      end(6),
-      person('Go with plan B for Yard', 7),
-      tool('delegate', { task: 'B', room: 'Yard' }, 8, YARD),
-      say('Handed over.', 9),
-      end(10),
-    ];
-    const got = run(msgs, {
-      asks: [
-        { roomId: 'r1', at: 4 },
-        { roomId: 'r2', at: 1 },
-      ],
-    });
-    // Hall's turn was the one shown, but the reply led to a turn about Yard only.
-    expect(got.map((m) => m.waiting)).toEqual([true, false]);
-    const yard = run(msgs.slice(0, 3).concat(msgs.slice(6)), { asks: [{ roomId: 'r2', at: 1 }] });
-    expect(yard[0]).toMatchObject({ roomId: 'r2', waiting: false });
-  });
-
-  it('shows the question a turn waits on, until it is answered', () => {
-    const ask = tool('ask_papa', { question: 'Which plan?', options: ['A', 'B'] }, 3);
-    const msgs = [report(['a1'], 1), say('Two plans.', 2), ask];
-    expect(run(msgs, { questions: [3] })).toEqual([
-      { roomId: 'r1', messageId: ask.id, text: 'Which plan?', createdAt: 3, waiting: true },
+  it('ties the app’s message about a room (queued work that could start) to that room', () => {
+    const app = msg(
+      { type: 'user', text: 'A slot is free in Yard: start ME-2?', from: 'App', fromRoomIds: ['r2'] },
+      1,
+    );
+    const reply = say('Yard can take ME-2. Start it?', 2);
+    expect(run([app, reply, end(3)])).toEqual([
+      { roomId: 'r2', messageId: reply.id, text: 'Yard can take ME-2. Start it?', createdAt: 2 },
     ]);
-    expect(run(msgs)[0]).toMatchObject({ text: 'Two plans.', waiting: false });
+    // A room that's gone since isn't one.
+    const gone = msg({ type: 'user', text: 'x', from: 'App', fromRoomIds: ['gone'] }, 4);
+    expect(run([gone, say('Hm.', 5), end(6)])).toEqual([]);
+  });
+
+  it('shows the question a turn asks with ask_papa as its latest message, until it says more', () => {
+    const ask = tool('ask_papa', { question: 'Which plan?', options: ['A', 'B'] }, 3, YARD);
+    const msgs = [report(['a1'], 1), say('Two plans.', 2), ask];
+    expect(run(msgs)).toEqual([
+      { roomId: 'r1', messageId: ask.id, text: 'Which plan?', createdAt: 3 },
+      { roomId: 'r2', messageId: ask.id, text: 'Which plan?', createdAt: 3 },
+    ]);
+    const after = say('Going with A.', 4);
+    expect(run([...msgs, after, end(5)]).map((m) => m.messageId)).toEqual([after.id, after.id]);
+  });
+
+  it('doesn’t tie a turn that only read an agent’s chat to its room', () => {
+    const msgs = [
+      person('What did Pip say to you?', 1),
+      tool('read_chat', { agent: 'Pip' }, 2, PIP),
+      say('Tests pass.', 3),
+      end(4),
+    ];
+    expect(run(msgs)).toEqual([]);
   });
 });
 
@@ -293,69 +206,11 @@ describe('RoomMessages', () => {
     call({ room: 'Yard' }, { roomIds: [yard.id] });
     add({ type: 'assistant', text: 'Yard is quiet.' });
     add({ type: 'turn_end', result: 'success' });
-    const got = new RoomMessages({ repos, hub: new EventHub(), lead: () => lead, open: () => [] }).list();
+    const got = new RoomMessages({ repos, hub: new EventHub(), lead: () => lead }).list();
     expect(Object.fromEntries(got.map((m) => [m.roomId, m.text]))).toEqual({
       [hall.id]: 'Pip is done.',
       [yard.id]: 'Yard is quiet.',
     });
-  });
-
-  it('waits on issues waiting and on plans with no issue, until the person replies about the room', () => {
-    const hall = repos.rooms.create({ name: 'Hall', kind: 'repo', path: '/h' });
-    const yard = repos.rooms.create({ name: 'Yard', kind: 'repo', path: '/y' });
-    const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
-    const pip = repos.agents.create({ roomId: hall.id, name: 'Pip', engine: 'claude' });
-    const bo = repos.agents.create({ roomId: yard.id, name: 'Bo', engine: 'claude' });
-    const issue = { id: 'ME-9', title: 'T', url: 'u' };
-    const base = { leadAgentId: lead.id, goalId: 'g', task: 't' };
-    repos.delegations.create({ ...base, workerAgentId: pip.id, issue });
-    const plan = repos.delegations.create({
-      ...base,
-      workerAgentId: bo.id,
-      phase: 'plan',
-      draft: 'New thing',
-    });
-    const add = (body: MessageBody) => repos.messages.add(lead.id, body);
-    const first = add({ type: 'user', text: 'Done.', from: 'Pip', fromAgentIds: [pip.id, bo.id] });
-    // An open question from the turn waits; neither the issue nor the plans do until reported.
-    const question = {
-      id: 'q',
-      agentId: lead.id,
-      kind: 'question',
-      createdAt: first.createdAt,
-      resolvedAt: null,
-    };
-    let open = [question] as unknown as NeedsYouItem[];
-    add({ type: 'assistant', text: 'Both reported.' });
-    add({ type: 'turn_end', result: 'success' });
-    const fresh = () => new RoomMessages({ repos, hub: new EventHub(), lead: () => lead, open: () => open });
-    expect(
-      fresh()
-        .list()
-        .map((m) => m.waiting),
-    ).toEqual([true, true]);
-    open = [];
-    expect(
-      fresh()
-        .list()
-        .map((m) => m.waiting),
-    ).toEqual([false, false]);
-
-    const before = Date.now() - 1000;
-    repos.issueTime.upsertIssue(issue);
-    repos.issueTime.setWaiting(issue.id, before);
-    repos.delegations.markReported([plan.id], before);
-    const waits = () =>
-      Object.fromEntries(
-        fresh()
-          .list()
-          .map((m) => [m.roomId === hall.id ? 'hall' : 'yard', m.waiting]),
-      );
-    expect(waits()).toEqual({ hall: true, yard: true });
-    add({ type: 'user', text: 'ok thanks' });
-    add({ type: 'assistant', text: '👍' });
-    add({ type: 'turn_end', result: 'success' });
-    expect(waits()).toEqual({ hall: false, yard: false });
   });
 
   it('follows the majordomo’s transcript, telling the window only of changes', () => {
@@ -365,7 +220,7 @@ describe('RoomMessages', () => {
     const hub = new EventHub();
     const seen: AppEvent[] = [];
     hub.subscribe((e) => e.type === 'room-messages-changed' && seen.push(e));
-    const svc = new RoomMessages({ repos, hub, lead: () => lead, open: () => [] });
+    const svc = new RoomMessages({ repos, hub, lead: () => lead });
     expect(svc.list()).toEqual([]);
 
     const add = (body: MessageBody) =>

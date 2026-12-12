@@ -15,6 +15,7 @@ import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { useSettings } from '../store/settings';
 import { useView } from '../store/view';
+import { showInChat } from '../rooms/RoomMessage';
 import { crewAgents } from './crew';
 
 /** The majordomo's question (ask_papa): its options are plain labels. */
@@ -55,7 +56,7 @@ const KIND_LABEL: Record<NeedsYouItem['kind'], string> = {
   question: 'Has a question',
   error: 'Hit an error',
   done: 'Finished',
-  plans: 'Plans ready',
+  decision: 'Waits on your decision',
   crew: 'Agents to spare',
 };
 
@@ -107,7 +108,9 @@ function CrewCard({ item }: { item: Extract<NeedsYouItem, { kind: 'crew' }> }) {
 /** One item, as the Needs-you panel and a room's page show it. */
 export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
   const agent = useAgents((s) => s.agents.find((a) => a.id === item.agentId));
-  const room = useRooms((s) => s.rooms.find((r) => r.id === agent?.roomId));
+  // A decision names its own room (the majordomo has none), as it is now if it's still there.
+  const roomId = item.kind === 'decision' ? item.room?.id : agent?.roomId;
+  const room = useRooms((s) => s.rooms.find((r) => r.id === roomId));
   const select = useAgents((s) => s.select);
   const name = agent?.name ?? 'An agent';
   return (
@@ -134,19 +137,25 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
         </div>
       )}
       {item.kind === 'crew' && <CrewCard item={item} />}
-      {item.kind === 'plans' && (
-        <p className="ny-body">
-          The plans for <em>{item.task}</em> are compared in the majordomo&apos;s chat. Reply there to choose
-          one, or to ask about them.
-        </p>
+      {item.kind === 'decision' && (
+        <div className="ny-body">
+          <p>{item.question}</p>
+          <p className="muted">Reply in the majordomo&apos;s chat to decide, or to ask more.</p>
+        </div>
       )}
       <div className="ny-actions">
-        {agent && (
-          <button className="link" onClick={() => select(agent.id)}>
-            Open {name}
+        {item.kind === 'decision' && item.messageId ? (
+          <button className="link" onClick={() => showInChat(item.messageId as string)}>
+            Show in the majordomo&apos;s chat
           </button>
+        ) : (
+          agent && (
+            <button className="link" onClick={() => select(agent.id)}>
+              Open {name}
+            </button>
+          )
         )}
-        {(item.kind === 'done' || item.kind === 'error' || item.kind === 'plans') && (
+        {(item.kind === 'done' || item.kind === 'error' || item.kind === 'decision') && (
           <button
             className="link"
             onClick={() => void attempt(() => estate.invoke('needsYou.dismiss', { id: item.id }))}
@@ -167,7 +176,7 @@ export function NeedsYouView() {
         <div>
           <h2>Needs you</h2>
           <div className="chat-sub">
-            Prompts, questions, plans to choose from, errors, finished work and agents to spare, oldest first
+            Prompts, questions, decisions to make, errors, finished work and agents to spare, oldest first
           </div>
         </div>
         <DoNotDisturbStatus />

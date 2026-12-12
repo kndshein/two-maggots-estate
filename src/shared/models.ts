@@ -73,6 +73,8 @@ export interface QueuedMessage {
   from: string | null;
   /** The agents it's from, when it's from agents (see the message body's `fromAgentIds`). */
   fromAgentIds?: string[];
+  /** See the message body's `fromRoomIds`. */
+  fromRoomIds?: string[];
   queuedAt: number;
 }
 
@@ -82,7 +84,15 @@ export type MessageBody =
   /** `queuedAt`: when the person wrote it, if it waited in the majordomo's queue. */
   /** `fromAgentIds`: the agents a report is from. The chat adds their rooms as they are when shown,
       so nothing stored goes stale; messages without it (older ones, the app's) show `from` alone. */
-  | { type: 'user'; text: string; from?: string; fromAgentIds?: string[]; queuedAt?: number }
+  /** `fromRoomIds`: the rooms a message from the app (no agent) is about, shown the same way. */
+  | {
+      type: 'user';
+      text: string;
+      from?: string;
+      fromAgentIds?: string[];
+      fromRoomIds?: string[];
+      queuedAt?: number;
+    }
   | { type: 'assistant'; text: string }
   /** For app tools, `agentIds`/`roomIds` (see ToolAbout) are what the call acted on: the room page credits
       calls by these, not by the names in `input`, which can come to mean someone else. */
@@ -238,19 +248,61 @@ export interface Delegation {
 /** What a Needs-you item is about. */
 export type NeedsYouPayload =
   | ({ kind: 'permission' } & ShownPermission)
-  | { kind: 'question'; question: string; options?: string[] }
+  /** `rooms`: the rooms the question is about, which show it waits on the person. */
+  | { kind: 'question'; question: string; options?: string[]; rooms?: RoomTag[] }
   | { kind: 'error'; message: string }
   | { kind: 'done'; summary: string }
-  /** The majordomo compared plans and waits for the person to choose. */
-  | { kind: 'plans'; task: string }
+  /**
+   * The majordomo's reply (`messageId`) leaves a decision to the person: plans
+   * to choose from, a question at the end of a report, queued work to start.
+   * Open until the majordomo passes on their answer (decided), what it was
+   * about moves on (see LeadService.decisionSettled), or they dismiss it.
+   * `room`: null for one about no room.
+   */
+  | ({ kind: 'decision' } & Decision)
   /**
    * A room has more agents than its crew needs (crewSize): these idle ones can
    * be archived. `kept`: the person chose to keep them (set as it closes), so
    * no new offer comes until another agent there is spare.
    */
-  | { kind: 'crew'; room: { id: string; name: string }; agentIds: string[]; kept?: boolean };
+  | { kind: 'crew'; room: RoomTag; agentIds: string[]; kept?: boolean };
 
 export type NeedsYouKind = NeedsYouPayload['kind'];
+
+/** A room as an item names it: the name as it was, for the item's text. */
+export interface RoomTag {
+  id: string;
+  name: string;
+}
+
+/** What a decision item is about. */
+export interface Decision {
+  room: RoomTag | null;
+  /** One line: what the person decides. */
+  question: string;
+  /** The majordomo's reply that asks it. */
+  messageId?: string;
+  issue?: IssueRef;
+  /**
+   * The latest hand-out of what it's about in flight in its room, as it was
+   * asked: it settles once that isn't the room's latest any more (handed out
+   * again, done or released), even within the reply that asks it.
+   */
+  handOut?: string;
+  /**
+   * Queued work it asks to start: settles once that's gone from the queue
+   * (started or dropped) or the room is full; a newer ask for the room (what's
+   * next after a move, say) takes its place.
+   */
+  queuedId?: string;
+}
+
+/** The rooms a Needs-you item waits on the person in. */
+export function waitsIn(item: NeedsYouItem): string[] {
+  if (item.kind === 'decision') return item.room ? [item.room.id] : [];
+  if (item.kind === 'question') return item.rooms?.map((r) => r.id) ?? [];
+  return [];
+}
 
 /** Something waiting on the person. Open until resolved. */
 export type NeedsYouItem = NeedsYouPayload & {
@@ -327,17 +379,16 @@ export const inFlightKey = (x: { issue: IssueRef | null; draft: string | null })
   x.issue ? x.issue.id : `draft:${x.draft}`;
 
 /**
- * The majordomo's latest message about a room: the last reply of its latest
- * turn that named the room (in a report, or a tool call), or the question that
- * turn waits on. Worked out from the transcript when asked, never stored.
+ * The majordomo's latest message about a room: the last reply (or ask_papa
+ * question) of its latest turn that named the room, in a report or a tool
+ * call. Worked out from the transcript when asked, never stored. Whether the
+ * room waits on the person is its open decisions' (waitsIn), not this.
  */
 export interface RoomMessage {
   roomId: string;
   messageId: string;
   text: string;
   createdAt: number;
-  /** The room waits on the person: an issue of its, or plans or a question from a turn about it. */
-  waiting: boolean;
 }
 
 /** A room's issues in flight against its limit, and what waits. */

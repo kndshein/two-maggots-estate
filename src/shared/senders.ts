@@ -13,15 +13,21 @@ export function senders(names: string[]): string {
  * (so renaming a room renames it here too). Agents in one room share it:
  * "Pip & Moss · garden"; in different rooms each has its own: "Pip · garden & Moss · shed".
  * Falls back to `from`, as stored, when there are no ids (the app, the majordomo,
- * older messages) or an agent isn't known any more (archived).
+ * older messages) or an agent isn't known any more (archived). A message from
+ * no agent about rooms (the app's, `roomIds`) adds those it still finds:
+ * "Two Maggots Estate · garden".
  */
 export function senderLabel(
   from: string,
   agentIds: string[] | undefined,
   agents: Array<{ id: string; name: string; roomId: string | null }>,
   rooms: Array<{ id: string; name: string }>,
+  roomIds?: string[],
 ): string {
-  if (!agentIds?.length) return from;
+  if (!agentIds?.length) {
+    const named = (roomIds ?? []).flatMap((id) => rooms.find((r) => r.id === id)?.name ?? []);
+    return named.length ? `${from} · ${senders(named)}` : from;
+  }
   const who = agentIds.map((id) => agents.find((a) => a.id === id));
   if (who.some((a) => !a)) return from;
   const found = who as Array<{ id: string; name: string; roomId: string | null }>;

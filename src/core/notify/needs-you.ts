@@ -1,6 +1,7 @@
 // Needs-you (BUILD_SPEC phase 4): everything waiting on the person, in one
 // list backed by the `needs_you` table. Items come from the agents' events:
-// permission prompts, the majordomo's questions, errors and finished turns.
+// permission prompts, the majordomo's questions and the decisions its replies
+// leave to the person, errors and finished turns.
 // New items raise a notification, except during do-not-disturb hours, when
 // they wait silently and one summary follows when the hours end.
 //
@@ -17,7 +18,15 @@ import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
 import { uncommittedFiles } from '../rooms/worktrees';
 import type { AppEvent } from '../../shared/ipc';
-import type { Agent, DoNotDisturb, NeedsYouItem, NeedsYouPayload, Room } from '../../shared/models';
+import type {
+  Agent,
+  Decision,
+  DoNotDisturb,
+  NeedsYouItem,
+  NeedsYouPayload,
+  Room,
+  RoomTag,
+} from '../../shared/models';
 import { inDoNotDisturb } from '../../shared/settings';
 import { plainText } from './plain-text';
 
@@ -41,6 +50,7 @@ const cut = (t: string, n: number) => {
 };
 
 type CrewItem = NeedsYouItem & { kind: 'crew' };
+type DecisionItem = NeedsYouItem & { kind: 'decision' };
 
 /** What this service needs from LeadService (made after it): for reviewCrew, and for handed-out work. */
 export interface LeadWatch {
@@ -49,6 +59,8 @@ export interface LeadWatch {
   spare: (roomId: string) => Array<{ surplus: number; agents: Agent[] }>;
   /** LeadService.hears. */
   hears: (agentId: string) => boolean;
+  /** LeadService.decisionSettled. */
+  settled: (d: Decision) => boolean;
 }
 
 /** Kinds that show the person hasn't seen what an agent said or asked yet. */
@@ -59,8 +71,10 @@ export class NeedsYouService {
   private answers = new Map<string, (answer: string) => void>();
   /** Notifications held back during do-not-disturb. */
   private held = 0;
-  /** Agents whose reply under way compares plans, with what for. */
-  private comparing = new Map<string, string>();
+  /** Per agent (the majordomo), the decisions its reply under way leaves to the person. */
+  private coming = new Map<string, Decision[]>();
+  /** When each agent's last turn ended: a reply from before isn't the one asking. */
+  private turnEnded = new Map<string, number>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private lead: LeadWatch | undefined;
   /** Closed (the app is quitting): what agents do as they stop isn't kept. */
@@ -89,12 +103,13 @@ export class NeedsYouService {
     // Nothing is live after a restart: open prompts and questions can't be answered any more.
     const stale = deps.repos.needsYou.open().filter((i) => i.kind === 'permission' || i.kind === 'question');
     deps.repos.needsYou.resolve(stale.map((i) => i.id));
+    this.convertPlans();
     this.unsubscribe = deps.hub.subscribe((e) => this.handle(e));
     deps.agents.onTurnEnd((agentId) => {
       if (this.closed) return;
-      // A reply that ended without a turn_end event (its session crashed or stopped)
-      // wasn't the comparison either: don't let a later reply pass for it.
-      this.comparing.delete(agentId);
+      // A reply that ended without a turn_end event (its session crashed or stopped):
+      // what it was to ask still waits on the person.
+      this.endTurn(agentId);
       // A turn outside a task (the person's chat with it, or one it starts itself after a task).
       // A task handed out ends later, when LeadService closes it (after any background work),
       // and that reviews it again.
@@ -115,7 +130,7 @@ export class NeedsYouService {
   }
 
   /**
-   * Clears a finished, error or plans item, or keeps a crew's agents (no new
+   * Clears a finished, error or decision item, or keeps a crew's agents (no new
    * offer until another is spare). Prompts and questions need an answer instead.
    */
   dismiss(id: string): void {
@@ -135,12 +150,13 @@ export class NeedsYouService {
     this.resolve([id]);
   }
 
-  /** Asks the person a question for an agent; resolves with their answer. */
-  ask(agentId: string, question: string, options?: string[]): Promise<string> {
+  /** Asks the person a question for an agent, about `rooms` if any; resolves with their answer. */
+  ask(agentId: string, question: string, options?: string[], rooms?: RoomTag[]): Promise<string> {
     const item = this.add(agentId, {
       kind: 'question',
       question,
       options: options?.length ? options : undefined,
+      ...(rooms?.length ? { rooms } : {}),
     });
     return new Promise((resolve) => this.answers.set(item.id, resolve));
   }
@@ -215,17 +231,6 @@ export class NeedsYouService {
           );
       }
     }
-    // Writing to the majordomo answers plans it's waiting on (to choose one, or ask
-    // more); not a message written before they were shown that waited in its queue.
-    if (e.type === 'message' && e.message.body.type === 'user' && !e.message.body.from) {
-      const written = e.message.body.queuedAt ?? e.message.createdAt;
-      this.resolve(
-        this.openFor(e.message.agentId, 'plans')
-          .filter((i) => written >= i.createdAt)
-          .map((i) => i.id),
-      );
-      return;
-    }
     if (e.type !== 'agent-event') return;
     const { agentId, event } = e;
     switch (event.kind) {
@@ -251,28 +256,102 @@ export class NeedsYouService {
       case 'turn_end': {
         // A question can't outlive the turn that asked it.
         this.dropQuestions(agentId);
-        const plans = this.comparing.get(agentId);
-        this.comparing.delete(agentId);
         if (event.result === 'error')
           this.turnProblem(agentId, event.text ?? 'The turn ended with an error.');
-        else if (event.result === 'success' && plans)
-          this.add(agentId, { kind: 'plans', task: cut(plans, 300) });
-        else if (event.result === 'success') this.finished(agentId);
+        // Interrupted or failed too: the plans or queued work it was to ask about still wait on the person.
+        if (!this.endTurn(agentId) && event.result === 'success') this.finished(agentId);
         break;
       }
     }
   }
 
   /**
-   * The majordomo's reply now under way compares plans for the person to
-   * choose from. When it ends, a "plans" item takes the place of "finished",
-   * and stays until they write to it (or dismiss it): looking at the chat
-   * isn't choosing.
+   * The agent's (the majordomo's) reply now under way leaves this decision to
+   * the person. When it ends, a decision item pointing at it takes the place of
+   * "finished", and stays until it's settled: looking at the chat, or writing
+   * about something else, isn't deciding.
    */
-  plansComing(agentId: string, task: string): void {
-    // Two plan groups' reports can arrive together and share one reply.
-    const also = this.comparing.get(agentId);
-    this.comparing.set(agentId, also ? `${also}; ${task}` : task);
+  decisionComing(agentId: string, d: Decision): void {
+    // Several reports can arrive together and share one reply.
+    this.coming.set(agentId, [...(this.coming.get(agentId) ?? []), d]);
+  }
+
+  /** The open decisions, all agents'. */
+  decisions(): DecisionItem[] {
+    return this.list().filter((i): i is DecisionItem => i.kind === 'decision');
+  }
+
+  /** Closes decisions the majordomo passed the person's answer on for. */
+  decided(ids: string[]): void {
+    this.resolve(ids);
+  }
+
+  /** Closes decisions whose question moved on (LeadService.decisionSettled). */
+  settleDecisions(): void {
+    const lead = this.lead;
+    if (!lead || this.closed) return;
+    this.resolve(
+      this.decisions()
+        .filter((i) => lead.settled(i))
+        .map((i) => i.id),
+    );
+  }
+
+  /** The turn ended: opens what it left to the person, if anything (true). */
+  private endTurn(agentId: string): boolean {
+    const decisions = this.coming.get(agentId);
+    this.coming.delete(agentId);
+    const since = this.turnEnded.get(agentId) ?? 0;
+    this.turnEnded.set(agentId, Date.now());
+    return !!decisions && this.openDecisions(agentId, decisions, since);
+  }
+
+  /**
+   * Opens what the reply that just ended (after `since`) left to the person,
+   * pointing at it. A newer ask about the same thing in the same room takes
+   * the older one's place, notifying only if it's new to them. False: all of
+   * it was settled already.
+   */
+  private openDecisions(agentId: string, decisions: Decision[], since: number): boolean {
+    const reply = this.deps.agents.lastReplyMessage(agentId);
+    const messageId = reply && reply.createdAt >= since ? reply.id : undefined;
+    // Queued work: one ask per room, about what's next there.
+    const same = (a: Decision, b: Decision) =>
+      a.room?.id === b.room?.id &&
+      ((!!a.handOut && a.handOut === b.handOut) || (!!a.queuedId && !!b.queuedId));
+    const open = decisions.filter(
+      (d, n) => !this.lead?.settled(d) && !decisions.slice(n + 1).some((later) => same(d, later)),
+    );
+    if (!open.length) return false;
+    const replaced = this.decisions().filter((i) => open.some((d) => same(i, d)));
+    this.resolve(
+      replaced.map((i) => i.id),
+      false,
+    );
+    // The reply's "finished" would say the same.
+    this.resolve(
+      this.openFor(agentId, 'done').map((i) => i.id),
+      false,
+    );
+    const fresh = open.filter((d) => !replaced.some((i) => same(i, d)));
+    open.forEach((d) =>
+      this.add(agentId, { kind: 'decision', ...d, ...(messageId ? { messageId } : {}) }, d === fresh[0]),
+    );
+    return true;
+  }
+
+  /** Plans items, from before decisions: each a decision about no room now. */
+  private convertPlans(): void {
+    for (const i of this.deps.repos.needsYou.open()) {
+      // Stored as it was: the kind is gone from the types.
+      const p = i as unknown as { kind: string; task: string; id: string; agentId: string };
+      if (p.kind !== 'plans') continue;
+      this.deps.repos.needsYou.update(p.id, p.agentId, {
+        kind: 'decision',
+        room: null,
+        question: `Choose a plan for: ${cut(p.task, 300)}`,
+      });
+    }
   }
 
   /**
@@ -495,8 +574,11 @@ export class NeedsYouService {
         return { title: `${name} hit an error`, body: oneLine(item.message, 200) };
       case 'done':
         return { title: `${name} finished`, body: plainText(item.summary, 200) };
-      case 'plans':
-        return { title: 'Plans are ready', body: `Choose one for: ${oneLine(item.task, 160)}` };
+      case 'decision':
+        return {
+          title: item.room ? `${item.room.name} waits on you` : `${name} waits on you`,
+          body: plainText(item.question, 200),
+        };
       case 'crew':
         return { title: `${item.room.name} has agents to spare`, body: 'Archive the ones it doesn’t need?' };
     }

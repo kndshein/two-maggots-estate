@@ -187,8 +187,12 @@ export function createApp(opts: {
     repos,
     rooms,
     time,
-    ask: (id, q, o) => needsYou.ask(id, q, o),
-    plansComing: (id, task) => needsYou.plansComing(id, task),
+    ask: (id, q, o, r) => needsYou.ask(id, q, o, r),
+    decisions: {
+      coming: (id, d) => needsYou.decisionComing(id, d),
+      open: () => needsYou.decisions(),
+      decided: (ids) => needsYou.decided(ids),
+    },
     issueLimit: () => settings.get('rooms.issueLimit'),
     changed: () => roomsChanged(),
     released: () => void needsYou.reviewCrew(true),
@@ -207,6 +211,8 @@ export function createApp(opts: {
   function roomsChanged(): void {
     if (agents.isClosing()) return;
     hub.publish({ type: 'room-load-changed', load: lead.roomLoad() });
+    // Before asking about what's next: an ask that moved on (the room filled, say) closes first.
+    needsYou.settleDecisions();
     lead.announceFreeSlots();
   }
   hub.subscribe((e) => {
@@ -257,13 +263,13 @@ export function createApp(opts: {
     rooms: () => rooms.list(),
     spare: (id) => lead.spareIn(id),
     hears: (id) => lead.hears(id),
+    settled: (d) => lead.decisionSettled(d),
   });
 
   const roomMessages = new RoomMessages({
     repos,
     hub,
     lead: () => agents.lead(),
-    open: () => needsYou.list(),
   });
 
   const terminals: TerminalService = new TerminalService({
