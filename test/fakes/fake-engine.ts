@@ -191,7 +191,7 @@ export class FakeSession implements AgentSession {
       const args = JSON.parse(input.join(' ') || '{}') as Record<string, unknown>;
       const toolUseId = `tool-${randomUUID()}`;
       this.emit({ kind: 'tool_start', toolUseId, tool: `mcp__estate__${name}`, input: args });
-      const call = toolCall();
+      const call = toolCall(toolUseId);
       const tool = this.opts.appTools?.find((t) => t.name === name);
       const out = tool
         ? await tool.run(args, call).then(

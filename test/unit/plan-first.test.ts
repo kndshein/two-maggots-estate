@@ -40,6 +40,8 @@ describe('plan first, then Claude works', () => {
   let answer: string;
   /** The decisions the majordomo's replies leave to the person (Needs-you hears these). */
   let comparing: Decision[];
+  /** The message that raised each, as LeadService passes it on. */
+  let raisedBy: Array<string | undefined>;
   let nameModel: ReturnType<typeof fakeNameModel>;
   /** Asks of the name model wait on it; `asking`: one is waiting or done. */
   let modelGate: Promise<void>;
@@ -52,6 +54,7 @@ describe('plan first, then Claude works', () => {
     agyReady = true;
     answer = 'Go with Pip.';
     comparing = [];
+    raisedBy = [];
     nameModel = fakeNameModel();
     modelGate = Promise.resolve();
     asking = false;
@@ -84,7 +87,14 @@ describe('plan first, then Claude works', () => {
       repos,
       rooms,
       ask: async () => answer,
-      decisions: { coming: (_id, d) => comparing.push(d), open: () => [], decided: () => {} },
+      decisions: {
+        coming: (_id, d, by) => {
+          comparing.push(d);
+          raisedBy.push(by);
+        },
+        open: () => [],
+        decided: () => {},
+      },
     });
     agents.setLeadTools(() => lead.tools());
     majordomo = agents.ensureLead();
@@ -221,6 +231,38 @@ describe('plan first, then Claude works', () => {
     ]);
     await new Promise((r) => setTimeout(r, 5));
     await personSays("Go with Claude's plan.");
+    await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);
+  });
+
+  it('counts an answer from Needs-you as choosing the plan only when it answers the plan’s own decision', async () => {
+    await lead.plan({ room: 'Garden', task: 'Add a footer' });
+    await until(() => fromWorkers().length === 1);
+    const pip = worker('claude');
+    await majordomoReplied();
+    await new Promise((r) => setTimeout(r, 5));
+    // Raised by the report of the plans, as it went into the majordomo's chat.
+    const report = repos.messages.list(majordomo.id).find((m) => m.body.type === 'user' && !!m.body.from);
+    expect(raisedBy).toEqual([report!.id]);
+    const garden = { id: pip.roomId!, name: 'Garden' };
+    const other = repos.needsYou.add(majordomo.id, {
+      kind: 'decision',
+      room: garden,
+      question: 'Water the plants?',
+    });
+    const plans = repos.needsYou.add(majordomo.id, { kind: 'decision', ...comparing[0]! });
+    await agents.send(majordomo.id, 'Yes', { answering: other.id });
+    await expect(lead.delegate({ agent: pip.id, task: 'Build it' })).rejects.toThrow(
+      /seen a plan and replied/,
+    );
+    await agents.send(majordomo.id, "Claude's", { answering: plans.id });
+    // It waits behind the majordomo's reply to the first, until that ends.
+    await until(
+      () =>
+        repos.messages
+          .list(majordomo.id)
+          .some((m) => m.body.type === 'user' && m.body.answering === plans.id),
+      5000,
+    );
     await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);
   });
 

@@ -16,6 +16,7 @@ import type { EngineId, EngineInfo, LoginStatus } from '../core/engines/types';
 import { EventHub } from '../core/events/event-hub';
 import { LeadService } from '../core/lead/lead-service';
 import { RoomMessages } from '../core/lead/room-messages';
+import { backfillRoomMessages } from '../core/lead/room-messages-backfill';
 import { LinearService, type SecretStore } from '../core/linear/linear-service';
 import { NeedsYouService, type Notice } from '../core/notify/needs-you';
 import { TimeKeeper } from '../core/time/time-keeper';
@@ -187,9 +188,9 @@ export function createApp(opts: {
     repos,
     rooms,
     time,
-    ask: (id, q, o, r) => needsYou.ask(id, q, o, r),
+    ask: (id, q, o, r, m) => needsYou.ask(id, q, o, r, m),
     decisions: {
-      coming: (id, d) => needsYou.decisionComing(id, d),
+      coming: (id, d, raisedBy) => needsYou.decisionComing(id, d, raisedBy),
       open: () => needsYou.decisions(),
       decided: (ids) => needsYou.decided(ids),
     },
@@ -266,6 +267,13 @@ export function createApp(opts: {
     settled: (d) => lead.decisionSettled(d),
   });
 
+  // Older replies get the room their turn was about, once (ME-138), before rooms' latest messages are read.
+  // A failure leaves the stored data as it was (one transaction), and tries again next start.
+  try {
+    backfillRoomMessages(repos);
+  } catch (err) {
+    console.error('[estate] giving older replies their rooms failed', err);
+  }
   const roomMessages = new RoomMessages({
     repos,
     hub,

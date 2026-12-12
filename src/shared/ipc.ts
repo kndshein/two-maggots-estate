@@ -14,6 +14,7 @@ import {
   ADJUST_STEPS,
   type Agent,
   type ChatMessage,
+  type Decision,
   type IssueRef,
   type IssueTime,
   type LongRunningWork,
@@ -123,8 +124,11 @@ export const schemas = {
   /** How the room's server would start, for its settings. */
   'devServers.setup': z.object({ roomId: id }),
   'needsYou.list': z.object({}),
+  /** Decisions by id, open or closed: what the person's answers in chat were to. */
+  'needsYou.decisions': z.object({ ids: z.array(id).max(500) }),
   'needsYou.dismiss': z.object({ id }),
   'needsYou.answer': z.object({ id, answer: z.string().trim().min(1).max(20_000) }),
+  'needsYou.reply': z.object({ id, text: z.string().trim().min(1).max(20_000) }),
   /** Which agent's chat the person has open, and whether the window has focus. */
   'ui.viewing': z.object({ agentId: id.nullable(), focused: z.boolean() }),
   /** The person used the window (sent at most every so often while they do). */
@@ -234,8 +238,10 @@ export interface Outputs {
   'devServers.open': void;
   'devServers.setup': DevSetupInfo;
   'needsYou.list': NeedsYouItem[];
+  'needsYou.decisions': Record<string, Pick<Decision, 'question' | 'room'>>;
   'needsYou.dismiss': void;
   'needsYou.answer': void;
+  'needsYou.reply': void;
   'ui.viewing': void;
   'ui.activity': void;
   'ui.setBadge': void;

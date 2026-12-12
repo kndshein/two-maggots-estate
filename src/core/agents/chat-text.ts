@@ -2,7 +2,9 @@
 // session starts with, and the majordomo's read_chat (ME-132). Both engines
 // store the same message shapes, so nothing here depends on the engine.
 
+import type { Repos } from '../db';
 import type { ChatMessage, MessageBody } from '../../shared/models';
+import { noteText } from '../../shared/notes';
 import { toolTarget } from '../../shared/tool-input';
 
 export const PERSON = 'The person';
@@ -28,6 +30,16 @@ export interface EntryOptions {
   tools: 'none' | 'fold' | 'each';
   /** Who a message from someone other than the person is from; the stored `from` by default. */
   sender?: (body: UserBody & { from: string }) => string;
+  /** A room's name, for the agent's replies about one (tell_papa); undefined once it's gone. */
+  roomName?: (roomId: string) => string | undefined;
+  /** What a decision asked, for the person's answers to it from Needs-you; undefined if not known. */
+  question?: (decisionId: string) => string | undefined;
+}
+
+/** What a decision (a Needs-you item, open or closed) asked: for the person's answers to it. */
+export function decisionQuestion(repos: Pick<Repos, 'needsYou'>, id: string): string | undefined {
+  const item = repos.needsYou.get(id);
+  return item?.kind === 'decision' ? item.question : undefined;
 }
 
 export function clip(text: string, max: number): string {
@@ -101,15 +113,27 @@ export function chatEntries(messages: ChatMessage[], opts: EntryOptions): ChatEn
     const entry = { id: m.id, at: m.createdAt };
     switch (b.type) {
       case 'user': {
-        const who = b.from ? (opts.sender?.({ ...b, from: b.from }) ?? b.from) : PERSON;
+        const q = !b.from && b.answering ? opts.question?.(b.answering) : undefined;
+        const who = b.from
+          ? (opts.sender?.({ ...b, from: b.from }) ?? b.from)
+          : q
+            ? `${PERSON} (answering "${clip(q, 200)}" from Needs-you)`
+            : PERSON;
         out.push({ ...entry, kind: 'said', who, text: b.text });
         break;
       }
-      case 'assistant':
-        out.push({ ...entry, kind: 'said', who: opts.self, text: b.text });
+      case 'assistant': {
+        const room = b.roomId ? opts.roomName?.(b.roomId) : undefined;
+        out.push({
+          ...entry,
+          kind: 'said',
+          who: room ? `${opts.self} (about ${room})` : opts.self,
+          text: b.text,
+        });
         break;
+      }
       case 'note':
-        out.push({ ...entry, kind: 'note', text: b.text });
+        out.push({ ...entry, kind: 'note', text: noteText(b) });
         break;
       case 'error':
         out.push({ ...entry, kind: 'error', text: b.message });

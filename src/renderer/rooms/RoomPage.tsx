@@ -351,6 +351,11 @@ export function RoomPage({ roomId }: { roomId: string }) {
       ),
     ),
   );
+  // The latest message is a decision's or question's here: its card below shows it already.
+  const latestId = useRooms((s) => s.messages?.[roomId]?.messageId);
+  const latestWaits = waiting.some(
+    (i) => (i.kind === 'decision' || i.kind === 'question') && i.messageId === latestId,
+  );
   // What was fetched, and for which source and sign-in: a change shows Loading until the next comes.
   const [fetched, setFetched] = useState<{ key: string; issues: RoomIssues } | null>(null);
   const [prs, setPrs] = useState<Record<string, PrLink[]>>({});
@@ -423,7 +428,7 @@ export function RoomPage({ roomId }: { roomId: string }) {
       <div className="rp-body">
         <LinearSource room={room} issues={issues} />
 
-        <LatestFromMajordomo roomId={room.id} />
+        {!latestWaits && <LatestFromMajordomo roomId={room.id} />}
 
         {waiting.length > 0 && (
           <>

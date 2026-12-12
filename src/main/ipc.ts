@@ -114,8 +114,10 @@ function handlers(app: App): Handlers {
     'agents.setPermissionMode': (input: { id: string; mode: PermissionMode }) =>
       agents.setPermissionMode(input.id, input.mode),
     'needsYou.list': () => app.needsYou.list(),
+    'needsYou.decisions': (input: { ids: string[] }) => app.needsYou.decisionsById(input.ids),
     'needsYou.dismiss': (input: { id: string }) => app.needsYou.dismiss(input.id),
     'needsYou.answer': (input: { id: string; answer: string }) => app.needsYou.answer(input.id, input.answer),
+    'needsYou.reply': (input: { id: string; text: string }) => app.needsYou.reply(input.id, input.text),
     'ui.viewing': (input: { agentId: string | null; focused: boolean }) => {
       app.needsYou.setViewing(input.agentId, input.focused);
       app.time.setViewing(input.agentId, input.focused);

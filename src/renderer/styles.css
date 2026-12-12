@@ -1113,9 +1113,15 @@ code.branch {
 }
 
 /* Majordomo */
-.agent.majordomo {
-  width: 100%;
+.majordomo-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   margin-bottom: 10px;
+}
+.agent.majordomo {
+  flex: 1;
+  min-width: 0;
   background: var(--wood-light);
   border: 1px solid var(--plank);
   font-weight: 600;
@@ -1129,6 +1135,23 @@ code.branch {
 .agent.majordomo.selected {
   background: var(--plank);
   border-color: var(--honey);
+}
+
+/* Jumps to what waits on the person's decision, in the majordomo's chat (RoomWaiting). */
+.waiting-btn {
+  flex-shrink: 0;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--honey-tint);
+  border: 1px solid var(--honey);
+  border-radius: 10px;
+  padding: 0 8px;
+  cursor: pointer;
+}
+.waiting-btn:hover {
+  background: var(--honey);
 }
 
 /* Needs you */
@@ -1205,6 +1228,35 @@ code.branch {
   display: flex;
   gap: 14px;
   margin-top: 6px;
+}
+/* A decision's message, folded to FOLD_PX in NeedsYouView until shown in full. */
+.ny-message {
+  margin: 6px 0 2px;
+  max-width: 100%;
+}
+.ny-message.folded {
+  max-height: 260px;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, #000 75%, transparent);
+}
+.ny-question {
+  font-weight: 600;
+}
+.ny-reply {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  margin-top: 8px;
+}
+.ny-reply textarea {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  resize: vertical;
+  padding: 6px 8px;
+  border: 1px solid var(--paper-dim);
+  border-radius: var(--radius);
+  background: #fff;
 }
 .ny-item .permission {
   margin: 6px 0;
@@ -1939,8 +1991,26 @@ code.branch {
   border-radius: 12px;
   transition: box-shadow 0.4s;
 }
-.msg-about.focused {
+/* A message shown from a room's page, Needs-you or the sidebar's Waiting button. */
+[data-msg] {
+  transition: box-shadow 0.4s;
+}
+[data-msg].focused {
   box-shadow: 0 0 0 3px var(--honey);
+}
+/* The person's answer to a decision from Needs-you, with what it answers. */
+.msg-answer {
+  align-self: flex-end;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  max-width: min(760px, 100%);
+}
+.msg-answer-to,
+.queue-answering {
+  font-size: 12px;
+  color: var(--ink-soft);
 }
 .room-chips {
   display: flex;

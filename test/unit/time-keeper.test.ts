@@ -273,6 +273,48 @@ describe('time kept per issue', () => {
     expect(repos.db.prepare('SELECT COUNT(*) AS n FROM issue_entries').get()).toEqual({ n: 1 });
   });
 
+  it('counts the person’s answer from Needs-you toward its decision’s issue, from when they wrote it', () => {
+    const answer = (decisionId: string, queuedAt: number) => {
+      const message = repos.messages.add(majordomo.id, {
+        type: 'user',
+        text: 'Plan B',
+        answering: decisionId,
+        queuedAt,
+      });
+      hub.publish({ type: 'message', message });
+    };
+    const start = now;
+    time.waitsOnPerson(ISSUE);
+    time.setViewing(majordomo.id, true);
+    time.personActive();
+    const about = repos.needsYou.add(majordomo.id, {
+      kind: 'decision',
+      room: null,
+      question: 'Which plan?',
+      issue: ISSUE,
+      handOut: 'h1',
+    });
+    const loose = repos.needsYou.add(majordomo.id, { kind: 'decision', room: null, question: 'Day off?' });
+    // Written 4 minutes in, while the majordomo was busy; it got it 6 minutes in.
+    tick(6 * MIN);
+    answer(about.id, start + 4 * MIN);
+    expect(minutes()).toBe(4);
+    expect(time.list()[0]?.waiting).toBe(false);
+    // One about no issue counts toward none.
+    answer(loose.id, now);
+    expect(time.list().map((t) => t.issue.id)).toEqual([ISSUE.id]);
+    expect(minutes()).toBe(4);
+  });
+
+  it('counts the person’s message to the majordomo from when they wrote it, not when it got its turn', () => {
+    time.about(ISSUE);
+    const start = now;
+    repos.messages.add(majordomo.id, { type: 'user', text: 'About GRN-42', queuedAt: start + 3 * MIN });
+    tick(8 * MIN);
+    time.about(ISSUE);
+    expect(minutes()).toBe(3);
+  });
+
   it("the person's message from before the issue was done doesn't reopen it", async () => {
     now = Date.now(); // Messages carry the real clock.
     time.about(ISSUE);

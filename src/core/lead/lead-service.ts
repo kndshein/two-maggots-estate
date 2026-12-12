@@ -41,6 +41,7 @@ import {
   type OpenPermission,
   type TurnResult,
 } from '../agents/agent-manager';
+import { decisionQuestion } from '../agents/chat-text';
 import type { Repos } from '../db';
 import type { DevServerService } from '../dev/dev-servers';
 import type { AppTool, EngineId, ToolCall } from '../engines/types';
@@ -305,14 +306,27 @@ export class LeadService {
       agents: AgentManager;
       repos: Repos;
       rooms: RoomRegistry;
-      /** Asks the person (Needs-you item + notification), about `rooms` if any; resolves with the answer. */
-      ask?: (agentId: string, question: string, options?: string[], rooms?: RoomTag[]) => Promise<string>;
+      /**
+       * Asks the person (Needs-you item + notification), about `rooms` if any;
+       * resolves with the answer. `messageId`: the asking call's card in the chat.
+       */
+      ask?: (
+        agentId: string,
+        question: string,
+        options?: string[],
+        rooms?: RoomTag[],
+        messageId?: string,
+      ) => Promise<string>;
       /** Keeps the time per issue. */
       time?: TimeKeeper;
       /** Needs-you's decisions: what the majordomo's replies leave to the person. */
       decisions?: {
-        /** The agent's reply under way leaves this to the person (NeedsYouService.decisionComing). */
-        coming: (agentId: string, d: Decision) => void;
+        /**
+         * The agent's reply under way leaves this to the person
+         * (NeedsYouService.decisionComing), raised by `raisedBy` (the report or
+         * the app's message it answers) if the app raised it.
+         */
+        coming: (agentId: string, d: Decision, raisedBy?: string) => void;
         open: () => Array<NeedsYouItem & { kind: 'decision' }>;
         decided: (ids: string[]) => void;
       };
@@ -569,7 +583,7 @@ export class LeadService {
       {
         name: 'ask_papa',
         description:
-          'Asks the person a question and waits for the answer. They get a notification, so use it when you need a decision to go on, for example mid-way through a goal. Offer short options when the choice is clear.',
+          'Asks the person a question and waits for the answer. They get a notification, so use it when you need a decision to go on, for example mid-way through a goal. Offer short options when the choice is clear. Their answer is their own words: it may also settle open decisions (list_decisions), as a chat message can; close those with decided.',
         input: {
           question: z.string().min(1).max(2_000),
           options: z.array(z.string().min(1).max(200)).max(6).optional().describe('Choices to offer.'),
@@ -585,11 +599,14 @@ export class LeadService {
             throw new Error("Can't reach the person from here; ask in your reply.");
           const rooms = ((a.rooms as string[] | undefined) ?? []).map((r) => this.findRoom(r));
           if (rooms.length) call.about({ roomIds: rooms.map((r) => r.id) });
+          // Its card, so Needs-you can show the question in the chat.
+          const card = call.toolUseId ? await this.deps.agents.toolStarted(call.toolUseId) : undefined;
           const answer = await this.deps.ask(
             lead.id,
             String(a.question),
             a.options as string[] | undefined,
             rooms.map(tagOf),
+            card?.id,
           );
           return `The person answered: ${answer}`;
         },
@@ -664,9 +681,10 @@ export class LeadService {
 
   /**
    * Answers an agent's questions with what the person told the majordomo, so
-   * only the person's answer gets through. The quote must be in the person's
-   * own messages, word for word, from the one that led to the agent's task (or
-   * question) on; each answer, an option's label too, must be in the quote.
+   * only the person's answer gets through. The quote must be in what the
+   * person wrote the majordomo (a message, or an ask_papa answer), word for
+   * word, from the one that led to the agent's task (or question) on; each
+   * answer, an option's label too, must be in the quote.
    */
   private passOnAnswer(requestId: string, answers: string[], quote: string): OpenPermission {
     const { agents } = this.deps;
@@ -704,59 +722,101 @@ export class LeadService {
     return agents.answerQuestion(requestId, answers, { quote });
   }
 
-  /** What the person wrote to the majordomo themselves (not reports, nor the app's messages), oldest first. */
+  /**
+   * What the person wrote the majordomo, oldest first (not reports, nor the app's messages): their messages, and
+   * their answers to its ask_papa questions (each as of when they answered),
+   * which are their own words to it as much as a message is.
+   */
   private theirMessages(leadId: string): ChatMessage[] {
-    return this.deps.agents.messages(leadId).filter((m) => m.body.type === 'user' && !m.body.from);
+    const said = this.deps.agents.messages(leadId).filter((m) => m.body.type === 'user' && !m.body.from);
+    const answered: ChatMessage[] = this.deps.repos.needsYou.answered(leadId).map((q) => ({
+      id: q.id,
+      agentId: leadId,
+      role: 'user',
+      body: { type: 'user', text: q.answer },
+      createdAt: q.resolvedAt,
+    }));
+    return [...said, ...answered].sort((a, b) => a.createdAt - b.createdAt);
   }
 
-  /** For the majordomo: marking what its replies leave to the person, and passing on their decisions. */
+  /** For the majordomo: telling the person about a room, what that leaves to them, and passing on their decisions. */
   private decisionTools(): AppTool[] {
     const decisions = this.deps.decisions;
-    if (!decisions) return [];
     return [
       {
-        name: 'await_decision',
+        name: 'tell_papa',
         description:
-          "Marks the reply you're writing as leaving a decision to the person, so it's listed in Needs-you and its room shows it waits on them, until they decide: a question at the end of a report, options to choose from, an approval. Once per room it's about, or once with no room for one about none. Plans you compare, and queued work the app asks about, are marked already. Not for ask_papa's questions.",
+          "Tells the person something, as your own message in the chat: each room's news (a report on its work, plans compared, a question about it) in its own call, one room per call, labelled with that room and shown on its page as its latest message. Don't repeat it in your reply. decision: what it leaves the person to decide (a question at the end of a report, options, an approval), so it's listed in Needs-you, where they can answer it, and the room shows it waits on them, until they decide (close it with decided once their words settle it; an answer in chat may settle several at once). Plans you compare, and queued work the app asks about, are marked already: give those no decision. Not for ask_papa's questions.",
         input: {
-          question: z.string().min(1).max(300).describe('What the person decides, in one line.'),
-          room: z.string().min(1).max(200).optional().describe('Name or id; leave out for no room.'),
-          issueId: z
+          text: z
             .string()
             .min(1)
-            .max(40)
+            .max(20_000)
+            .describe('The message, in Markdown, as you would write a reply.'),
+          room: z
+            .string()
+            .min(1)
+            .max(200)
             .optional()
-            .describe(
-              'The issue in flight in that room it is about, like GRN-42: it settles when that moves on.',
-            ),
+            .describe('Name or id of the room it is about; leave out for none.'),
+          decision: z
+            .object({
+              question: z.string().min(1).max(300).describe('What the person decides, in one line.'),
+              issueId: z
+                .string()
+                .min(1)
+                .max(40)
+                .optional()
+                .describe(
+                  'The issue in flight in that room it is about, like GRN-42: it settles when that moves on.',
+                ),
+            })
+            .optional(),
         },
         run: async (a, call) => {
           const lead = this.deps.agents.lead();
           if (!lead) throw new Error('There is no majordomo.');
           const room = a.room ? this.findRoom(String(a.room)) : undefined;
           if (room) call.about({ roomIds: [room.id] });
+          const decision = a.decision as { question: string; issueId?: string } | undefined;
+          if (decision && !decisions) throw new Error("Decisions can't be kept here: ask in the message.");
           let about: Pick<Decision, 'issue' | 'handOut'> = {};
-          if (a.issueId) {
+          if (decision?.issueId) {
             if (!room) throw new Error('An issue is in flight in a room: give the room too.');
             const f = this.deps.repos.delegations
               .issuesInFlight()
-              .find((x) => x.roomId === room.id && x.issue?.id === a.issueId);
+              .find((x) => x.roomId === room.id && x.issue?.id === decision.issueId);
             if (!f?.issue)
-              throw new Error(`${String(a.issueId)} isn't in flight in ${room.name}: leave issueId out.`);
+              throw new Error(`${decision.issueId} isn't in flight in ${room.name}: leave issueId out.`);
             about = { issue: f.issue, handOut: f.delegationId };
           }
-          decisions.coming(lead.id, {
-            room: room ? tagOf(room) : null,
-            question: String(a.question),
-            ...about,
-          });
-          return `Marked: once your reply ends, ${room ? `${room.name} waits` : 'it waits'} on the person's decision.`;
+          // After the text the reply had before this call, so the chat keeps the order it was written in.
+          if (call.toolUseId) await this.deps.agents.toolStarted(call.toolUseId);
+          const message = this.deps.agents.tell(lead.id, String(a.text), room?.id);
+          if (decision)
+            decisions?.coming(lead.id, {
+              room: room ? tagOf(room) : null,
+              question: decision.question,
+              messageId: message.id,
+              ...about,
+            });
+          const where = room ? ` about ${room.name}` : '';
+          return decision
+            ? `Shown to the person${where}. Once your reply ends, ${room ? `${room.name} waits` : 'it waits'} on their decision.`
+            : `Shown to the person${where}.`;
         },
       },
+      ...(decisions ? this.decisionsKept(decisions) : []),
+    ];
+  }
+
+  /** Listing and closing the decisions waiting on the person. */
+  private decisionsKept(decisions: NonNullable<LeadService['deps']['decisions']>): AppTool[] {
+    return [
       {
         name: 'list_decisions',
         description:
-          "Lists the decisions waiting on the person (await_decision's, plans to choose from, queued work to start), with each one's room and when it was asked.",
+          "Lists the decisions waiting on the person (tell_papa's, plans to choose from, queued work to start), with each one's room and when it was asked. When the person writes, check which of these their words settle: one message can settle several, across rooms, or none. An answer from a Needs-you card is for that card's decision only.",
         input: {},
         run: async () => {
           const open = decisions.open();
@@ -775,28 +835,49 @@ export class LeadService {
       {
         name: 'decided',
         description:
-          "Closes a decision (list_decisions) once the person has made it in chat. Never from your own judgment. quote: the person's own words, word for word, from one message they wrote you after the reply that asked it ended, that make the decision.",
+          "Closes decisions (list_decisions) the person has made, in chat or from Needs-you. Never from your own judgment. However the person answers is up to them: work out which open decisions their words settle. One message may settle several (across rooms), part of one, or none: close only those it settles, all with one call if one quote settles them, and leave the rest open. quote: the person's own words, word for word, from one message they wrote you (or one ask_papa answer) after the reply that asked it ended, that make the decision (not the app's note of which decision an answer is to). An answer from a Needs-you card answers that card's decision only: it can't close another.",
         input: {
-          decisionId: z.string().min(1).max(100),
-          quote: z.string().min(1).max(2_000).describe("The person's words that decide it, word for word."),
+          decisionIds: z.array(z.string().min(1).max(100)).min(1).max(20),
+          quote: z.string().min(1).max(2_000).describe("The person's words that decide them, word for word."),
         },
         run: async (a, call) => {
           const lead = this.deps.agents.lead();
-          const d = decisions.open().find((i) => i.id === a.decisionId);
-          if (!lead || !d)
-            throw new Error('That decision is no longer open: list_decisions shows the open ones.');
-          if (d.room) call.about({ roomIds: [d.room.id] });
-          // Written after it was asked: one typed while the reply was still being written doesn't count.
-          const after = this.theirMessages(lead.id).filter(
-            (m) => ((m.body as { queuedAt?: number }).queuedAt ?? m.createdAt) >= d.createdAt,
-          );
-          if (!quotedFrom(after, String(a.quote))) {
+          const open = decisions.open();
+          const ids = [...new Set(a.decisionIds as string[])];
+          const chosen = ids.map((id) => open.find((i) => i.id === id));
+          const gone = ids.filter((_, n) => !chosen[n]);
+          if (!lead || gone.length)
             throw new Error(
-              `The person didn't write "${clip(String(a.quote).trim(), 200)}" to you, word for word, since you asked: it still waits on them.`,
+              `${gone.length > 1 ? 'Those decisions are' : 'That decision is'} no longer open (${gone.join(', ')}): list_decisions shows the open ones. Nothing was closed.`,
             );
-          }
-          decisions.decided([d.id]);
-          return `Closed: "${clip(d.question, 120)}".`;
+          const ds = chosen as Array<NeedsYouItem & { kind: 'decision' }>;
+          const roomIds = [...new Set(ds.flatMap((d) => (d.room ? [d.room.id] : [])))];
+          if (roomIds.length) call.about({ roomIds });
+          const quote = String(a.quote);
+          const theirs = this.theirMessages(lead.id);
+          const at = (m: ChatMessage) => (m.body as { queuedAt?: number }).queuedAt ?? m.createdAt;
+          const answers = (m: ChatMessage) => (m.body as { answering?: string }).answering;
+          const found = ds.map((d) => {
+            // Written after it was asked: one typed while the reply was still being written doesn't count.
+            const after = theirs.filter((m) => at(m) >= d.createdAt);
+            // A Needs-you answer goes with its own card's decision only.
+            const m = after.findLast((x) => (!answers(x) || answers(x) === d.id) && quotedFrom([x], quote));
+            if (m) return { d, m };
+            const other = after.findLast((x) => quotedFrom([x], quote));
+            const otherId = other && answers(other);
+            const otherQ = otherId
+              ? (decisionQuestion(this.deps.repos, otherId) ?? 'another decision')
+              : undefined;
+            throw new Error(
+              otherQ
+                ? `"${clip(quote.trim(), 200)}" is the person's answer from Needs-you to "${clip(otherQ, 120)}": it answers only that decision, not "${clip(d.question, 120)}", which still waits on them. Nothing was closed.`
+                : `The person didn't write "${clip(quote.trim(), 200)}" to you, word for word, since you asked "${clip(d.question, 120)}": it still waits on them. Nothing was closed.`,
+            );
+          });
+          decisions.decided(ids);
+          // Their message was about each decision's issue (one answered from Needs-you counted already).
+          for (const { d, m } of found) if (d.issue && !answers(m)) this.deps.time?.about(d.issue, at(m));
+          return `Closed: ${ds.map((d) => `"${clip(d.question, 120)}"`).join(', ')}.`;
         },
       },
     ];
@@ -1022,7 +1103,7 @@ export class LeadService {
       `A slot is free in ${room.name}: ${this.queuedName(next, true)} is next in its queue${next.position > 1 ? ' that can start' : ''} (queued id ${next.id})`,
       more ? `, and ${more} more ${more === 1 ? 'is' : 'are'} queued` : '',
       why ? `. ${why.replace(/\.$/, '')}` : '',
-      '. Ask the person whether to start it, and call start_queued only if they say yes.',
+      `. Ask the person whether to start it, with tell_papa for ${room.name} (the app has marked the decision already: give it none), and call start_queued only if they say yes.`,
     ].join('');
     const ask: Decision = {
       room: tagOf(room),
@@ -1035,7 +1116,7 @@ export class LeadService {
         from: APP_SENDER,
         fromRoomIds: [room.id],
         // Its reply asks the person.
-        onDeliver: () => this.deps.decisions?.coming(lead.id, ask),
+        onDeliver: (m) => this.deps.decisions?.coming(lead.id, ask, m.id),
       })
       .catch(() => {
         // Not delivered (the app is closing, say): tell it on the next re-check.
@@ -2157,7 +2238,8 @@ export class LeadService {
    * they could have read it: a message typed while it was still writing
    * doesn't count. Only a message they typed counts: an ask_papa answer may be
    * about something else (like which Harvest project). A plan for a different
-   * issue doesn't count.
+   * issue doesn't count, nor an answer from Needs-you to a decision about
+   * something else: it answers only that decision.
    */
   private planChosen(leadId: string, workerId: string, issue?: IssueRef): boolean {
     const { repos } = this.deps;
@@ -2178,10 +2260,24 @@ export class LeadService {
     const replied = msgs.findIndex((m, i) => i > report && m.body.type === 'turn_end');
     if (report < 0 || replied < 0) return false;
     const shown = msgs[replied]!.createdAt;
+    // The plan's decision: asked about one of these plans as handed out, or about its issue in its room.
+    const roomId = this.deps.agents.get(workerId)?.roomId;
+    const aboutThis = (decisionId: string) => {
+      const d = repos.needsYou.get(decisionId);
+      if (d?.kind !== 'decision') return false;
+      if (d.handOut && group.some((g) => g.id === d.handOut)) return true;
+      return d.room?.id === roomId && !!d.issue && d.issue.id === planned.issue?.id;
+    };
     // Written after it was shown: one queued while it was still writing arrives later, but doesn't count.
     return msgs
       .slice(replied + 1)
-      .some((m) => m.body.type === 'user' && !m.body.from && (m.body.queuedAt ?? m.createdAt) >= shown);
+      .some(
+        (m) =>
+          m.body.type === 'user' &&
+          !m.body.from &&
+          (m.body.queuedAt ?? m.createdAt) >= shown &&
+          (!m.body.answering || aboutThis(m.body.answering)),
+      );
   }
 
   check(delegationId: string) {
@@ -2667,18 +2763,19 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
             g.status === 'done' ? (g.resultText ?? '(No reply.)') : `(It ${what(g.status)} the plan.)`;
           return `## ${name} (delegation ${g.id})\n\n${reported(body, PLAN_REPORT_MAX)}`;
         }),
-        'Compare them for the person now, as your instructions say, then wait for their decision.',
+        `Compare them for the person now${this.tellIn(d.workerAgentId)}, as your instructions say, then wait for their decision.`,
       ];
     } else {
       ended = [d];
+      const tellIn = this.tellIn(d.workerAgentId);
       if (!opts.quiet) {
         parts = [
           `${from} ${what(d.status)} the ${NOUN[d.phase]} (delegation ${d.id}).`,
           d.resultText ? reported(d.resultText, TASK_REPORT_MAX) : '(No reply.)',
           ...(worker?.branch ? [`Branch: ${worker.branch}`] : []),
           d.phase === 'plan' && d.status === 'done'
-            ? 'Show it to the person, then wait for their decision.'
-            : 'If your reply leaves a decision to the person, mark it with await_decision.',
+            ? `Show it to the person${tellIn}, then wait for their decision.`
+            : `Tell the person about it${tellIn}, giving it a decision if it leaves one to them.`,
         ];
       }
     }
@@ -2695,11 +2792,11 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
         fromAgentIds: [...new Set(ended.map((e) => e.workerAgentId))],
         // When it's delivered (not when it's queued): the person reads about these
         // issues next, and the majordomo's reply to it is about them.
-        onDeliver: () => {
+        onDeliver: (m) => {
           for (const e of ended) if (e.issue) this.deps.time?.waitsOnPerson(e.issue);
           // Reports queue, so the reply this starts is the one that shows the plans.
           const plan = this.planDecision(ended);
-          if (plan) this.deps.decisions?.coming(lead.id, plan);
+          if (plan) this.deps.decisions?.coming(lead.id, plan, m.id);
         },
       })
       .then(() => repos.delegations.markReported(ids, Date.now()))
@@ -2771,6 +2868,13 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
     return this.deps.agents.list().filter((a) => a.role !== 'lead');
   }
 
+  /** " with tell_papa for <room>", for the agent's room, for a report to say where to tell it. */
+  private tellIn(agentId: string): string {
+    const worker = this.deps.agents.get(agentId);
+    const room = worker && this.deps.agents.roomOf(worker);
+    return room ? ` with tell_papa for ${room.name}` : '';
+  }
+
   private roomName(agent: Agent): string {
     return this.deps.agents.roomOf(agent)?.name ?? '(no room)';
   }
@@ -2813,6 +2917,8 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
       labels: {
         self: agent.name,
         sender: (b) => senderLabel(b.from, b.fromAgentIds, all, rooms, b.fromRoomIds),
+        roomName: (id) => rooms.find((r) => r.id === id)?.name,
+        question: (id) => decisionQuestion(this.deps.repos, id),
       },
     };
   }

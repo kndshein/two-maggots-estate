@@ -13,11 +13,12 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { DEFAULT_ENGINE_CAP, type EffortLevel } from '../../shared/settings';
 import { hasAnswers, withAnswers } from '../../shared/questions';
 import { toolFile } from '../../shared/tool-input';
-import { chatEntries, clip } from './chat-text';
+import { chatEntries, clip, decisionQuestion } from './chat-text';
 import { NamePool, type NamePoolDeps } from './name-pool';
 import { nameStyle } from './names';
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
+import { APP_MCP_NAME } from '../engines/claude/engine';
 import type { EventHub } from '../events/event-hub';
 import type { RoomRegistry } from '../rooms/room-registry';
 import { addWorktree, removeWorktree, switchWorktreeBranch, uncommittedFiles } from '../rooms/worktrees';
@@ -35,13 +36,14 @@ import type {
   PermissionRequest,
   PermissionMode,
 } from '../engines/types';
-import type {
-  Agent,
-  ChatMessage,
-  MessageBody,
-  PermissionContext,
-  QueuedMessage,
-  Room,
+import {
+  roleForBody,
+  type Agent,
+  type ChatMessage,
+  type MessageBody,
+  type PermissionContext,
+  type QueuedMessage,
+  type Room,
 } from '../../shared/models';
 
 interface PendingPermission extends PermissionRequest {
@@ -75,8 +77,19 @@ function noNameFree(why: string): string {
 /** Between messages that go to the majordomo as one turn. */
 const TOGETHER = '\n\n---\n\n';
 
+/** App tools whose call isn't saved as a card: tell_papa saves its message itself. */
+const UNSAVED_TOOLS = new Set([`mcp__${APP_MCP_NAME}__tell_papa`]);
+
+/** How long an app tool waits for its own tool_start (toolStarted). */
+const TOOL_START_WAIT_MS = 2_000;
+
 /** Who messages from the app itself are from. */
 export const APP_SENDER = 'Two Maggots Estate';
+
+/** The person's words that never went to the agent, and why, with the decision they answered. */
+function unsentNote(text: string, answering: string | undefined, reason: string): MessageBody {
+  return { type: 'note', text, unsent: { reason, ...(answering ? { answering } : {}) } };
+}
 
 /** Statuses of an agent in the middle of a turn. */
 const BUSY = new Set<AgentStatus>([
@@ -100,7 +113,7 @@ const MAJORDOMO_PROMPT = `You are the majordomo of Two Maggots Estate: you run a
 
 How the person works: plan first, then do. For any goal that isn't a short, direct command:
 1. Plan. Call plan with the task and its room. Don't do the work, and don't plan it yourself.
-2. Compare. When the plans are in, reply to the person with: "Agreed": what both plans share, written once; "Differs": each point where they differ, with each agent's take labelled (Claude: name / Antigravity: name). If both recommend the same overall approach, say so. If an agent failed or wasn't available, say that. End by asking how they'd like to proceed, in your reply (not with ask_papa: work can only start once they've written back to you). Then stop and wait.
+2. Compare. When the plans are in, tell the person, with tell_papa for the plans' room: "Agreed": what both plans share, written once; "Differs": each point where they differ, with each agent's take labelled (Claude: name / Antigravity: name). If both recommend the same overall approach, say so. If an agent failed or wasn't available, say that. End by asking how they'd like to proceed, in that message (not with ask_papa: work can only start once they've written back to you). Then stop and wait.
 3. Questions. If the person asks about the plans, send each question with delegate (phase: 'plan') to the agent whose plan it's about, by name (both if it's about both), then pass the answers on.
 4. Work. When the person chooses, delegate the work (phase: 'work') to the Claude agent that planned it. If the person chose its plan, it still has it: send just "Go ahead with your plan" and the changes they chose, not the plan again. If they chose the Antigravity plan (or parts of it), send what they chose of it in full.
 Short, direct commands from the person (like "rename this file" or "stop the timer") count as already decided: delegate them as work with direct: true, or just do it if it's a Linear or Harvest step.
@@ -121,7 +134,8 @@ Agents and rooms:
 - Agents run in auto mode. When a tool permission prompt opens on a task you handed out, you get a message: see answer_permission. When an agent asks the person questions, you get them too: see pass_on_answer.
 - Coordinate rather than doing repo work yourself: for a question about a room's code that isn't about a plan (step 3), ask an agent there (delegate, phase: 'ask') rather than reading or searching it yourself. Your own folder is only a scratch space.
 - If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa (with the rooms it's about): it notifies the person and waits for their answer.
-- Decisions: when a reply of yours leaves a decision to the person (a question at the end of a report, options, an approval), mark it with await_decision, once per room it's about, so the room shows it waits on them. Plans you compare and queued work the app asks about are marked already. When the person decides, close it with decided, quoting their words; list_decisions shows what's open. Given an issueId, it also closes once that issue's work is handed out again, done or released; without one, only decided closes it. The app's queued-work asks close once the work starts or is dropped, or the room fills.`;
+- Messages about a room: tell the person each room's news (a report on its work, plans compared, a question about it) with tell_papa, one call per room, never several rooms in one. It shows in your chat as your own message, labelled with its room, and is the latest message on the room's page. Don't repeat it in your reply. What's about no room (Harvest, a general question) goes in your reply as usual.
+- Decisions: when a message of yours leaves a decision to the person (a question at the end of a report, options, an approval), give its tell_papa call the decision, so it's listed in Needs-you, where the person can answer it, and its room shows it waits on them. One about no room goes in a tell_papa call without a room. Plans you compare and queued work the app asks about are marked already: give those no decision. The person answers however they like. In chat (or an ask_papa answer), one message may settle several open decisions, across rooms, part of one, or none: work out which open decisions it settles (list_decisions shows them), close each with decided, quoting their words (one quote can close several), and leave the rest open. Never take one message as answering exactly one decision. An answer from a Needs-you card comes as their message, with the app's note of the decision it answers before it: it answers that card's decision only, so read it as that and don't use it to close any other. Given an issueId, it also closes once that issue's work is handed out again, done or released; without one, only decided closes it. The app's queued-work asks close once the work starts or is dropped, or the room fills.`;
 
 export interface SendOptions {
   /** Who sent it when it isn't the person (the majordomo, a worker reporting, the app). */
@@ -134,8 +148,16 @@ export interface SendOptions {
   now?: boolean;
   /** When the person wrote it, if it waited in the majordomo's queue. */
   queuedAt?: number;
-  /** Called once it's in the agent's transcript and on its way: for the majordomo, maybe after a wait. */
-  onDeliver?: () => void;
+  /** Called with it, saved, once the agent's session took it (for the majordomo, maybe after a wait); not if sending fails. */
+  onDeliver?: (message: ChatMessage) => void;
+  /** The person's answer to this decision (a Needs-you item's id), from Needs-you: saved with it. */
+  answering?: string;
+  /**
+   * Put before the text for the engine only, never saved: what the app tells
+   * the agent about the message (which decision an answer is to), so the
+   * person's saved words stay only theirs.
+   */
+  preface?: string;
   /**
    * Work on another Linear issue (its id) than the agent's session was for: it
    * starts on a fresh session with a recap, so the old issue's context isn't
@@ -233,6 +255,12 @@ export class AgentManager {
   private inTerminal = new Set<string>();
   /** Branches being switched to, to the agent switching: held from the check until the switch is saved. */
   private switchingTo = new Map<string, string>();
+  /**
+   * Tool calls whose tool_start has been handled, by tool_use id, with the card
+   * saved for it (null: none, like tell_papa's), until their tool_end. See toolStarted.
+   */
+  private started = new Map<string, { agentId: string; card: ChatMessage | null }>();
+  private startWaiters = new Map<string, Array<(m: ChatMessage | null) => void>>();
   /** The majordomo's tools; set once the lead service exists. */
   private leadTools: (() => AppTool[]) | null = null;
   /** The majordomo while its old session stops for a fresh one: messages wait in `held`. */
@@ -464,8 +492,41 @@ export class AgentManager {
     return b?.type === 'assistant' ? b.text : null;
   }
 
-  lastReplyMessage(agentId: string): ChatMessage | undefined {
-    return this.deps.repos.messages.latest(agentId, 'reply');
+  /** Its last reply in chat; with `roomId`, its last message about that room (the majordomo's tell_papa). */
+  lastReplyMessage(agentId: string, roomId?: string): ChatMessage | undefined {
+    return this.deps.repos.messages.latest(agentId, 'reply', roomId);
+  }
+
+  /**
+   * Puts a message from the agent in its chat, as one of its replies: for the
+   * majordomo's tell_papa, about `roomId` if given.
+   */
+  tell(agentId: string, text: string, roomId?: string): ChatMessage {
+    return this.addMessage(agentId, { type: 'assistant', text, ...(roomId ? { roomId } : {}) });
+  }
+
+  /**
+   * Waits until the tool call's tool_start has been handled (its card saved,
+   * where it gets one): the SDK can run an app tool before the event pump gets
+   * to the text and card ahead of it. Never longer than `TOOL_START_WAIT_MS`.
+   * Resolves with the card, if it has one.
+   */
+  toolStarted(toolUseId: string): Promise<ChatMessage | undefined> {
+    const known = this.started.get(toolUseId);
+    if (known) return Promise.resolve(known.card ?? undefined);
+    return new Promise((resolve) => {
+      const done = (m: ChatMessage | null) => {
+        clearTimeout(timer);
+        resolve(m ?? undefined);
+      };
+      const timer = setTimeout(() => {
+        const list = this.startWaiters.get(toolUseId)?.filter((w) => w !== done);
+        if (list?.length) this.startWaiters.set(toolUseId, list);
+        else this.startWaiters.delete(toolUseId);
+        resolve(this.started.get(toolUseId)?.card ?? undefined);
+      }, TOOL_START_WAIT_MS);
+      this.startWaiters.set(toolUseId, [...(this.startWaiters.get(toolUseId) ?? []), done]);
+    });
   }
 
   /** When the person last wrote to it (not the majordomo or the app), if ever. */
@@ -548,6 +609,11 @@ export class AgentManager {
       return `${p.agentName} is set to ask the person (not auto mode), so only they answer its prompts`;
     }
     return undefined;
+  }
+
+  /** The person's message that never went, kept in the chat with the decision it answered. */
+  private unsent(agentId: string, h: { text: string; opts: SendOptions }, reason: string): void {
+    this.addMessage(agentId, unsentNote(h.text, h.opts.answering, reason));
   }
 
   /** Adds a note from the app to the agent's chat, linking to `linkAgentId` if given. */
@@ -787,6 +853,7 @@ export class AgentManager {
       from: h.opts.from ?? null,
       ...(h.opts.fromAgentIds?.length ? { fromAgentIds: h.opts.fromAgentIds } : {}),
       ...(h.opts.fromRoomIds?.length ? { fromRoomIds: h.opts.fromRoomIds } : {}),
+      ...(!h.opts.from && h.opts.answering ? { answering: h.opts.answering } : {}),
       queuedAt: h.queuedAt,
     }));
   }
@@ -843,8 +910,9 @@ export class AgentManager {
       ...(opts.from && opts.fromAgentIds?.length ? { fromAgentIds: opts.fromAgentIds } : {}),
       ...(opts.from && opts.fromRoomIds?.length ? { fromRoomIds: opts.fromRoomIds } : {}),
       ...(opts.queuedAt ? { queuedAt: opts.queuedAt } : {}),
+      ...(!opts.from && opts.answering ? { answering: opts.answering } : {}),
     });
-    const texts = messages.map((m) => m.text);
+    const texts = messages.map((m) => (m.opts.preface ? `${m.opts.preface}\n\n${m.text}` : m.text));
     if (this.inTerminal.has(agentId)) {
       throw new Error(`${agent.name} is open in the terminal. Close the terminal to chat here again.`);
     }
@@ -875,17 +943,26 @@ export class AgentManager {
       throw err;
     }
     if (agent.role === 'lead' && !steering) await this.applyLeadConfig(agentId, session);
-    for (const m of messages) {
-      this.addMessage(agentId, userMsg(m));
-      m.opts.onDeliver?.();
-    }
+    // Saved first, so the chat shows it at once (and before anything said back).
+    const saved = messages.map((m) => this.addMessage(agentId, userMsg(m)));
     try {
       await session.send(texts.join(TOGETHER));
-    } catch (err) {
+    } catch (thrown) {
+      const err = thrown instanceof Error ? thrown : new Error(String(thrown));
       // It never went out: its turn isn't running, so it mustn't hold a slot.
       if (!steering) this.turnDone(agentId);
-      throw err;
+      // The person's words become a note that they never went, so nothing counts them as said.
+      for (const msg of saved) {
+        if (msg.body.type !== 'user' || msg.body.from) continue;
+        const body = unsentNote(msg.body.text, msg.body.answering, `couldn't send it: ${err.message}`);
+        this.deps.repos.messages.updateBody(msg.id, body);
+        this.deps.hub.publish({ type: 'message', message: { ...msg, role: roleForBody(body), body } });
+      }
+      throw Object.assign(err, { kept: true });
     }
+    // Only once it went: what it raises (a decision, the person's next read) needs the agent to have it.
+    // Sends resolve once the engine takes the text, so this still runs before the turn it starts ends.
+    messages.forEach((m, i) => m.opts.onDeliver?.(saved[i]!));
   }
 
   /**
@@ -1164,8 +1241,7 @@ export class AgentManager {
     const lead = this.lead();
     for (const h of this.held.splice(0)) {
       // The person's words aren't lost: they stay in the chat, marked unsent.
-      if (!h.opts.from && lead)
-        this.note(lead.id, `Not sent (the app closed while it was queued): ${h.text}`);
+      if (!h.opts.from && lead) this.unsent(lead.id, h, 'the app closed while it was queued');
       h.reject(new Error('Two Maggots Estate is closing.'));
     }
     await Promise.all([...this.live.keys()].map((id) => this.stop(id).catch(() => undefined)));
@@ -1207,8 +1283,9 @@ export class AgentManager {
     this.deliver(agent, messages).then(
       () => batch.forEach((h) => h.resolve()),
       (err: Error) => {
-        if (fromPerson)
-          this.note(agentId, `Couldn't send your queued message (${err.message}): ${first.text}`);
+        // Unless it was saved before it failed: then deliver made that its note.
+        if (fromPerson && !(err as { kept?: boolean }).kept)
+          this.unsent(agentId, first, `couldn't send it: ${err.message}`);
         for (const h of batch) h.reject(err);
         // Its failure mustn't strand the ones after it.
         this.releaseHeld(agentId);
@@ -1448,19 +1525,26 @@ export class AgentManager {
       case 'assistant_text':
         if (!event.partial) this.addMessage(agentId, { type: 'assistant', text: event.text });
         break;
-      case 'tool_start':
-        live.tools.set(
-          event.toolUseId,
-          this.addMessage(agentId, {
-            type: 'tool',
-            toolUseId: event.toolUseId,
-            tool: event.tool,
-            input: event.input,
-            startedAt: Date.now(),
-          }),
-        );
+      case 'tool_start': {
+        // tell_papa's message is saved by the tool itself: a card would hold the same text again.
+        const card = UNSAVED_TOOLS.has(event.tool)
+          ? null
+          : this.addMessage(agentId, {
+              type: 'tool',
+              toolUseId: event.toolUseId,
+              tool: event.tool,
+              input: event.input,
+              startedAt: Date.now(),
+            });
+        if (card) live.tools.set(event.toolUseId, card);
+        this.started.set(event.toolUseId, { agentId, card });
+        const waiting = this.startWaiters.get(event.toolUseId);
+        this.startWaiters.delete(event.toolUseId);
+        for (const w of waiting ?? []) w(card);
         break;
+      }
       case 'tool_end': {
+        this.started.delete(event.toolUseId);
         const msg = live.tools.get(event.toolUseId);
         if (!msg || msg.body.type !== 'tool') break;
         live.tools.delete(event.toolUseId);
@@ -1478,6 +1562,8 @@ export class AgentManager {
         break;
       }
       case 'turn_end':
+        // A call cut off with its turn gets no tool_end.
+        for (const [id, s] of this.started) if (s.agentId === agentId) this.started.delete(id);
         // What still runs in the background as the turn ends, as the engine has it then.
         if (event.background)
           this.background.set(agentId, { tasks: event.background, ended: this.endedBackground(agentId) });
@@ -1581,7 +1667,12 @@ export class AgentManager {
   ): string {
     const msgs = this.deps.repos.messages.list(agentId);
     if (!msgs.some((m) => m.body.type === 'assistant')) return '';
-    const lines = chatEntries(msgs, { self: 'You', tools: 'none' })
+    const lines = chatEntries(msgs, {
+      self: 'You',
+      tools: 'none',
+      roomName: (id) => this.deps.rooms.get(id)?.name,
+      question: (id) => decisionQuestion(this.deps.repos, id),
+    })
       .filter((e) => e.kind === 'said')
       .slice(-8)
       .map((e) => `${e.who}: ${clip(e.text, 1500)}`);

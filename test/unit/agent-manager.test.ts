@@ -10,6 +10,7 @@ import type { LoginStatus } from '../../src/core/engines/types';
 import { EventHub } from '../../src/core/events/event-hub';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { AppEvent } from '../../src/shared/ipc';
+import { roleForBody } from '../../src/shared/models';
 import type { EffortLevel } from '../../src/shared/settings';
 import { FAKE_PROMPTS, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
@@ -950,10 +951,57 @@ describe('AgentManager', () => {
     await m.send(lead.id, PROMPTS.long);
     await until(() => repos.agents.get(lead.id)?.status === 'thinking');
     await m.send(lead.id, 'Do this next.');
+    await m.send(lead.id, 'Ship it.', { answering: 'd1' });
     await m.shutdown();
-    expect(repos.messages.list(lead.id).map((x) => x.body)).toContainEqual(
-      expect.objectContaining({ type: 'note', text: expect.stringMatching(/Not sent .*Do this next\./) }),
-    );
+    const notes = repos.messages.list(lead.id).flatMap((x) => (x.body.type === 'note' ? [x.body] : []));
+    expect(notes).toContainEqual({
+      type: 'note',
+      text: 'Do this next.',
+      unsent: { reason: 'the app closed while it was queued' },
+    });
+    // An answer to a decision keeps its link, for Needs-you to put back in its box.
+    expect(notes).toContainEqual({
+      type: 'note',
+      text: 'Ship it.',
+      unsent: { reason: 'the app closed while it was queued', answering: 'd1' },
+    });
+  });
+
+  it('turns the person’s saved words into one note that they never went, when sending them fails', async () => {
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    await m.send(lead.id, PROMPTS.long);
+    await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+    await m.send(lead.id, 'Ship it.', { answering: 'd1' });
+    // A report queued with it: what it would raise needs the majordomo to have had it.
+    const delivered: string[] = [];
+    void m
+      .send(lead.id, 'Plans are in.', { from: 'Pip', onDeliver: (x) => delivered.push(x.id) })
+      .catch(() => {});
+    // The session ends while it waits: it's saved as it goes, then the send fails.
+    (engine.sessions.at(-1) as unknown as { failSends: boolean }).failSends = true;
+    await m.interrupt(lead.id);
+    await until(() => repos.messages.list(lead.id).some((x) => x.body.type === 'note'));
+    await new Promise((r) => setTimeout(r, 20));
+    const bodies = repos.messages.list(lead.id).map((x) => x.body);
+    expect(bodies.filter((b) => (b.type === 'user' || b.type === 'note') && b.text === 'Ship it.')).toEqual([
+      {
+        type: 'note',
+        text: 'Ship it.',
+        unsent: { reason: "couldn't send it: This session has ended", answering: 'd1' },
+      },
+    ]);
+    const saved = repos.messages.list(lead.id).find((x) => x.body.type === 'note')!;
+    expect(saved.role).toBe(roleForBody(saved.body));
+    expect(delivered).toEqual([]);
+    await m.shutdown();
   });
 
   it("doesn't strand held messages when the majordomo's session can't start", async () => {

@@ -51,6 +51,19 @@ export function openDatabase(file: string): Db {
   return db;
 }
 
+/**
+ * Runs a one-off change to stored data that SQL alone can't make, once per
+ * database: recorded with the migrations, under `name`, in the same transaction.
+ */
+export function runOnce(db: Db, name: string, fn: () => void): boolean {
+  return db.transaction(() => {
+    if (db.prepare('SELECT 1 FROM schema_migrations WHERE name = ?').get(name)) return false;
+    fn();
+    db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(name, Date.now());
+    return true;
+  })();
+}
+
 /** Put this line in a migration that rebuilds a table. */
 const FOREIGN_KEYS_OFF = '-- migrate: foreign keys off';
 
@@ -361,20 +374,60 @@ export class MessageRepo {
     return rows.map(toMessage);
   }
 
-  /** An agent's latest message of a kind, without loading its chat. */
-  latest(agentId: string, kind: 'reply' | 'said' | 'fromPerson'): ChatMessage | undefined {
+  /**
+   * An agent's latest message of a kind, without loading its chat. `roomId`:
+   * only a reply about that room (the majordomo's tell_papa messages).
+   */
+  latest(agentId: string, kind: 'reply' | 'said' | 'fromPerson', roomId?: string): ChatMessage | undefined {
     const type = "json_extract(body_json, '$.type')";
     const which = {
       reply: `${type} = 'assistant'`,
       said: `${type} IN ('user', 'assistant')`,
       fromPerson: `${type} = 'user' AND COALESCE(json_extract(body_json, '$.from'), '') = ''`,
     }[kind];
+    const room = roomId === undefined ? '' : " AND json_extract(body_json, '$.roomId') = ?";
     const row = this.db
       .prepare(
-        `SELECT * FROM messages WHERE agent_id = ? AND ${which} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        `SELECT * FROM messages WHERE agent_id = ? AND ${which}${room} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       )
-      .get(agentId) as MessageRow | undefined;
+      .get(agentId, ...(roomId === undefined ? [] : [roomId])) as MessageRow | undefined;
     return row && toMessage(row);
+  }
+
+  /**
+   * When the person last answered each decision (by id) from Needs-you, among
+   * the agent's messages since `since`: when they wrote it, if it waited in the
+   * queue.
+   */
+  answeredAt(agentId: string, since: number): Map<string, number> {
+    const rows = this.db
+      .prepare(
+        `SELECT json_extract(body_json, '$.answering') AS decision,
+                MAX(COALESCE(json_extract(body_json, '$.queuedAt'), created_at)) AS at
+         FROM messages
+         WHERE agent_id = ? AND created_at >= ? AND json_extract(body_json, '$.answering') IS NOT NULL
+         GROUP BY decision`,
+      )
+      .all(agentId, since) as Array<{ decision: string; at: number }>;
+    return new Map(rows.map((r) => [r.decision, r.at]));
+  }
+
+  /**
+   * The person's latest answer from Needs-you to each decision that never went
+   * (unsent notes), among the agent's messages since `since`.
+   */
+  unsentAnswers(agentId: string, since: number): Map<string, ChatMessage> {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE agent_id = ? AND created_at >= ? AND json_extract(body_json, '$.unsent.answering') IS NOT NULL
+         ORDER BY created_at, rowid`,
+      )
+      .all(agentId, since) as MessageRow[];
+    const out = new Map<string, ChatMessage>();
+    for (const m of rows.map(toMessage))
+      if (m.body.type === 'note' && m.body.unsent?.answering) out.set(m.body.unsent.answering, m);
+    return out;
   }
 
   add(agentId: string, body: MessageBody): ChatMessage {
@@ -392,7 +445,9 @@ export class MessageRepo {
   }
 
   updateBody(id: string, body: MessageBody): void {
-    this.db.prepare('UPDATE messages SET body_json = ? WHERE id = ?').run(JSON.stringify(body), id);
+    this.db
+      .prepare('UPDATE messages SET role = ?, body_json = ? WHERE id = ?')
+      .run(roleForBody(body), JSON.stringify(body), id);
   }
 }
 
@@ -704,6 +759,30 @@ export class NeedsYouRepo {
       )
       .get(roomId) as NeedsYouRow | undefined;
     return row && (toNeedsYou(row) as NeedsYouItem & { kind: 'crew' });
+  }
+
+  /** Keeps the person's answer on an open question, as they're about to resolve it. */
+  setAnswer(id: string, answer: string): void {
+    this.db
+      .prepare(
+        `UPDATE needs_you SET payload_json = json_set(payload_json, '$.answer', ?)
+         WHERE id = ? AND kind = 'question' AND resolved_at IS NULL`,
+      )
+      .run(answer, id);
+  }
+
+  /** The agent's questions the person answered, oldest answer first. */
+  answered(agentId: string): Array<NeedsYouItem & { kind: 'question'; answer: string; resolvedAt: number }> {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM needs_you
+           WHERE agent_id = ? AND kind = 'question' AND resolved_at IS NOT NULL
+             AND json_extract(payload_json, '$.answer') IS NOT NULL
+           ORDER BY resolved_at, rowid`,
+        )
+        .all(agentId) as NeedsYouRow[]
+    ).map(toNeedsYou) as Array<NeedsYouItem & { kind: 'question'; answer: string; resolvedAt: number }>;
   }
 
   /** Resolves items; returns how many were open. */

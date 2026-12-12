@@ -236,6 +236,7 @@ async function appMcp(tools: AppTool[]): Promise<AppMcp> {
           'claudecode/toolUseId'
         ];
         const call = {
+          ...(typeof id === 'string' ? { toolUseId: id } : {}),
           about: (ids: ToolAbout) => {
             if (typeof id !== 'string') return;
             const into = abouts.get(id) ?? {};

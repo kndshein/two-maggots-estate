@@ -227,7 +227,7 @@ describe('issues in flight per room', () => {
     await app.time.done('ME-1', 'majordomo');
     await until(() => slots().length === 1);
     expect(slots()[0]).toBe(
-      `${slotText(q, 2)}, and 1 more is queued. Ask the person whether to start it, and call start_queued only if they say yes.`,
+      `${slotText(q, 2)}, and 1 more is queued. Ask the person whether to start it, with tell_papa for Garden (the app has marked the decision already: give it none), and call start_queued only if they say yes.`,
     );
 
     // Its engine fills up and frees, the limit is saved again: no second message.
@@ -286,16 +286,18 @@ describe('issues in flight per room', () => {
     await app.time.done('ME-1', 'majordomo');
     await until(() => slots().length === 1);
     await settled();
-    const ask = app.repos.messages
+    const asked = app.repos.messages
       .list(app.agents.lead()!.id)
-      .find((m) => m.body.type === 'user' && m.body.text.startsWith('A slot is free'))!.body;
-    expect(ask).toMatchObject({ from: APP_SENDER, fromRoomIds: [garden] });
+      .find((m) => m.body.type === 'user' && m.body.text.startsWith('A slot is free'))!;
+    expect(asked.body).toMatchObject({ from: APP_SENDER, fromRoomIds: [garden] });
     const waiting = () => app.needsYou.decisions().map((d) => [d.room?.name, d.queuedId]);
     await until(() => waiting().length === 1);
     expect(app.needsYou.decisions()[0]).toMatchObject({
       room: { id: garden, name: 'Garden' },
       question: 'Start ME-2 "Issue 2" in Garden?',
       issue: { id: 'ME-2' },
+      // The majordomo's reply said nothing tagged with Garden: the app's own ask raised it.
+      messageId: asked.id,
     });
     expect(waiting()).toEqual([['Garden', a]]);
 
