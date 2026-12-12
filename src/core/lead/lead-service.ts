@@ -1854,10 +1854,14 @@ export class LeadService {
     ctx.call?.about({ agentIds: [worker.id] });
     // Work on an issue happens on Linear's branch for it.
     let branchNote = '';
+    // Where the branch came from, when the remote couldn't be reached: for the agent, and the majordomo to pass on.
+    let fallback: string | undefined;
     if (phase === 'work' && args.issue?.branch && worker.branch !== args.issue.branch) {
-      worker = await agents.useBranch(worker.id, args.issue.branch);
+      const used = await agents.useBranch(worker.id, args.issue.branch);
+      worker = used.agent;
+      fallback = used.note;
       if (worker.branch === args.issue.branch) {
-        branchNote = `\n\nYour worktree is now on the branch "${worker.branch}", Linear's branch for ${args.issue.id}.`;
+        branchNote = `\n\nYour worktree is now on the branch "${worker.branch}", Linear's branch for ${args.issue.id}.${fallback ? ` ${fallback} Once it can be reached, merge in any work the remote has on it before you push.` : ''}`;
       }
     }
 
@@ -1927,6 +1931,7 @@ export class LeadService {
     );
     return [
       `${asked} ${worker.name} (${this.engineName(worker.engine)}) in ${roomName}${worker.branch ? ` (branch ${worker.branch})` : ''}.`,
+      fallback ? `${fallback} ${worker.name} has been told; tell the person.` : '',
       `Delegation id: ${d.id}`,
       // A plan round says it once, for all its planners (plan).
       ctx.starts && args.issue && !args.planGroup ? startsNow(args.issue) : '',

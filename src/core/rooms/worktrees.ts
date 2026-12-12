@@ -17,12 +17,21 @@ import { realFolder } from './room-registry';
 
 const run = promisify(execFile);
 
-async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await run('git', ['-C', cwd, ...args], { windowsHide: true, timeout: 60_000 });
+async function git(cwd: string, args: string[], timeout = 60_000): Promise<string> {
+  const { stdout } = await run('git', ['-C', cwd, ...args], { windowsHide: true, timeout });
   return stdout;
 }
 
 const stderrOf = (err: unknown): string => (err as { stderr?: string }).stderr ?? '';
+
+/** Why a git run failed, in a line: git's first, else that it was stopped for taking too long. */
+function reasonOf(err: unknown): string {
+  const line = stderrOf(err)
+    .split(/\r?\n/)
+    .find((l) => l.trim());
+  if (line) return line.trim();
+  return (err as { killed?: boolean }).killed ? 'no answer in time' : (err as Error).message;
+}
 
 /** The end of each repo's line of changes, by its real path (as rooms store it). */
 const lines = new Map<string, Promise<void>>();
@@ -112,25 +121,38 @@ export function addWorktree(opts: {
   });
 }
 
+/** What fetching an issue's branch found: unreachable says why. */
+type Fetched = { found: 'fetched' } | { found: 'missing' } | { found: 'unreachable'; reason: string };
+
+/** Short: the fetch has already waited, and a remote that drops packets would cost the full wait again. */
+const PROBE_TIMEOUT = 15_000;
+
 /**
  * Fetches `branch` from the remote into its remote-tracking ref, in one round
- * trip when it's there. False if the remote doesn't have it or can't be
- * reached. A fetch that fails while the remote does have it (a timeout
- * mid-download, a held lock) throws: going on would make a new branch of the
- * same name without the remote's work on it.
+ * trip when it's there. Says whether the remote answered without it
+ * (missing) or couldn't be read at all (unreachable: down, offline, or a
+ * refused login). A fetch that fails while the remote does have it (a timeout
+ * mid-download, a held lock) throws: going on would use a branch without the
+ * remote's work on it.
  */
-async function fetchRemoteBranch(repo: string, remote: string, branch: string): Promise<boolean> {
+async function fetchRemoteBranch(repo: string, remote: string, branch: string): Promise<Fetched> {
   // The full ref: a bare name could also match a tag. `+` as in git's own default refspec.
   const ref = `refs/heads/${branch}`;
   try {
     await git(repo, ['fetch', remote, `+${ref}:refs/remotes/${remote}/${branch}`]);
-    return true;
+    return { found: 'fetched' };
   } catch (err) {
     // git's usual answer for a missing branch. Translated or other failures are checked below.
-    if (/couldn't find remote ref/.test(stderrOf(err))) return false;
-    const listed = await git(repo, ['ls-remote', remote, ref]).catch(() => '');
-    if (listed.trim()) throw err;
-    return false;
+    if (/couldn't find remote ref/.test(stderrOf(err))) return { found: 'missing' };
+    try {
+      // Exits 0 only if the remote lists it.
+      await git(repo, ['ls-remote', '--exit-code', remote, ref], PROBE_TIMEOUT);
+    } catch (probe) {
+      // 2: the remote answered, without it. Anything else (128, stopped for time): it couldn't be read.
+      if ((probe as { code?: unknown }).code === 2) return { found: 'missing' };
+      return { found: 'unreachable', reason: reasonOf(err) };
+    }
+    throw err;
   }
 }
 
@@ -155,7 +177,11 @@ async function startPoint(repo: string, remote: string | undefined): Promise<str
 const CONFIG_LOCKED = /could not lock config file/;
 const UPSTREAM_TRIES = 6;
 
-/** Sets the branch's upstream, trying again while another git holds the config. */
+/**
+ * Sets the branch's upstream, trying again while another git holds the
+ * config. `upstream` is the full ref: a short `origin/x` would mean a local
+ * branch of that name, if there were one.
+ */
 async function setUpstream(repo: string, branch: string, upstream: string): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -168,21 +194,69 @@ async function setUpstream(repo: string, branch: string, upstream: string): Prom
   }
 }
 
+/** The upstream set for a local branch ('' if none), even one whose remote ref is gone. */
+async function upstreamOf(repo: string, branch: string): Promise<string> {
+  const ref = `refs/heads/${branch}`;
+  const out = await git(repo, ['for-each-ref', '--format=%(refname) %(upstream)', ref]);
+  // A pattern also matches refs under it, as in existingRefs.
+  const line = out.split(/\r?\n/).find((l) => l.split(' ')[0] === ref);
+  return line?.split(' ')[1] ?? '';
+}
+
+/** Where the branch an agent was switched to came from. */
+export interface SwitchedBranch {
+  branch: string;
+  /**
+   * local: it was already here. remote: just fetched. last-fetch: the
+   * remote-tracking ref from an earlier fetch, the remote being unreachable.
+   * new: started afresh, as nowhere had it (or the remote couldn't say).
+   */
+  from: 'local' | 'remote' | 'last-fetch' | 'new';
+  /** Why the remote couldn't be read, if it was tried and couldn't. */
+  unreachable?: string;
+  /** What a new branch started from: a ref (refs/remotes/origin/main) or a commit. */
+  startPoint?: string;
+}
+
+/**
+ * Where the branch came from, when the remote couldn't be reached and so it
+ * may lack work the remote has: for the agent, and the majordomo to tell the
+ * person. Undefined otherwise.
+ */
+export function unreachableNote(s: SwitchedBranch): string | undefined {
+  if (!s.unreachable) return undefined;
+  const why = `The remote couldn't be reached (${s.unreachable})`;
+  if (s.from === 'last-fetch') {
+    return `${why}, so ${s.branch} is the remote's copy as last fetched, and may be behind it.`;
+  }
+  if (s.from !== 'new') return undefined;
+  const start = s.startPoint ?? '';
+  const named = start.startsWith('refs/remotes/')
+    ? `${start.slice('refs/remotes/'.length)} as last fetched`
+    : start.startsWith('refs/heads/')
+      ? start.slice('refs/heads/'.length)
+      : `commit ${start.slice(0, 7)}`;
+  return `${why}, so ${s.branch} is a new branch from ${named}; the remote may already have one with work on it.`;
+}
+
 /**
  * Puts an agent's worktree on a Linear issue's branch (Linear's own name for
- * it), the way /start does: the branch if it already exists here or on the
- * remote, otherwise a new one from the remote's default branch (or the local
- * one). Refuses if the worktree has uncommitted changes. The agent's old
- * estate branch is deleted if git agrees it's merged.
+ * it), the way /start does: the branch if it's already here; else the
+ * remote's, fetched (or as last fetched, if the remote can't be reached),
+ * tracking it; otherwise a new one from the remote's default branch (or the
+ * local one). A local branch with no upstream gets the remote's branch as
+ * its upstream, if there's a copy of it here; it isn't moved. Refuses if the
+ * worktree has uncommitted changes. The agent's old estate branch is deleted
+ * if git agrees it's merged.
  */
 export async function switchWorktreeBranch(opts: {
   repo: string;
   worktree: string;
   branch: string;
   oldBranch: string | null;
-}): Promise<void> {
+}): Promise<SwitchedBranch> {
   const { repo, worktree, branch } = opts;
-  if (opts.oldBranch === branch) return;
+  if (opts.oldBranch === branch) return { branch, from: 'local' };
   const failed = (err: unknown) =>
     new Error(`Couldn't switch to ${branch}: ${stderrOf(err).trim() || (err as Error).message}`, {
       cause: err,
@@ -196,37 +270,53 @@ export async function switchWorktreeBranch(opts: {
   // Fetched before the repo is held: the network can take minutes, and a fetch only
   // changes remote-tracking refs, which nothing else the app does touches.
   let remote: string | undefined;
-  let fetched = false;
+  let fetched: Fetched | undefined;
   try {
     const remotes = (await git(repo, ['remote'])).split(/\r?\n/).filter(Boolean);
     remote = remotes.includes('origin') ? 'origin' : remotes[0];
     if (remote && !(await branchExists(repo, branch))) {
       fetched = await fetchRemoteBranch(repo, remote, branch);
-      if (!fetched) await git(repo, ['fetch', remote]).catch(() => undefined);
+      // For a new branch's start point. Not when unreachable: it would only wait out another timeout.
+      if (fetched.found === 'missing') await git(repo, ['fetch', remote]).catch(() => undefined);
     }
   } catch (err) {
     throw failed(err);
   }
-  await exclusive(repo, async () => {
+  const unreachable = fetched?.found === 'unreachable' ? fetched.reason : undefined;
+  return exclusive(repo, async () => {
+    let switched: SwitchedBranch;
     try {
-      // Checked again under the hold: another switch may have made it meanwhile.
-      if (await branchExists(repo, branch)) {
+      const tracking = remote ? `refs/remotes/${remote}/${branch}` : undefined;
+      const local = `refs/heads/${branch}`;
+      // Checked again under the hold: another switch may have made the branch meanwhile.
+      const found = await existingRefs(repo, tracking ? [local, tracking] : [local]);
+      const hasCopy = tracking !== undefined && found.has(tracking);
+      if (found.has(local)) {
+        // Never moved, and not dropped if this fails: it may hold work of its own.
+        if (hasCopy && !(await upstreamOf(repo, branch))) {
+          await setUpstream(repo, branch, tracking);
+        }
         await git(worktree, ['switch', branch]);
-      } else if (remote && fetched) {
+        switched = { branch, from: 'local' };
+      } else if (hasCopy && fetched?.found !== 'missing') {
+        // A copy the remote says it no longer has (merged and deleted, say) isn't brought back.
         // Made, then tracked, then switched to: `switch --track` leaves the branch made but
         // untracked when the config is locked, and a second try would then switch to it as is.
-        await git(repo, ['branch', '--no-track', branch, `refs/remotes/${remote}/${branch}`]);
+        await git(repo, ['branch', '--no-track', branch, tracking]);
         try {
-          await setUpstream(repo, branch, `${remote}/${branch}`);
+          await setUpstream(repo, branch, tracking);
         } catch (err) {
-          // Only just made, at the remote's commit (which its remote-tracking ref keeps): nothing is lost.
+          // Only just made, at the remote-tracking ref's commit (which that ref keeps): nothing is lost.
           await git(repo, ['branch', '-D', branch]).catch(() => undefined);
           throw err;
         }
         await git(worktree, ['switch', branch]);
+        switched = { branch, from: fetched?.found === 'fetched' ? 'remote' : 'last-fetch', unreachable };
       } else {
+        const start = await startPoint(repo, remote);
         // --no-track: the issue branch isn't the default branch's; it gets its own upstream on first push.
-        await git(worktree, ['switch', '-c', branch, '--no-track', await startPoint(repo, remote)]);
+        await git(worktree, ['switch', '-c', branch, '--no-track', start]);
+        switched = { branch, from: 'new', unreachable, startPoint: start };
       }
     } catch (err) {
       throw failed(err);
@@ -235,6 +325,7 @@ export async function switchWorktreeBranch(opts: {
     if (opts.oldBranch?.startsWith('estate/')) {
       await git(repo, ['branch', '-d', opts.oldBranch]).catch(() => undefined);
     }
+    return switched;
   });
 }
 

@@ -22,7 +22,14 @@ import type { Repos } from '../db';
 import { APP_MCP_NAME } from '../engines/claude/engine';
 import type { EventHub } from '../events/event-hub';
 import type { RoomRegistry } from '../rooms/room-registry';
-import { addWorktree, removeWorktree, switchWorktreeBranch, uncommittedFiles } from '../rooms/worktrees';
+import {
+  addWorktree,
+  removeWorktree,
+  type SwitchedBranch,
+  switchWorktreeBranch,
+  uncommittedFiles,
+  unreachableNote,
+} from '../rooms/worktrees';
 import type {
   AgentEvent,
   AgentSession,
@@ -421,12 +428,14 @@ export class AgentManager {
   /**
    * Puts the agent's worktree on `branch` (a Linear issue's branch). Only for
    * an agent with a worktree, and not while it works or is in the terminal.
+   * With it, `note` says what the agent should know about where the branch
+   * came from (unreachableNote), if anything.
    */
-  async useBranch(agentId: string, branch: string): Promise<Agent> {
+  async useBranch(agentId: string, branch: string): Promise<{ agent: Agent; note?: string }> {
     const agent = this.requireAgent(agentId);
     const room = this.roomOf(agent);
-    if (!agent.worktreePath || !room) return agent; // A workspace folder: no branch of its own.
-    if (agent.branch === branch) return agent;
+    if (!agent.worktreePath || !room) return { agent }; // A workspace folder: no branch of its own.
+    if (agent.branch === branch) return { agent };
     if (this.isBusy(agentId) || this.inTerminal.has(agentId)) {
       throw new Error(`${agent.name} is busy, so its branch can't change now.`);
     }
@@ -441,18 +450,19 @@ export class AgentManager {
     if (holder) throw new Error(`${holder} already works on ${branch}; give the task to it instead.`);
     // Held from the check (no await between) until saved, so a switch alongside sees it.
     this.switchingTo.set(branch, agentId);
+    let switched: SwitchedBranch;
     try {
       const worktree = agent.worktreePath;
       const switchBranch = () =>
         switchWorktreeBranch({ repo: room.path, worktree, branch, oldBranch: agent.branch });
       // On Windows a server running from the worktree locks files the switch rewrites.
-      await (this.hooks ? this.hooks.aroundBranch(agentId, switchBranch) : switchBranch());
+      switched = await (this.hooks ? this.hooks.aroundBranch(agentId, switchBranch) : switchBranch());
       this.deps.repos.agents.setWorktree(agentId, agent.worktreePath, branch);
     } finally {
       this.switchingTo.delete(branch);
     }
     this.publishAgents();
-    return this.requireAgent(agentId);
+    return { agent: this.requireAgent(agentId), note: unreachableNote(switched) };
   }
 
   /** It has a turn running or waiting in the queue. */

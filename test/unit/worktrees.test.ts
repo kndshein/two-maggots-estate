@@ -333,7 +333,9 @@ describe.skipIf(!hasGit)('worktrees', () => {
       it('creates the branch, drops the unused estate branch, and records it', async () => {
         const a = await manager.create({ roomId, name: 'Pip' });
         const after = await manager.useBranch(a.id, 'papa/grn-42-build-header');
-        expect(after.branch).toBe('papa/grn-42-build-header');
+        expect(after.agent.branch).toBe('papa/grn-42-build-header');
+        // No remote, so nothing it lacks from one.
+        expect(after.note).toBeUndefined();
         expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('papa/grn-42-build-header');
         // estate/pip had nothing of its own, so it's gone.
         expect(git(repo, 'branch', '--list', 'estate/pip').trim()).toBe('');
@@ -409,6 +411,8 @@ describe.skipIf(!hasGit)('worktrees', () => {
       useRepo('remote');
 
       const configLock = () => join(repo, '.git', 'config.lock');
+      /** A commit (with no parent) for a ref to point at. */
+      const at = (msg: string) => git(repo, ...IDENTITY, 'commit-tree', 'HEAD^{tree}', '-m', msg).trim();
 
       it("uses the remote's branch when it is there, tracking it", async () => {
         const a = await manager.create({ roomId, name: 'Pip' });
@@ -425,12 +429,97 @@ describe.skipIf(!hasGit)('worktrees', () => {
         expect(() => upstream(a.worktreePath!)).toThrow();
       });
 
-      it("starts from the remote's default branch it last fetched when the remote can't be reached", async () => {
+      it("starts a branch the repo has no copy of anywhere from the remote's default branch as last fetched, when the remote can't be reached", async () => {
+        // The remote has papa/grn-7-remote, but this repo never fetched it.
         removeDir(join(dir, 'origin.git'));
         const a = await manager.create({ roomId, name: 'Pip' });
-        await manager.useBranch(a.id, 'papa/grn-7-remote');
+        const { note } = await manager.useBranch(a.id, 'papa/grn-7-remote');
         expect(lastCommit(a.worktreePath!)).toBe('main as last fetched');
         expect(() => upstream(a.worktreePath!)).toThrow();
+        expect(note).toMatch(
+          /^The remote couldn't be reached \(.+\), so papa\/grn-7-remote is a new branch from origin\/main as last fetched; the remote may already have one with work on it\.$/,
+        );
+      });
+
+      describe("using the repo's own copy of the branch when the remote can't be reached", () => {
+        const fetchIssueBranch = () =>
+          git(
+            repo,
+            'fetch',
+            '-q',
+            'origin',
+            'refs/heads/papa/grn-7-remote:refs/remotes/origin/papa/grn-7-remote',
+          );
+        const tip = (ref: string) => git(repo, 'rev-parse', ref).trim();
+
+        it('makes it from the remote-tracking ref an earlier fetch left, tracking it', async () => {
+          fetchIssueBranch();
+          removeDir(join(dir, 'origin.git'));
+          const a = await manager.create({ roomId, name: 'Pip' });
+          const { note } = await manager.useBranch(a.id, 'papa/grn-7-remote');
+          expect(lastCommit(a.worktreePath!)).toBe('remote issue work');
+          expect(upstream(a.worktreePath!)).toBe('origin/papa/grn-7-remote');
+          expect(note).toMatch(
+            /^The remote couldn't be reached \(.+\), so papa\/grn-7-remote is the remote's copy as last fetched, and may be behind it\.$/,
+          );
+        });
+
+        it("switches to a local branch as it is, with no copy of the remote's to track", async () => {
+          removeDir(join(dir, 'origin.git'));
+          git(repo, 'branch', 'papa/grn-9-local', at('local work'));
+          const a = await manager.create({ roomId, name: 'Pip' });
+          const { note } = await manager.useBranch(a.id, 'papa/grn-9-local');
+          expect(lastCommit(a.worktreePath!)).toBe('local work');
+          expect(() => upstream(a.worktreePath!)).toThrow();
+          expect(note).toBeUndefined();
+        });
+
+        it("keeps a local branch that has diverged from the remote's, and tracks the remote's if it tracked nothing", async () => {
+          fetchIssueBranch();
+          removeDir(join(dir, 'origin.git'));
+          git(repo, 'branch', 'papa/grn-7-remote', at('local work'));
+          const before = tip('refs/heads/papa/grn-7-remote');
+          const a = await manager.create({ roomId, name: 'Pip' });
+          await manager.useBranch(a.id, 'papa/grn-7-remote');
+          expect(tip('refs/heads/papa/grn-7-remote')).toBe(before);
+          expect(lastCommit(a.worktreePath!)).toBe('local work');
+          expect(upstream(a.worktreePath!)).toBe('origin/papa/grn-7-remote');
+        });
+
+        it('leaves the upstream a local branch already has', async () => {
+          fetchIssueBranch();
+          removeDir(join(dir, 'origin.git'));
+          git(repo, 'branch', 'papa/grn-7-remote', at('local work'));
+          git(repo, 'branch', '--set-upstream-to=origin/main', 'papa/grn-7-remote');
+          const a = await manager.create({ roomId, name: 'Pip' });
+          await manager.useBranch(a.id, 'papa/grn-7-remote');
+          expect(upstream(a.worktreePath!)).toBe('origin/main');
+        });
+
+        it("fails, keeping a local branch and its commits, if its upstream can't be set (the config stays locked)", async () => {
+          fetchIssueBranch();
+          git(repo, 'branch', 'papa/grn-7-remote', at('local work'));
+          const before = tip('refs/heads/papa/grn-7-remote');
+          const a = await manager.create({ roomId, name: 'Pip' });
+          writeFileSync(configLock(), '');
+          await expect(manager.useBranch(a.id, 'papa/grn-7-remote')).rejects.toThrow(
+            /Couldn't switch to papa\/grn-7-remote: .*could not lock config file/,
+          );
+          rmSync(configLock());
+          expect(tip('refs/heads/papa/grn-7-remote')).toBe(before);
+          expect(git(repo, 'log', '-1', '--format=%s', 'papa/grn-7-remote').trim()).toBe('local work');
+          expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('estate/pip');
+          // It waits out every retry, as in the test for a branch the switch made itself.
+        }, 20_000);
+      });
+
+      it("starts a new branch, rather than bring back a copy left from a fetch, when the remote says it doesn't have it", async () => {
+        git(repo, 'update-ref', 'refs/remotes/origin/papa/grn-8-new', at('since deleted on the remote'));
+        const a = await manager.create({ roomId, name: 'Pip' });
+        const { note } = await manager.useBranch(a.id, 'papa/grn-8-new');
+        expect(lastCommit(a.worktreePath!)).toBe('main moved on');
+        expect(() => upstream(a.worktreePath!)).toThrow();
+        expect(note).toBeUndefined();
       });
 
       it('tracks the right branch for each of two agents switched at once', async () => {
@@ -473,8 +562,6 @@ describe.skipIf(!hasGit)('worktrees', () => {
       }, 20_000);
 
       describe("finding the remote's default branch when the remote can't be reached", () => {
-        const at = (msg: string) => git(repo, ...IDENTITY, 'commit-tree', 'HEAD^{tree}', '-m', msg).trim();
-
         beforeEach(() => removeDir(join(dir, 'origin.git')));
 
         it('passes over an origin/HEAD whose branch is gone', async () => {
@@ -508,6 +595,18 @@ describe.skipIf(!hasGit)('worktrees', () => {
         const lockDir = join(repo, '.git', 'refs', 'remotes', 'origin', 'papa');
         mkdirSync(lockDir, { recursive: true });
         writeFileSync(join(lockDir, 'grn-7-remote.lock'), '');
+        const a = await manager.create({ roomId, name: 'Pip' });
+        await expect(manager.useBranch(a.id, 'papa/grn-7-remote')).rejects.toThrow(
+          /Couldn't switch to papa\/grn-7-remote/,
+        );
+        expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('estate/pip');
+        expect(git(repo, 'branch', '--list', 'papa/grn-7-remote').trim()).toBe('');
+      });
+
+      it("refuses, rather than use an older copy left from a fetch, when the remote has it but it can't be fetched", async () => {
+        git(repo, 'update-ref', 'refs/remotes/origin/papa/grn-7-remote', at('older remote work'));
+        // update-ref leaves it a loose ref, so its lock file goes beside it.
+        writeFileSync(join(repo, '.git', 'refs', 'remotes', 'origin', 'papa', 'grn-7-remote.lock'), '');
         const a = await manager.create({ roomId, name: 'Pip' });
         await expect(manager.useBranch(a.id, 'papa/grn-7-remote')).rejects.toThrow(
           /Couldn't switch to papa\/grn-7-remote/,
