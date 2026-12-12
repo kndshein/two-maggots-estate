@@ -63,6 +63,7 @@ import {
   type RoomLoad,
   type RoomTag,
 } from '../../shared/models';
+import { nameKey } from '../../shared/name-key';
 import { crewSize, DEFAULT_ROOM_LIMIT, issueLimitOf } from '../../shared/settings';
 import type { Question } from '../../shared/questions';
 import { senderLabel, senders } from '../../shared/senders';
@@ -164,7 +165,7 @@ function byRef<T extends { id: string; name: string }>(
 ): T {
   const byId = items.find((x) => x.id === ref);
   if (byId) return byId;
-  const named = items.filter((x) => x.name.toLowerCase() === ref.trim().toLowerCase());
+  const named = items.filter((x) => nameKey(x.name) === nameKey(ref));
   if (named.length === 1 && named[0]) return named[0];
   if (named.length > 1) {
     throw new Error(
@@ -2883,7 +2884,7 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
   }
 
   private findRoom(ref: string): Room {
-    return byRef(this.deps.rooms.list(), ref, 'room', 'list_rooms');
+    return byRef(this.deps.rooms.list(), ref, 'room', 'list_rooms', (r) => `${r.id} (${r.path})`);
   }
 
   private findWorker(ref: string): Agent {
@@ -2901,8 +2902,8 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
    */
   private findChatAgent(ref: string): Agent {
     const lead = this.deps.agents.lead();
-    if (lead && (ref === lead.id || ref.trim().toLowerCase() === 'majordomo')) return lead;
-    const named = (a: Agent) => a.id === ref || a.name.toLowerCase() === ref.trim().toLowerCase();
+    if (lead && (ref === lead.id || nameKey(ref) === 'majordomo')) return lead;
+    const named = (a: Agent) => a.id === ref || nameKey(a.name) === nameKey(ref);
     const live = this.workers();
     const archived = this.deps.repos.agents
       .list({ includeArchived: true })

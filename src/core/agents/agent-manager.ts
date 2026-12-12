@@ -11,6 +11,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { DEFAULT_ENGINE_CAP, type EffortLevel } from '../../shared/settings';
+import { nameKey } from '../../shared/name-key';
 import { hasAnswers, withAnswers } from '../../shared/questions';
 import { toolFile } from '../../shared/tool-input';
 import { chatEntries, clip, decisionQuestion } from './chat-text';
@@ -650,7 +651,7 @@ export class AgentManager {
   nameTaken(name: string, opts: { queuedId?: string } = {}): string | null {
     const n = name.trim();
     if (!n) return 'An agent needs a name.';
-    const why = this.takenNames(opts).get(n.toLowerCase());
+    const why = this.takenNames(opts).get(nameKey(n));
     if (why === 'agent')
       return `An agent has already been called "${n}", and names are never reused: pick another.`;
     if (why === 'making') return `An agent called "${n}" is being made: pick another name.`;
@@ -693,7 +694,7 @@ export class AgentManager {
     opts: { queuedId?: string },
   ): { name: string; pool?: NamePool } | undefined {
     const taken = this.takenNames(opts);
-    const free = (n: string) => !taken.has(n.trim().toLowerCase());
+    const free = (n: string) => !taken.has(nameKey(n));
     const own = nameStyle(engine).list.find(free);
     if (own) return { name: own };
     const pool = this.namePool(engine);
@@ -728,7 +729,7 @@ export class AgentManager {
    * name released unused (no agent has it) goes back on standby.
    */
   private hold(name: string, pool?: NamePool): HeldName {
-    const key = name.toLowerCase();
+    const key = nameKey(name);
     this.naming.add(key);
     let held = true;
     return {
@@ -742,18 +743,18 @@ export class AgentManager {
     };
   }
 
-  /** Names (lower case) a new agent can't have, and why (see nameTaken). */
+  /** Names (by nameKey) a new agent can't have, and why (see nameTaken). */
   private takenNames(opts: { queuedId?: string }): Map<string, 'agent' | 'making' | 'queued'> {
     const { repos } = this.deps;
     const taken = new Map<string, 'agent' | 'making' | 'queued'>();
     for (const q of repos.workQueue.list()) {
       if (q.id === opts.queuedId) continue;
-      const n = q.args.tool === 'plan' ? '' : (q.args.name?.trim() ?? '');
-      if (n) taken.set(n.toLowerCase(), 'queued');
+      const n = q.args.tool === 'plan' ? '' : nameKey(q.args.name ?? '');
+      if (n) taken.set(n, 'queued');
     }
     for (const n of this.naming) taken.set(n, 'making');
-    taken.set(MAJORDOMO_NAME.toLowerCase(), 'agent');
-    for (const a of repos.agents.list({ includeArchived: true })) taken.set(a.name.toLowerCase(), 'agent');
+    taken.set(nameKey(MAJORDOMO_NAME), 'agent');
+    for (const a of repos.agents.list({ includeArchived: true })) taken.set(nameKey(a.name), 'agent');
     return taken;
   }
 

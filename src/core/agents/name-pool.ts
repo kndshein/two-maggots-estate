@@ -4,6 +4,7 @@
 // so making an agent doesn't wait on the model unless the pool is empty.
 
 import type { NamePoolRepo } from '../db';
+import { nameKey } from '../../shared/name-key';
 import type { NameStyle } from './names';
 
 /** Asks a small model; resolves with its reply. `signal` stops it (the app is closing). */
@@ -26,7 +27,7 @@ export interface NamePoolDeps {
   style: NameStyle;
   /** Without it no names are made up: the pool only gives what it has. */
   ask?: AskModel;
-  /** Names (lower case) a new agent can't have now (AgentManager.nameTaken). */
+  /** Names (by nameKey) a new agent can't have now (AgentManager.nameTaken). */
   taken: () => Set<string>;
   size?: number;
   /** After a failed refill, the wait before trying again: doubled each time, up to max. */
@@ -151,10 +152,8 @@ export class NamePool {
         const reply = await ask(prompt, system, this.closing.signal);
         if (this.closed) break;
         // Checked against what's taken now: an agent may have been named while the model answered.
-        const avoid = new Set(
-          [...this.deps.taken(), ...this.list(), ...style.list].map((n) => n.toLowerCase()),
-        );
-        const fresh = style.parse(reply).filter((n) => !avoid.has(n.toLowerCase()));
+        const avoid = new Set([...this.deps.taken(), ...this.list(), ...style.list].map(nameKey));
+        const fresh = style.parse(reply).filter((n) => !avoid.has(nameKey(n)));
         if (repo.add(style.key, fresh.slice(0, need))) {
           dry = 0;
           this.tell();

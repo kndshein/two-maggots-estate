@@ -71,6 +71,9 @@ describe('AgentManager', () => {
     );
     await expect(manager.create({ roomId, name: 'MAJORDOMO' })).rejects.toThrow(/never reused/);
     expect(manager.nameTaken('Quillwort')).toBeNull();
+    // Compared as rooms are (nameKey): spacing inside and the Unicode form don't count either.
+    await manager.create({ roomId, name: 'Café Fern' });
+    expect(manager.nameTaken(' café   fern ')).toMatch(/never reused/);
     // Blank is no name: it gets the app's next.
     expect((await manager.create({ roomId, name: '   ' })).name).toBe('Moss');
   });

@@ -72,6 +72,50 @@ describe('RoomRegistry', () => {
     expect(() => rooms.createWorkspaceRoom({ path: p })).toThrow(/already uses/);
   });
 
+  describe('names', () => {
+    it('refuses a name another room has, whatever the case, spacing or Unicode form', () => {
+      rooms.createRepoRoom({ path: folder('a', 'dir'), name: 'Café  Two' });
+      // Decomposed é, as in a macOS folder name.
+      expect(() => rooms.createWorkspaceRoom({ path: folder('b'), name: ' café two ' })).toThrow(
+        'Another room is already called "café two": pick another name.',
+      );
+      expect(rooms.list()).toHaveLength(1);
+    });
+
+    it('refuses a folder’s name another room has, asking for another', () => {
+      rooms.createRepoRoom({ path: folder('one/web', 'dir') });
+      const other = folder('two/web', 'dir');
+      expect(() => rooms.createRepoRoom({ path: other })).toThrow(
+        'Another room is already called "web" (this folder\'s name). Type a different name for this one.',
+      );
+      expect(rooms.createRepoRoom({ path: other, name: 'Web two' }).name).toBe('Web two');
+    });
+
+    it('stores a name trimmed', () => {
+      expect(rooms.createRepoRoom({ path: folder('a', 'dir'), name: '  Greenhouse ' }).name).toBe(
+        'Greenhouse',
+      );
+    });
+
+    it('refuses renaming to another room’s name, but not to its own in another case', () => {
+      const a = rooms.createRepoRoom({ path: folder('a', 'dir'), name: 'Greenhouse' });
+      const b = rooms.createRepoRoom({ path: folder('b', 'dir'), name: 'Orchard' });
+      expect(() => rooms.update(b.id, { name: 'GREENHOUSE' })).toThrow(
+        'Another room is already called "GREENHOUSE": pick another name.',
+      );
+      expect(rooms.get(b.id)?.name).toBe('Orchard');
+      expect(rooms.update(a.id, { name: ' greenhouse ' }).name).toBe('greenhouse');
+    });
+
+    it('leaves rooms that shared a name from before alone, and lets one move to a free name', () => {
+      const a = repos.rooms.create({ name: 'Shed', kind: 'repo', path: folder('a', 'dir') });
+      repos.rooms.create({ name: 'shed', kind: 'repo', path: folder('b', 'dir') });
+      expect(rooms.update(a.id, { issueLimit: 2 }).issueLimit).toBe(2);
+      expect(rooms.update(a.id, { name: 'SHED' }).name).toBe('SHED');
+      expect(rooms.update(a.id, { name: 'Potting shed' }).name).toBe('Potting shed');
+    });
+  });
+
   it('only lets workspace rooms attach repos', () => {
     const room = rooms.createRepoRoom({ path: folder('r', 'dir') });
     expect(() => rooms.update(room.id, { repos: [] })).toThrow(/Only workspace/);
