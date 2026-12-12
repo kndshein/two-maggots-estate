@@ -115,6 +115,8 @@ export interface StartOptions {
 export interface ToolCall {
   /** Notes agents or rooms the call acts on, by id: saved with the call (tool_end's `about`), even if it then fails. */
   about(ids: ToolAbout): void;
+  /** The call's tool_use id, which its tool_start carries too, where the engine passes it. */
+  toolUseId?: string;
 }
 
 /** A tool the app gives an agent, described without any engine's wire format. */

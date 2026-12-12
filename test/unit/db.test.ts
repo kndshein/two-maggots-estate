@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createRepos, migrate, openDatabase, type Repos } from '../../src/core/db';
+import { createRepos, migrate, openDatabase, runOnce, type Repos } from '../../src/core/db';
 
 describe('database', () => {
   let dir: string;
@@ -329,6 +329,45 @@ describe('database', () => {
     expect(repos.rooms.list()).toEqual([]);
     expect(repos.agents.list({ includeArchived: true })).toEqual([]);
     expect(repos.messages.list(a.id)).toEqual([]);
+  });
+
+  it('finds an agent’s latest reply about a room, and when each decision was last answered', () => {
+    const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
+    const add = (body: Parameters<typeof repos.messages.add>[1]) => repos.messages.add(lead.id, body);
+    const hall = add({ type: 'assistant', text: 'Hall news', roomId: 'r1' });
+    add({ type: 'assistant', text: 'Yard news', roomId: 'r2' });
+    const last = add({ type: 'assistant', text: 'Anything else?' });
+    expect(repos.messages.latest(lead.id, 'reply', 'r1')?.id).toBe(hall.id);
+    expect(repos.messages.latest(lead.id, 'reply')?.id).toBe(last.id);
+    expect(repos.messages.latest(lead.id, 'reply', 'r3')).toBeUndefined();
+
+    const since = Date.now();
+    add({ type: 'user', text: 'Yes', answering: 'd1' });
+    const queued = add({ type: 'user', text: 'No, wait', answering: 'd1', queuedAt: since + 1 });
+    add({ type: 'user', text: 'B', answering: 'd2', queuedAt: 5 });
+    add({ type: 'user', text: 'Not an answer' });
+    expect(repos.messages.answeredAt(lead.id, since)).toEqual(
+      new Map([
+        ['d1', Math.max(queued.createdAt, since + 1)],
+        ['d2', 5],
+      ]),
+    );
+    expect(repos.messages.answeredAt(lead.id, Date.now() + 60_000).size).toBe(0);
+  });
+
+  it('runs a one-off data change once, recording it, and not at all if it throws', () => {
+    let runs = 0;
+    expect(runOnce(repos.db, 'test-change', () => void runs++)).toBe(true);
+    expect(runOnce(repos.db, 'test-change', () => void runs++)).toBe(false);
+    expect(runs).toBe(1);
+    expect(() =>
+      runOnce(repos.db, 'failing-change', () => {
+        repos.settings.set('x', 1);
+        throw new Error('boom');
+      }),
+    ).toThrow('boom');
+    expect(repos.settings.get('x')).toBeUndefined();
+    expect(runOnce(repos.db, 'failing-change', () => undefined)).toBe(true);
   });
 
   it('stores settings as JSON', () => {

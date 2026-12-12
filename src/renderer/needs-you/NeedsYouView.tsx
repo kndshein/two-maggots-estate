@@ -1,7 +1,7 @@
 // The Needs-you panel: everything waiting on the person, oldest first.
 // Permission prompts here work the same as in chat.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { NeedsYouItem } from '../../shared/models';
 import { inDoNotDisturb } from '../../shared/settings';
 import { Markdown } from '../chat/Markdown';
@@ -13,10 +13,12 @@ import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
 import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
+import { useDrafts } from '../store/drafts';
 import { useSettings } from '../store/settings';
 import { useView } from '../store/view';
 import { showInChat } from '../rooms/RoomMessage';
 import { crewAgents } from './crew';
+import { sendKey } from '../chat/composer-keys';
 
 /** The majordomo's question (ask_papa): its options are plain labels. */
 export function QuestionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'question' }> }) {
@@ -105,6 +107,88 @@ function CrewCard({ item }: { item: Extract<NeedsYouItem, { kind: 'crew' }> }) {
   );
 }
 
+/** How tall the majordomo's message shows on a decision before it folds, in px (as in the CSS). */
+const FOLD_PX = 260;
+
+/** Where a decision's half-typed answer is kept in useDrafts. */
+export const decisionDraftKey = (id: string) => `decision:${id}`;
+
+/**
+ * The majordomo's message asking, folded when long, and a box to answer it
+ * here: the answer goes to the majordomo as the person's own message, and the
+ * decision stays until the majordomo closes it. Half-typed answers are kept
+ * per decision, like the chat's drafts.
+ */
+function DecisionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'decision' }> }) {
+  const key = decisionDraftKey(item.id);
+  const draft = useDrafts((s) => s.drafts[key] ?? '');
+  const setDraft = useDrafts((s) => s.setDraft);
+  const [sending, setSending] = useState(false);
+  const [unfolded, setUnfolded] = useState(false);
+  const [long, setLong] = useState(false);
+  const message = useRef<HTMLDivElement>(null);
+  const text = item.message?.text;
+  useLayoutEffect(() => {
+    const el = message.current;
+    setLong(Boolean(el && el.scrollHeight > FOLD_PX + 1));
+  }, [text]);
+
+  const send = async () => {
+    const answer = draft.trim();
+    if (!answer || sending) return;
+    setSending(true);
+    setDraft(key, '');
+    const sent = await attempt(async () => {
+      await estate.invoke('needsYou.reply', { id: item.id, text: answer });
+      return true;
+    });
+    // It didn't go: put the text back, unless something new was typed meanwhile.
+    if (!sent) setDraft(key, useDrafts.getState().drafts[key] || answer);
+    setSending(false);
+  };
+
+  return (
+    <div className="ny-body">
+      <p className="ny-question">{item.question}</p>
+      {text && (
+        <>
+          <div ref={message} className={`ny-message msg msg-assistant ${long && !unfolded ? 'folded' : ''}`}>
+            <Markdown text={text} />
+          </div>
+          {long && (
+            <button className="link" onClick={() => setUnfolded((u) => !u)}>
+              {unfolded ? 'Show less' : 'Show full message'}
+            </button>
+          )}
+        </>
+      )}
+      <div className="ny-reply">
+        <textarea
+          value={draft}
+          aria-label={`Your answer: ${item.question}`}
+          placeholder="Your answer to the majordomo… (Enter to send, Shift+Enter for a new line)"
+          rows={2}
+          onChange={(e) => setDraft(key, e.target.value)}
+          onKeyDown={(e) => {
+            if (sendKey({ key: e.key, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing })) {
+              e.preventDefault();
+              void send();
+            }
+          }}
+        />
+        <button className="btn small primary" onClick={() => void send()} disabled={!draft.trim() || sending}>
+          Send
+        </button>
+      </div>
+      <p className="muted">
+        {item.answeredAt
+          ? `You answered at ${new Date(item.answeredAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. It stays here until the majordomo closes it.`
+          : 'Or reply in the majordomo’s chat.'}
+      </p>
+    </div>
+  );
+}
+
 /** One item, as the Needs-you panel and a room's page show it. */
 export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
   const agent = useAgents((s) => s.agents.find((a) => a.id === item.agentId));
@@ -137,14 +221,9 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
         </div>
       )}
       {item.kind === 'crew' && <CrewCard item={item} />}
-      {item.kind === 'decision' && (
-        <div className="ny-body">
-          <p>{item.question}</p>
-          <p className="muted">Reply in the majordomo&apos;s chat to decide, or to ask more.</p>
-        </div>
-      )}
+      {item.kind === 'decision' && <DecisionCard item={item} />}
       <div className="ny-actions">
-        {item.kind === 'decision' && item.messageId ? (
+        {(item.kind === 'decision' || item.kind === 'question') && item.messageId ? (
           <button className="link" onClick={() => showInChat(item.messageId as string)}>
             Show in the majordomo&apos;s chat
           </button>

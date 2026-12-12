@@ -125,6 +125,7 @@ export const schemas = {
   'needsYou.list': z.object({}),
   'needsYou.dismiss': z.object({ id }),
   'needsYou.answer': z.object({ id, answer: z.string().trim().min(1).max(20_000) }),
+  'needsYou.reply': z.object({ id, text: z.string().trim().min(1).max(20_000) }),
   /** Which agent's chat the person has open, and whether the window has focus. */
   'ui.viewing': z.object({ agentId: id.nullable(), focused: z.boolean() }),
   /** The person used the window (sent at most every so often while they do). */
@@ -236,6 +237,7 @@ export interface Outputs {
   'needsYou.list': NeedsYouItem[];
   'needsYou.dismiss': void;
   'needsYou.answer': void;
+  'needsYou.reply': void;
   'ui.viewing': void;
   'ui.activity': void;
   'ui.setBadge': void;

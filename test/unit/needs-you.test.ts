@@ -543,11 +543,126 @@ describe('NeedsYouService', () => {
       });
     });
 
+    it('points at the message tell_papa wrote about the room, written in the reply’s order', async () => {
+      const lead = agents.ensureLead();
+      // As tell_papa does, without its checks: waits for its own tool_start, then writes.
+      agents.setLeadTools(() => [
+        {
+          name: 'tell_papa',
+          description: 'x',
+          input: {},
+          run: async (a, call) => {
+            if (call.toolUseId) await agents.toolStarted(call.toolUseId);
+            agents.tell(lead.id, String(a.text), a.room ? roomId : undefined);
+            return 'Shown.';
+          },
+        },
+      ]);
+      // Queued work the app marked: the reply's message about its room is the one to show.
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Start ME-2?', queuedId: 'q2' });
+      await agents.send(
+        lead.id,
+        `${FAKE_PROMPTS.appTool}tell_papa {"text":"Start ME-2 in Garden?","room":"Garden"}`,
+      );
+      await until(() => kinds().includes('decision'));
+      const told = agents
+        .messages(lead.id)
+        .find((m) => m.body.type === 'assistant' && m.body.roomId === roomId);
+      expect(told?.body).toEqual({ type: 'assistant', text: 'Start ME-2 in Garden?', roomId });
+      // No card for it: the message is the call.
+      expect(agents.messages(lead.id).some((m) => m.body.type === 'tool')).toBe(false);
+      const [d] = needsYou.list();
+      expect(d).toMatchObject({
+        kind: 'decision',
+        messageId: told?.id,
+        message: { text: 'Start ME-2 in Garden?', createdAt: told?.createdAt },
+      });
+      expect(events.findLast((e) => e.type === 'needs-you-changed')).toEqual({
+        type: 'needs-you-changed',
+        items: needsYou.list(),
+      });
+    });
+
+    it('doesn’t point a decision at a message about another room', async () => {
+      const lead = agents.ensureLead();
+      agents.setLeadTools(() => [
+        {
+          name: 'tell_papa',
+          description: 'x',
+          input: {},
+          run: async (a, call) => {
+            if (call.toolUseId) await agents.toolStarted(call.toolUseId);
+            agents.tell(lead.id, String(a.text), roomId);
+            return 'Shown.';
+          },
+        },
+      ]);
+      needsYou.decisionComing(lead.id, { room: null, question: 'Which Harvest project?' });
+      await agents.send(lead.id, `${FAKE_PROMPTS.appTool}tell_papa {"text":"Garden is quiet."}`);
+      await until(() => kinds().includes('decision'));
+      expect(decisions()[0]?.messageId).toBeUndefined();
+    });
+
+    it('takes the person’s answer to a decision as their own message to the majordomo, queued like one typed', async () => {
+      const lead = agents.ensureLead();
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Ship the footer?' });
+      await agents.send(lead.id, 'Report.', { from: 'Moss' });
+      await until(() => kinds().includes('decision'));
+      const [d] = decisions();
+      expect(needsYou.list()[0]).not.toHaveProperty('answeredAt');
+      await expect(needsYou.reply(d!.id, '   ')).rejects.toThrow(/Write your answer/);
+
+      // Busy: it waits its turn, and shows as answered from when it was written.
+      await agents.send(lead.id, PROMPTS.long);
+      await needsYou.reply(d!.id, '  Yes, ship it.  ');
+      const [q] = agents.queued(lead.id);
+      expect(q).toMatchObject({ text: 'Yes, ship it.', answering: d!.id });
+      expect(needsYou.list()[0]).toMatchObject({ answeredAt: q!.queuedAt });
+      // The window gets the same as list(), not the stored rows.
+      expect(events.at(-1)).toEqual({ type: 'needs-you-changed', items: needsYou.list() });
+
+      await agents.interrupt(lead.id);
+      await until(() => agents.messages(lead.id).some((m) => m.body.type === 'user' && m.body.answering));
+      const saved = agents.messages(lead.id).find((m) => m.body.type === 'user' && m.body.answering)!;
+      // Saved as they wrote it; the app's note of which decision it answers goes to the model only.
+      expect(saved.body).toEqual({
+        type: 'user',
+        text: 'Yes, ship it.',
+        answering: d!.id,
+        queuedAt: q!.queuedAt,
+      });
+      await until(() =>
+        agents
+          .messages(lead.id)
+          .some((m) => m.body.type === 'assistant' && m.body.text.includes('Yes, ship it.')),
+      );
+      const echo = agents.messages(lead.id).findLast((m) => m.body.type === 'assistant')!;
+      expect(echo.body).toMatchObject({
+        text: `echo: [The app: the person answered this from Needs-you. It's their answer to decision ${d!.id} about Garden: "Ship the footer?". Their words follow, as they wrote them.]\n\nYes, ship it.`,
+      });
+      // It stays open until the majordomo closes it, showing when it was answered.
+      expect(needsYou.list()[0]).toMatchObject({ kind: 'decision', answeredAt: q!.queuedAt });
+      // The window was told once it was saved, not only as it left the queue (before it was).
+      const savedAt = events.findIndex(
+        (e) => e.type === 'message' && e.message.body.type === 'user' && !!e.message.body.answering,
+      );
+      const next = events.slice(savedAt).find((e) => e.type === 'needs-you-changed');
+      expect(next).toMatchObject({ items: [{ id: d!.id, answeredAt: q!.queuedAt }] });
+
+      needsYou.dismiss(d!.id);
+      await expect(needsYou.reply(d!.id, 'Again')).rejects.toThrow(/no longer open/);
+      await expect(needsYou.reply('nope', 'Again')).rejects.toThrow(/no longer open/);
+    });
+
     it('keeps the rooms a question is about', async () => {
       const lead = agents.ensureLead();
       void needsYou.ask(lead.id, 'Ship both?', undefined, [garden()]);
       const [q] = needsYou.list();
       expect(q && waitsIn(q)).toEqual([roomId]);
+      void needsYou.ask(lead.id, 'Which?', undefined, [], 'card-1');
+      expect(needsYou.list().find((i) => i.kind === 'question' && i.question === 'Which?')).toMatchObject({
+        messageId: 'card-1',
+      });
     });
   });
 

@@ -1,9 +1,9 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PermissionMode } from '../../shared/agent-events';
-import type { Agent, ChatMessage, IssueRef, QueuedMessage, Room } from '../../shared/models';
+import type { Agent, ChatMessage, IssueRef, NeedsYouItem, QueuedMessage, Room } from '../../shared/models';
 import { formatMs, IssueLink, issueMs, useTimeNow } from '../issue-time';
 import { useAgents } from '../store/agents';
-import { QuestionCard } from '../needs-you/NeedsYouView';
+import { decisionDraftKey, QuestionCard } from '../needs-you/NeedsYouView';
 import { useNeedsYou } from '../store/needs-you';
 import { attempt, useAppState } from '../store/app';
 import { loadTranscript } from '../store/bridge';
@@ -38,27 +38,47 @@ const FOCUS_MS = 2000;
 /**
  * Memoised: while a reply streams the chat re-renders often, and old messages don't change.
  * `about`: the rooms this is the majordomo's latest message about. `asks`: the rooms
- * (null: none) it asks an open decision for.
+ * (null: none) it asks an open decision for. `answers`: for the person's answer from
+ * Needs-you, the decision's question and room, while it's open.
  */
 const Message = memo(function Message({
   m,
   about,
   asks,
+  answers,
 }: {
   m: ChatMessage;
   about?: string[];
   asks?: Array<string | null>;
+  answers?: string;
 }) {
-  if (!about?.length && !asks?.length) return <MessageBody m={m} />;
+  const room = m.body.type === 'assistant' ? m.body.roomId : undefined;
+  if (m.body.type === 'user' && !m.body.from && m.body.answering) {
+    return (
+      <div className="msg-answer">
+        <div className="msg-answer-to">{answers ? `Answering: ${answers}` : 'Answered from Needs-you'}</div>
+        <MessageBody m={m} />
+      </div>
+    );
+  }
+  if (!about?.length && !asks?.length && !room) return <MessageBody m={m} jumpable />;
   return (
     <div className="msg-about" data-msg={m.id}>
-      <RoomChips latest={about} asks={asks} />
+      <RoomChips room={room} latest={about} asks={asks} />
       <MessageBody m={m} />
     </div>
   );
 });
 
-function MessageBody({ m }: { m: ChatMessage }) {
+/** What a decision answered from Needs-you asks: its question, and its room's name. */
+function decisionLine(i: NeedsYouItem | undefined): string | undefined {
+  if (i?.kind !== 'decision') return undefined;
+  return i.room ? `${i.question} · ${i.room.name}` : i.question;
+}
+
+/** `jumpable`: it holds the message's id, for the chat to scroll to it (focusMessage). */
+function MessageBody({ m, jumpable }: { m: ChatMessage; jumpable?: boolean }) {
+  const jump = jumpable ? m.id : undefined;
   const b = m.body;
   const select = useAgents((s) => s.select);
   const linked = useAgents((s) =>
@@ -96,12 +116,12 @@ function MessageBody({ m }: { m: ChatMessage }) {
       );
     case 'assistant':
       return (
-        <div className="msg msg-assistant">
+        <div className="msg msg-assistant" data-msg={jump}>
           <Markdown text={b.text} />
         </div>
       );
     case 'tool':
-      return <ToolCard body={b} />;
+      return <ToolCard body={b} msgId={jump} />;
     case 'turn_end':
       if (b.result === 'interrupted') return <div className="msg-note">Interrupted</div>;
       if (b.result === 'error')
@@ -175,6 +195,14 @@ export function ChatView({ agent }: { agent: Agent }) {
     for (const i of allWaiting)
       if (i.kind === 'decision' && i.agentId === agent.id && i.messageId)
         by.set(i.messageId, [...(by.get(i.messageId) ?? []), i.room?.id ?? null]);
+    return by;
+  }, [allWaiting, agent.id]);
+  const answering = useMemo(() => {
+    const by = new Map<string, string>();
+    for (const i of allWaiting) {
+      const line = i.agentId === agent.id ? decisionLine(i) : undefined;
+      if (line) by.set(i.id, line);
+    }
     return by;
   }, [allWaiting, agent.id]);
   const focus = useView((s) => (isLead ? s.focusMessage : null));
@@ -259,7 +287,7 @@ export function ChatView({ agent }: { agent: Agent }) {
     target.scrollIntoView({ block: 'center' });
     lastTop.current = el.scrollTop;
     pin(el.scrollHeight - el.scrollTop - el.clientHeight <= 1);
-    el.querySelector('.msg-about.focused')?.classList.remove('focused');
+    el.querySelector('[data-msg].focused')?.classList.remove('focused');
     target.classList.add('focused');
     clearTimeout(unfocus.current);
     unfocus.current = setTimeout(() => target.classList.remove('focused'), FOCUS_MS);
@@ -471,7 +499,15 @@ export function ChatView({ agent }: { agent: Agent }) {
             </div>
           )}
           {messages.map((m) => (
-            <Message key={m.id} m={m} about={aboutRooms.get(m.id)} asks={asking.get(m.id)} />
+            <Message
+              key={m.id}
+              m={m}
+              about={aboutRooms.get(m.id)}
+              asks={asking.get(m.id)}
+              answers={
+                m.body.type === 'user' && m.body.answering ? answering.get(m.body.answering) : undefined
+              }
+            />
           ))}
           {streaming && (
             <div className="msg msg-assistant msg-streaming">
@@ -500,7 +536,15 @@ export function ChatView({ agent }: { agent: Agent }) {
           </div>
           {queued.map((q, i) => (
             <div key={q.id} className="queue-item">
-              <span className="queue-from">{queueLabels[i]}</span>
+              <span className="queue-from">
+                {queueLabels[i]}
+                {q.answering && (
+                  <span className="queue-answering">
+                    {' '}
+                    answering {answering.get(q.answering) ?? 'a decision from Needs-you'}
+                  </span>
+                )}
+              </span>
               {q.from ? (
                 <span className="queue-text queue-preview" title={summaryLine(q.text, 1000)}>
                   {summaryLine(q.text)}
@@ -512,10 +556,22 @@ export function ChatView({ agent }: { agent: Agent }) {
                 <button
                   className="icon"
                   aria-label="Take it back to edit"
-                  title="Take it back to edit"
+                  title={
+                    q.answering && answering.has(q.answering)
+                      ? 'Take it back to edit in Needs-you'
+                      : 'Take it back to edit'
+                  }
                   onClick={() =>
                     void attempt(async () => {
                       const text = await estate.invoke('agents.unqueue', { id: agent.id, queuedId: q.id });
+                      // An answer goes back to its decision's box, so it's still sent as the answer.
+                      if (q.answering && answering.has(q.answering)) {
+                        const key = decisionDraftKey(q.answering);
+                        const d = useDrafts.getState().drafts[key];
+                        setDraftText(key, d ? `${text}\n${d}` : text);
+                        useView.getState().show('needs-you');
+                        return;
+                      }
                       setDraft((d) =>
                         d
                           ? `${text}

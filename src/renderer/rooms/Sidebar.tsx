@@ -10,7 +10,7 @@ import { isBlocking, useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { estate } from '../estate';
 import { AddRoomDialog } from './AddRoomDialog';
-import { RoomWaitingMark } from './RoomMessage';
+import { RoomWaiting } from './RoomMessage';
 import { RoomCount } from './RoomWork';
 import { RunningPanel } from './RunningPanel';
 import { useView } from '../store/view';
@@ -119,7 +119,7 @@ function RoomItem({ room }: { room: Room }) {
         >
           {room.name}
         </button>
-        <RoomWaitingMark roomId={room.id} />
+        <RoomWaiting roomId={room.id} />
         <RoomCount roomId={room.id} />
         <span className="room-kind">{room.kind}</span>
         <button className="icon" title="Remove room" aria-label={`Remove ${room.name}`} onClick={remove}>
@@ -171,11 +171,14 @@ function MajordomoItem() {
   const needsYou = useChat((s) => Boolean(lead && (s.permissions[lead.id]?.length ?? 0) > 0)) || waiting;
   if (!lead) return null;
   return (
-    <button className={`agent majordomo ${selected ? 'selected' : ''}`} onClick={() => select(lead.id)}>
-      <span className={`dot status-${needsYou ? 'waiting_permission' : lead.status}`} aria-hidden />
-      <span className="agent-name">{lead.name}</span>
-      <span className="agent-status">{needsYou ? 'Needs you' : STATUS_LABEL[lead.status]}</span>
-    </button>
+    <div className="majordomo-row">
+      <button className={`agent majordomo ${selected ? 'selected' : ''}`} onClick={() => select(lead.id)}>
+        <span className={`dot status-${needsYou ? 'waiting_permission' : lead.status}`} aria-hidden />
+        <span className="agent-name">{lead.name}</span>
+        <span className="agent-status">{needsYou ? 'Needs you' : STATUS_LABEL[lead.status]}</span>
+      </button>
+      <RoomWaiting roomId={null} />
+    </div>
   );
 }
 

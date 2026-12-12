@@ -7,7 +7,9 @@
 // - The person counts while active in the app with the issue's chat open: an
 //   agent's on the issue, or the majordomo's while the issue waits on them
 //   (from when the majordomo is told about it to their next message about it).
-//   Their messages about the issue count too.
+//   Their messages about the issue count too, from when they wrote them (a
+//   message that waited in the majordomo's queue counts from then), and so does
+//   their answer to a decision about it from Needs-you.
 // - Gaps of over ten minutes without either don't count (see spans.ts).
 // - When the issue is done, its time goes to the majordomo to log, one Harvest
 //   entry per day. Work after that is rework: a new entry of its own.
@@ -53,10 +55,13 @@ export class TimeKeeper {
     this.unsubscribe = deps.hub.subscribe((e) => {
       if (e.type === 'agent-event' && e.event.kind === 'status') this.status(e.agentId, e.event.status);
       // The person wrote to an agent: about that agent's issue. To the majordomo,
-      // the majordomo says which issue it's about (about_issue).
+      // the majordomo says which issue it's about (about_issue), unless it answers
+      // a decision about one from Needs-you.
       if (e.type === 'message' && e.message.body.type === 'user' && !e.message.body.from) {
         const agent = deps.agents.get(e.message.agentId);
+        const { answering, queuedAt } = e.message.body;
         if (agent && agent.role !== 'lead') this.activity(this.issueOf(agent.id), this.now());
+        else if (agent && answering) this.answered(answering, queuedAt ?? e.message.createdAt);
       }
     });
     deps.agents.onTurnEnd((agentId) => {
@@ -161,6 +166,24 @@ export class TimeKeeper {
     this.leadTurn.add(issue.id);
     const leadWork = lead && this.working.get(lead.id);
     if (leadWork && !leadWork.has(issue.id)) leadWork.set(issue.id, this.now());
+    this.publish();
+  }
+
+  /**
+   * The person's answer (written at `at`) to a decision from Needs-you reached
+   * the majordomo: if the decision is about an issue, it counts like their
+   * message about it (about), and the reply it starts is about it.
+   */
+  private answered(decisionId: string, at: number): void {
+    const { repos } = this.deps;
+    const d = repos.needsYou.get(decisionId);
+    const issue = d?.kind === 'decision' ? d.issue : undefined;
+    if (!issue) return;
+    repos.issueTime.upsertIssue(issue);
+    repos.issueTime.setWaiting(issue.id, null);
+    const done = repos.issueTime.lastCompletedAt(issue.id);
+    if (done === null || at > done) this.activity(issue.id, at, { publish: false });
+    this.leadNext.add(issue.id);
     this.publish();
   }
 
@@ -334,13 +357,11 @@ export class TimeKeeper {
   }
 }
 
+/** When the person wrote their latest message to the majordomo: before it was delivered, if it was queued. */
 function lastPersonMessageAt(repos: Repos, leadId: string): number | undefined {
-  const msgs = repos.messages.list(leadId);
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
-    if (m?.body.type === 'user' && !m.body.from) return m.createdAt;
-  }
-  return undefined;
+  const m = repos.messages.latest(leadId, 'fromPerson');
+  if (!m) return undefined;
+  return (m.body.type === 'user' && m.body.queuedAt) || m.createdAt;
 }
 
 function logText(issue: IssueRef, entry: IssueEntry, by: DoneBy): string {

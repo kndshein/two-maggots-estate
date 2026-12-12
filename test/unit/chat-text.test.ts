@@ -53,6 +53,27 @@ describe('an agent’s chat as text', () => {
     expect(got[2]).toMatchObject({ id: chat[2]!.id });
   });
 
+  it('labels the majordomo’s messages with their room, and the person’s answers with the decision they answer', () => {
+    const msgs = [
+      msg({ type: 'assistant', text: 'Pip is done.', roomId: 'r1' }),
+      msg({ type: 'assistant', text: 'Old news.', roomId: 'gone' }),
+      msg({ type: 'user', text: 'Ship it.', answering: 'd1' }),
+      msg({ type: 'user', text: 'Hm.', answering: 'closed-long-ago' }),
+    ];
+    const got = chatEntries(msgs, {
+      self: 'Majordomo',
+      tools: 'none',
+      roomName: (id) => ({ r1: 'Garden' })[id],
+      question: (id) => ({ d1: 'Ship the footer?' })[id],
+    });
+    expect(got.map((e) => e.who)).toEqual([
+      'Majordomo (about Garden)',
+      'Majordomo',
+      'The person (answering "Ship the footer?" from Needs-you)',
+      'The person',
+    ]);
+  });
+
   it('lists tool calls one by one, or leaves them out', () => {
     const each = chatEntries(chat, { self: 'Wren', tools: 'each' }).filter((e) => e.kind === 'tools');
     expect(each.map((e) => e.text)).toEqual([

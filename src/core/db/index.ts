@@ -51,6 +51,19 @@ export function openDatabase(file: string): Db {
   return db;
 }
 
+/**
+ * Runs a one-off change to stored data that SQL alone can't make, once per
+ * database: recorded with the migrations, under `name`, in the same transaction.
+ */
+export function runOnce(db: Db, name: string, fn: () => void): boolean {
+  return db.transaction(() => {
+    if (db.prepare('SELECT 1 FROM schema_migrations WHERE name = ?').get(name)) return false;
+    fn();
+    db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(name, Date.now());
+    return true;
+  })();
+}
+
 /** Put this line in a migration that rebuilds a table. */
 const FOREIGN_KEYS_OFF = '-- migrate: foreign keys off';
 
@@ -361,20 +374,42 @@ export class MessageRepo {
     return rows.map(toMessage);
   }
 
-  /** An agent's latest message of a kind, without loading its chat. */
-  latest(agentId: string, kind: 'reply' | 'said' | 'fromPerson'): ChatMessage | undefined {
+  /**
+   * An agent's latest message of a kind, without loading its chat. `roomId`:
+   * only a reply about that room (the majordomo's tell_papa messages).
+   */
+  latest(agentId: string, kind: 'reply' | 'said' | 'fromPerson', roomId?: string): ChatMessage | undefined {
     const type = "json_extract(body_json, '$.type')";
     const which = {
       reply: `${type} = 'assistant'`,
       said: `${type} IN ('user', 'assistant')`,
       fromPerson: `${type} = 'user' AND COALESCE(json_extract(body_json, '$.from'), '') = ''`,
     }[kind];
+    const room = roomId === undefined ? '' : " AND json_extract(body_json, '$.roomId') = ?";
     const row = this.db
       .prepare(
-        `SELECT * FROM messages WHERE agent_id = ? AND ${which} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        `SELECT * FROM messages WHERE agent_id = ? AND ${which}${room} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       )
-      .get(agentId) as MessageRow | undefined;
+      .get(agentId, ...(roomId === undefined ? [] : [roomId])) as MessageRow | undefined;
     return row && toMessage(row);
+  }
+
+  /**
+   * When the person last answered each decision (by id) from Needs-you, among
+   * the agent's messages since `since`: when they wrote it, if it waited in the
+   * queue.
+   */
+  answeredAt(agentId: string, since: number): Map<string, number> {
+    const rows = this.db
+      .prepare(
+        `SELECT json_extract(body_json, '$.answering') AS decision,
+                MAX(COALESCE(json_extract(body_json, '$.queuedAt'), created_at)) AS at
+         FROM messages
+         WHERE agent_id = ? AND created_at >= ? AND json_extract(body_json, '$.answering') IS NOT NULL
+         GROUP BY decision`,
+      )
+      .all(agentId, since) as Array<{ decision: string; at: number }>;
+    return new Map(rows.map((r) => [r.decision, r.at]));
   }
 
   add(agentId: string, body: MessageBody): ChatMessage {

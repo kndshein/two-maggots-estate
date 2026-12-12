@@ -75,6 +75,8 @@ export interface QueuedMessage {
   fromAgentIds?: string[];
   /** See the message body's `fromRoomIds`. */
   fromRoomIds?: string[];
+  /** See the message body's `answering`. */
+  answering?: string;
   queuedAt: number;
 }
 
@@ -85,6 +87,8 @@ export type MessageBody =
   /** `fromAgentIds`: the agents a report is from. The chat adds their rooms as they are when shown,
       so nothing stored goes stale; messages without it (older ones, the app's) show `from` alone. */
   /** `fromRoomIds`: the rooms a message from the app (no agent) is about, shown the same way. */
+  /** `answering`: the decision (a Needs-you item's id) the person answered with it, from Needs-you.
+      The text is only what they typed: the majordomo is told which decision apart from it. */
   | {
       type: 'user';
       text: string;
@@ -92,8 +96,11 @@ export type MessageBody =
       fromAgentIds?: string[];
       fromRoomIds?: string[];
       queuedAt?: number;
+      answering?: string;
     }
-  | { type: 'assistant'; text: string }
+  /** `roomId`: the room the majordomo's message is about (tell_papa), shown with its name as it is
+      when shown. The room's latest message is its latest one with it (see RoomMessage). */
+  | { type: 'assistant'; text: string; roomId?: string }
   /** For app tools, `agentIds`/`roomIds` (see ToolAbout) are what the call acted on: the room page credits
       calls by these, not by the names in `input`, which can come to mean someone else. */
   | ({
@@ -248,18 +255,19 @@ export interface Delegation {
 /** What a Needs-you item is about. */
 export type NeedsYouPayload =
   | ({ kind: 'permission' } & ShownPermission)
-  /** `rooms`: the rooms the question is about, which show it waits on the person. */
-  | { kind: 'question'; question: string; options?: string[]; rooms?: RoomTag[] }
+  /** `rooms`: the rooms the question is about, which show it waits on the person.
+      `messageId`: the ask_papa call's card in the majordomo's chat. */
+  | { kind: 'question'; question: string; options?: string[]; rooms?: RoomTag[]; messageId?: string }
   | { kind: 'error'; message: string }
   | { kind: 'done'; summary: string }
   /**
-   * The majordomo's reply (`messageId`) leaves a decision to the person: plans
+   * The majordomo's message (`messageId`) leaves a decision to the person: plans
    * to choose from, a question at the end of a report, queued work to start.
    * Open until the majordomo passes on their answer (decided), what it was
    * about moves on (see LeadService.decisionSettled), or they dismiss it.
    * `room`: null for one about no room.
    */
-  | ({ kind: 'decision' } & Decision)
+  | ({ kind: 'decision' } & Decision & DecisionShown)
   /**
    * A room has more agents than its crew needs (crewSize): these idle ones can
    * be archived. `kept`: the person chose to keep them (set as it closes), so
@@ -295,6 +303,16 @@ export interface Decision {
    * next after a move, say) takes its place.
    */
   queuedId?: string;
+}
+
+/**
+ * What Needs-you shows with a decision, looked up as it's listed (never
+ * stored with it): the message that asks it, and when the person last answered
+ * it from Needs-you (their answer may still wait in the majordomo's queue).
+ */
+export interface DecisionShown {
+  message?: { text: string; createdAt: number };
+  answeredAt?: number;
 }
 
 /** The rooms a Needs-you item waits on the person in. */
@@ -379,9 +397,9 @@ export const inFlightKey = (x: { issue: IssueRef | null; draft: string | null })
   x.issue ? x.issue.id : `draft:${x.draft}`;
 
 /**
- * The majordomo's latest message about a room: the last reply (or ask_papa
- * question) of its latest turn that named the room, in a report or a tool
- * call. Worked out from the transcript when asked, never stored. Whether the
+ * The majordomo's latest message about a room: its latest message with the
+ * room's id (tell_papa), or ask_papa question naming the room, whichever came
+ * last. Worked out from the transcript when asked, never stored. Whether the
  * room waits on the person is its open decisions' (waitsIn), not this.
  */
 export interface RoomMessage {

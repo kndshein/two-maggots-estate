@@ -28,7 +28,8 @@ export function DiffView({ parts, file }: { parts: { old: string; new: string }[
   );
 }
 
-export function ToolCard({ body }: { body: ToolBody }) {
+/** `msgId`: its message's id, for the chat to scroll to it. */
+export function ToolCard({ body, msgId }: { body: ToolBody; msgId?: string }) {
   const [open, setOpen] = useState(false);
   const running = body.ok === undefined;
   const blocked = body.blocked !== undefined;
@@ -37,7 +38,7 @@ export function ToolCard({ body }: { body: ToolBody }) {
   const diff = open ? editDiff(body.tool, body.input) : null;
 
   return (
-    <div className={`tool-card tool-${state}`}>
+    <div className={`tool-card tool-${state}`} data-msg={msgId}>
       <button className="tool-line" onClick={() => setOpen(!open)} aria-expanded={open}>
         <span className="tool-caret">{open ? '▾' : '▸'}</span>
         <span className="tool-name">{body.tool}</span>

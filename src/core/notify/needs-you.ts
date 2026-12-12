@@ -20,6 +20,7 @@ import { uncommittedFiles } from '../rooms/worktrees';
 import type { AppEvent } from '../../shared/ipc';
 import type {
   Agent,
+  ChatMessage,
   Decision,
   DoNotDisturb,
   NeedsYouItem,
@@ -119,8 +120,66 @@ export class NeedsYouService {
     this.timer.unref?.();
   }
 
+  /** What's open, as the person sees it: each decision with its message and when they answered it. */
   list(): NeedsYouItem[] {
+    const items = this.open();
+    const decisions = items.filter((i): i is DecisionItem => i.kind === 'decision');
+    if (!decisions.length) return items;
+    const answered = this.answeredAt(decisions);
+    return items.map((i) => {
+      if (i.kind !== 'decision') return i;
+      const m = i.messageId ? this.deps.repos.messages.get(i.messageId) : undefined;
+      const at = answered.get(i.id);
+      return {
+        ...i,
+        ...(m?.body.type === 'assistant' ? { message: { text: m.body.text, createdAt: m.createdAt } } : {}),
+        ...(at !== undefined ? { answeredAt: at } : {}),
+      };
+    });
+  }
+
+  /** What's open, as stored. */
+  private open(): NeedsYouItem[] {
     return this.deps.repos.needsYou.open();
+  }
+
+  /**
+   * When the person last answered each decision from Needs-you (when they
+   * wrote it): delivered to the majordomo, or still in its queue.
+   */
+  private answeredAt(decisions: DecisionItem[]): Map<string, number> {
+    const at = new Map<string, number>();
+    for (const agentId of new Set(decisions.map((d) => d.agentId))) {
+      const since = Math.min(...decisions.filter((d) => d.agentId === agentId).map((d) => d.createdAt));
+      for (const [id, t] of this.deps.repos.messages.answeredAt(agentId, since)) at.set(id, t);
+      for (const q of this.deps.agents.queued(agentId))
+        if (q.answering) at.set(q.answering, Math.max(at.get(q.answering) ?? 0, q.queuedAt));
+    }
+    return at;
+  }
+
+  /**
+   * The person's answer to a decision, typed in Needs-you: it goes to the
+   * majordomo as their own message, waiting its turn in its queue like one
+   * typed in the chat. Saved as they wrote it, with the decision's id; the
+   * majordomo is told which decision it answers apart from their words, so the
+   * question can't count as their words when it closes it (decided). It stays
+   * open until the majordomo closes it, since the answer may not settle it.
+   */
+  async reply(id: string, text: string): Promise<void> {
+    const item = this.deps.repos.needsYou.get(id);
+    if (!item || item.kind !== 'decision' || item.resolvedAt)
+      throw new Error('That decision is no longer open, so your answer wasn’t sent.');
+    const answer = text.trim();
+    if (!answer) throw new Error('Write your answer first.');
+    // Its current name: the room may have been renamed since.
+    const room = item.room && (this.deps.repos.rooms.get(item.room.id)?.name ?? item.room.name);
+    const about = room ? ` about ${room}` : '';
+    await this.deps.agents.send(item.agentId, answer, {
+      answering: id,
+      preface: `[The app: the person answered this from Needs-you. It's their answer to decision ${id}${about}: "${item.question}". Their words follow, as they wrote them.]`,
+    });
+    this.publish();
   }
 
   /** The person is looking at this agent (or none): its finished/error items are seen. */
@@ -150,13 +209,23 @@ export class NeedsYouService {
     this.resolve([id]);
   }
 
-  /** Asks the person a question for an agent, about `rooms` if any; resolves with their answer. */
-  ask(agentId: string, question: string, options?: string[], rooms?: RoomTag[]): Promise<string> {
+  /**
+   * Asks the person a question for an agent, about `rooms` if any; resolves
+   * with their answer. `messageId`: the asking call's card in the agent's chat.
+   */
+  ask(
+    agentId: string,
+    question: string,
+    options?: string[],
+    rooms?: RoomTag[],
+    messageId?: string,
+  ): Promise<string> {
     const item = this.add(agentId, {
       kind: 'question',
       question,
       options: options?.length ? options : undefined,
       ...(rooms?.length ? { rooms } : {}),
+      ...(messageId ? { messageId } : {}),
     });
     return new Promise((resolve) => this.answers.set(item.id, resolve));
   }
@@ -209,6 +278,11 @@ export class NeedsYouService {
       for (const id of opened) this.reviewCrewOf(id, false);
       return;
     }
+    // An answer from Needs-you joining the majordomo's queue or taken back off it: when it was answered changes.
+    if (e.type === 'queue-changed') {
+      if (this.decisions().length) this.publish();
+      return;
+    }
     if (e.type === 'permission-resolved') {
       this.resolve(
         this.openFor(e.agentId, 'permission')
@@ -230,6 +304,8 @@ export class NeedsYouService {
             false,
           );
       }
+      // A queued answer, saved at last: it left the queue (queue-changed) before it was saved.
+      if (e.message.body.answering && this.decisions().length) this.publish();
     }
     if (e.type !== 'agent-event') return;
     const { agentId, event } = e;
@@ -278,7 +354,7 @@ export class NeedsYouService {
 
   /** The open decisions, all agents'. */
   decisions(): DecisionItem[] {
-    return this.list().filter((i): i is DecisionItem => i.kind === 'decision');
+    return this.open().filter((i): i is DecisionItem => i.kind === 'decision');
   }
 
   /** Closes decisions the majordomo passed the person's answer on for. */
@@ -313,8 +389,18 @@ export class NeedsYouService {
    * it was settled already.
    */
   private openDecisions(agentId: string, decisions: Decision[], since: number): boolean {
-    const reply = this.deps.agents.lastReplyMessage(agentId);
-    const messageId = reply && reply.createdAt >= since ? reply.id : undefined;
+    // tell_papa's own message, else the reply's latest about the room (plans and queued
+    // work the app marked), else its last, unless that one is about another room.
+    const inReply = (m: ChatMessage | undefined) => (m && m.createdAt >= since ? m.id : undefined);
+    const last = (roomId: string | undefined) => {
+      const m = this.deps.agents.lastReplyMessage(agentId);
+      const about = m?.body.type === 'assistant' ? m.body.roomId : undefined;
+      return !about || about === roomId ? m : undefined;
+    };
+    const messageOf = (d: Decision) =>
+      d.messageId ??
+      (d.room ? inReply(this.deps.agents.lastReplyMessage(agentId, d.room.id)) : undefined) ??
+      inReply(last(d.room?.id));
     // Queued work: one ask per room, about what's next there.
     const same = (a: Decision, b: Decision) =>
       a.room?.id === b.room?.id &&
@@ -334,9 +420,10 @@ export class NeedsYouService {
       false,
     );
     const fresh = open.filter((d) => !replaced.some((i) => same(i, d)));
-    open.forEach((d) =>
-      this.add(agentId, { kind: 'decision', ...d, ...(messageId ? { messageId } : {}) }, d === fresh[0]),
-    );
+    open.forEach((d) => {
+      const messageId = messageOf(d);
+      this.add(agentId, { kind: 'decision', ...d, ...(messageId ? { messageId } : {}) }, d === fresh[0]);
+    });
     return true;
   }
 
@@ -439,7 +526,7 @@ export class NeedsYouService {
 
   /** The room's spare agents, by engine, without those with something the person hasn't seen. */
   private spare(crew: LeadWatch, roomId: string): Array<{ surplus: number; agents: Agent[] }> {
-    const unseen = new Set(this.list().flatMap((i) => (UNSEEN.has(i.kind) ? [i.agentId] : [])));
+    const unseen = new Set(this.open().flatMap((i) => (UNSEEN.has(i.kind) ? [i.agentId] : [])));
     return crew.spare(roomId).map((g) => ({ ...g, agents: g.agents.filter((a) => !unseen.has(a.id)) }));
   }
 
@@ -466,7 +553,7 @@ export class NeedsYouService {
   }
 
   private crewItems(): CrewItem[] {
-    return this.list().filter((i): i is CrewItem => i.kind === 'crew');
+    return this.open().filter((i): i is CrewItem => i.kind === 'crew');
   }
 
   private noteLimits(rooms: Room[]): void {
@@ -526,7 +613,7 @@ export class NeedsYouService {
     agentId: string,
     kind: K,
   ): Array<NeedsYouItem & { kind: K }> {
-    return this.list().filter(
+    return this.open().filter(
       (i): i is NeedsYouItem & { kind: K } => i.agentId === agentId && i.kind === kind,
     );
   }
@@ -587,7 +674,7 @@ export class NeedsYouService {
   /** Do-not-disturb ended: one summary for everything held back. */
   private flushHeld(): void {
     if (this.held === 0 || inDoNotDisturb(this.deps.dnd(), this.now())) return;
-    const open = this.list().length;
+    const open = this.open().length;
     this.held = 0;
     if (open === 0) return;
     this.deps.notify({

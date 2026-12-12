@@ -41,6 +41,7 @@ import {
   type OpenPermission,
   type TurnResult,
 } from '../agents/agent-manager';
+import { decisionQuestion } from '../agents/chat-text';
 import type { Repos } from '../db';
 import type { DevServerService } from '../dev/dev-servers';
 import type { AppTool, EngineId, ToolCall } from '../engines/types';
@@ -305,8 +306,17 @@ export class LeadService {
       agents: AgentManager;
       repos: Repos;
       rooms: RoomRegistry;
-      /** Asks the person (Needs-you item + notification), about `rooms` if any; resolves with the answer. */
-      ask?: (agentId: string, question: string, options?: string[], rooms?: RoomTag[]) => Promise<string>;
+      /**
+       * Asks the person (Needs-you item + notification), about `rooms` if any;
+       * resolves with the answer. `messageId`: the asking call's card in the chat.
+       */
+      ask?: (
+        agentId: string,
+        question: string,
+        options?: string[],
+        rooms?: RoomTag[],
+        messageId?: string,
+      ) => Promise<string>;
       /** Keeps the time per issue. */
       time?: TimeKeeper;
       /** Needs-you's decisions: what the majordomo's replies leave to the person. */
@@ -585,11 +595,14 @@ export class LeadService {
             throw new Error("Can't reach the person from here; ask in your reply.");
           const rooms = ((a.rooms as string[] | undefined) ?? []).map((r) => this.findRoom(r));
           if (rooms.length) call.about({ roomIds: rooms.map((r) => r.id) });
+          // Its card, so Needs-you can show the question in the chat.
+          const card = call.toolUseId ? await this.deps.agents.toolStarted(call.toolUseId) : undefined;
           const answer = await this.deps.ask(
             lead.id,
             String(a.question),
             a.options as string[] | undefined,
             rooms.map(tagOf),
+            card?.id,
           );
           return `The person answered: ${answer}`;
         },
@@ -709,54 +722,84 @@ export class LeadService {
     return this.deps.agents.messages(leadId).filter((m) => m.body.type === 'user' && !m.body.from);
   }
 
-  /** For the majordomo: marking what its replies leave to the person, and passing on their decisions. */
+  /** For the majordomo: telling the person about a room, what that leaves to them, and passing on their decisions. */
   private decisionTools(): AppTool[] {
     const decisions = this.deps.decisions;
-    if (!decisions) return [];
     return [
       {
-        name: 'await_decision',
+        name: 'tell_papa',
         description:
-          "Marks the reply you're writing as leaving a decision to the person, so it's listed in Needs-you and its room shows it waits on them, until they decide: a question at the end of a report, options to choose from, an approval. Once per room it's about, or once with no room for one about none. Plans you compare, and queued work the app asks about, are marked already. Not for ask_papa's questions.",
+          "Tells the person something, as your own message in the chat: each room's news (a report on its work, plans compared, a question about it) in its own call, one room per call, labelled with that room and shown on its page as its latest message. Don't repeat it in your reply. decision: what it leaves the person to decide (a question at the end of a report, options, an approval), so it's listed in Needs-you, where they can answer it, and the room shows it waits on them, until they decide. Plans you compare, and queued work the app asks about, are marked already: give those no decision. Not for ask_papa's questions.",
         input: {
-          question: z.string().min(1).max(300).describe('What the person decides, in one line.'),
-          room: z.string().min(1).max(200).optional().describe('Name or id; leave out for no room.'),
-          issueId: z
+          text: z
             .string()
             .min(1)
-            .max(40)
+            .max(20_000)
+            .describe('The message, in Markdown, as you would write a reply.'),
+          room: z
+            .string()
+            .min(1)
+            .max(200)
             .optional()
-            .describe(
-              'The issue in flight in that room it is about, like GRN-42: it settles when that moves on.',
-            ),
+            .describe('Name or id of the room it is about; leave out for none.'),
+          decision: z
+            .object({
+              question: z.string().min(1).max(300).describe('What the person decides, in one line.'),
+              issueId: z
+                .string()
+                .min(1)
+                .max(40)
+                .optional()
+                .describe(
+                  'The issue in flight in that room it is about, like GRN-42: it settles when that moves on.',
+                ),
+            })
+            .optional(),
         },
         run: async (a, call) => {
           const lead = this.deps.agents.lead();
           if (!lead) throw new Error('There is no majordomo.');
           const room = a.room ? this.findRoom(String(a.room)) : undefined;
           if (room) call.about({ roomIds: [room.id] });
+          const decision = a.decision as { question: string; issueId?: string } | undefined;
+          if (decision && !decisions) throw new Error("Decisions can't be kept here: ask in the message.");
           let about: Pick<Decision, 'issue' | 'handOut'> = {};
-          if (a.issueId) {
+          if (decision?.issueId) {
             if (!room) throw new Error('An issue is in flight in a room: give the room too.');
             const f = this.deps.repos.delegations
               .issuesInFlight()
-              .find((x) => x.roomId === room.id && x.issue?.id === a.issueId);
+              .find((x) => x.roomId === room.id && x.issue?.id === decision.issueId);
             if (!f?.issue)
-              throw new Error(`${String(a.issueId)} isn't in flight in ${room.name}: leave issueId out.`);
+              throw new Error(`${decision.issueId} isn't in flight in ${room.name}: leave issueId out.`);
             about = { issue: f.issue, handOut: f.delegationId };
           }
-          decisions.coming(lead.id, {
-            room: room ? tagOf(room) : null,
-            question: String(a.question),
-            ...about,
-          });
-          return `Marked: once your reply ends, ${room ? `${room.name} waits` : 'it waits'} on the person's decision.`;
+          // After the text the reply had before this call, so the chat keeps the order it was written in.
+          if (call.toolUseId) await this.deps.agents.toolStarted(call.toolUseId);
+          const message = this.deps.agents.tell(lead.id, String(a.text), room?.id);
+          if (decision)
+            decisions?.coming(lead.id, {
+              room: room ? tagOf(room) : null,
+              question: decision.question,
+              messageId: message.id,
+              ...about,
+            });
+          const where = room ? ` about ${room.name}` : '';
+          return decision
+            ? `Shown to the person${where}. Once your reply ends, ${room ? `${room.name} waits` : 'it waits'} on their decision.`
+            : `Shown to the person${where}.`;
         },
       },
+      ...(decisions ? this.decisionsKept(decisions) : []),
+    ];
+  }
+
+  /** Listing and closing the decisions waiting on the person. */
+  private decisionsKept(decisions: NonNullable<LeadService['deps']['decisions']>): AppTool[] {
+    return [
       {
         name: 'list_decisions',
         description:
-          "Lists the decisions waiting on the person (await_decision's, plans to choose from, queued work to start), with each one's room and when it was asked.",
+          "Lists the decisions waiting on the person (tell_papa's, plans to choose from, queued work to start), with each one's room and when it was asked.",
         input: {},
         run: async () => {
           const open = decisions.open();
@@ -775,7 +818,7 @@ export class LeadService {
       {
         name: 'decided',
         description:
-          "Closes a decision (list_decisions) once the person has made it in chat. Never from your own judgment. quote: the person's own words, word for word, from one message they wrote you after the reply that asked it ended, that make the decision.",
+          "Closes a decision (list_decisions) once the person has made it, in chat or from Needs-you. Never from your own judgment. quote: the person's own words, word for word, from one message they wrote you after the reply that asked it ended, that make the decision (not the app's note of which decision an answer is to).",
         input: {
           decisionId: z.string().min(1).max(100),
           quote: z.string().min(1).max(2_000).describe("The person's words that decide it, word for word."),
@@ -1022,7 +1065,7 @@ export class LeadService {
       `A slot is free in ${room.name}: ${this.queuedName(next, true)} is next in its queue${next.position > 1 ? ' that can start' : ''} (queued id ${next.id})`,
       more ? `, and ${more} more ${more === 1 ? 'is' : 'are'} queued` : '',
       why ? `. ${why.replace(/\.$/, '')}` : '',
-      '. Ask the person whether to start it, and call start_queued only if they say yes.',
+      `. Ask the person whether to start it, with tell_papa for ${room.name} (the app has marked the decision already: give it none), and call start_queued only if they say yes.`,
     ].join('');
     const ask: Decision = {
       room: tagOf(room),
@@ -2667,18 +2710,19 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
             g.status === 'done' ? (g.resultText ?? '(No reply.)') : `(It ${what(g.status)} the plan.)`;
           return `## ${name} (delegation ${g.id})\n\n${reported(body, PLAN_REPORT_MAX)}`;
         }),
-        'Compare them for the person now, as your instructions say, then wait for their decision.',
+        `Compare them for the person now${this.tellIn(d.workerAgentId)}, as your instructions say, then wait for their decision.`,
       ];
     } else {
       ended = [d];
+      const tellIn = this.tellIn(d.workerAgentId);
       if (!opts.quiet) {
         parts = [
           `${from} ${what(d.status)} the ${NOUN[d.phase]} (delegation ${d.id}).`,
           d.resultText ? reported(d.resultText, TASK_REPORT_MAX) : '(No reply.)',
           ...(worker?.branch ? [`Branch: ${worker.branch}`] : []),
           d.phase === 'plan' && d.status === 'done'
-            ? 'Show it to the person, then wait for their decision.'
-            : 'If your reply leaves a decision to the person, mark it with await_decision.',
+            ? `Show it to the person${tellIn}, then wait for their decision.`
+            : `Tell the person about it${tellIn}, giving it a decision if it leaves one to them.`,
         ];
       }
     }
@@ -2771,6 +2815,13 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
     return this.deps.agents.list().filter((a) => a.role !== 'lead');
   }
 
+  /** " with tell_papa for <room>", for the agent's room, for a report to say where to tell it. */
+  private tellIn(agentId: string): string {
+    const worker = this.deps.agents.get(agentId);
+    const room = worker && this.deps.agents.roomOf(worker);
+    return room ? ` with tell_papa for ${room.name}` : '';
+  }
+
   private roomName(agent: Agent): string {
     return this.deps.agents.roomOf(agent)?.name ?? '(no room)';
   }
@@ -2813,6 +2864,8 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
       labels: {
         self: agent.name,
         sender: (b) => senderLabel(b.from, b.fromAgentIds, all, rooms, b.fromRoomIds),
+        roomName: (id) => rooms.find((r) => r.id === id)?.name,
+        question: (id) => decisionQuestion(this.deps.repos, id),
       },
     };
   }
