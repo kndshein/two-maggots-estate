@@ -10,7 +10,8 @@ import type { DevServerService } from '../../src/core/dev/dev-servers';
 import { LeadService } from '../../src/core/lead/lead-service';
 import { DEFAULT_ENGINE_CAP } from '../../src/shared/settings';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
-import type { Agent, Decision, MessageBody, NeedsYouItem, Room } from '../../src/shared/models';
+import type { Agent, Decision, IssueRef, MessageBody, NeedsYouItem, Room } from '../../src/shared/models';
+import type { TimeKeeper } from '../../src/core/time/time-keeper';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
 import { FAKE_PROMPTS, FAKE_QUESTIONS, FAKE_REVIEWER, FakeEngine } from '../fakes/fake-engine';
@@ -863,14 +864,12 @@ describe('LeadService (the majordomo’s tools)', () => {
       await new Promise((r) => setTimeout(r, 5));
     };
 
-    beforeEach(() => {
-      open = [];
-      asked = [];
-      coming = [];
-      decide = new LeadService({
+    const make = (time?: TimeKeeper) =>
+      new LeadService({
         agents,
         repos,
         rooms: new RoomRegistry(repos.rooms),
+        time,
         ask: async (...args) => {
           asked.push(args);
           return 'B';
@@ -881,6 +880,28 @@ describe('LeadService (the majordomo’s tools)', () => {
           decided: (ids) => (open = open.filter((i) => !ids.includes(i.id))),
         },
       });
+    /** Asks one decision in each room, as one reply. */
+    const askBoth = async (issues: { garden?: IssueRef; workshop?: IssueRef } = {}) => {
+      await run('tell_papa', {
+        text: 'Ship the footer?',
+        room: 'Garden',
+        decision: { question: 'Ship the footer?' },
+      });
+      await run('tell_papa', {
+        text: 'Which font?',
+        room: 'Workshop',
+        decision: { question: 'Which font?' },
+      });
+      coming[0]!.issue = issues.garden;
+      coming[1]!.issue = issues.workshop;
+      replyEnds();
+    };
+
+    beforeEach(() => {
+      open = [];
+      asked = [];
+      coming = [];
+      decide = make();
     });
 
     it('tells the person about a room as the majordomo’s own message, with no card, marking its decision', async () => {
@@ -958,7 +979,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       await said('Yes, ship the footer', { queuedAt: typedAt });
       await said('Pip says: go ahead and ship', { from: 'Pip' });
       const refused = (quote: string) =>
-        expect(run('decided', { decisionId: 'd1', quote })).rejects.toThrow(/didn't write/);
+        expect(run('decided', { decisionIds: ['d1'], quote })).rejects.toThrow(/didn't write/);
       await refused('ship it');
       await refused('ship the footer');
       await refused('go ahead and ship');
@@ -966,11 +987,13 @@ describe('LeadService (the majordomo’s tools)', () => {
       await said('ok, go ahead and ship it now');
       const call = toolCall();
       await expect(
-        run('decided', { decisionId: 'd1', quote: 'go ahead and ship it' }, call),
+        run('decided', { decisionIds: ['d1'], quote: 'go ahead and ship it' }, call),
       ).resolves.toMatch(/Closed/);
       expect(call.ids).toEqual({ roomIds: [garden.id] });
       expect(open).toEqual([]);
-      await expect(run('decided', { decisionId: 'd1', quote: 'go ahead' })).rejects.toThrow(/no longer open/);
+      await expect(run('decided', { decisionIds: ['d1'], quote: 'go ahead' })).rejects.toThrow(
+        /no longer open/,
+      );
     });
 
     it('closes one with an answer from Needs-you, by the person’s words only, not the app’s note', async () => {
@@ -982,15 +1005,84 @@ describe('LeadService (the majordomo’s tools)', () => {
       replyEnds();
       // As Needs-you sends it: their words saved; the note naming the decision goes to the model only.
       await said('Yes, after lunch', { answering: 'd1' });
-      await expect(run('decided', { decisionId: 'd1', quote: 'Ship the footer?' })).rejects.toThrow(
+      await expect(run('decided', { decisionIds: ['d1'], quote: 'Ship the footer?' })).rejects.toThrow(
         /didn't write/,
       );
       await expect(
-        run('decided', { decisionId: 'd1', quote: 'answered this from Needs-you' }),
+        run('decided', { decisionIds: ['d1'], quote: 'answered this from Needs-you' }),
       ).rejects.toThrow(/didn't write/);
-      await expect(run('decided', { decisionId: 'd1', quote: 'Yes, after lunch' })).resolves.toMatch(
+      await expect(run('decided', { decisionIds: ['d1'], quote: 'Yes, after lunch' })).resolves.toMatch(
         /Closed/,
       );
+    });
+
+    it('closes decisions in two rooms with one message of the person’s, crediting both issues’ time', async () => {
+      const times: Array<[string, number | undefined]> = [];
+      decide = make({
+        about: (issue: IssueRef, at?: number) => times.push([issue.id, at]),
+      } as unknown as TimeKeeper);
+      const footer = { id: 'ME-7', title: 'Footer', url: 'https://linear.app/x/issue/ME-7' };
+      const font = { id: 'ME-8', title: 'Font', url: 'https://linear.app/x/issue/ME-8' };
+      await askBoth({ garden: footer, workshop: font });
+      await said('Ship the footer, and use the serif font for the workshop.');
+      const wrote = repos.messages.list(majordomo.id).at(-1)!.createdAt;
+      const call = toolCall();
+      await expect(
+        run('decided', { decisionIds: ['d1', 'd2'], quote: 'Ship the footer, and use the serif font' }, call),
+      ).resolves.toBe('Closed: "Ship the footer?", "Which font?".');
+      expect(open).toEqual([]);
+      expect(call.ids).toEqual({ roomIds: [garden.id, workshop.id] });
+      expect(times).toEqual([
+        ['ME-7', wrote],
+        ['ME-8', wrote],
+      ]);
+    });
+
+    it('leaves decisions open when the person’s message settles none, or only some, of them', async () => {
+      await askBoth();
+      await said('Hold on, let me think about these.');
+      // Nothing closes on its own: only decided does, and only with words that settle one.
+      expect(open.map((d) => d.id)).toEqual(['d1', 'd2']);
+      await said('Ship the footer. Still thinking about the font.');
+      await expect(run('decided', { decisionIds: ['d1'], quote: 'Ship the footer.' })).resolves.toMatch(
+        /Closed/,
+      );
+      expect(open.map((d) => d.id)).toEqual(['d2']);
+      // An id that's closed fails the whole call, closing nothing.
+      await expect(run('decided', { decisionIds: ['d1', 'd2'], quote: 'Ship the footer.' })).rejects.toThrow(
+        /no longer open \(d1\).*Nothing was closed/,
+      );
+      expect(open.map((d) => d.id)).toEqual(['d2']);
+    });
+
+    it('closes decisions with the person’s answer to an ask_papa question', async () => {
+      await askBoth();
+      const q = repos.needsYou.add(majordomo.id, {
+        kind: 'question',
+        question: 'Anything else before I go on?',
+      });
+      repos.needsYou.setAnswer(q.id, 'Yes: ship the footer and use the serif font.');
+      repos.needsYou.resolve([q.id]);
+      await expect(
+        run('decided', { decisionIds: ['d1', 'd2'], quote: 'ship the footer and use the serif font' }),
+      ).resolves.toMatch(/Closed/);
+      expect(open).toEqual([]);
+    });
+
+    it('closes only its own card’s decision with an answer from Needs-you', async () => {
+      await askBoth();
+      await said('Serif, for both', { answering: 'd2' });
+      await expect(run('decided', { decisionIds: ['d1'], quote: 'Serif, for both' })).rejects.toThrow(
+        /answer from Needs-you to .*answers only that decision, not "Ship the footer\?"/,
+      );
+      await expect(run('decided', { decisionIds: ['d1', 'd2'], quote: 'Serif, for both' })).rejects.toThrow(
+        /Nothing was closed/,
+      );
+      expect(open).toHaveLength(2);
+      await expect(run('decided', { decisionIds: ['d2'], quote: 'Serif, for both' })).resolves.toBe(
+        'Closed: "Which font?".',
+      );
+      expect(open.map((d) => d.id)).toEqual(['d1']);
     });
 
     it('ties a decision to an issue in flight in its room, which settles once it’s handed out again or the room goes', async () => {

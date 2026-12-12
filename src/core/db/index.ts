@@ -412,6 +412,24 @@ export class MessageRepo {
     return new Map(rows.map((r) => [r.decision, r.at]));
   }
 
+  /**
+   * The person's latest answer from Needs-you to each decision that never went
+   * (unsent notes), among the agent's messages since `since`.
+   */
+  unsentAnswers(agentId: string, since: number): Map<string, ChatMessage> {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE agent_id = ? AND created_at >= ? AND json_extract(body_json, '$.unsent.answering') IS NOT NULL
+         ORDER BY created_at, rowid`,
+      )
+      .all(agentId, since) as MessageRow[];
+    const out = new Map<string, ChatMessage>();
+    for (const m of rows.map(toMessage))
+      if (m.body.type === 'note' && m.body.unsent?.answering) out.set(m.body.unsent.answering, m);
+    return out;
+  }
+
   add(agentId: string, body: MessageBody): ChatMessage {
     const msg: ChatMessage = {
       id: randomUUID(),
@@ -427,7 +445,9 @@ export class MessageRepo {
   }
 
   updateBody(id: string, body: MessageBody): void {
-    this.db.prepare('UPDATE messages SET body_json = ? WHERE id = ?').run(JSON.stringify(body), id);
+    this.db
+      .prepare('UPDATE messages SET role = ?, body_json = ? WHERE id = ?')
+      .run(roleForBody(body), JSON.stringify(body), id);
   }
 }
 
@@ -739,6 +759,30 @@ export class NeedsYouRepo {
       )
       .get(roomId) as NeedsYouRow | undefined;
     return row && (toNeedsYou(row) as NeedsYouItem & { kind: 'crew' });
+  }
+
+  /** Keeps the person's answer on an open question, as they're about to resolve it. */
+  setAnswer(id: string, answer: string): void {
+    this.db
+      .prepare(
+        `UPDATE needs_you SET payload_json = json_set(payload_json, '$.answer', ?)
+         WHERE id = ? AND kind = 'question' AND resolved_at IS NULL`,
+      )
+      .run(answer, id);
+  }
+
+  /** The agent's questions the person answered, oldest answer first. */
+  answered(agentId: string): Array<NeedsYouItem & { kind: 'question'; answer: string; resolvedAt: number }> {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM needs_you
+           WHERE agent_id = ? AND kind = 'question' AND resolved_at IS NOT NULL
+             AND json_extract(payload_json, '$.answer') IS NOT NULL
+           ORDER BY resolved_at, rowid`,
+        )
+        .all(agentId) as NeedsYouRow[]
+    ).map(toNeedsYou) as Array<NeedsYouItem & { kind: 'question'; answer: string; resolvedAt: number }>;
   }
 
   /** Resolves items; returns how many were open. */

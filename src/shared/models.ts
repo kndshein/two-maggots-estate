@@ -117,8 +117,13 @@ export type MessageBody =
     } & ToolAbout)
   | { type: 'turn_end'; result: 'success' | 'error' | 'interrupted'; text?: string }
   | { type: 'error'; message: string }
-  /** Something the app did, such as handing the agent a task. Links to `agentId` if set. */
-  | { type: 'note'; text: string; agentId?: string };
+  /**
+   * Something the app did, such as handing the agent a task. Links to `agentId`
+   * if set. With `unsent`, the person's queued message that never went (`text`
+   * is their words, as written; noteText says so), and the decision it
+   * answered from Needs-you, if it did.
+   */
+  | { type: 'note'; text: string; agentId?: string; unsent?: { reason: string; answering?: string } };
 
 export type MessageRole = 'user' | 'assistant' | 'tool' | 'system';
 
@@ -257,7 +262,15 @@ export type NeedsYouPayload =
   | ({ kind: 'permission' } & ShownPermission)
   /** `rooms`: the rooms the question is about, which show it waits on the person.
       `messageId`: the ask_papa call's card in the majordomo's chat. */
-  | { kind: 'question'; question: string; options?: string[]; rooms?: RoomTag[]; messageId?: string }
+  | {
+      kind: 'question';
+      question: string;
+      options?: string[];
+      rooms?: RoomTag[];
+      messageId?: string;
+      /** The person's answer, once given (as they resolved it): kept as their words to the majordomo. */
+      answer?: string;
+    }
   | { kind: 'error'; message: string }
   | { kind: 'done'; summary: string }
   /**
@@ -288,7 +301,7 @@ export interface Decision {
   room: RoomTag | null;
   /** One line: what the person decides. */
   question: string;
-  /** The majordomo's reply that asks it. */
+  /** The message that asks it: the majordomo's, else the report or the app's message that raised it. */
   messageId?: string;
   issue?: IssueRef;
   /**
@@ -307,12 +320,15 @@ export interface Decision {
 
 /**
  * What Needs-you shows with a decision, looked up as it's listed (never
- * stored with it): the message that asks it, and when the person last answered
- * it from Needs-you (their answer may still wait in the majordomo's queue).
+ * stored with it): the message that asks it, when the person last answered
+ * it from Needs-you (their answer may still wait in the majordomo's queue),
+ * and an answer of theirs that never went.
  */
 export interface DecisionShown {
   message?: { text: string; createdAt: number };
   answeredAt?: number;
+  /** Their latest answer from Needs-you that never went (the app closed while it was queued), unless answered since. */
+  unsent?: { text: string; reason: string; createdAt: number };
 }
 
 /** The rooms a Needs-you item waits on the person in. */

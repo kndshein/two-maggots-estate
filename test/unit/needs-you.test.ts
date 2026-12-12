@@ -409,6 +409,10 @@ describe('NeedsYouService', () => {
     needsYou.answer(q?.id ?? '', 'Garden');
     await expect(answer).resolves.toBe('Garden');
     expect(needsYou.list()).toEqual([]);
+    // Kept as the person's words to the majordomo, for decided to quote.
+    expect(repos.needsYou.answered(lead.id)).toEqual([
+      expect.objectContaining({ id: q!.id, answer: 'Garden' }),
+    ]);
     expect(() => needsYou.answer(q?.id ?? '', 'again')).toThrow(/no longer open/);
   });
 
@@ -425,19 +429,29 @@ describe('NeedsYouService', () => {
     const garden = () => ({ id: roomId, name: 'Garden' });
     const decisions = () => needsYou.decisions();
 
-    it('opens a decision instead of finished, pointing at the reply, until it is settled', async () => {
+    it('opens a decision instead of finished, pointing at the report that raised it, until it is settled', async () => {
       const lead = agents.ensureLead();
-      needsYou.decisionComing(lead.id, {
-        room: garden(),
-        question: 'Choose a plan for ME-1',
-        handOut: 'h1',
+      // As LeadService reports plans: the decision is coming once the report is in the chat.
+      let report: string | undefined;
+      await agents.send(lead.id, 'The plans are in.', {
+        from: 'Moss',
+        onDeliver: (m) => {
+          report = m.id;
+          needsYou.decisionComing(
+            lead.id,
+            { room: garden(), question: 'Choose a plan for ME-1', handOut: 'h1' },
+            m.id,
+          );
+        },
       });
-      await agents.send(lead.id, 'The plans are in.', { from: 'Moss' });
       await until(() => kinds().includes('decision'));
       expect(kinds()).toEqual(['decision']);
       const [d] = decisions();
       expect(d).toMatchObject({ room: garden(), question: 'Choose a plan for ME-1' });
-      expect(d?.messageId).toBe(agents.lastReplyMessage(lead.id)?.id);
+      // The reply says nothing about Garden (none of it is tagged with the room), so not that.
+      expect(report).toBeDefined();
+      expect(d?.messageId).toBe(report);
+      expect(agents.lastReplyMessage(lead.id)?.id).not.toBe(report);
       expect(notices).toEqual([
         expect.objectContaining({ title: 'Garden waits on you', body: 'Choose a plan for ME-1' }),
       ]);
@@ -652,6 +666,41 @@ describe('NeedsYouService', () => {
       needsYou.dismiss(d!.id);
       await expect(needsYou.reply(d!.id, 'Again')).rejects.toThrow(/no longer open/);
       await expect(needsYou.reply('nope', 'Again')).rejects.toThrow(/no longer open/);
+    });
+
+    it('shows an answer that never went (the app closed while it was queued) on its card, until a newer one', async () => {
+      const lead = agents.ensureLead();
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Ship the footer?' });
+      await agents.send(lead.id, 'Report.', { from: 'Moss' });
+      await until(() => kinds().includes('decision'));
+      const [d] = decisions();
+      await agents.send(lead.id, PROMPTS.long);
+      await needsYou.reply(d!.id, 'Yes, ship it.');
+      await agents.shutdown();
+      const note = agents.messages(lead.id).findLast((m) => m.body.type === 'note')!;
+      expect(note.body).toEqual({
+        type: 'note',
+        text: 'Yes, ship it.',
+        unsent: { reason: 'the app closed while it was queued', answering: d!.id },
+      });
+      // Never answered (it never reached the chat), with the words to send again; the window was told.
+      const [item] = needsYou.list();
+      expect(item).not.toHaveProperty('answeredAt');
+      expect(item).toMatchObject({
+        unsent: {
+          text: 'Yes, ship it.',
+          reason: 'the app closed while it was queued',
+          createdAt: note.createdAt,
+        },
+      });
+      expect(events.findLast((e) => e.type === 'needs-you-changed')).toEqual({
+        type: 'needs-you-changed',
+        items: needsYou.list(),
+      });
+      await new Promise((r) => setTimeout(r, 5));
+      // Answered again since (after a restart, say): the old one's done with.
+      repos.messages.add(lead.id, { type: 'user', text: 'Yes.', answering: d!.id });
+      expect(needsYou.list()[0]).not.toHaveProperty('unsent');
     });
 
     it('keeps the rooms a question is about', async () => {

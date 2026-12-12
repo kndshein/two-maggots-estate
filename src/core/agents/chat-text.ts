@@ -4,6 +4,7 @@
 
 import type { Repos } from '../db';
 import type { ChatMessage, MessageBody } from '../../shared/models';
+import { noteText } from '../../shared/notes';
 import { toolTarget } from '../../shared/tool-input';
 
 export const PERSON = 'The person';
@@ -132,7 +133,7 @@ export function chatEntries(messages: ChatMessage[], opts: EntryOptions): ChatEn
         break;
       }
       case 'note':
-        out.push({ ...entry, kind: 'note', text: b.text });
+        out.push({ ...entry, kind: 'note', text: noteText(b) });
         break;
       case 'error':
         out.push({ ...entry, kind: 'error', text: b.message });

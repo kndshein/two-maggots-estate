@@ -190,7 +190,7 @@ export function createApp(opts: {
     time,
     ask: (id, q, o, r, m) => needsYou.ask(id, q, o, r, m),
     decisions: {
-      coming: (id, d) => needsYou.decisionComing(id, d),
+      coming: (id, d, raisedBy) => needsYou.decisionComing(id, d, raisedBy),
       open: () => needsYou.decisions(),
       decided: (ids) => needsYou.decided(ids),
     },

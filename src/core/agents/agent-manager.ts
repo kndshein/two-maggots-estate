@@ -36,13 +36,14 @@ import type {
   PermissionRequest,
   PermissionMode,
 } from '../engines/types';
-import type {
-  Agent,
-  ChatMessage,
-  MessageBody,
-  PermissionContext,
-  QueuedMessage,
-  Room,
+import {
+  roleForBody,
+  type Agent,
+  type ChatMessage,
+  type MessageBody,
+  type PermissionContext,
+  type QueuedMessage,
+  type Room,
 } from '../../shared/models';
 
 interface PendingPermission extends PermissionRequest {
@@ -84,6 +85,11 @@ const TOOL_START_WAIT_MS = 2_000;
 
 /** Who messages from the app itself are from. */
 export const APP_SENDER = 'Two Maggots Estate';
+
+/** The person's words that never went to the agent, and why, with the decision they answered. */
+function unsentNote(text: string, answering: string | undefined, reason: string): MessageBody {
+  return { type: 'note', text, unsent: { reason, ...(answering ? { answering } : {}) } };
+}
 
 /** Statuses of an agent in the middle of a turn. */
 const BUSY = new Set<AgentStatus>([
@@ -129,7 +135,7 @@ Agents and rooms:
 - Coordinate rather than doing repo work yourself: for a question about a room's code that isn't about a plan (step 3), ask an agent there (delegate, phase: 'ask') rather than reading or searching it yourself. Your own folder is only a scratch space.
 - If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa (with the rooms it's about): it notifies the person and waits for their answer.
 - Messages about a room: tell the person each room's news (a report on its work, plans compared, a question about it) with tell_papa, one call per room, never several rooms in one. It shows in your chat as your own message, labelled with its room, and is the latest message on the room's page. Don't repeat it in your reply. What's about no room (Harvest, a general question) goes in your reply as usual.
-- Decisions: when a message of yours leaves a decision to the person (a question at the end of a report, options, an approval), give its tell_papa call the decision, so it's listed in Needs-you, where the person can answer it, and its room shows it waits on them. One about no room goes in a tell_papa call without a room. Plans you compare and queued work the app asks about are marked already: give those no decision. The person answers in chat, or from Needs-you: such an answer comes as their message, with the app's note of the decision it answers before it. When the person decides, close it with decided, quoting their words; list_decisions shows what's open. Given an issueId, it also closes once that issue's work is handed out again, done or released; without one, only decided closes it. The app's queued-work asks close once the work starts or is dropped, or the room fills.`;
+- Decisions: when a message of yours leaves a decision to the person (a question at the end of a report, options, an approval), give its tell_papa call the decision, so it's listed in Needs-you, where the person can answer it, and its room shows it waits on them. One about no room goes in a tell_papa call without a room. Plans you compare and queued work the app asks about are marked already: give those no decision. The person answers however they like. In chat (or an ask_papa answer), one message may settle several open decisions, across rooms, part of one, or none: work out which open decisions it settles (list_decisions shows them), close each with decided, quoting their words (one quote can close several), and leave the rest open. Never take one message as answering exactly one decision. An answer from a Needs-you card comes as their message, with the app's note of the decision it answers before it: it answers that card's decision only, so read it as that and don't use it to close any other. Given an issueId, it also closes once that issue's work is handed out again, done or released; without one, only decided closes it. The app's queued-work asks close once the work starts or is dropped, or the room fills.`;
 
 export interface SendOptions {
   /** Who sent it when it isn't the person (the majordomo, a worker reporting, the app). */
@@ -142,8 +148,8 @@ export interface SendOptions {
   now?: boolean;
   /** When the person wrote it, if it waited in the majordomo's queue. */
   queuedAt?: number;
-  /** Called once it's in the agent's transcript and on its way: for the majordomo, maybe after a wait. */
-  onDeliver?: () => void;
+  /** Called with it, saved, once the agent's session took it (for the majordomo, maybe after a wait); not if sending fails. */
+  onDeliver?: (message: ChatMessage) => void;
   /** The person's answer to this decision (a Needs-you item's id), from Needs-you: saved with it. */
   answering?: string;
   /**
@@ -605,6 +611,11 @@ export class AgentManager {
     return undefined;
   }
 
+  /** The person's message that never went, kept in the chat with the decision it answered. */
+  private unsent(agentId: string, h: { text: string; opts: SendOptions }, reason: string): void {
+    this.addMessage(agentId, unsentNote(h.text, h.opts.answering, reason));
+  }
+
   /** Adds a note from the app to the agent's chat, linking to `linkAgentId` if given. */
   note(agentId: string, text: string, linkAgentId?: string): void {
     this.addMessage(
@@ -932,17 +943,26 @@ export class AgentManager {
       throw err;
     }
     if (agent.role === 'lead' && !steering) await this.applyLeadConfig(agentId, session);
-    for (const m of messages) {
-      this.addMessage(agentId, userMsg(m));
-      m.opts.onDeliver?.();
-    }
+    // Saved first, so the chat shows it at once (and before anything said back).
+    const saved = messages.map((m) => this.addMessage(agentId, userMsg(m)));
     try {
       await session.send(texts.join(TOGETHER));
-    } catch (err) {
+    } catch (thrown) {
+      const err = thrown instanceof Error ? thrown : new Error(String(thrown));
       // It never went out: its turn isn't running, so it mustn't hold a slot.
       if (!steering) this.turnDone(agentId);
-      throw err;
+      // The person's words become a note that they never went, so nothing counts them as said.
+      for (const msg of saved) {
+        if (msg.body.type !== 'user' || msg.body.from) continue;
+        const body = unsentNote(msg.body.text, msg.body.answering, `couldn't send it: ${err.message}`);
+        this.deps.repos.messages.updateBody(msg.id, body);
+        this.deps.hub.publish({ type: 'message', message: { ...msg, role: roleForBody(body), body } });
+      }
+      throw Object.assign(err, { kept: true });
     }
+    // Only once it went: what it raises (a decision, the person's next read) needs the agent to have it.
+    // Sends resolve once the engine takes the text, so this still runs before the turn it starts ends.
+    messages.forEach((m, i) => m.opts.onDeliver?.(saved[i]!));
   }
 
   /**
@@ -1221,8 +1241,7 @@ export class AgentManager {
     const lead = this.lead();
     for (const h of this.held.splice(0)) {
       // The person's words aren't lost: they stay in the chat, marked unsent.
-      if (!h.opts.from && lead)
-        this.note(lead.id, `Not sent (the app closed while it was queued): ${h.text}`);
+      if (!h.opts.from && lead) this.unsent(lead.id, h, 'the app closed while it was queued');
       h.reject(new Error('Two Maggots Estate is closing.'));
     }
     await Promise.all([...this.live.keys()].map((id) => this.stop(id).catch(() => undefined)));
@@ -1264,8 +1283,9 @@ export class AgentManager {
     this.deliver(agent, messages).then(
       () => batch.forEach((h) => h.resolve()),
       (err: Error) => {
-        if (fromPerson)
-          this.note(agentId, `Couldn't send your queued message (${err.message}): ${first.text}`);
+        // Unless it was saved before it failed: then deliver made that its note.
+        if (fromPerson && !(err as { kept?: boolean }).kept)
+          this.unsent(agentId, first, `couldn't send it: ${err.message}`);
         for (const h of batch) h.reject(err);
         // Its failure mustn't strand the ones after it.
         this.releaseHeld(agentId);

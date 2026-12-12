@@ -25,22 +25,24 @@ export function showInChat(messageId: string): void {
 /**
  * The majordomo's messages asking the open decisions about the room (null:
  * about no room), oldest first, and a way to step through them in its chat:
- * each call shows the next, starting over after the last.
+ * each call shows the next, starting over after the last. `count`: the
+ * decisions; `messages`: the messages they're in.
  */
-function useDecisionJumps(roomId: string | null): { count: number; next: () => void } {
-  const ids = useNeedsYou(
-    useShallow((s) => [
-      ...new Set(
-        s.items
-          .filter((i) => i.kind === 'decision' && (i.room?.id ?? null) === roomId)
-          .sort((a, b) => a.createdAt - b.createdAt)
-          .flatMap((i) => (i.kind === 'decision' && i.messageId ? [i.messageId] : [])),
-      ),
-    ]),
+function useDecisionJumps(roomId: string | null): { count: number; messages: number; next: () => void } {
+  // Each decision's message, oldest first: two decisions can share one.
+  const asks = useNeedsYou(
+    useShallow((s) =>
+      s.items
+        .filter((i) => i.kind === 'decision' && (i.room?.id ?? null) === roomId)
+        .sort((a, b) => a.createdAt - b.createdAt)
+        .flatMap((i) => (i.kind === 'decision' && i.messageId ? [i.messageId] : [])),
+    ),
   );
+  const ids = [...new Set(asks)];
   const step = useRef(0);
   return {
-    count: ids.length,
+    count: asks.length,
+    messages: ids.length,
     next: () => {
       const n = step.current % ids.length;
       step.current = n + 1;
@@ -57,10 +59,10 @@ function useDecisionJumps(roomId: string | null): { count: number; next: () => v
  */
 export function RoomWaiting({ roomId }: { roomId: string | null }) {
   const room = useWaitsIn(roomId ?? '');
-  const { count, next } = useDecisionJumps(roomId);
+  const { count, messages, next } = useDecisionJumps(roomId);
   if (count) {
     const what = count === 1 ? 'the decision' : `the ${count} decisions`;
-    const title = `Show ${what} ${roomId ? 'about this room ' : ''}waiting on you, in the majordomo’s chat${count > 1 ? ' (oldest first: click again for the next)' : ''}`;
+    const title = `Show ${what} ${roomId ? 'about this room ' : ''}waiting on you, in the majordomo’s chat${messages > 1 ? ' (oldest first: click again for the next)' : ''}`;
     return (
       <button className="waiting-btn" title={title} aria-label={title} onClick={next}>
         Waiting{count > 1 ? ` ${count}` : ''}

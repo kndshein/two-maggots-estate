@@ -13,7 +13,8 @@ import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
 import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
-import { useDrafts } from '../store/drafts';
+import { decisionDraftKey, useDrafts } from '../store/drafts';
+import { summaryLine } from '../chat/report';
 import { useSettings } from '../store/settings';
 import { useView } from '../store/view';
 import { showInChat } from '../rooms/RoomMessage';
@@ -110,8 +111,10 @@ function CrewCard({ item }: { item: Extract<NeedsYouItem, { kind: 'crew' }> }) {
 /** How tall the majordomo's message shows on a decision before it folds, in px (as in the CSS). */
 const FOLD_PX = 260;
 
-/** Where a decision's half-typed answer is kept in useDrafts. */
-export const decisionDraftKey = (id: string) => `decision:${id}`;
+/** Unsent answers (by their note's time) put back in their box already this run, so clearing one keeps it clear. */
+const restored = new Set<string>();
+
+const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
 /**
  * The majordomo's message asking, folded when long, and a box to answer it
@@ -132,6 +135,14 @@ function DecisionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'decision'
     const el = message.current;
     setLong(Boolean(el && el.scrollHeight > FOLD_PX + 1));
   }, [text]);
+  // An answer that never went goes back in the box, unless something's typed there.
+  const unsent = item.unsent;
+  useEffect(() => {
+    const mark = unsent && `${item.id}:${unsent.createdAt}`;
+    if (!unsent || !mark || restored.has(mark)) return;
+    restored.add(mark);
+    if (!useDrafts.getState().drafts[key]) setDraft(key, unsent.text);
+  }, [unsent, item.id, key, setDraft]);
 
   const send = async () => {
     const answer = draft.trim();
@@ -181,9 +192,11 @@ function DecisionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'decision'
         </button>
       </div>
       <p className="muted">
-        {item.answeredAt
-          ? `You answered at ${new Date(item.answeredAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. It stays here until the majordomo closes it.`
-          : 'Or reply in the majordomo’s chat.'}
+        {unsent
+          ? `Your last answer wasn't sent (${unsent.reason}).${draft.includes(unsent.text) ? " It's back in the box to send again." : ` It was: “${summaryLine(unsent.text)}”`}`
+          : item.answeredAt
+            ? `You answered at ${clock(item.answeredAt)}. It stays here until the majordomo closes it.`
+            : 'Or reply in the majordomo’s chat.'}
       </p>
     </div>
   );

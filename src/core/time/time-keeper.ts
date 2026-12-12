@@ -147,16 +147,17 @@ export class TimeKeeper {
   }
 
   /**
-   * The person's latest message to the majordomo is about this issue (it says
-   * so with about_issue, or by planning or delegating for it): it counts, and
-   * the issue no longer waits on them.
+   * The person's latest message to the majordomo (or the one they wrote at
+   * `at`, which decided a decision about it) is about this issue (it says so
+   * with about_issue, or by planning, delegating or closing a decision for
+   * it): it counts, and the issue no longer waits on them.
    */
-  about(issue: IssueRef): void {
+  about(issue: IssueRef, at?: number): void {
     const { repos, agents } = this.deps;
     repos.issueTime.upsertIssue(issue);
     repos.issueTime.setWaiting(issue.id, null);
     const lead = agents.lead();
-    const wrote = lead ? lastPersonMessageAt(repos, lead.id) : undefined;
+    const wrote = at ?? (lead ? lastPersonMessageAt(repos, lead.id) : undefined);
     // A message from before the issue was last done is about that entry, not new work.
     const done = repos.issueTime.lastCompletedAt(issue.id);
     if (wrote === undefined || done === null || wrote > done) {
