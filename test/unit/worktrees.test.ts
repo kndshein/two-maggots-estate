@@ -89,8 +89,8 @@ const workerHooks = (calls: string[]): WorkerHooks => ({
       calls.push(`restart ${id}`);
     }
   },
-  releaseWorktree: async (id) => {
-    calls.push(`release ${id}`);
+  releaseWorktree: async (id, path) => {
+    calls.push(path ? `release ${id} ${path}` : `release ${id}`);
   },
   roomRemoved: async (id) => {
     calls.push(`room ${id}`);
@@ -445,7 +445,36 @@ describe.skipIf(!hasGit)('worktrees', () => {
       expect(notes(b.id)).toEqual([
         `${api} is no longer attached to Hall, but Moss's worktree of it at ${wt('moss', 'my-api')} has uncommitted changes, so it stays until it's archived, or the changes are committed or discarded.`,
       ]);
-      expect(await manager.uncommitted(b.id)).toEqual(['my-api/wip.txt']);
+      // Under the repo's folder name, not the worktree's.
+      expect(await manager.uncommitted(b.id)).toEqual(['my api/wip.txt']);
+    });
+
+    it('releases what runs from a detached worktree before removing it, and keeps one with ignored files, saying so once', async () => {
+      const calls: string[] = [];
+      manager.setWorkerHooks(workerHooks(calls));
+      const a = await manager.create({ roomId, name: 'Pip' });
+      const b = await manager.create({ roomId, name: 'Moss' });
+      await startSession(a.id);
+      await startSession(b.id);
+      // Ignored by all the repo's worktrees, as a .gitignore would without being a change itself.
+      writeFileSync(join(api, '.git', 'info', 'exclude'), 'node_modules/\n');
+      mkdirSync(join(wt('moss', 'my-api'), 'node_modules'));
+      writeFileSync(join(wt('moss', 'my-api'), 'node_modules', 'x.js'), 'x');
+      rooms.update(roomId, { repos: [app] });
+      await manager.stop(a.id);
+      await manager.stop(b.id);
+      await startSession(a.id);
+      expect(calls).toContain(`release ${a.id} ${wt('pip', 'my-api')}`);
+      expect(existsSync(wt('pip', 'my-api'))).toBe(false);
+
+      await startSession(b.id);
+      expect(existsSync(join(wt('moss', 'my-api'), 'node_modules', 'x.js'))).toBe(true);
+      const kept = `${api} is no longer attached to Hall, but Moss's worktree of it at ${wt('moss', 'my-api')} has files git ignores (like node_modules/), which removing it would delete, so it stays until it's archived.`;
+      expect(notes(b.id)).toEqual([kept]);
+      // Still so at the next start: not said again.
+      await manager.stop(b.id);
+      await startSession(b.id);
+      expect(notes(b.id)).toEqual([kept]);
     });
 
     it('makes again a worktree deleted outside the app', async () => {
@@ -460,13 +489,38 @@ describe.skipIf(!hasGit)('worktrees', () => {
       expect(git(wt('pip', 'app'), 'branch', '--show-current').trim()).toBe('estate/pip-2');
     });
 
+    it("drops only that worktree's record, not those of the person's own worktrees out of reach", async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await startSession(a.id);
+      // The person's, on a drive that isn't plugged in, say.
+      const theirs = join(dir, 'usb', 'app-hotfix');
+      git(app, 'worktree', 'add', '-b', 'hotfix', theirs);
+      removeDir(theirs);
+      removeDir(wt('pip', 'app'));
+      await manager.stop(a.id);
+      await startSession(a.id);
+      const listed = git(app, 'worktree', 'list', '--porcelain');
+      expect(listed).toContain('app-hotfix');
+      expect(listed).toContain(join('pip', 'app').replaceAll('\\', '/'));
+    });
+
     it('works without an attached repo whose folder is gone, saying so', async () => {
       const a = await manager.create({ roomId, name: 'Pip' });
       removeDir(api);
       expect((await startSession(a.id)).addDirs).toEqual([wt('pip', 'app')]);
-      expect(notes(a.id)).toEqual([
-        `${api} is attached to Hall but isn't a git repo there any more, so Pip works without it.`,
-      ]);
+      const gone = `${api} is attached to Hall but isn't a git repo there any more, so Pip works without it.`;
+      expect(notes(a.id)).toEqual([gone]);
+      // Said once while it holds, and again once it holds again.
+      await manager.stop(a.id);
+      await startSession(a.id);
+      expect(notes(a.id)).toEqual([gone]);
+      cpSync(join(fixtures, 'plain', 'repo'), api, { recursive: true });
+      await manager.stop(a.id);
+      await startSession(a.id);
+      removeDir(api);
+      await manager.stop(a.id);
+      await startSession(a.id);
+      expect(notes(a.id)).toEqual([gone, gone]);
       // Archiving it doesn't trip over the repo that's gone.
       await manager.archive(a.id);
       expect(existsSync(wt('pip', 'app'))).toBe(false);
@@ -500,6 +554,76 @@ describe.skipIf(!hasGit)('worktrees', () => {
       expect(manager.isInTerminal(a.id)).toBe(false);
     });
 
+    it("says a worktree deleted outside the app was made again only if it's kept", async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await startSession(a.id);
+      removeDir(wt('pip', 'app'));
+      const broken = join(ws, 'broken');
+      mkdirSync(broken);
+      writeFileSync(join(broken, '.git'), 'gitdir: nowhere');
+      rooms.update(roomId, { repos: [app, api, broken] });
+      await manager.stop(a.id);
+      await expect(manager.enterTerminal(a.id)).rejects.toThrow(/Couldn't make a worktree of .*broken/);
+      expect(existsSync(wt('pip', 'app'))).toBe(false);
+      expect(notes(a.id).filter((t) => t.includes('was gone'))).toEqual([]);
+      rooms.update(roomId, { repos: [app, api] });
+      await startSession(a.id);
+      expect(notes(a.id).filter((t) => t.includes('was gone'))).toHaveLength(1);
+    });
+
+    it("keeps, and records, a worktree it made that it couldn't take back", async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      const add = repos.agents.addRepoWorktrees.bind(repos.agents);
+      let failed = false;
+      vi.spyOn(repos.agents, 'addRepoWorktrees').mockImplementation((id, list, forget) => {
+        if (failed) return add(id, list, forget);
+        failed = true;
+        // Locked, git won't remove them even with --force, as with a file held open on Windows.
+        for (const w of list) git(w.repo, 'worktree', 'lock', w.path);
+        throw new Error('disk full');
+      });
+      await expect(manager.enterTerminal(a.id)).rejects.toThrow('disk full');
+      expect(manager.get(a.id)?.repoWorktrees).toEqual([
+        { repo: app, path: wt('pip', 'app') },
+        { repo: api, path: wt('pip', 'my-api') },
+      ]);
+      // One remade for a worktree deleted outside the app replaces its record.
+      git(api, 'worktree', 'unlock', wt('pip', 'my-api'));
+      git(app, 'worktree', 'unlock', wt('pip', 'app'));
+      removeDir(wt('pip', 'app'));
+      failed = false;
+      await expect(manager.enterTerminal(a.id)).rejects.toThrow('disk full');
+      expect(manager.get(a.id)?.repoWorktrees).toEqual([
+        { repo: app, path: wt('pip', 'app') },
+        { repo: api, path: wt('pip', 'my-api') },
+      ]);
+      expect(existsSync(wt('pip', 'app'))).toBe(true);
+      expect(notes(a.id).at(-1)).toContain("couldn't be taken back after that failed, so it's kept");
+      expect(git(app, 'branch', '--list', 'estate/pip').trim()).toContain('estate/pip');
+      expect(notes(a.id)).toContain(
+        `Pip's new worktree of ${app} at ${wt('pip', 'app')} couldn't be taken back after that failed, so it's kept as its worktree of that repo.`,
+      );
+      git(app, 'worktree', 'unlock', wt('pip', 'app'));
+      await manager.archive(a.id);
+      expect(existsSync(wt('pip', 'app'))).toBe(false);
+    });
+
+    it('makes no worktrees for an agent being archived', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      let entering: Promise<unknown> | undefined;
+      manager.setWorkerHooks({
+        ...workerHooks([]),
+        // Work handed to it while it's being archived.
+        releaseWorktree: async () => {
+          entering = manager.enterTerminal(a.id).catch((err: Error) => err.message);
+          await entering;
+        },
+      });
+      await manager.archive(a.id);
+      expect(await entering).toBe("Pip's worktrees are being removed.");
+      expect(existsSync(wt('pip', 'app'))).toBe(false);
+    });
+
     it('asks before archiving an agent with changes in any of its worktrees, then removes them all', async () => {
       const a = await manager.create({ roomId, name: 'Pip' });
       await startSession(a.id);
@@ -525,7 +649,7 @@ describe.skipIf(!hasGit)('worktrees', () => {
       expect(existsSync(wt('pip', 'my-api'))).toBe(false);
     });
 
-    it('names a file in a worktree of an attached repo under the worktree folder’s name, in a permission prompt', async () => {
+    it('names a file in a worktree of an attached repo with the repo, and one in the person’s checkout as such, in a permission prompt', async () => {
       const a = await manager.create({ roomId, name: 'Pip' });
       const opts = await startSession(a.id);
       const ask = (requestId: string, file_path: string) =>
@@ -533,11 +657,23 @@ describe.skipIf(!hasGit)('worktrees', () => {
       ask('r1', join(wt('pip', 'my-api'), 'src', 'x.ts'));
       ask('r2', join(ws, 'notes.md'));
       ask('r3', join(dir, 'elsewhere.txt'));
+      ask('r4', join(api, 'src', 'x.ts'));
       expect(manager.permissionContext('r1')?.file).toMatchObject({
-        relative: join('my-api', 'src', 'x.ts'),
+        relative: join('src', 'x.ts'),
+        worktreeOf: 'my api',
       });
       expect(manager.permissionContext('r2')?.file).toMatchObject({ relative: 'notes.md' });
-      expect(manager.permissionContext('r3')?.file).toMatchObject({ relative: null });
+      expect(manager.permissionContext('r2')?.file).not.toHaveProperty('worktreeOf');
+      expect(manager.permissionContext('r3')?.file).toEqual({
+        path: join(dir, 'elsewhere.txt'),
+        relative: null,
+        exists: false,
+      });
+      // The person's own checkout: told apart from the agent's worktree of it.
+      expect(manager.permissionContext('r4')?.file).toMatchObject({
+        relative: join('my api', 'src', 'x.ts'),
+        checkoutOf: 'my api',
+      });
     });
   });
 

@@ -74,12 +74,25 @@ export function agentWorktrees(agent: Pick<Agent, 'worktreePath' | 'repoWorktree
 
 /**
  * Where an open permission request would act: the agent's folder, and the file
- * the tool names, relative to that folder (null when outside it) and whether
- * it exists yet.
+ * the tool names and whether it exists yet.
  */
 export interface PermissionContext {
   cwd: string | null;
-  file: { path: string; relative: string | null; exists: boolean } | null;
+  file: {
+    path: string;
+    /**
+     * Within the agent's folder, or within its worktree of an attached repo
+     * (`worktreeOf`, that repo's folder name); null when in neither.
+     */
+    relative: string | null;
+    worktreeOf?: string;
+    /**
+     * In an attached repo's own folder (the person's checkout), not its
+     * worktree of it: that repo's folder name. May be within its folder too.
+     */
+    checkoutOf?: string;
+    exists: boolean;
+  } | null;
 }
 
 /** A message waiting in the majordomo's queue. `from` is null for the person's own. */

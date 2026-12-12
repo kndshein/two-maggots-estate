@@ -232,8 +232,9 @@ export function createApp(opts: {
     session: (agent) => workerSession(devServers, agent, () => agents.roomOf(agent)),
     leftovers: report,
     aroundBranch: (agentId, fn) => devServers.around(agentId, fn),
-    releaseWorktree: async (agentId) => {
-      await devServers.stop(agentId);
+    releaseWorktree: async (agentId, path) => {
+      // Dev servers run from its own worktree or the room's folder, never from one of an attached repo's (path).
+      if (!path) await devServers.stop(agentId);
       await janitor.sweep();
     },
     roomRemoved: async (roomId) => {

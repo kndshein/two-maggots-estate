@@ -83,7 +83,7 @@ function CrewCard({ item }: { item: Extract<NeedsYouItem, { kind: 'crew' }> }) {
     <div className="ny-body">
       <p>
         {item.room.name} has more agents than its crew needs. Archive {agents.map((a) => a.name).join(', ')}?{' '}
-        {/* A workspace room's agents have no worktree of their own, unless the room has repos attached. */}
+        {/* No worktree, nothing to say goes: a workspace agent before any repo was attached, say. */}
         {!agents.some((a) => agentWorktrees(a).length)
           ? one
             ? 'Its chat is kept.'

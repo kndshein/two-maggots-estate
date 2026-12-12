@@ -103,9 +103,14 @@ export function addWorktree(opts: {
 }): Promise<{ path: string; branch: string }> {
   const base = slug(opts.agentName);
   return makeWorktree(opts.repo, opts.agentName, (i) => {
-    const name = i === 1 ? base : `${base}-${i}`;
+    const name = numbered(base, i);
     return { path: join(opts.root, opts.roomId, name), branch: `estate/${name}` };
   });
+}
+
+/** A taken name's next try: `pip`, then `pip-2`, `pip-3`… */
+function numbered(base: string, n: number): string {
+  return n === 1 ? base : `${base}-${n}`;
 }
 
 /**
@@ -122,7 +127,6 @@ export function addRepoWorktree(opts: {
 }): Promise<{ path: string; branch: string }> {
   const agent = slug(opts.agentName);
   const folder = slug(basename(opts.repo));
-  const numbered = (base: string, n: number) => (n === 1 ? base : `${base}-${n}`);
   let pathN = 1;
   let branchN = 1;
   return makeWorktree(opts.repo, opts.agentName, async () => {
@@ -387,6 +391,25 @@ export async function uncommittedFiles(path: string): Promise<string[]> {
     .filter(Boolean);
 }
 
+/**
+ * Files and folders git ignores in a worktree (like .env or node_modules):
+ * not changes, but removing the worktree deletes them too.
+ */
+export async function ignoredFiles(path: string): Promise<string[]> {
+  if (!existsSync(path)) return [];
+  const out = await git(path, [
+    '--no-optional-locks',
+    'status',
+    '--porcelain',
+    '--ignored',
+    '--untracked-files=normal',
+  ]);
+  return out
+    .split(/\r?\n/)
+    .filter((l) => l.startsWith('!! '))
+    .map((l) => l.slice(3).trim());
+}
+
 /** The branch the worktree is on ('' when detached, or if git can't say). */
 export async function currentBranch(path: string): Promise<string> {
   return (await git(path, ['branch', '--show-current']).catch(() => '')).trim();
@@ -409,14 +432,14 @@ export function removeEmptyParents(path: string, root: string): void {
 }
 
 /**
- * Takes back a worktree just made (addWorktree, addRepoWorktree): the folder,
- * and its new branch, which has nothing on it yet.
+ * Takes back a worktree just made (addRepoWorktree): the folder,
+ * and its new branch, which has nothing on it yet. Throws if the folder can't
+ * be removed (a file in it held open, say): then the branch stays too, as the
+ * worktree is still on it, and the caller has to keep track of both.
  */
 export function undoWorktree(repo: string, made: { path: string; branch: string }): Promise<void> {
   return exclusive(repo, async () => {
-    await git(repo, ['worktree', 'remove', '--force', made.path]).catch(() =>
-      git(repo, ['worktree', 'prune']).catch(() => undefined),
-    );
+    await git(repo, ['worktree', 'remove', '--force', made.path]);
     await git(repo, ['branch', '-D', made.branch]).catch(() => undefined);
   });
 }
@@ -431,8 +454,19 @@ export function readableRepoWorktrees(agent: Pick<Agent, 'repoWorktrees'>): Agen
 }
 
 /**
+ * How the person knows `repo`, one of `repos`: its folder name (not that of a
+ * worktree of it, which may be slugged or numbered), or its full path if
+ * another of `repos` has the same folder name.
+ */
+export function repoLabel(repos: string[], repo: string): string {
+  const name = basename(repo);
+  const same = repos.filter((r) => basename(r).toLowerCase() === name.toLowerCase());
+  return same.length > 1 ? repo : name;
+}
+
+/**
  * Files with uncommitted changes in all the agent's worktrees, those of
- * attached repos (readableRepoWorktrees) under their folder's name.
+ * attached repos (readableRepoWorktrees) under repoLabel.
  */
 export async function agentUncommitted(
   agent: Pick<Agent, 'worktreePath' | 'repoWorktrees'>,
@@ -440,7 +474,13 @@ export async function agentUncommitted(
   const lists = await Promise.all([
     agent.worktreePath ? uncommittedFiles(agent.worktreePath) : [],
     ...readableRepoWorktrees(agent).map(async (w) =>
-      (await uncommittedFiles(w.path)).map((f) => `${basename(w.path)}/${f}`),
+      (await uncommittedFiles(w.path)).map(
+        (f) =>
+          `${repoLabel(
+            agent.repoWorktrees.map((o) => o.repo),
+            w.repo,
+          )}/${f}`,
+      ),
     ),
   ]);
   return lists.flat();
@@ -449,8 +489,10 @@ export async function agentUncommitted(
 /** Removes a worktree folder. Its branch (and any commits on it) is kept. */
 export function removeWorktree(repo: string, path: string): Promise<void> {
   return exclusive(repo, async () => {
+    // Gone from disk, git still drops just this one's record: prune would drop those of the
+    // person's own worktrees that are only out of reach (on a drive not plugged in, say).
     if (!existsSync(path)) {
-      await git(repo, ['worktree', 'prune']).catch(() => undefined);
+      await git(repo, ['worktree', 'remove', '--force', path]).catch(() => undefined);
       return;
     }
     await git(repo, ['worktree', 'remove', '--force', path]);

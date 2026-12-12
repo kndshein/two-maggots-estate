@@ -47,7 +47,7 @@ export async function archiveAgent(agent: Agent, opts: { confirmed?: boolean } =
   } else if (
     !opts.confirmed &&
     !window.confirm(
-      `Archive ${agent.name}? Its chat is kept${agent.branch ? ` and its branch ${agent.branch} stays` : ''}.${agent.repoWorktrees.length ? ` Its worktrees of the attached repos are removed; ${keptNote(agent)}.` : ''}${ignoredNote(agent)}`,
+      `Archive ${agent.name}? Its chat is kept${agent.branch ? ` and its branch ${agent.branch} stays` : ''}.${agent.repoWorktrees.length ? ` ${agent.repoWorktrees.length === 1 ? 'Its repo worktree is' : `Its ${agent.repoWorktrees.length} repo worktrees are`} removed; ${keptNote(agent)}.` : ''}${ignoredNote(agent)}`,
     )
   ) {
     return false;

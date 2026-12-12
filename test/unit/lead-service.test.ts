@@ -430,9 +430,7 @@ describe('LeadService (the majordomo’s tools)', () => {
     new RoomRegistry(repos.rooms).update(garden.id, { repos: [app] });
     const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
     const id = delegationId(await lead.delegate({ direct: true, agent: 'pip', task: PROMPTS.hello, issue }));
-    expect(taskOf(pip.id)).toContain(
-      `Linear's branch for ME-9 is "me-9-x": switch to it in each of your worktrees of the room's attached repos you change.`,
-    );
+    expect(taskOf(pip.id)).toContain(`Linear's branch for ME-9 is "me-9-x".`);
     const worktree = { repo: app, path: join(dir, 'worktrees', 'pip', 'app') };
     repos.agents.addRepoWorktrees(pip.id, [worktree]);
     expect(await lead.collect(id)).toMatchObject({ worktree: null, repoWorktrees: [worktree] });

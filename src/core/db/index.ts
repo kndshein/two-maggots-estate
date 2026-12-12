@@ -291,12 +291,13 @@ export class AgentRepo {
     return (id) => rows.filter((r) => r.agent_id === id).map((r) => ({ repo: r.repo_path, path: r.path }));
   }
 
-  /** Records worktrees just made of attached repos, all together. */
-  addRepoWorktrees(agentId: string, worktrees: RepoWorktree[]): void {
+  /** Records `worktrees`, after forgetting those of the repos in `forget`, all or nothing. */
+  addRepoWorktrees(agentId: string, worktrees: RepoWorktree[], forget: string[] = []): void {
     const insert = this.db.prepare(
       'INSERT INTO agent_repo_worktrees (agent_id, repo_path, path) VALUES (?, ?, ?)',
     );
     this.db.transaction(() => {
+      for (const repo of forget) this.removeRepoWorktree(agentId, repo);
       for (const w of worktrees) insert.run(agentId, w.repo, w.path);
     })();
   }

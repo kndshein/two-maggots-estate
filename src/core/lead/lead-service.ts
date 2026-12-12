@@ -1864,8 +1864,8 @@ export class LeadService {
       if (worker.branch === args.issue.branch) {
         branchNote = `\n\nYour worktree is now on the branch "${worker.branch}", Linear's branch for ${args.issue.id}.${fallback ? ` ${fallback} Once it can be reached, merge in any work the remote has on it before you push.` : ''}`;
       } else if (!worker.worktreePath && agents.roomOf(worker)?.repos.length) {
-        // A workspace agent switches its attached repos' worktrees itself (ME-90).
-        branchNote = `\n\nLinear's branch for ${args.issue.id} is "${args.issue.branch}": switch to it in each of your worktrees of the room's attached repos you change.`;
+        // A workspace agent switches its attached repos' worktrees itself, as its prompt says (repoWorktreesPrompt).
+        branchNote = `\n\nLinear's branch for ${args.issue.id} is "${args.issue.branch}".`;
       }
     }
 
