@@ -165,7 +165,7 @@ function handlers(app: App): Handlers {
     'devServers.stop': (input: { agentId: string }) => app.devServers.stop(input.agentId),
     'devServers.logs': (input: { agentId: string }) => app.devServers.logs(input.agentId),
     'devServers.open': async (input: { agentId: string }) => {
-      // Only a server the app runs, and only on this machine: the window's own link rule (https only) stays as it is.
+      // Only a server the app runs, and only on this machine: stricter than the window's link rule (shared/links).
       // urlOf builds a localhost URL today; the check keeps this handler from opening anything else if that changes.
       const url = app.devServers.urlOf(input.agentId);
       if (!url || !/^http:\/\/(localhost|127\.0\.0\.1):\d+(\/|$)/.test(url)) {
