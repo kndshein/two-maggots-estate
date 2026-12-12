@@ -5,24 +5,67 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createRepos, migrate, openDatabase, runOnce, type Repos } from '../../src/core/db';
 
+// Tests stay in memory unless the file itself is what they test: on Windows CI,
+// creating, syncing and deleting SQLite files is slow and sometimes stalls for
+// seconds (one test once took 19s).
+
+/** Tracks every connection `test` opens so all are closed before the folder goes: Windows won't delete open SQLite files. */
+function onDisk(test: (open: () => Repos) => void): void {
+  const dir = mkdtempSync(join(tmpdir(), 'estate-db-'));
+  const opened: Repos[] = [];
+  try {
+    test(() => {
+      const repos = createRepos(openDatabase(join(dir, 'test.sqlite')));
+      opened.push(repos);
+      return repos;
+    });
+  } finally {
+    for (const repos of opened) if (repos.db.open) repos.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const MIGRATIONS = join(__dirname, '../../src/core/db/migrations');
+
+/**
+ * A database as the app left it before migration `before` (like '011'), with
+ * `seed` adding its rows. Built in one transaction, as `migrate` runs each
+ * migration in one. Foreign keys are on, as the app always has them, and set
+ * before the transaction, since SQLite ignores the pragma inside one.
+ */
+function oldDatabase(before: string, seed: (db: Database.Database) => void): Database.Database {
+  const db = new Database(':memory:');
+  db.pragma('foreign_keys = ON');
+  db.transaction(() => {
+    db.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)');
+    for (const name of readdirSync(MIGRATIONS)
+      .filter((n) => n < before)
+      .sort()) {
+      db.exec(readFileSync(join(MIGRATIONS, name), 'utf8'));
+      db.prepare('INSERT INTO schema_migrations VALUES (?, 1)').run(name);
+    }
+    seed(db);
+  })();
+  return db;
+}
+
 describe('database', () => {
-  let dir: string;
   let repos: Repos;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'estate-db-'));
-    repos = createRepos(openDatabase(join(dir, 'test.sqlite')));
+    repos = createRepos(openDatabase(':memory:'));
   });
 
   afterEach(() => {
     repos.db.close();
-    rmSync(dir, { recursive: true, force: true });
   });
 
-  it('uses WAL and foreign keys', () => {
-    expect(repos.db.pragma('journal_mode', { simple: true })).toBe('wal');
-    expect(repos.db.pragma('foreign_keys', { simple: true })).toBe(1);
-  });
+  it('uses WAL and foreign keys', () =>
+    onDisk((open) => {
+      const { db } = open();
+      expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
+      expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
+    }));
 
   it('applies migrations once', () => {
     migrate(repos.db);
@@ -49,34 +92,28 @@ describe('database', () => {
   });
 
   it('counts nothing new when plans start to count: only what was in flight before stays', () => {
-    const file = join(dir, 'old.sqlite');
-    const old = new Database(file);
-    old.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)');
-    const migrations = join(__dirname, '../../src/core/db/migrations');
-    for (const name of readdirSync(migrations).filter((n) => n < '011')) {
-      old.exec(readFileSync(join(migrations, name), 'utf8'));
-      old.prepare('INSERT INTO schema_migrations VALUES (?, 1)').run(name);
-    }
     const issue = (n: number) =>
       JSON.stringify({ id: `ME-${n}`, title: `Issue ${n}`, url: `https://x/ME-${n}` });
-    old.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES ('r1', 'R', 'repo', '/r', 1);
-      INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
-        ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1),
-        ('a1', 'r1', 'Pip', 'claude', 'worker', 'idle', 1),
-        ('a2', 'r1', 'Moss', 'antigravity', 'worker', 'idle', 1);`);
-    const add = old.prepare(`INSERT INTO delegations
-      (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at, phase, issue_json)
-      VALUES (?, 'lead', ?, 'g', 't', 'done', ?, ?, ?)`);
-    // Planned only: didn't count before, so it doesn't start to.
-    add.run('d1', 'a2', 10, 'plan', issue(1));
-    // Planned, then worked on: still in flight.
-    add.run('d2', 'a1', 11, 'plan', issue(2));
-    add.run('d3', 'a1', 12, 'work', issue(2));
-    // A plan with no issue from before: no draft, so it never counts.
-    add.run('d4', 'a2', 13, 'plan', null);
-    old.close();
+    const old = oldDatabase('011', (db) => {
+      db.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES ('r1', 'R', 'repo', '/r', 1);
+        INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
+          ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1),
+          ('a1', 'r1', 'Pip', 'claude', 'worker', 'idle', 1),
+          ('a2', 'r1', 'Moss', 'antigravity', 'worker', 'idle', 1);`);
+      const add = db.prepare(`INSERT INTO delegations
+        (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at, phase, issue_json)
+        VALUES (?, 'lead', ?, 'g', 't', 'done', ?, ?, ?)`);
+      // Planned only: didn't count before, so it doesn't start to.
+      add.run('d1', 'a2', 10, 'plan', issue(1));
+      // Planned, then worked on: still in flight.
+      add.run('d2', 'a1', 11, 'plan', issue(2));
+      add.run('d3', 'a1', 12, 'work', issue(2));
+      // A plan with no issue from before: no draft, so it never counts.
+      add.run('d4', 'a2', 13, 'plan', null);
+    });
 
-    const upgraded = createRepos(openDatabase(file));
+    migrate(old);
+    const upgraded = createRepos(old);
     expect(upgraded.delegations.issuesInFlight().map((f) => [f.issue?.id, f.worked, f.since])).toEqual([
       ['ME-2', true, 11],
     ]);
@@ -97,46 +134,40 @@ describe('database', () => {
   });
 
   it("fills in the ids of the agents and rooms the majordomo's earlier calls and reports were about, once", () => {
-    const file = join(dir, 'old.sqlite');
-    const old = new Database(file);
-    old.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)');
-    const migrations = join(__dirname, '../../src/core/db/migrations');
-    for (const name of readdirSync(migrations).filter((n) => n < '016')) {
-      old.exec(readFileSync(join(migrations, name), 'utf8'));
-      old.prepare('INSERT INTO schema_migrations VALUES (?, 1)').run(name);
-    }
     const body = (b: object) => JSON.stringify(b);
     const call = (tool: string, input: object, extra: object = {}) =>
       body({ type: 'tool', toolId: 't', tool: `mcp__estate__${tool}`, input, status: 'ok', ...extra });
-    const add = old.prepare(
-      "INSERT INTO messages (id, agent_id, role, body_json, created_at) VALUES (?, ?, 'x', ?, ?)",
-    );
-    // Two Pips: the first archived at 100, the second made at 200. Two rooms called Shed.
-    old.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES
-        ('r1', 'Garden', 'workspace', 'g', 1), ('r2', 'Shed', 'workspace', 's', 1), ('r3', 'shed', 'workspace', 's2', 1);
-      INSERT INTO agents (id, room_id, name, engine, role, status, created_at, archived_at) VALUES
-        ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1, NULL),
-        ('p1', 'r1', 'Pip', 'claude', 'worker', 'idle', 1, 100),
-        ('p2', 'r2', 'Pip', 'claude', 'worker', 'idle', 200, NULL);
-      INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at) VALUES
-        ('d1', 'lead', 'p1', 'g', 'x', 'done', 50);`);
-    add.run('m1', 'lead', call('delegate', { agent: 'Pip', task: 'x', room: 'garden' }), 50);
-    add.run('m2', 'lead', call('delegate', { agent: ' pip ', task: 'x' }), 300);
-    add.run('m3', 'lead', call('check', { delegationId: 'd1' }), 400);
-    add.run('m4', 'lead', call('cancel', { agent: 'p1' }), 400);
-    // Its task goes first, as the tool went by it.
-    add.run('m12', 'lead', call('cancel', { delegationId: 'd1', agent: 'p2' }), 400);
-    add.run('m5', 'lead', call('delegate', { room: 'Shed', task: 'x' }), 400);
-    add.run('m6', 'lead', call('read_chat', { agent: 'Pip' }), 50);
-    add.run('m7', 'lead', call('delegate', { agent: 'Pip', task: 'x' }, { agentIds: ['p2'] }), 50);
-    // Between the two Pips: no Pip was alive.
-    add.run('m8', 'lead', call('delegate', { agent: 'Pip', task: 'x' }), 150);
-    add.run('m9', 'lead', body({ type: 'user', text: 'Done.', from: 'Pip' }), 50);
-    add.run('m10', 'lead', body({ type: 'user', text: 'Hi.', from: 'Two Maggots Estate' }), 50);
-    add.run('m11', 'p1', call('delegate', { agent: 'Pip', task: 'x' }), 50);
-    old.close();
+    const old = oldDatabase('016', (db) => {
+      const add = db.prepare(
+        "INSERT INTO messages (id, agent_id, role, body_json, created_at) VALUES (?, ?, 'x', ?, ?)",
+      );
+      // Two Pips: the first archived at 100, the second made at 200. Two rooms called Shed.
+      db.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES
+          ('r1', 'Garden', 'workspace', 'g', 1), ('r2', 'Shed', 'workspace', 's', 1), ('r3', 'shed', 'workspace', 's2', 1);
+        INSERT INTO agents (id, room_id, name, engine, role, status, created_at, archived_at) VALUES
+          ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1, NULL),
+          ('p1', 'r1', 'Pip', 'claude', 'worker', 'idle', 1, 100),
+          ('p2', 'r2', 'Pip', 'claude', 'worker', 'idle', 200, NULL);
+        INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at) VALUES
+          ('d1', 'lead', 'p1', 'g', 'x', 'done', 50);`);
+      add.run('m1', 'lead', call('delegate', { agent: 'Pip', task: 'x', room: 'garden' }), 50);
+      add.run('m2', 'lead', call('delegate', { agent: ' pip ', task: 'x' }), 300);
+      add.run('m3', 'lead', call('check', { delegationId: 'd1' }), 400);
+      add.run('m4', 'lead', call('cancel', { agent: 'p1' }), 400);
+      // Its task goes first, as the tool went by it.
+      add.run('m12', 'lead', call('cancel', { delegationId: 'd1', agent: 'p2' }), 400);
+      add.run('m5', 'lead', call('delegate', { room: 'Shed', task: 'x' }), 400);
+      add.run('m6', 'lead', call('read_chat', { agent: 'Pip' }), 50);
+      add.run('m7', 'lead', call('delegate', { agent: 'Pip', task: 'x' }, { agentIds: ['p2'] }), 50);
+      // Between the two Pips: no Pip was alive.
+      add.run('m8', 'lead', call('delegate', { agent: 'Pip', task: 'x' }), 150);
+      add.run('m9', 'lead', body({ type: 'user', text: 'Done.', from: 'Pip' }), 50);
+      add.run('m10', 'lead', body({ type: 'user', text: 'Hi.', from: 'Two Maggots Estate' }), 50);
+      add.run('m11', 'p1', call('delegate', { agent: 'Pip', task: 'x' }), 50);
+    });
 
-    const upgraded = createRepos(openDatabase(file));
+    migrate(old);
+    const upgraded = createRepos(old);
     const bodies = new Map(
       (
         upgraded.db.prepare('SELECT id, body_json FROM messages').all() as { id: string; body_json: string }[]
@@ -165,22 +196,16 @@ describe('database', () => {
   });
 
   it("closes open offers to archive a done issue's agents, and finds the latest crew kept per room", () => {
-    const file = join(dir, 'old.sqlite');
-    const old = new Database(file);
-    old.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)');
-    const migrations = join(__dirname, '../../src/core/db/migrations');
-    for (const name of readdirSync(migrations).filter((n) => n < '012')) {
-      old.exec(readFileSync(join(migrations, name), 'utf8'));
-      old.prepare('INSERT INTO schema_migrations VALUES (?, 1)').run(name);
-    }
-    old.exec(`INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
-        ('a1', NULL, 'Pip', 'claude', 'worker', 'idle', 1);
-      INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at) VALUES
-        ('t1', 'a1', 'tidy', '{"kind":"tidy","issue":{"id":"ME-1","title":"x","url":"u"},"agentIds":["a1"]}', 1),
-        ('d1', 'a1', 'done', '{"kind":"done","summary":"Did it."}', 1);`);
-    old.close();
+    const old = oldDatabase('012', (db) =>
+      db.exec(`INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
+          ('a1', NULL, 'Pip', 'claude', 'worker', 'idle', 1);
+        INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at) VALUES
+          ('t1', 'a1', 'tidy', '{"kind":"tidy","issue":{"id":"ME-1","title":"x","url":"u"},"agentIds":["a1"]}', 1),
+          ('d1', 'a1', 'done', '{"kind":"done","summary":"Did it."}', 1);`),
+    );
 
-    const upgraded = createRepos(openDatabase(file));
+    migrate(old);
+    const upgraded = createRepos(old);
     expect(upgraded.needsYou.open().map((i) => i.id)).toEqual(['d1']);
     const room = { id: 'r1', name: 'Garden' };
     const kept = upgraded.needsYou.add('a1', { kind: 'crew', room, agentIds: ['a1'] });
@@ -215,22 +240,18 @@ describe('database', () => {
   });
 
   it('keeps agents and their chats when room_id becomes optional', () => {
-    const file = join(dir, 'old.sqlite');
-    const old = new Database(file);
-    old.pragma('foreign_keys = ON');
-    old.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)');
-    for (const name of ['001_init.sql', '002_phase3.sql']) {
-      old.exec(readFileSync(join(__dirname, '../../src/core/db/migrations', name), 'utf8'));
-      old.prepare('INSERT INTO schema_migrations VALUES (?, 1)').run(name);
-    }
-    old.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES ('r1', 'R', 'repo', '/r', 1);
-      INSERT INTO agents (id, room_id, name, engine, status, created_at, permission_mode)
-        VALUES ('a1', 'r1', 'Pip', 'claude', 'idle', 1, 'plan');
-      INSERT INTO messages (id, agent_id, role, body_json, created_at)
-        VALUES ('m1', 'a1', 'user', '{"type":"user","text":"hi"}', 1);`);
-    old.close();
+    const old = oldDatabase('003', (db) =>
+      db.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES ('r1', 'R', 'repo', '/r', 1);
+        INSERT INTO agents (id, room_id, name, engine, status, created_at, permission_mode)
+          VALUES ('a1', 'r1', 'Pip', 'claude', 'idle', 1, 'plan');
+        INSERT INTO messages (id, agent_id, role, body_json, created_at)
+          VALUES ('m1', 'a1', 'user', '{"type":"user","text":"hi"}', 1);`),
+    );
 
-    const upgraded = createRepos(openDatabase(file));
+    migrate(old);
+    // 003 rebuilds a table with foreign keys off: they're back on after.
+    expect(old.pragma('foreign_keys', { simple: true })).toBe(1);
+    const upgraded = createRepos(old);
     expect(upgraded.agents.get('a1')).toMatchObject({ roomId: 'r1', name: 'Pip', permissionMode: 'plan' });
     expect(upgraded.messages.list('a1')).toHaveLength(1);
     const lead = upgraded.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
@@ -377,12 +398,13 @@ describe('database', () => {
     expect(repos.settings.get('x')).toEqual({ a: 2 });
   });
 
-  it('survives reopening the file', () => {
-    repos.rooms.create({ name: 'R', kind: 'repo', path: '/r' });
-    repos.db.close();
-    repos = createRepos(openDatabase(join(dir, 'test.sqlite')));
-    expect(repos.rooms.list()).toHaveLength(1);
-  });
+  it('survives reopening the file', () =>
+    onDisk((open) => {
+      const first = open();
+      first.rooms.create({ name: 'R', kind: 'repo', path: '/r' });
+      first.db.close();
+      expect(open().rooms.list()).toHaveLength(1);
+    }));
 
   describe('tokens used', () => {
     const DAY = 24 * 60 * 60 * 1000;

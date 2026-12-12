@@ -1,6 +1,3 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import {
@@ -119,16 +116,13 @@ describe('giving older replies their room', () => {
 });
 
 describe('backfillRoomMessages', () => {
-  let dir: string;
   let repos: Repos;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'estate-bf-'));
-    repos = createRepos(openDatabase(join(dir, 'test.sqlite')));
+    repos = createRepos(openDatabase(':memory:'));
   });
   afterEach(() => {
     repos.db.close();
-    rmSync(dir, { recursive: true, force: true });
   });
 
   it('looks up rooms and agents (archived ones too) by id only, and issues by their latest hand-out', () => {

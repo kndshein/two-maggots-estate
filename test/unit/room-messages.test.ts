@@ -1,6 +1,3 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
@@ -71,17 +68,14 @@ describe('the majordomo’s latest message per room', () => {
 });
 
 describe('RoomMessages', () => {
-  let dir: string;
   let repos: Repos;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'estate-rm-'));
-    repos = createRepos(openDatabase(join(dir, 'test.sqlite')));
+    repos = createRepos(openDatabase(':memory:'));
   });
   afterEach(() => {
     vi.useRealTimers();
     repos.db.close();
-    rmSync(dir, { recursive: true, force: true });
   });
 
   it('follows the majordomo’s transcript and rooms, telling the window only of changes', () => {
