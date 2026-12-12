@@ -534,6 +534,14 @@ export class AgentManager {
     return this.deps.repos.messages.latest(agentId, 'fromPerson')?.createdAt ?? null;
   }
 
+  /**
+   * Where the person's latest message to it stands among all messages stored
+   * (0: none). Unlike the time, it orders two within one millisecond.
+   */
+  lastFromPersonSeq(agentId: string): number {
+    return this.deps.repos.messages.latest(agentId, 'fromPerson')?.seq ?? 0;
+  }
+
   /** What its latest turn's error said, if that turn failed with one. */
   turnError(agentId: string): string | null {
     const msgs = this.deps.repos.messages.list(agentId);

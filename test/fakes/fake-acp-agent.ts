@@ -260,13 +260,16 @@ export class FakeAcpConnection {
       return finish('end_turn');
     }
     if (text.startsWith(PROMPTS.long)) {
-      for (let n = 1; n <= 400; n++) {
+      // Until cancelled, taken over or closed, so a test never waits out a count
+      // of timer ticks (Windows rounds each up to about 15ms). A cancel is seen
+      // on the tick after it, so a prompt sent straight after it still takes the
+      // turn over.
+      for (let n = 1; ; n++) {
         if (run.cancelled) return finish('cancelled');
-        if (run.superseded) return;
+        if (run.superseded || this.closed) return;
         chunk(`${n}\n`);
         await this.tick();
       }
-      return finish('end_turn');
     }
     if (text.startsWith(PROMPTS.hello)) {
       chunk('po');

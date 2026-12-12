@@ -109,6 +109,13 @@ export class FakeEngine implements EngineInfo {
   }
 }
 
+/** A turn and what can end it early. `text` is null for a turn the session starts by itself. */
+interface Turn {
+  text: string | null;
+  interrupted: boolean;
+  released: boolean;
+}
+
 export class FakeSession implements AgentSession {
   readonly events = new AsyncQueue<AgentEvent>();
   readonly sessionId: Promise<string>;
@@ -116,7 +123,13 @@ export class FakeSession implements AgentSession {
   private status: AgentStatus = 'starting';
   private announced = false;
   private turn: Promise<void> = Promise.resolve();
-  private interrupted = false;
+  /**
+   * Turns queued or running, oldest first. Each is made when it's queued, so an
+   * interrupt or finishLong that comes before it starts isn't lost, and none
+   * carries over into the turn after.
+   */
+  private pending: Turn[] = [];
+  private stopping = false;
   private ended = false;
   /** What it runs in the background now. */
   private background: Array<{ id: string; description: string }> = [];
@@ -158,14 +171,36 @@ export class FakeSession implements AgentSession {
   }
 
   async send(text: string): Promise<void> {
-    if (this.ended || this.failSends) throw new Error('This session has ended');
-    // Turns run one after another, like a real engine's input queue.
-    this.turn = this.turn.then(() => this.runTurn(text));
+    if (this.ended || this.stopping || this.failSends) throw new Error('This session has ended');
+    this.queue(text, (turn) => this.runTurn(text, turn));
   }
 
-  private async runTurn(text: string): Promise<void> {
-    if (this.ended) return;
-    this.interrupted = false;
+  /** Turns run one after another, like a real engine's input queue. */
+  private queue(text: string | null, run: (turn: Turn) => Promise<void>): void {
+    const turn: Turn = { text, interrupted: false, released: false };
+    this.pending.push(turn);
+    this.turn = this.turn.then(async () => {
+      try {
+        // Stopping interrupts the running turn (the long prompt's ends on its next tick); one still queued doesn't start.
+        if (!this.ended && !this.stopping) await run(turn);
+      } finally {
+        this.pending.splice(this.pending.indexOf(turn), 1);
+      }
+    });
+  }
+
+  /**
+   * Ends the long prompt's turn (as a finished count), now or when it starts.
+   * Until then it runs until interrupted, so a test never waits out a count of
+   * timer ticks (Windows rounds each up to about 15ms).
+   */
+  finishLong(): void {
+    const turn = this.pending.find((t) => t.text?.startsWith(PROMPTS.long));
+    if (!turn) throw new Error('No long prompt is queued or running');
+    turn.released = true;
+  }
+
+  private async runTurn(text: string, turn: Turn): Promise<void> {
     if (!this.announced) {
       this.announced = true;
       this.emit({ kind: 'session', sessionId: this.id });
@@ -338,12 +373,12 @@ export class FakeSession implements AgentSession {
     }
 
     if (text.startsWith(PROMPTS.long)) {
-      for (let i = 1; i <= 400; i++) {
-        if (this.interrupted || this.ended) return this.endTurn('interrupted');
+      for (let i = 1; ; i++) {
+        if (turn.interrupted || this.ended) return this.endTurn('interrupted');
+        if (turn.released) return this.endTurn('success');
         this.emit({ kind: 'assistant_text', text: `${i}\n`, partial: true });
         await this.tick();
       }
-      return this.endTurn('success');
     }
 
     for (const chunk of ['po', 'ng']) {
@@ -383,8 +418,7 @@ export class FakeSession implements AgentSession {
 
   /** A turn of its own about background work that ended, as Claude starts. */
   private pickUp(reply: string): void {
-    this.turn = this.turn.then(async () => {
-      if (this.ended) return;
+    this.queue(null, async () => {
       this.setStatus('thinking');
       await this.tick();
       this.emit({ kind: 'assistant_text', text: reply });
@@ -409,8 +443,10 @@ export class FakeSession implements AgentSession {
     }
   }
 
+  /** Interrupts the turn that's running, or the next to run if it hasn't started yet. */
   async interrupt(): Promise<void> {
-    this.interrupted = true;
+    const [turn] = this.pending;
+    if (turn) turn.interrupted = true;
   }
 
   /** The modes it was switched to, in order. */
@@ -423,7 +459,8 @@ export class FakeSession implements AgentSession {
 
   async stop(): Promise<void> {
     if (this.ended) return;
-    this.interrupted = true;
+    this.stopping = true;
+    for (const turn of this.pending) turn.interrupted = true;
     await this.turn;
     this.setStatus('stopped');
     this.ended = true;
