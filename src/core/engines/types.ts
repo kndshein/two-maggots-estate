@@ -15,10 +15,11 @@ import type {
   PermissionMode,
   PermissionRequest,
   TokenCounts,
+  ToolAbout,
   UsageLimit,
 } from '../../shared/agent-events';
 
-export { DEFAULT_PERMISSION_MODE, PERMISSION_MODES } from '../../shared/agent-events';
+export { addAbout, DEFAULT_PERMISSION_MODE, PERMISSION_MODES } from '../../shared/agent-events';
 
 export type {
   AgentEvent,
@@ -31,6 +32,7 @@ export type {
   PermissionMode,
   PermissionRequest,
   TokenCounts,
+  ToolAbout,
   UsageLimit,
 };
 
@@ -109,13 +111,19 @@ export interface StartOptions {
   onPermission: (req: PermissionRequest) => Promise<PermissionDecision>;
 }
 
+/** One call of an app tool, as the tool sees it. */
+export interface ToolCall {
+  /** Notes agents or rooms the call acts on, by id: saved with the call (tool_end's `about`), even if it then fails. */
+  about(ids: ToolAbout): void;
+}
+
 /** A tool the app gives an agent, described without any engine's wire format. */
 export interface AppTool {
   name: string;
   description: string;
   input: ZodRawShape;
   /** Returns text for the model. A thrown error goes back to the model as a failed call. */
-  run(args: Record<string, unknown>): Promise<string>;
+  run(args: Record<string, unknown>, call: ToolCall): Promise<string>;
   /** Asks like any other tool (by the agent's mode) instead of running without asking. */
   ask?: boolean;
 }

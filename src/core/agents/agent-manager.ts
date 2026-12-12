@@ -14,6 +14,8 @@ import { DEFAULT_ENGINE_CAP, type EffortLevel } from '../../shared/settings';
 import { hasAnswers, withAnswers } from '../../shared/questions';
 import { toolFile } from '../../shared/tool-input';
 import { chatEntries, clip } from './chat-text';
+import { NamePool, type NamePoolDeps } from './name-pool';
+import { nameStyle } from './names';
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
@@ -62,6 +64,14 @@ interface LiveAgent {
 
 export const MAJORDOMO_NAME = 'Majordomo';
 
+/** Every source of names came up empty: plain, and says it sorts itself out. */
+function noNameFree(why: string): string {
+  return (
+    `No name is free for a new agent: the app's own have all been used, none are on standby, and making more failed (${why}). ` +
+    'Names are never reused, so it can’t be made yet. The app keeps trying to make more by itself: try again in a few minutes.'
+  );
+}
+
 /** Between messages that go to the majordomo as one turn. */
 const TOGETHER = '\n\n---\n\n';
 
@@ -76,6 +86,13 @@ const BUSY = new Set<AgentStatus>([
   'running_command',
   'waiting_permission',
 ]);
+
+/** A name held for a new agent (AgentManager.holdName): no one else gets it until released. */
+export interface HeldName {
+  readonly name: string;
+  /** Lets it go; a standby name no agent got goes back on standby. Only the first call counts. */
+  release(): void;
+}
 
 export type TurnResult = 'success' | 'error' | 'interrupted';
 
@@ -96,6 +113,7 @@ Linear and Harvest (the person's rules are in their CLAUDE.md):
 
 Agents and rooms:
 - Use list_rooms and list_agents to see what there is.
+- Talking to the person, call agents by name, never by id. A new agent never gets a name any agent has had, so a name means one agent (only some older ones share a name: the app then asks for the id).
 - Rooms have a limit on issues in flight, and plan and delegate queue what would go over it. When the app tells you about queued work, do what its message says.
 - Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. Split big goals across agents when the parts are independent.
 - Don't poll: you get a message when an agent finishes (or all plans are in), with its answer (or each plan), whole unless it says it was cut.
@@ -166,6 +184,8 @@ export interface AgentManagerDeps {
   leadDir?: string;
   /** The majordomo's model and effort (the person's settings); unset: the defaults. */
   leadConfig?: () => { model?: string; effort?: EffortLevel };
+  /** Making up standby names once the app's own run out (NamePool); tests set a small pool and short waits. */
+  names?: Pick<NamePoolDeps, 'ask' | 'size' | 'retryMs'>;
 }
 
 function callEach<A extends unknown[]>(listeners: Array<(...args: A) => void>, ...args: A): void {
@@ -230,6 +250,10 @@ export class AgentManager {
   private background = new Map<string, { tasks: BackgroundTask[]; ended: string[] }>();
   /** Event pumps still running, so shutdown can wait for their last events. */
   private pumps = new Set<Promise<void>>();
+  /** Names (lower case) of agents being made: not in the database until their worktree is made. */
+  private naming = new Set<string>();
+  /** Standby names, one pool per kind of name (nameStyle). */
+  private pools = new Map<string, NamePool>();
   private closing = false;
 
   constructor(private readonly deps: AgentManagerDeps) {}
@@ -539,31 +563,174 @@ export class AgentManager {
     return this.deps.repos.messages.list(agentId);
   }
 
-  /** Creates an agent; in a repo room it gets its own worktree and branch. */
-  async create(input: { roomId: string; name: string; model?: string; engine?: EngineId }): Promise<Agent> {
-    const room = this.deps.rooms.get(input.roomId);
-    if (!room) throw new Error('That room no longer exists.');
-    const engine = input.engine ?? 'claude';
-    if (!this.deps.engines[engine]) throw new Error(`${engine} isn't available.`);
-    const worktree =
-      room.kind === 'repo' && this.deps.worktreesDir
-        ? await addWorktree({
-            repo: room.path,
-            root: this.deps.worktreesDir,
-            roomId: room.id,
-            agentName: input.name,
-          })
-        : null;
-    const agent = this.deps.repos.agents.create({
-      roomId: input.roomId,
-      name: input.name,
-      engine,
-      model: input.model || null,
-      permissionMode: this.deps.newAgentMode?.(),
-    });
-    if (worktree) this.deps.repos.agents.setWorktree(agent.id, worktree.path, worktree.branch);
-    this.publishAgents();
-    return this.requireAgent(agent.id);
+  /**
+   * Why `name` can't be a new agent's, or null. Names are never reused, so the
+   * person and the majordomo can go by name alone: one an agent has ever had
+   * (archived ones too, but not those of a removed room, which went with it),
+   * the majordomo's, one being made, or one queued work will make
+   * (`queuedId`: that queued work's own don't count).
+   */
+  nameTaken(name: string, opts: { queuedId?: string } = {}): string | null {
+    const n = name.trim();
+    if (!n) return 'An agent needs a name.';
+    const why = this.takenNames(opts).get(n.toLowerCase());
+    if (why === 'agent')
+      return `An agent has already been called "${n}", and names are never reused: pick another.`;
+    if (why === 'making') return `An agent called "${n}" is being made: pick another name.`;
+    if (why === 'queued') return `Queued work will make an agent called "${n}": pick another name.`;
+    return null;
+  }
+
+  /**
+   * Starts filling every engine's standby names (NamePool), so they're ready
+   * before they're needed; at once, even if a failed try is waiting to retry.
+   */
+  warmNames(): void {
+    for (const engine of Object.keys(this.deps.engines) as EngineId[])
+      this.namePool(engine).refillSoon({ now: true });
+  }
+
+  /** The standby names for an engine's kind of name, made on first use. */
+  private namePool(engine: EngineId): NamePool {
+    const style = nameStyle(engine);
+    let pool = this.pools.get(style.key);
+    if (!pool) {
+      pool = new NamePool({
+        repo: this.deps.repos.namePool,
+        style,
+        ...this.deps.names,
+        taken: () => new Set(this.takenNames({}).keys()),
+        log: (m) => console.warn(`[estate] ${m}`),
+      });
+      this.pools.set(style.key, pool);
+    }
+    return pool;
+  }
+
+  /**
+   * A free name for a new agent of the engine: the app's own next, else one on
+   * standby (`pool`: which, to give it back unused); none if both ran out.
+   */
+  private pickName(
+    engine: EngineId,
+    opts: { queuedId?: string },
+  ): { name: string; pool?: NamePool } | undefined {
+    const taken = this.takenNames(opts);
+    const free = (n: string) => !taken.has(n.trim().toLowerCase());
+    const own = nameStyle(engine).list.find(free);
+    if (own) return { name: own };
+    const pool = this.namePool(engine);
+    const name = pool.take(free);
+    return name ? { name, pool } : undefined;
+  }
+
+  /**
+   * Holds a free name for a new agent of the engine (pickName), waiting on a
+   * model only when none is on standby; throws if none can be had. Held, no
+   * one else gets it until it's released: create with it (which releases it),
+   * or release it unused. A plan holds a name for each planner it may make
+   * before asking either, so it never goes out to one for want of a name.
+   */
+  async holdName(engine: EngineId, opts: { queuedId?: string } = {}): Promise<HeldName> {
+    let picked = this.pickName(engine, opts);
+    if (!picked) {
+      await this.namePool(engine)
+        .whenAny()
+        .catch((err: Error) => {
+          throw new Error(noNameFree(err.message), { cause: err });
+        });
+      picked = this.pickName(engine, opts);
+      if (!picked) throw new Error(noNameFree('none of those made up were free'));
+    }
+    return this.hold(picked.name, picked.pool);
+  }
+
+  /**
+   * Marks a name as being given (takenNames), until released. Picked with no
+   * await since its check, so a create alongside can't take it too. A standby
+   * name released unused (no agent has it) goes back on standby.
+   */
+  private hold(name: string, pool?: NamePool): HeldName {
+    const key = name.toLowerCase();
+    this.naming.add(key);
+    let held = true;
+    return {
+      name,
+      release: () => {
+        if (!held) return;
+        held = false;
+        this.naming.delete(key);
+        if (pool && !this.nameTaken(name)) pool.giveBack(name);
+      },
+    };
+  }
+
+  /** Names (lower case) a new agent can't have, and why (see nameTaken). */
+  private takenNames(opts: { queuedId?: string }): Map<string, 'agent' | 'making' | 'queued'> {
+    const { repos } = this.deps;
+    const taken = new Map<string, 'agent' | 'making' | 'queued'>();
+    for (const q of repos.workQueue.list()) {
+      if (q.id === opts.queuedId) continue;
+      const n = q.args.tool === 'plan' ? '' : (q.args.name?.trim() ?? '');
+      if (n) taken.set(n.toLowerCase(), 'queued');
+    }
+    for (const n of this.naming) taken.set(n, 'making');
+    taken.set(MAJORDOMO_NAME.toLowerCase(), 'agent');
+    for (const a of repos.agents.list({ includeArchived: true })) taken.set(a.name.toLowerCase(), 'agent');
+    return taken;
+  }
+
+  /**
+   * Creates an agent; in a repo room it gets its own worktree and branch.
+   * Without a name it gets the app's next free one (holdName), or `held`, one
+   * held for it, which it releases either way. `queuedId`: the queued work
+   * it's made for, whose name it may take.
+   */
+  async create(
+    input: { roomId: string; name?: string; model?: string; engine?: EngineId },
+    opts: { queuedId?: string; held?: HeldName } = {},
+  ): Promise<Agent> {
+    let held = opts.held;
+    try {
+      const engine = input.engine ?? 'claude';
+      if (!this.deps.engines[engine]) throw new Error(`${engine} isn't available.`);
+      const gone = () => new Error('That room no longer exists.');
+      // Before picking too, so it doesn't wait on a model for nothing.
+      if (!this.deps.rooms.get(input.roomId)) throw gone();
+      const typed = input.name?.trim();
+      if (!held && typed) {
+        const taken = this.nameTaken(typed, opts);
+        if (taken) throw new Error(taken);
+        held = this.hold(typed);
+      }
+      held ??= await this.holdName(engine, opts);
+      const { name } = held;
+      // Again after any wait for a name.
+      const room = this.deps.rooms.get(input.roomId);
+      if (!room) throw gone();
+      const worktree =
+        room.kind === 'repo' && this.deps.worktreesDir
+          ? await addWorktree({
+              repo: room.path,
+              root: this.deps.worktreesDir,
+              roomId: room.id,
+              agentName: name,
+            })
+          : null;
+      const agent = this.deps.repos.agents.create({
+        roomId: input.roomId,
+        name,
+        engine,
+        model: input.model || null,
+        permissionMode: this.deps.newAgentMode?.(),
+      });
+      if (worktree) this.deps.repos.agents.setWorktree(agent.id, worktree.path, worktree.branch);
+      this.publishAgents();
+      return this.requireAgent(agent.id);
+    } finally {
+      // Its name is the agent's now; if it wasn't made, a standby name goes back.
+      held?.release();
+    }
   }
 
   /**
@@ -988,6 +1155,7 @@ export class AgentManager {
   async shutdown(): Promise<void> {
     this.closing = true;
     this.queue = [];
+    for (const pool of this.pools.values()) pool.close();
     const lead = this.lead();
     for (const h of this.held.splice(0)) {
       // The person's words aren't lost: they stay in the chat, marked unsent.
@@ -1296,6 +1464,8 @@ export class AgentManager {
           ok: event.ok,
           summary: event.summary,
           ...(event.blocked !== undefined ? { blocked: event.blocked } : {}),
+          ...(event.about?.agentIds?.length ? { agentIds: event.about.agentIds } : {}),
+          ...(event.about?.roomIds?.length ? { roomIds: event.about.roomIds } : {}),
           endedAt: Date.now(),
         };
         repos.messages.updateBody(msg.id, body);

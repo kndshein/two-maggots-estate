@@ -1,8 +1,9 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AgentManager } from '../../src/core/agents/agent-manager';
+import { AGENT_NAMES } from '../../src/core/agents/names';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
 import type { DevServerService } from '../../src/core/dev/dev-servers';
@@ -14,6 +15,8 @@ import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
 import { FAKE_PROMPTS, FAKE_QUESTIONS, FAKE_REVIEWER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
+import { toolCall } from '../fakes/tool-call';
+import { fakeNameModel, madeUpName } from '../fakes/fake-names';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
   const end = Date.now() + ms;
@@ -54,6 +57,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       engines: { claude: engine },
       loginStatus: () => ({ ok: loginOk, detail: loginOk ? 'ok' : 'logged out' }),
       leadDir: join(dir, 'majordomo'),
+      names: { ask: fakeNameModel().ask, size: 2 },
     });
     checkEveryMs = 60_000;
     wakeMs = 30;
@@ -158,7 +162,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       lead
         .tools()
         .find((t) => t.name === 'answer_permission')!
-        .run(args);
+        .run(args, toolCall());
     const out = await lead.delegate({ direct: true, room: 'Garden', name: 'Pip', task: PROMPTS.toolAllow });
     await until(() => lead.listAgents()[0]?.permissionPrompts.length === 1);
     const [prompt] = lead.listAgents()[0]!.permissionPrompts;
@@ -209,7 +213,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       lead
         .tools()
         .find((t) => t.name === 'answer_permission')!
-        .run({ requestId: prompt!.requestId, allow: true }),
+        .run({ requestId: prompt!.requestId, allow: true }, toolCall()),
     ).rejects.toThrow(/isn't on a task you handed out/);
     expect(
       repos.messages.list(majordomo.id).some((m) => m.body.type === 'user' && m.body.from === 'Pip'),
@@ -224,7 +228,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       lead
         .tools()
         .find((t) => t.name === 'answer_permission')!
-        .run(args);
+        .run(args, toolCall());
     const out = await lead.delegate({ phase, room: 'Garden', name: 'Pip', task: PROMPTS.toolAllow });
     await until(() => lead.listAgents()[0]?.permissionPrompts.length === 1);
     // Running: list_agents gives its delegation id.
@@ -245,7 +249,7 @@ describe('LeadService (the majordomo’s tools)', () => {
         lead
           .tools()
           .find((t) => t.name === 'pass_on_answer')!
-          .run(args);
+          .run(args, toolCall());
       const said = async (text: string, from?: string) => {
         repos.messages.add(majordomo.id, { type: 'user', text, ...(from ? { from } : {}) });
         await new Promise((r) => setTimeout(r, 5));
@@ -282,7 +286,7 @@ describe('LeadService (the majordomo’s tools)', () => {
         lead
           .tools()
           .find((t) => t.name === 'answer_permission')!
-          .run({ requestId, allow: true }),
+          .run({ requestId, allow: true }, toolCall()),
       ).rejects.toThrow(/pass_on_answer/);
 
       const refused = (quote: string, answers: string[], why: RegExp) =>
@@ -365,12 +369,7 @@ describe('LeadService (the majordomo’s tools)', () => {
   });
 
   it('gives agents made at once for two hand-outs different names', async () => {
-    // In a repo room an agent is only listed once its worktree is made: a while.
-    const create = agents.create.bind(agents);
-    vi.spyOn(agents, 'create').mockImplementation(async (input) => {
-      await new Promise((r) => setTimeout(r, 20));
-      return create(input);
-    });
+    // That create holds a name while its worktree is made is tested in worktrees.test.ts.
     await Promise.all([
       lead.delegate({ direct: true, room: 'garden', task: 'Water the plants' }),
       lead.delegate({ direct: true, room: 'garden', task: 'Rake the leaves' }),
@@ -429,6 +428,69 @@ describe('LeadService (the majordomo’s tools)', () => {
     await lead.delegate({ direct: true, agent: 'moss', room: 'Workshop', task: 'Sharpen the tools' });
   });
 
+  describe('names and ids', () => {
+    const run = (name: string, args: Record<string, unknown>, call = toolCall()) =>
+      lead
+        .tools()
+        .find((t) => t.name === name)!
+        .run(args, call);
+
+    it('never reuses a name, and once the app’s own run out names agents from standby, made up when none are', async () => {
+      const pip = await agents.create({ roomId: workshop.id, name: 'Pip' });
+      await agents.archive(pip.id);
+      await expect(
+        run('delegate', { direct: true, room: 'Garden', name: ' PIP ', task: PROMPTS.hello }),
+      ).rejects.toThrow(/already been called "PIP", and names are never reused/);
+      await expect(
+        run('delegate', { direct: true, room: 'Garden', name: 'majordomo', task: PROMPTS.hello }),
+      ).rejects.toThrow(/never reused/);
+      for (const name of AGENT_NAMES.slice(1)) {
+        repos.agents.archive(repos.agents.create({ roomId: workshop.id, name, engine: 'claude' }).id);
+      }
+      // None on standby yet: made up then and there.
+      const out = await run('delegate', { direct: true, room: 'Garden', task: PROMPTS.hello });
+      await until(() => lead.check(delegationId(out)).status === 'done');
+      expect(lead.listAgents().map((a) => a.name)).toEqual([madeUpName(0)]);
+      // It's the room's crew, so the next task goes to it instead of a new agent.
+      const again = await run('delegate', { direct: true, room: 'Garden', task: PROMPTS.hello });
+      expect(lead.check(delegationId(again)).agent).toBe(madeUpName(0));
+      // A new agent elsewhere gets the next on standby.
+      await until(() => repos.namePool.list('plants').length === 2);
+      const next = repos.namePool.list('plants')[0];
+      const there = await run('delegate', { direct: true, room: 'Workshop', task: PROMPTS.hello });
+      expect(lead.check(delegationId(there)).agent).toBe(next);
+    });
+
+    it('notes the ids of the agents and rooms each call is about', async () => {
+      const made = toolCall();
+      const out = await run('delegate', { direct: true, room: 'Garden', task: PROMPTS.hello }, made);
+      const id = delegationId(out);
+      const pip = agents.list().find((a) => a.name === 'Pip')!;
+      expect(made.ids).toEqual({ roomIds: [garden.id], agentIds: [pip.id] });
+      await until(() => lead.check(id).status === 'done');
+      for (const tool of ['check', 'collect']) {
+        const call = toolCall();
+        await run(tool, { delegationId: id }, call);
+        expect(call.ids).toEqual({ agentIds: [pip.id] });
+      }
+      // By name, an existing agent: the call is credited to it, not to whoever has the name later.
+      const again = toolCall();
+      await run('delegate', { direct: true, agent: 'pip', task: PROMPTS.hello }, again);
+      expect(again.ids).toEqual({ agentIds: [pip.id] });
+      // The majordomo's own call: its card keeps them.
+      await agents.send(majordomo.id, `${FAKE_PROMPTS.appTool}check ${JSON.stringify({ delegationId: id })}`);
+      await until(() => !agents.isBusy(majordomo.id));
+      expect(transcript(majordomo.id).filter((b) => b.type === 'tool')).toEqual([
+        expect.objectContaining({ tool: 'mcp__estate__check', ok: true, agentIds: [pip.id] }),
+      ]);
+      expect(transcript(majordomo.id).find((b) => b.type === 'tool')).not.toHaveProperty('roomIds');
+      // A call that fails before picking anyone notes nothing.
+      const failed = toolCall();
+      await expect(run('check', { delegationId: 'nope' }, failed)).rejects.toThrow();
+      expect(failed.ids).toEqual({});
+    });
+  });
+
   describe('work an agent leaves running in the background', () => {
     const reportsFrom = (name: string) =>
       transcript(majordomo.id).filter((b) => b.type === 'user' && b.from === name);
@@ -448,7 +510,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       lead
         .tools()
         .find((t) => t.name === name)!
-        .run(args);
+        .run(args, toolCall());
 
     it('lists what each agent runs in the background', async () => {
       await start();
@@ -775,7 +837,7 @@ describe('LeadService (the majordomo’s tools)', () => {
         await lead
           .tools()
           .find((t) => t.name === 'read_chat')!
-          .run(args),
+          .run(args, toolCall()),
       ) as {
         agent: string;
         room: string;
@@ -838,11 +900,18 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect((await read({ agent: 'majordomo' })).entries).toEqual([
         expect.objectContaining({ who: 'The person', text: 'Earlier, to you.' }),
       ]);
-      // A live Pip comes before the archived one.
-      const live = await agents.create({ roomId: workshop.id, name: 'Pip' });
+      await expect(agents.create({ roomId: workshop.id, name: 'pip' })).rejects.toThrow(/never reused/);
+      // Agents from before names were never reused can share one: a live one comes before an archived one.
+      const live = repos.agents.create({ roomId: workshop.id, name: 'Pip', engine: 'claude' });
       expect(await read({ agent: 'Pip' })).toMatchObject({ agentId: live.id, room: 'Workshop' });
-      await agents.create({ roomId: garden.id, name: 'pip' });
-      await expect(read({ agent: 'Pip' })).rejects.toThrow(/More than one agent is called "Pip"/);
+      // Ones alike are told apart by id, room and when they were archived.
+      repos.agents.archive(live.id);
+      const archivedAt = new Date(repos.agents.get(live.id)!.archivedAt!).toISOString();
+      const err = await read({ agent: 'Pip' }).catch((e: Error) => e.message);
+      expect(err).toContain('More than one archived agent is called "Pip"');
+      expect(err).toContain(`${live.id} in Workshop, archived ${archivedAt}`);
+      expect(err).toContain(`${pip.id} in Garden, archived`);
+      expect(await read({ agent: live.id })).toMatchObject({ agentId: live.id, archived: true });
       await expect(read({ agent: 'Nobody' })).rejects.toThrow(/No agent called "Nobody"/);
       await expect(read({})).rejects.toThrow(/Give agent/);
     });
@@ -986,7 +1055,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       withDev
         .tools()
         .find((t) => t.name === name)!
-        .run(args);
+        .run(args, toolCall());
 
     beforeEach(() => {
       calls = [];
@@ -1115,7 +1184,7 @@ describe('LeadService with more than one engine', () => {
     await agents.send(moss.id, PROMPTS.hello);
     await until(() => repos.messages.list(moss.id).some((m) => m.body.type === 'turn_end'));
     const tool = lead.tools().find((t) => t.name === 'read_chat')!;
-    expect(JSON.parse(await tool.run({ agent: 'Moss' }))).toMatchObject({
+    expect(JSON.parse(await tool.run({ agent: 'Moss' }, toolCall()))).toMatchObject({
       agent: 'Moss',
       room: 'Garden',
       engine: 'antigravity',
@@ -1195,5 +1264,5 @@ const delegationIdOf = (out: string) => /Delegation id: (\S+)/.exec(out)?.[1] as
 async function runTool(lead: LeadService, name: string): Promise<string> {
   const tool = lead.tools().find((t) => t.name === name);
   if (!tool) throw new Error(`no tool ${name}`);
-  return tool.run({});
+  return tool.run({}, toolCall());
 }

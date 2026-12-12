@@ -1,6 +1,16 @@
-import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { describe, expect, it } from 'vitest';
-import { ClaudeEngine, connectorSettings, personOnly } from '../../../src/core/engines/claude/engine';
+import type { Options, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  ClaudeEngine,
+  connectorSettings,
+  personOnly,
+  QUICK_MODEL,
+  type QueryFn,
+  type QueryLike,
+} from '../../../src/core/engines/claude/engine';
 import { parseAuthStatus } from '../../../src/core/engines/claude/login';
 import { ClaudeEventMapper } from '../../../src/core/engines/claude/mapper';
 import type { AgentEvent, PermissionRequest } from '../../../src/core/engines/types';
@@ -593,6 +603,61 @@ describe('ClaudeEngine options', () => {
     await session.stop();
   });
 
+  it('puts what an app tool call noted on its tool_end, by its tool_use id', async () => {
+    const query = fakeClaudeQuery();
+    const session = await new ClaudeEngine({ query }).start({
+      agentId: 'lead',
+      cwd: process.cwd(),
+      appTools: [
+        {
+          name: 'delegate',
+          description: 'Hands out a task.',
+          input: {},
+          run: async (_args, call) => {
+            call.about({ agentIds: ['a1', 'a1'], roomIds: ['r1'] });
+            call.about({ agentIds: ['a2'], roomIds: [] });
+            return 'ok';
+          },
+        },
+      ],
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    const events: AgentEvent[] = [];
+    void (async () => {
+      for await (const e of session.events) events.push(e);
+    })();
+    const server = query.calls[0]!.mcpServers?.estate as { instance: McpServer };
+    const [client, served] = InMemoryTransport.createLinkedPair();
+    await server.instance.connect(served);
+    const mcp = new Client({ name: 'test', version: '1' });
+    await mcp.connect(client);
+    await mcp.callTool({ name: 'delegate', arguments: {}, _meta: { 'claudecode/toolUseId': 't1' } });
+    const result = (id: string) => ({
+      type: 'user',
+      ...base,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] },
+    });
+    const q = query.queries[0]!;
+    q.push(result('t1'));
+    q.push(result('t2'));
+    // Taken once: the same id again carries nothing.
+    q.push(result('t1'));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(events.filter((e) => e.kind === 'tool_end')).toEqual([
+      {
+        kind: 'tool_end',
+        toolUseId: 't1',
+        ok: true,
+        summary: 'ok',
+        about: { agentIds: ['a1', 'a2'], roomIds: ['r1'] },
+      },
+      { kind: 'tool_end', toolUseId: 't2', ok: true, summary: 'ok' },
+      { kind: 'tool_end', toolUseId: 't1', ok: true, summary: 'ok' },
+    ]);
+    await mcp.close();
+    await session.stop();
+  });
+
   it('gives workers no app tools', async () => {
     const query = fakeClaudeQuery();
     const session = await new ClaudeEngine({ query }).start({
@@ -898,6 +963,116 @@ describe('ClaudeEngine options', () => {
     });
     await expect(other.setPermissionMode('auto')).rejects.toThrow(/stayed in the "default" mode/);
     await other.stop();
+  });
+});
+
+describe('ClaudeEngine.quickReply', () => {
+  /** A query that reads the one message sent, then gives these messages. */
+  const replying = (...out: Record<string, unknown>[]) => {
+    const seen: { options?: Options; prompt?: string } = {};
+    const query = ((params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }): QueryLike => {
+      seen.options = params.options;
+      async function* run(): AsyncGenerator<SDKMessage> {
+        for await (const u of params.prompt) {
+          seen.prompt = typeof u.message.content === 'string' ? u.message.content : '';
+          break;
+        }
+        for (const x of out) yield m(x);
+      }
+      return run() as unknown as QueryLike;
+    }) as QueryFn;
+    return { seen, engine: new ClaudeEngine({ query }) };
+  };
+
+  it('asks the small model once, with no tools, settings files or saved session, on the person’s login', async () => {
+    const was = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'sk-should-not-pass';
+    try {
+      const { seen, engine } = replying(
+        { type: 'system', subtype: 'init', ...base },
+        { type: 'result', subtype: 'success', is_error: false, result: 'Sprig\nThistle', ...base },
+      );
+      expect(await engine.quickReply('Make up 2 names', 'Only names.')).toBe('Sprig\nThistle');
+      expect(seen.prompt).toBe('Make up 2 names');
+      expect(seen.options).toMatchObject({
+        model: QUICK_MODEL,
+        systemPrompt: 'Only names.',
+        tools: [],
+        maxTurns: 1,
+        persistSession: false,
+        settingSources: [],
+      });
+      expect(QUICK_MODEL).toBe('haiku');
+      expect(seen.options?.env?.ANTHROPIC_API_KEY).toBeUndefined();
+    } finally {
+      if (was === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = was;
+    }
+  });
+
+  it('fails with why when the model can’t answer', async () => {
+    await expect(
+      replying({
+        type: 'result',
+        subtype: 'success',
+        is_error: true,
+        result: 'Not logged in',
+        ...base,
+      }).engine.quickReply('p', 's'),
+    ).rejects.toThrow('the model couldn’t answer (Not logged in)');
+    await expect(
+      replying({ type: 'result', subtype: 'error_max_turns', is_error: true, ...base }).engine.quickReply(
+        'p',
+        's',
+      ),
+    ).rejects.toThrow('the model couldn’t answer (error_max_turns)');
+    await expect(replying().engine.quickReply('p', 's')).rejects.toThrow('the model ended without answering');
+  });
+
+  /** A query that never answers, ending only when aborted. */
+  const silent = () => {
+    const seen: { aborted?: boolean } = {};
+    const query = ((params: { options: Options }): QueryLike => {
+      const signal = params.options.abortController!.signal;
+      async function* run(): AsyncGenerator<SDKMessage> {
+        yield await new Promise<SDKMessage>((_resolve, reject) =>
+          signal.addEventListener('abort', () => {
+            seen.aborted = true;
+            reject(new Error('aborted'));
+          }),
+        );
+      }
+      return run() as unknown as QueryLike;
+    }) as QueryFn;
+    return { seen, engine: new ClaudeEngine({ query }) };
+  };
+
+  it('gives up on a model that takes over a minute, ending it', async () => {
+    vi.useFakeTimers();
+    try {
+      const { seen, engine } = silent();
+      const reply = engine.quickReply('p', 's');
+      const failed = expect(reply).rejects.toThrow('the model took over 60 seconds');
+      await vi.advanceTimersByTimeAsync(60_000);
+      await failed;
+      expect(seen.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops when told to (the app is closing)', async () => {
+    const { seen, engine } = silent();
+    const stop = new AbortController();
+    const reply = engine.quickReply('p', 's', stop.signal);
+    stop.abort();
+    await expect(reply).rejects.toThrow('aborted');
+    expect(seen.aborted).toBe(true);
+  });
+
+  it('fails when the Claude Code CLI isn’t installed', async () => {
+    const engine = new ClaudeEngine({ resolveExecutable: async () => null });
+    await expect(engine.quickReply('p', 's')).rejects.toThrow('the Claude Code CLI isn’t installed');
   });
 });
 

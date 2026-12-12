@@ -11,6 +11,7 @@ import { systemNode, type NodeFinder } from '../core/dev/node-versions';
 import { workerSession } from '../core/dev/worker-tools';
 import { AntigravityEngine } from '../core/engines/antigravity/engine';
 import { ClaudeEngine } from '../core/engines/claude/engine';
+import type { AskModel } from '../core/agents/name-pool';
 import type { EngineId, EngineInfo, LoginStatus } from '../core/engines/types';
 import { EventHub } from '../core/events/event-hub';
 import { LeadService } from '../core/lead/lead-service';
@@ -65,6 +66,8 @@ export function createApp(opts: {
   linearSecrets?: SecretStore;
   /** Opens a page in the person's browser (Linear's sign-in). */
   openBrowser?: (url: string) => Promise<void>;
+  /** Makes up standby names (NamePool). Default: a small Claude model, when Claude is the real engine. */
+  askModel?: AskModel;
 }): App {
   // Full real path, so agents' worktrees and the majordomo's folder never use Windows short names.
   mkdirSync(opts.dataDir, { recursive: true });
@@ -92,8 +95,24 @@ export function createApp(opts: {
     publish: (logins) => hub.publish({ type: 'login-changed', logins }),
   });
 
+  const claude = engines.claude;
+  // On the same terms as Claude agents: only once its login is checked and is a subscription.
+  const askModel: AskModel | undefined =
+    opts.askModel ??
+    (claude instanceof ClaudeEngine
+      ? (prompt, system, signal) => {
+          const login = loginBoard.get('claude');
+          if (!login?.ok) {
+            return Promise.reject(
+              new Error(`Claude isn't ready (${login?.detail ?? 'its sign-in hasn’t been checked yet'})`),
+            );
+          }
+          return claude.quickReply(prompt, system, signal);
+        }
+      : undefined);
   const agents = new AgentManager({
     repos,
+    names: { ask: askModel },
     rooms,
     hub,
     engines,
@@ -224,6 +243,14 @@ export function createApp(opts: {
   agents.setLeadTools(() => lead.tools());
   agents.setLeadBriefing(() => lead.briefing());
   agents.ensureLead();
+  // Standby names are made on Claude's login: filled once it's ready, and at once whenever it becomes ready again.
+  let claudeReady = false;
+  hub.subscribe((e) => {
+    if (e.type !== 'login-changed') return;
+    const ready = loginBoard.get('claude')?.ok === true;
+    if (ready && !claudeReady) agents.warmNames();
+    claudeReady = ready;
+  });
   // Queued work survives a restart: tell the majordomo about any that could start now.
   roomsChanged();
   void needsYou.watchLead({

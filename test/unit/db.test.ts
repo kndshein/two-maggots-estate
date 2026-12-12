@@ -43,6 +43,8 @@ describe('database', () => {
       { name: '013_dev_servers.sql' },
       { name: '014_room_linear_source.sql' },
       { name: '015_messages_by_time.sql' },
+      { name: '016_agent_ids.sql' },
+      { name: '017_name_pool.sql' },
     ]);
   });
 
@@ -91,6 +93,74 @@ describe('database', () => {
       issue: JSON.parse(issue(1)),
     });
     expect(upgraded.delegations.issuesInFlight().map((f) => f.issue?.id)).toEqual(['ME-2', 'ME-1']);
+    upgraded.db.close();
+  });
+
+  it("fills in the ids of the agents and rooms the majordomo's earlier calls and reports were about, once", () => {
+    const file = join(dir, 'old.sqlite');
+    const old = new Database(file);
+    old.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)');
+    const migrations = join(__dirname, '../../src/core/db/migrations');
+    for (const name of readdirSync(migrations).filter((n) => n < '016')) {
+      old.exec(readFileSync(join(migrations, name), 'utf8'));
+      old.prepare('INSERT INTO schema_migrations VALUES (?, 1)').run(name);
+    }
+    const body = (b: object) => JSON.stringify(b);
+    const call = (tool: string, input: object, extra: object = {}) =>
+      body({ type: 'tool', toolId: 't', tool: `mcp__estate__${tool}`, input, status: 'ok', ...extra });
+    const add = old.prepare(
+      "INSERT INTO messages (id, agent_id, role, body_json, created_at) VALUES (?, ?, 'x', ?, ?)",
+    );
+    // Two Pips: the first archived at 100, the second made at 200. Two rooms called Shed.
+    old.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES
+        ('r1', 'Garden', 'workspace', 'g', 1), ('r2', 'Shed', 'workspace', 's', 1), ('r3', 'shed', 'workspace', 's2', 1);
+      INSERT INTO agents (id, room_id, name, engine, role, status, created_at, archived_at) VALUES
+        ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1, NULL),
+        ('p1', 'r1', 'Pip', 'claude', 'worker', 'idle', 1, 100),
+        ('p2', 'r2', 'Pip', 'claude', 'worker', 'idle', 200, NULL);
+      INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at) VALUES
+        ('d1', 'lead', 'p1', 'g', 'x', 'done', 50);`);
+    add.run('m1', 'lead', call('delegate', { agent: 'Pip', task: 'x', room: 'garden' }), 50);
+    add.run('m2', 'lead', call('delegate', { agent: ' pip ', task: 'x' }), 300);
+    add.run('m3', 'lead', call('check', { delegationId: 'd1' }), 400);
+    add.run('m4', 'lead', call('cancel', { agent: 'p1' }), 400);
+    // Its task goes first, as the tool went by it.
+    add.run('m12', 'lead', call('cancel', { delegationId: 'd1', agent: 'p2' }), 400);
+    add.run('m5', 'lead', call('delegate', { room: 'Shed', task: 'x' }), 400);
+    add.run('m6', 'lead', call('read_chat', { agent: 'Pip' }), 50);
+    add.run('m7', 'lead', call('delegate', { agent: 'Pip', task: 'x' }, { agentIds: ['p2'] }), 50);
+    // Between the two Pips: no Pip was alive.
+    add.run('m8', 'lead', call('delegate', { agent: 'Pip', task: 'x' }), 150);
+    add.run('m9', 'lead', body({ type: 'user', text: 'Done.', from: 'Pip' }), 50);
+    add.run('m10', 'lead', body({ type: 'user', text: 'Hi.', from: 'Two Maggots Estate' }), 50);
+    add.run('m11', 'p1', call('delegate', { agent: 'Pip', task: 'x' }), 50);
+    old.close();
+
+    const upgraded = createRepos(openDatabase(file));
+    const bodies = new Map(
+      (
+        upgraded.db.prepare('SELECT id, body_json FROM messages').all() as { id: string; body_json: string }[]
+      ).map((r) => [r.id, JSON.parse(r.body_json)]),
+    );
+    const ids = (id: string) => ({
+      agentIds: bodies.get(id).agentIds,
+      roomIds: bodies.get(id).roomIds,
+      fromAgentIds: bodies.get(id).fromAgentIds,
+    });
+    expect(ids('m1')).toEqual({ agentIds: ['p1'], roomIds: ['r1'], fromAgentIds: undefined });
+    expect(ids('m2').agentIds).toEqual(['p2']);
+    expect(ids('m3').agentIds).toEqual(['p1']);
+    expect(ids('m4').agentIds).toEqual(['p1']);
+    expect(ids('m12').agentIds).toEqual(['p1']);
+    // Two rooms had the name: left as it was.
+    expect(ids('m5').roomIds).toBeUndefined();
+    expect(ids('m6').agentIds).toBeUndefined();
+    expect(ids('m7').agentIds).toEqual(['p2']);
+    expect(ids('m8').agentIds).toBeUndefined();
+    expect(ids('m9').fromAgentIds).toEqual(['p1']);
+    expect(ids('m10').fromAgentIds).toBeUndefined();
+    // Only the majordomo's calls.
+    expect(ids('m11').agentIds).toBeUndefined();
     upgraded.db.close();
   });
 

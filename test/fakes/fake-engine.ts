@@ -14,6 +14,7 @@ import type {
   StartOptions,
 } from '../../src/core/engines/types';
 import { isToolPrompt, PROMPTS } from './scripts';
+import { toolCall } from './tool-call';
 
 export interface FakeEngineOptions {
   login?: LoginStatus;
@@ -51,6 +52,8 @@ export const FAKE_PROMPTS = {
   question: 'FAKE: ask the person',
   /** Reports the tokens its turn used (with a subagent's model) and a compaction. */
   tokens: 'FAKE: use some tokens',
+  /** Calls one of its app tools: the prompt goes on with the tool's name, then its input as JSON. */
+  appTool: 'FAKE: call app tool ',
 } as const;
 
 /** The questions FAKE_PROMPTS.question asks. */
@@ -181,6 +184,22 @@ export class FakeSession implements AgentSession {
         kind: 'assistant_text',
         text: d.behavior === 'allow' ? 'Going ahead.' : 'Staying in plan mode.',
       });
+      return this.endTurn('success');
+    }
+    if (text.startsWith(FAKE_PROMPTS.appTool)) {
+      const [name = '', ...input] = text.slice(FAKE_PROMPTS.appTool.length).split(' ');
+      const args = JSON.parse(input.join(' ') || '{}') as Record<string, unknown>;
+      const toolUseId = `tool-${randomUUID()}`;
+      this.emit({ kind: 'tool_start', toolUseId, tool: `mcp__estate__${name}`, input: args });
+      const call = toolCall();
+      const tool = this.opts.appTools?.find((t) => t.name === name);
+      const out = tool
+        ? await tool.run(args, call).then(
+            (summary) => ({ ok: true, summary }),
+            (err: Error) => ({ ok: false, summary: err.message }),
+          )
+        : { ok: false, summary: `No tool ${name}` };
+      this.emit({ kind: 'tool_end', toolUseId, ...out, about: call.ids });
       return this.endTurn('success');
     }
     if (text.startsWith(FAKE_PROMPTS.blocked)) {

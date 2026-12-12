@@ -12,6 +12,9 @@ import type { Agent, IssueRef, MessageBody } from '../../src/shared/models';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
 import { FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
+import { toolCall } from '../fakes/tool-call';
+import { AGENT_NAMES } from '../../src/core/agents/names';
+import { fakeNameModel } from '../fakes/fake-names';
 
 async function until(pred: () => boolean, ms = 3000): Promise<void> {
   const end = Date.now() + ms;
@@ -37,6 +40,10 @@ describe('plan first, then Claude works', () => {
   let answer: string;
   /** What the majordomo's replies compared plans for (Needs-you hears this). */
   let comparing: string[];
+  let nameModel: ReturnType<typeof fakeNameModel>;
+  /** Asks of the name model wait on it; `asking`: one is waiting or done. */
+  let modelGate: Promise<void>;
+  let asking: boolean;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'estate-plan-'));
@@ -45,6 +52,9 @@ describe('plan first, then Claude works', () => {
     agyReady = true;
     answer = 'Go with Pip.';
     comparing = [];
+    nameModel = fakeNameModel();
+    modelGate = Promise.resolve();
+    asking = false;
     const rooms = new RoomRegistry(repos.rooms);
     rooms.createWorkspaceRoom({ path: join(dir, 'garden'), name: 'Garden' });
     agents = new AgentManager({
@@ -60,6 +70,14 @@ describe('plan first, then Claude works', () => {
           ? { ok: false, detail: 'Not signed in.' }
           : { ok: true, detail: 'ok' },
       leadDir: join(dir, 'majordomo'),
+      names: {
+        ask: async (prompt, system) => {
+          asking = true;
+          await modelGate;
+          return nameModel.ask(prompt, system);
+        },
+        size: 2,
+      },
     });
     lead = new LeadService({
       agents,
@@ -208,6 +226,71 @@ describe('plan first, then Claude works', () => {
     await expect(lead.delegate({ agent: pip.id, task: 'Build it' })).rejects.toThrow(
       /seen a plan and replied/,
     );
+  });
+
+  it('names the planners it makes from standby once the app’s own run out, made up when none are left', async () => {
+    const garden = repos.rooms.list()[0]!;
+    for (const name of AGENT_NAMES)
+      repos.agents.archive(repos.agents.create({ roomId: garden.id, name, engine: 'claude' }).id);
+    // One on standby (and one given since, passed over): the other planner's is made up.
+    repos.namePool.add('plants', ['Pip', 'Quillwort']);
+    const call = toolCall();
+    const out = await lead
+      .tools()
+      .find((t) => t.name === 'plan')!
+      .run({ room: 'Garden', task: 'Add a footer', issue: ISSUE }, call);
+    expect(out).toMatch(/Asked for a plan from Quillwort \(Fake engine\)/);
+    expect(out).toMatch(/Asked for a plan from Made[a-z]+ \(Antigravity\)/);
+    expect(call.ids).toEqual({
+      roomIds: [garden.id],
+      agentIds: [worker('claude').id, worker('antigravity').id],
+    });
+  });
+
+  describe('with the app’s own names all used, offline, and one name on standby', () => {
+    let garden: string;
+    beforeEach(() => {
+      garden = repos.rooms.list()[0]!.id;
+      for (const name of AGENT_NAMES)
+        repos.agents.archive(repos.agents.create({ roomId: garden, name, engine: 'claude' }).id);
+      repos.namePool.add('plants', ['Quillwort']);
+      nameModel.fail = new Error('fetch failed');
+    });
+
+    it('fails the whole plan when a planner can’t get a name, asking neither and counting nothing', async () => {
+      await expect(lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE })).rejects.toThrow(
+        /^No name is free for a new agent: .*\(fetch failed\)/,
+      );
+      expect(agents.list().filter((a) => a.role !== 'lead')).toEqual([]);
+      expect(repos.delegations.list({})).toEqual([]);
+      expect(repos.delegations.issuesInFlight(garden)).toEqual([]);
+      // The name held for the first planner is back on standby for next time.
+      expect(repos.namePool.list('plants')).toEqual(['Quillwort']);
+    });
+
+    it('still plans with free crew agents, which need no name', async () => {
+      repos.agents.create({ roomId: garden, name: 'Quillwort', engine: 'claude' });
+      repos.agents.create({ roomId: garden, name: 'Sundew', engine: 'antigravity' });
+      const out = await lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE });
+      expect(out).toMatch(/Asked for a plan from Quillwort \(Fake engine\)/);
+      expect(out).toMatch(/Asked for a plan from Sundew \(Antigravity\)/);
+    });
+
+    it('doesn’t hand the plan to a crew agent archived while the other planner’s name was being made', async () => {
+      repos.namePool.remove('plants', ['Quillwort']);
+      nameModel.fail = undefined;
+      const crew = repos.agents.create({ roomId: garden, name: 'Quillwort', engine: 'claude' });
+      let openGate = () => undefined as void;
+      modelGate = new Promise((r) => (openGate = r));
+      const plan = lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE });
+      await until(() => asking);
+      await agents.archive(crew.id);
+      openGate();
+      const out = await plan;
+      expect(out).toMatch(/Fake engine couldn't be asked: Quillwort is archived now\./);
+      expect(out).toMatch(/Asked for a plan from Made[a-z]+ \(Antigravity\)/);
+      expect(repos.delegations.list({}).map((d) => d.workerAgentId)).toEqual([worker('antigravity').id]);
+    });
   });
 
   const STARTS =
@@ -385,7 +468,7 @@ describe('plan first, then Claude works', () => {
     await until(() => repos.delegations.list().every((d) => d.reportedAt !== null));
     const pip = worker('claude');
     const askPapa = lead.tools().find((t) => t.name === 'ask_papa')!;
-    await askPapa.run({ question: 'Which Harvest project?' });
+    await askPapa.run({ question: 'Which Harvest project?' }, toolCall());
     await expect(lead.delegate({ agent: pip.id, task: 'Build it' })).rejects.toThrow(
       /seen a plan and replied/,
     );
@@ -587,7 +670,7 @@ describe('plan first, then Claude works', () => {
       );
       expect(repos.workQueue.list()).toEqual([]);
       const release = lead.tools().find((t) => t.name === 'release_issue')!;
-      await expect(release.run({})).rejects.toThrow(/Give issueId, or delegationId/);
+      await expect(release.run({}, toolCall())).rejects.toThrow(/Give issueId, or delegationId/);
     });
   });
 });

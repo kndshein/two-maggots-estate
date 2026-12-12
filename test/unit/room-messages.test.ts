@@ -6,6 +6,7 @@ import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
 import { RoomMessages, repoLookup, roomMessages, type RoomLookup } from '../../src/core/lead/room-messages';
 import type { AppEvent } from '../../src/shared/ipc';
+import type { ToolAbout } from '../../src/shared/agent-events';
 import type { ChatMessage, MessageBody, NeedsYouItem } from '../../src/shared/models';
 
 let n = 0;
@@ -14,18 +15,22 @@ function msg(body: MessageBody, createdAt: number): ChatMessage {
 }
 const say = (text: string, at: number) => msg({ type: 'assistant', text }, at);
 const end = (at: number) => msg({ type: 'turn_end', result: 'success' }, at);
-const tool = (name: string, input: unknown, at: number) =>
-  msg({ type: 'tool', toolUseId: `t${n}`, tool: `mcp__estate__${name}`, input, startedAt: at }, at);
+/** `about`: the ids the call saved (ToolAbout). */
+const tool = (name: string, input: unknown, at: number, about: ToolAbout = {}) =>
+  msg({ type: 'tool', toolUseId: `t${n}`, tool: `mcp__estate__${name}`, input, startedAt: at, ...about }, at);
 const report = (agentIds: string[], at: number) =>
   msg({ type: 'user', text: 'Done.', from: 'Pip', fromAgentIds: agentIds }, at);
 const person = (text: string, at: number, queuedAt?: number) => msg({ type: 'user', text, queuedAt }, at);
 
+// Rooms r1 (Hall) and r2 (Yard); agents a1 (Pip, in Hall) and a2 (in Yard).
 const lookup: RoomLookup = {
-  room: (ref) => ({ hall: 'r1', r1: 'r1', yard: 'r2', r2: 'r2' })[ref.toLowerCase()],
-  agentRoom: (ref) => ({ a1: 'r1', pip: 'r1', a2: 'r2' })[ref.toLowerCase()],
-  delegationRoom: (id) => ({ d2: 'r2' })[id],
+  room: (id) => ({ r1: 'r1', r2: 'r2' })[id],
+  agentRoom: (id) => ({ a1: 'r1', a2: 'r2' })[id],
   issueRoom: (id) => ({ 'ME-1': 'r1' })[id],
 };
+const HALL = { roomIds: ['r1'] };
+const YARD = { roomIds: ['r2'] };
+const PIP = { agentIds: ['a1'] };
 
 function run(
   messages: ChatMessage[],
@@ -35,8 +40,8 @@ function run(
 }
 
 describe('the majordomo’s latest message per room', () => {
-  it('ties a turn’s last reply to the rooms its reports and tool calls name', () => {
-    const plan = tool('plan', { task: 'x', room: 'Hall' }, 2);
+  it('ties a turn’s last reply to the rooms its reports and tool calls acted on', () => {
+    const plan = tool('plan', { task: 'x', room: 'Hall' }, 2, HALL);
     const first = say('Asking for plans.', 3);
     const last = say('Bramble is planning it.', 4);
     const got = run([person('Plan ME-1', 1), plan, first, last, end(5)]);
@@ -52,7 +57,7 @@ describe('the majordomo’s latest message per room', () => {
       report(['a1'], 1),
       r1,
       end(3),
-      tool('check', { delegationId: 'd2' }, 5),
+      tool('check', { delegationId: 'd2' }, 5, { agentIds: ['a2'] }),
       r2,
       end(7),
       person('What about Hall?', 8),
@@ -65,7 +70,7 @@ describe('the majordomo’s latest message per room', () => {
     ]);
   });
 
-  it('reads issues, agents and names, but not other tools (Linear’s) or unknown rooms', () => {
+  it('goes by saved ids and an issue alone, not names, other tools (Linear’s) or rooms that are gone', () => {
     const about = msg(
       {
         type: 'tool',
@@ -73,17 +78,22 @@ describe('the majordomo’s latest message per room', () => {
         tool: 'mcp__claude_ai_Linear__get_issue',
         input: { room: 'Yard' },
         startedAt: 1,
+        ...YARD,
       },
       1,
     );
     const got = run([
       about,
       tool('about_issue', { issue: { id: 'ME-1', title: 't', url: 'u' } }, 2),
-      tool('stop_dev_server', { room: 'Nowhere' }, 3),
+      tool('stop_dev_server', { room: 'Nowhere' }, 3, { roomIds: ['gone'] }),
+      // Named, but nothing saved (it failed, or matched no one then): no room, not even the issue's.
+      tool('delegate', { task: 'x', agent: 'Pip' }, 3.1),
+      tool('plan', { task: 'x', room: 'Yard', issue: { id: 'ME-1', title: 't', url: 'u' } }, 3.2),
       say('On it.', 4),
       end(5),
     ]);
     expect(got.map((m) => m.roomId)).toEqual(['r1']);
+    expect(run([tool('delegate', { task: 'x', room: 'Yard' }, 1), say('Hm.', 2), end(3)])).toEqual([]);
   });
 
   it('doesn’t tie the app’s notes, which can land between turns, to the next turn', () => {
@@ -99,13 +109,13 @@ describe('the majordomo’s latest message per room', () => {
 
   it('skips a turn with no reply, keeping the room’s earlier message', () => {
     const before = say('Pip is done.', 2);
-    const got = run([report(['a1'], 1), before, end(3), tool('check', { agent: 'Pip' }, 4), end(5)]);
+    const got = run([report(['a1'], 1), before, end(3), tool('check', { agent: 'Pip' }, 4, PIP), end(5)]);
     expect(got[0]?.messageId).toBe(before.id);
   });
 
   it('counts a turn still under way', () => {
     const now = say('Handing it to Pip.', 2);
-    expect(run([tool('delegate', { task: 'x', agent: 'pip' }, 1), now])[0]?.messageId).toBe(now.id);
+    expect(run([tool('delegate', { task: 'x', agent: 'pip' }, 1, PIP), now])[0]?.messageId).toBe(now.id);
   });
 
   it('waits on the person from a room’s ask until they reply about the room', () => {
@@ -123,7 +133,7 @@ describe('the majordomo’s latest message per room', () => {
     const other = [
       ...msgs,
       person('And Yard?', 7),
-      tool('check', { room: 'Yard' }, 8),
+      tool('check', { room: 'Yard' }, 8, YARD),
       say('Fine.', 9),
       end(10),
     ];
@@ -143,7 +153,12 @@ describe('the majordomo’s latest message per room', () => {
     ];
     expect(run(msgs, { asks: [{ roomId: 'r2', at: 1 }] })[0]).toMatchObject({ roomId: 'r2', waiting: false });
     // A turn with no reply isn't what they answered: the last one shown is.
-    const quiet = [...msgs.slice(0, 3), tool('check', { room: 'Hall' }, 3.5), end(3.6), ...msgs.slice(3)];
+    const quiet = [
+      ...msgs.slice(0, 3),
+      tool('check', { room: 'Hall' }, 3.5, HALL),
+      end(3.6),
+      ...msgs.slice(3),
+    ];
     expect(run(quiet, { asks: [{ roomId: 'r2', at: 1 }] })[0]).toMatchObject({
       roomId: 'r2',
       waiting: false,
@@ -184,7 +199,7 @@ describe('the majordomo’s latest message per room', () => {
   it('waits for the turn a reply leads to before taking it as about the last message', () => {
     const msgs = [report(['a2'], 1), say('Plans are in.', 2), end(3), person('Go with B for Hall', 4)];
     expect(run(msgs, { asks: [{ roomId: 'r2', at: 1 }] })[0]?.waiting).toBe(true);
-    const later = [...msgs, tool('delegate', { task: 'B', room: 'Hall' }, 5)];
+    const later = [...msgs, tool('delegate', { task: 'B', room: 'Hall' }, 5, HALL)];
     expect(run(later, { asks: [{ roomId: 'r2', at: 1 }] })[0]).toMatchObject({ roomId: 'r2', waiting: true });
   });
 
@@ -197,7 +212,7 @@ describe('the majordomo’s latest message per room', () => {
       say('Hall is done.', 5),
       end(6),
       person('Go with plan B for Yard', 7),
-      tool('delegate', { task: 'B', room: 'Yard' }, 8),
+      tool('delegate', { task: 'B', room: 'Yard' }, 8, YARD),
       say('Handed over.', 9),
       end(10),
     ];
@@ -237,12 +252,12 @@ describe('RoomMessages', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('looks up rooms, agents (archived ones too), tasks and issues as the tools do', () => {
+  it('looks up rooms and agents (archived ones too) by id only, and issues by their latest hand-out', () => {
     const hall = repos.rooms.create({ name: 'Hall', kind: 'repo', path: '/h' });
     const pip = repos.agents.create({ roomId: hall.id, name: 'Pip', engine: 'claude' });
     const old = repos.agents.create({ roomId: hall.id, name: 'Old', engine: 'claude' });
     repos.agents.archive(old.id);
-    const d = repos.delegations.create({
+    repos.delegations.create({
       leadAgentId: 'l',
       workerAgentId: pip.id,
       goalId: 'g',
@@ -250,12 +265,39 @@ describe('RoomMessages', () => {
       issue: { id: 'ME-9', title: 'T', url: 'u' },
     });
     const look = repoLookup(repos);
-    expect(look.room('hall')).toBe(hall.id);
-    expect(look.agentRoom('PIP')).toBe(hall.id);
-    expect(look.agentRoom('Old')).toBe(hall.id);
-    expect(look.delegationRoom(d.id)).toBe(hall.id);
+    expect(look.room(hall.id)).toBe(hall.id);
+    expect(look.room('Hall')).toBeUndefined();
+    expect(look.room('gone')).toBeUndefined();
+    expect(look.agentRoom(pip.id)).toBe(hall.id);
+    expect(look.agentRoom(old.id)).toBe(hall.id);
+    expect(look.agentRoom('Pip')).toBeUndefined();
     expect(look.issueRoom('ME-9')).toBe(hall.id);
     expect(look.issueRoom('ME-10')).toBeUndefined();
+  });
+
+  it('credits the agent a call acted on, not a later one of the same name, and a room renamed since', () => {
+    // From before names were never reused: an archived Pip in Hall, a live one in Yard.
+    const hall = repos.rooms.create({ name: 'Hall', kind: 'repo', path: '/h' });
+    const yard = repos.rooms.create({ name: 'Yard', kind: 'repo', path: '/y' });
+    const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
+    const oldPip = repos.agents.create({ roomId: hall.id, name: 'Pip', engine: 'claude' });
+    repos.agents.archive(oldPip.id);
+    repos.agents.create({ roomId: yard.id, name: 'Pip', engine: 'claude' });
+    const add = (body: MessageBody) => repos.messages.add(lead.id, body);
+    const call = (input: unknown, about: ToolAbout) =>
+      add({ type: 'tool', toolUseId: 't', tool: 'mcp__estate__check', input, startedAt: 1, ...about });
+    call({ agent: 'Pip' }, { agentIds: [oldPip.id] });
+    add({ type: 'assistant', text: 'Pip is done.' });
+    add({ type: 'turn_end', result: 'success' });
+    repos.rooms.update(yard.id, { name: 'Shed' });
+    call({ room: 'Yard' }, { roomIds: [yard.id] });
+    add({ type: 'assistant', text: 'Yard is quiet.' });
+    add({ type: 'turn_end', result: 'success' });
+    const got = new RoomMessages({ repos, hub: new EventHub(), lead: () => lead, open: () => [] }).list();
+    expect(Object.fromEntries(got.map((m) => [m.roomId, m.text]))).toEqual({
+      [hall.id]: 'Pip is done.',
+      [yard.id]: 'Yard is quiet.',
+    });
   });
 
   it('waits on issues waiting and on plans with no issue, until the person replies about the room', () => {
@@ -328,7 +370,14 @@ describe('RoomMessages', () => {
 
     const add = (body: MessageBody) =>
       hub.publish({ type: 'message', message: repos.messages.add(lead.id, body) });
-    add({ type: 'tool', toolUseId: 't', tool: 'mcp__estate__plan', input: { room: 'Hall' }, startedAt: 1 });
+    add({
+      type: 'tool',
+      toolUseId: 't',
+      tool: 'mcp__estate__plan',
+      input: { room: 'Hall' },
+      startedAt: 1,
+      roomIds: [hall.id],
+    });
     add({ type: 'assistant', text: 'Planning.' });
     vi.advanceTimersByTime(200);
     expect(svc.list()).toMatchObject([{ roomId: hall.id, text: 'Planning.' }]);
