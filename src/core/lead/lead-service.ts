@@ -50,13 +50,17 @@ import { uncommittedFiles } from '../rooms/worktrees';
 import {
   inFlightKey,
   type Agent,
+  type ChatMessage,
+  type Decision,
   type Delegation,
   type InFlightIssue,
   type IssueRef,
+  type NeedsYouItem,
   type QueuedArgs,
   type QueuedWork,
   type Room,
   type RoomLoad,
+  type RoomTag,
 } from '../../shared/models';
 import { crewSize, DEFAULT_ROOM_LIMIT, issueLimitOf } from '../../shared/settings';
 import type { Question } from '../../shared/questions';
@@ -92,12 +96,20 @@ const wordsOf = (t: string) => {
   return words.length ? ` ${words.join(' ')} ` : '';
 };
 
+/** Whether `quote` is, word for word, in one of these messages of the person's. */
+const quotedFrom = (theirs: ChatMessage[], quote: string): boolean => {
+  const quoted = wordsOf(quote);
+  return !!quoted && theirs.some((m) => wordsOf((m.body as { text: string }).text).includes(quoted));
+};
+
 /**
  * How much of a task the majordomo sees again (it wrote the whole task): enough
  * to tell tasks apart.
  */
 const TASK_GIST = 200;
 const gist = (task: string) => clip(task, TASK_GIST);
+/** A room as Needs-you items name it. */
+const tagOf = (r: Room): RoomTag => ({ id: r.id, name: r.name });
 
 /**
  * A reply as it goes into a report: whole up to `n` characters, else cut with a
@@ -293,12 +305,17 @@ export class LeadService {
       agents: AgentManager;
       repos: Repos;
       rooms: RoomRegistry;
-      /** Asks the person (Needs-you item + notification); resolves with the answer. */
-      ask?: (agentId: string, question: string, options?: string[]) => Promise<string>;
+      /** Asks the person (Needs-you item + notification), about `rooms` if any; resolves with the answer. */
+      ask?: (agentId: string, question: string, options?: string[], rooms?: RoomTag[]) => Promise<string>;
       /** Keeps the time per issue. */
       time?: TimeKeeper;
-      /** The majordomo's next reply compares plans; the person chooses after it (Needs-you). */
-      plansComing?: (agentId: string, task: string) => void;
+      /** Needs-you's decisions: what the majordomo's replies leave to the person. */
+      decisions?: {
+        /** The agent's reply under way leaves this to the person (NeedsYouService.decisionComing). */
+        coming: (agentId: string, d: Decision) => void;
+        open: () => Array<NeedsYouItem & { kind: 'decision' }>;
+        decided: (ids: string[]) => void;
+      };
       /** The default limit on issues in flight per room (the person's setting). */
       issueLimit?: () => number;
       /** Issues in flight, a queue or space for it may have changed. */
@@ -556,15 +573,28 @@ export class LeadService {
         input: {
           question: z.string().min(1).max(2_000),
           options: z.array(z.string().min(1).max(200)).max(6).optional().describe('Choices to offer.'),
+          rooms: z
+            .array(z.string().min(1).max(200))
+            .max(10)
+            .optional()
+            .describe('Rooms (by name or id) the question is about: they show it waits on the person.'),
         },
-        run: async (a) => {
+        run: async (a, call) => {
           const lead = this.deps.agents.lead();
           if (!lead || !this.deps.ask)
             throw new Error("Can't reach the person from here; ask in your reply.");
-          const answer = await this.deps.ask(lead.id, String(a.question), a.options as string[] | undefined);
+          const rooms = ((a.rooms as string[] | undefined) ?? []).map((r) => this.findRoom(r));
+          if (rooms.length) call.about({ roomIds: rooms.map((r) => r.id) });
+          const answer = await this.deps.ask(
+            lead.id,
+            String(a.question),
+            a.options as string[] | undefined,
+            rooms.map(tagOf),
+          );
           return `The person answered: ${answer}`;
         },
       },
+      ...this.decisionTools(),
       {
         name: 'answer_permission',
         description:
@@ -649,13 +679,12 @@ export class LeadService {
     if (!lead) throw new Error('There is no majordomo to have heard the person.');
     if (p.agentId === lead.id) throw new Error('That question is your own, and only the person answers it.');
     const since = this.runningDelegation(p.agentId)?.createdAt ?? p.openedAt;
-    const theirs = agents.messages(lead.id).filter((m) => m.body.type === 'user' && !m.body.from);
+    const theirs = this.theirMessages(lead.id);
     const after = theirs.findIndex((m) => m.createdAt >= since);
     // From the person's last message before the task (or question): it's what led to it, and may answer it.
     const start = Math.max(0, (after === -1 ? theirs.length : after) - 1);
-    const said = theirs.slice(start).map((m) => wordsOf((m.body as { text: string }).text));
     const quoted = wordsOf(quote);
-    if (!quoted || !said.some((s) => s.includes(quoted))) {
+    if (!quotedFrom(theirs.slice(start), quote)) {
       throw new Error(
         `The person didn't write "${clip(quote.trim(), 200)}" to you, word for word, since the message that led to ${p.agentName}'s task: ask them, or tell them it's waiting.`,
       );
@@ -673,6 +702,121 @@ export class LeadService {
       }
     });
     return agents.answerQuestion(requestId, answers, { quote });
+  }
+
+  /** What the person wrote to the majordomo themselves (not reports, nor the app's messages), oldest first. */
+  private theirMessages(leadId: string): ChatMessage[] {
+    return this.deps.agents.messages(leadId).filter((m) => m.body.type === 'user' && !m.body.from);
+  }
+
+  /** For the majordomo: marking what its replies leave to the person, and passing on their decisions. */
+  private decisionTools(): AppTool[] {
+    const decisions = this.deps.decisions;
+    if (!decisions) return [];
+    return [
+      {
+        name: 'await_decision',
+        description:
+          "Marks the reply you're writing as leaving a decision to the person, so it's listed in Needs-you and its room shows it waits on them, until they decide: a question at the end of a report, options to choose from, an approval. Once per room it's about, or once with no room for one about none. Plans you compare, and queued work the app asks about, are marked already. Not for ask_papa's questions.",
+        input: {
+          question: z.string().min(1).max(300).describe('What the person decides, in one line.'),
+          room: z.string().min(1).max(200).optional().describe('Name or id; leave out for no room.'),
+          issueId: z
+            .string()
+            .min(1)
+            .max(40)
+            .optional()
+            .describe(
+              'The issue in flight in that room it is about, like GRN-42: it settles when that moves on.',
+            ),
+        },
+        run: async (a, call) => {
+          const lead = this.deps.agents.lead();
+          if (!lead) throw new Error('There is no majordomo.');
+          const room = a.room ? this.findRoom(String(a.room)) : undefined;
+          if (room) call.about({ roomIds: [room.id] });
+          let about: Pick<Decision, 'issue' | 'handOut'> = {};
+          if (a.issueId) {
+            if (!room) throw new Error('An issue is in flight in a room: give the room too.');
+            const f = this.deps.repos.delegations
+              .issuesInFlight()
+              .find((x) => x.roomId === room.id && x.issue?.id === a.issueId);
+            if (!f?.issue)
+              throw new Error(`${String(a.issueId)} isn't in flight in ${room.name}: leave issueId out.`);
+            about = { issue: f.issue, handOut: f.delegationId };
+          }
+          decisions.coming(lead.id, {
+            room: room ? tagOf(room) : null,
+            question: String(a.question),
+            ...about,
+          });
+          return `Marked: once your reply ends, ${room ? `${room.name} waits` : 'it waits'} on the person's decision.`;
+        },
+      },
+      {
+        name: 'list_decisions',
+        description:
+          "Lists the decisions waiting on the person (await_decision's, plans to choose from, queued work to start), with each one's room and when it was asked.",
+        input: {},
+        run: async () => {
+          const open = decisions.open();
+          if (!open.length) return 'Nothing waits on a decision.';
+          return JSON.stringify(
+            open.map((i) => ({
+              decisionId: i.id,
+              room: i.room?.name ?? null,
+              question: i.question,
+              issue: i.issue?.id ?? null,
+              askedAt: new Date(i.createdAt).toISOString(),
+            })),
+          );
+        },
+      },
+      {
+        name: 'decided',
+        description:
+          "Closes a decision (list_decisions) once the person has made it in chat. Never from your own judgment. quote: the person's own words, word for word, from one message they wrote you after the reply that asked it ended, that make the decision.",
+        input: {
+          decisionId: z.string().min(1).max(100),
+          quote: z.string().min(1).max(2_000).describe("The person's words that decide it, word for word."),
+        },
+        run: async (a, call) => {
+          const lead = this.deps.agents.lead();
+          const d = decisions.open().find((i) => i.id === a.decisionId);
+          if (!lead || !d)
+            throw new Error('That decision is no longer open: list_decisions shows the open ones.');
+          if (d.room) call.about({ roomIds: [d.room.id] });
+          // Written after it was asked: one typed while the reply was still being written doesn't count.
+          const after = this.theirMessages(lead.id).filter(
+            (m) => ((m.body as { queuedAt?: number }).queuedAt ?? m.createdAt) >= d.createdAt,
+          );
+          if (!quotedFrom(after, String(a.quote))) {
+            throw new Error(
+              `The person didn't write "${clip(String(a.quote).trim(), 200)}" to you, word for word, since you asked: it still waits on them.`,
+            );
+          }
+          decisions.decided([d.id]);
+          return `Closed: "${clip(d.question, 120)}".`;
+        },
+      },
+    ];
+  }
+
+  /**
+   * A decision whose question has moved on, so it no longer waits on the
+   * person (Needs-you closes it), worked out from things as they stand, so it
+   * holds across a restart. Its room was removed; the queued work it asks to
+   * start left the queue (started or dropped) or the room is full; or what it's
+   * about in flight was handed out again (a plan chosen, or asked again), done
+   * or released.
+   */
+  decisionSettled(d: Decision): boolean {
+    if (!d.room) return false;
+    const room = this.deps.rooms.get(d.room.id);
+    if (!room) return true;
+    if (d.queuedId) return this.full(room) || !this.deps.repos.workQueue.get(d.queuedId);
+    if (!d.handOut) return false;
+    return !this.deps.repos.delegations.issuesInFlight(room.id).some((f) => f.delegationId === d.handOut);
   }
 
   /** For the majordomo: agents' dev servers, each in its agent's worktree, on its room's port. */
@@ -880,10 +1024,23 @@ export class LeadService {
       why ? `. ${why.replace(/\.$/, '')}` : '',
       '. Ask the person whether to start it, and call start_queued only if they say yes.',
     ].join('');
-    agents.send(lead.id, text, { from: 'Two Maggots Estate' }).catch(() => {
-      // Not delivered (the app is closing, say): tell it on the next re-check.
-      this.announced.get(room.id)?.delete(next.id);
-    });
+    const ask: Decision = {
+      room: tagOf(room),
+      question: `Start ${this.queuedName(next, true)} in ${room.name}?`,
+      ...(next.args.issue ? { issue: next.args.issue } : {}),
+      queuedId: next.id,
+    };
+    agents
+      .send(lead.id, text, {
+        from: APP_SENDER,
+        fromRoomIds: [room.id],
+        // Its reply asks the person.
+        onDeliver: () => this.deps.decisions?.coming(lead.id, ask),
+      })
+      .catch(() => {
+        // Not delivered (the app is closing, say): tell it on the next re-check.
+        this.announced.get(room.id)?.delete(next.id);
+      });
   }
 
   /** For list_queue: rooms with anything queued. */
@@ -956,7 +1113,7 @@ export class LeadService {
           ? `The person started ${what} in ${room.name}.\n\n${out}`
           : `A slot was free in ${room.name}, so the app started ${what} by itself, as the person's setting says. Tell the person it started.\n\n${out}`;
       // Not awaited: it waits while the majordomo is mid-reply, and the start (from the app) shouldn't.
-      agents.send(lead.id, text, { from: 'Two Maggots Estate' }).catch(() => undefined);
+      agents.send(lead.id, text, { from: APP_SENDER, fromRoomIds: [room.id] }).catch(() => undefined);
     }
     return out;
   }
@@ -1166,6 +1323,17 @@ export class LeadService {
         ...queued.map(
           (q) =>
             `- ${this.deps.rooms.get(q.roomId)?.name ?? '?'} #${q.position}: ${q.args.tool === 'plan' || q.args.phase === 'plan' ? (q.args.issue ? `a plan on ${issue(q.args.issue)}` : 'a plan with no issue') : issue(q.args.issue ?? null)}: ${gist(q.args.task)}`,
+        ),
+      );
+    }
+
+    // Only decided closes these when the person answers: a fresh session wouldn't know to.
+    const decisions = this.deps.decisions?.open() ?? [];
+    if (decisions.length) {
+      lines.push(
+        'Waiting on the person to decide (close each with decided once they have):',
+        ...decisions.map(
+          (d) => `- decision ${d.id}${d.room ? ` (${d.room.name})` : ''}: ${clip(d.question, 200)}`,
         ),
       );
     }
@@ -2508,6 +2676,9 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
           `${from} ${what(d.status)} the ${NOUN[d.phase]} (delegation ${d.id}).`,
           d.resultText ? reported(d.resultText, TASK_REPORT_MAX) : '(No reply.)',
           ...(worker?.branch ? [`Branch: ${worker.branch}`] : []),
+          d.phase === 'plan' && d.status === 'done'
+            ? 'Show it to the person, then wait for their decision.'
+            : 'If your reply leaves a decision to the person, mark it with await_decision.',
         ];
       }
     }
@@ -2526,8 +2697,9 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
         // issues next, and the majordomo's reply to it is about them.
         onDeliver: () => {
           for (const e of ended) if (e.issue) this.deps.time?.waitsOnPerson(e.issue);
-          // Reports queue, so the reply this starts is the comparison.
-          if (d.planGroup) this.deps.plansComing?.(lead.id, d.task);
+          // Reports queue, so the reply this starts is the one that shows the plans.
+          const plan = this.planDecision(ended);
+          if (plan) this.deps.decisions?.coming(lead.id, plan);
         },
       })
       .then(() => repos.delegations.markReported(ids, Date.now()))
@@ -2543,6 +2715,26 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
           d.workerAgentId,
         );
       });
+  }
+
+  /**
+   * The person's choice a plan report leaves them (a group's, or one plan's,
+   * asked again, say): none if no plan came in.
+   */
+  private planDecision(ended: Delegation[]): Decision | undefined {
+    const d = ended.find((e) => e.phase === 'plan' && e.status === 'done');
+    const roomId = d && this.deps.agents.get(d.workerAgentId)?.roomId;
+    const room = roomId ? this.deps.rooms.get(roomId) : undefined;
+    if (!d || !room) return undefined;
+    const f = this.deps.repos.delegations
+      .issuesInFlight()
+      .find((x) => x.roomId === room.id && inFlightKey(x) === inFlightKey(d));
+    return {
+      room: tagOf(room),
+      question: `Choose a plan for ${d.issue ? `${d.issue.id} "${clip(d.issue.title, 120)}"` : `"${clip(d.task, 120)}"`}`,
+      ...(d.issue ? { issue: d.issue } : {}),
+      ...(f ? { handOut: f.delegationId } : {}),
+    };
   }
 
   /**
@@ -2620,7 +2812,7 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
       room: agent.role === 'lead' ? '(none: the majordomo)' : this.roomName(agent),
       labels: {
         self: agent.name,
-        sender: (b) => senderLabel(b.from, b.fromAgentIds, all, rooms),
+        sender: (b) => senderLabel(b.from, b.fromAgentIds, all, rooms, b.fromRoomIds),
       },
     };
   }

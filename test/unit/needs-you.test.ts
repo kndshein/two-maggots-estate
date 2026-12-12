@@ -12,7 +12,7 @@ import { SettingsService } from '../../src/core/settings/settings-service';
 import { inDoNotDisturb } from '../../src/shared/settings';
 import type { AgentEvent } from '../../src/core/engines/types';
 import type { AppEvent } from '../../src/shared/ipc';
-import type { Agent } from '../../src/shared/models';
+import { waitsIn, type Agent } from '../../src/shared/models';
 import { FAKE_PROMPTS, FakeEngine, type FakeSession } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
@@ -162,7 +162,12 @@ describe('NeedsYouService', () => {
 
   it('leaves work handed out by the majordomo to the majordomo', async () => {
     const lead = new LeadService({ agents, repos, rooms: new RoomRegistry(repos.rooms) });
-    await needsYou.watchLead({ rooms: () => [], spare: () => [], hears: (id) => lead.hears(id) });
+    await needsYou.watchLead({
+      rooms: () => [],
+      spare: () => [],
+      hears: (id) => lead.hears(id),
+      settled: () => false,
+    });
     agents.ensureLead();
     await lead.delegate({ room: 'Garden', task: PROMPTS.hello, direct: true });
     const majordomo = agents.lead();
@@ -214,7 +219,12 @@ describe('NeedsYouService', () => {
         wakeMs: 30,
       });
       majordomoId = agents.ensureLead().id;
-      await needsYou.watchLead({ rooms: () => [], spare: () => [], hears: (id) => lead.hears(id) });
+      await needsYou.watchLead({
+        rooms: () => [],
+        spare: () => [],
+        hears: (id) => lead.hears(id),
+        settled: () => false,
+      });
     });
 
     it('a turn after the cap: no item, and the majordomo hears what it said', async () => {
@@ -411,49 +421,134 @@ describe('NeedsYouService', () => {
     expect(needsYou.list().filter((i) => i.kind === 'question')).toEqual([]);
   });
 
-  it('raises Plans ready instead of finished for the comparison, until the person writes to the majordomo', async () => {
-    const lead = agents.ensureLead();
-    needsYou.plansComing(lead.id, 'Add a footer');
-    await agents.send(lead.id, 'The plans are in.', { from: 'Moss' });
-    await until(() => kinds().includes('plans'));
-    expect(kinds()).toEqual(['plans']);
-    expect(notices).toEqual([
-      expect.objectContaining({ title: 'Plans are ready', body: 'Choose one for: Add a footer' }),
-    ]);
-    // Looking at the chat isn't choosing.
-    needsYou.setViewing(lead.id, true);
-    expect(kinds()).toEqual(['plans']);
-    await agents.send(lead.id, 'Go with Pip.');
-    await until(() => !kinds().includes('plans'));
-  });
+  describe('decisions', () => {
+    const garden = () => ({ id: roomId, name: 'Garden' });
+    const decisions = () => needsYou.decisions();
 
-  it('names both tasks when two rounds of plans share one comparison', async () => {
-    const lead = agents.ensureLead();
-    needsYou.plansComing(lead.id, 'Add a footer');
-    needsYou.plansComing(lead.id, 'Fix the header');
-    await agents.send(lead.id, 'The plans are in.', { from: 'Moss' });
-    await until(() => kinds().includes('plans'));
-    expect(notices).toEqual([
-      expect.objectContaining({ body: 'Choose one for: Add a footer; Fix the header' }),
-    ]);
-  });
-
-  it("doesn't clear Plans ready for a message written before the plans were shown", async () => {
-    const lead = agents.ensureLead();
-    needsYou.plansComing(lead.id, 'Add a footer');
-    await agents.send(lead.id, 'The plans are in.', { from: 'Moss' });
-    await until(() => kinds().includes('plans'));
-    // A message from the queue, written while the comparison was still being written.
-    const written = needsYou.list()[0]!.createdAt - 1000;
-    repos.messages.add(lead.id, { type: 'user', text: 'Also keep it small.', queuedAt: written });
-    hub.publish({
-      type: 'message',
-      message: {
-        ...repos.messages.list(lead.id).at(-1)!,
-        body: { type: 'user', text: 'x', queuedAt: written },
-      },
+    it('opens a decision instead of finished, pointing at the reply, until it is settled', async () => {
+      const lead = agents.ensureLead();
+      needsYou.decisionComing(lead.id, {
+        room: garden(),
+        question: 'Choose a plan for ME-1',
+        handOut: 'h1',
+      });
+      await agents.send(lead.id, 'The plans are in.', { from: 'Moss' });
+      await until(() => kinds().includes('decision'));
+      expect(kinds()).toEqual(['decision']);
+      const [d] = decisions();
+      expect(d).toMatchObject({ room: garden(), question: 'Choose a plan for ME-1' });
+      expect(d?.messageId).toBe(agents.lastReplyMessage(lead.id)?.id);
+      expect(notices).toEqual([
+        expect.objectContaining({ title: 'Garden waits on you', body: 'Choose a plan for ME-1' }),
+      ]);
+      // Looking at the chat, or writing about something else, isn't deciding.
+      needsYou.setViewing(lead.id, true);
+      await agents.send(lead.id, 'Where is the content-prompts list?');
+      await until(() => agents.messages(lead.id).filter((m) => m.body.type === 'turn_end').length === 2);
+      expect(kinds()).toEqual(['decision']);
+      needsYou.decided([d!.id]);
+      expect(kinds()).toEqual([]);
     });
-    expect(kinds()).toEqual(['plans']);
+
+    it('opens one per room a reply asks about, notifying once, and a newer ask takes an older one’s place', async () => {
+      const lead = agents.ensureLead();
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Merge it?', handOut: 'h1' });
+      needsYou.decisionComing(lead.id, { room: null, question: 'Which Harvest project?' });
+      await agents.send(lead.id, 'Report.', { from: 'Moss' });
+      await until(() => decisions().length === 2);
+      expect(notices).toHaveLength(1);
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Merge it now?', handOut: 'h1' });
+      await agents.send(lead.id, 'Another report.', { from: 'Moss' });
+      await until(() => decisions().some((i) => i.question === 'Merge it now?'));
+      expect(decisions().map((i) => i.question)).toEqual(['Which Harvest project?', 'Merge it now?']);
+      // Not new to them: no second notice.
+      expect(notices).toHaveLength(1);
+    });
+
+    it('keeps one ask per room about its queued work, and one per thing within a reply', async () => {
+      const lead = agents.ensureLead();
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Choose a plan', handOut: 'h1' });
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Choose a plan for ME-1', handOut: 'h1' });
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Start ME-2?', queuedId: 'q2' });
+      await agents.send(lead.id, 'Report.', { from: 'Moss' });
+      await until(() => decisions().length === 2);
+      expect(decisions().map((i) => i.question)).toEqual(['Choose a plan for ME-1', 'Start ME-2?']);
+      // ME-2 moved down: the ask about what's next now takes its place.
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Start ME-3?', queuedId: 'q3' });
+      await agents.send(lead.id, 'A slot is free.', { from: 'Two Maggots Estate' });
+      await until(() => decisions().some((i) => i.question === 'Start ME-3?'));
+      expect(decisions().map((i) => i.question)).toEqual(['Choose a plan for ME-1', 'Start ME-3?']);
+    });
+
+    it('opens what a reply was to ask even when it was stopped', async () => {
+      const lead = agents.ensureLead();
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Start ME-2?', queuedId: 'q2' });
+      await agents.send(lead.id, PROMPTS.long);
+      await agents.interrupt(lead.id);
+      await until(() => kinds().includes('decision'));
+      expect(decisions()).toEqual([expect.objectContaining({ question: 'Start ME-2?' })]);
+    });
+
+    it('closes those LeadService says have moved on, and never opens one that already has', async () => {
+      const lead = agents.ensureLead();
+      const moved = new Set<string>();
+      await needsYou.watchLead({
+        rooms: () => repos.rooms.list(),
+        spare: () => [],
+        hears: () => false,
+        settled: (d) => moved.has(d.question),
+      });
+      moved.add('Start ME-2?');
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Start ME-2?', queuedId: 'q1' });
+      needsYou.decisionComing(lead.id, {
+        room: garden(),
+        question: 'Choose a plan for ME-1',
+        handOut: 'h1',
+      });
+      await agents.send(lead.id, 'Report.', { from: 'Moss' });
+      await until(() => kinds().includes('decision'));
+      expect(decisions().map((i) => i.question)).toEqual(['Choose a plan for ME-1']);
+      needsYou.settleDecisions();
+      expect(kinds()).toEqual(['decision']);
+      moved.add('Choose a plan for ME-1');
+      needsYou.settleDecisions();
+      expect(kinds()).toEqual([]);
+    });
+
+    it('can be dismissed', async () => {
+      const lead = agents.ensureLead();
+      needsYou.decisionComing(lead.id, { room: null, question: 'Go on?' });
+      await agents.send(lead.id, 'Report.', { from: 'Moss' });
+      await until(() => kinds().includes('decision'));
+      needsYou.dismiss(decisions()[0]!.id);
+      expect(kinds()).toEqual([]);
+    });
+
+    it('turns an open Plans ready item from before into a decision about no room', () => {
+      const lead = agents.ensureLead();
+      const old = repos.needsYou.add(lead.id, { kind: 'plans', task: 'Add a footer' } as never);
+      const again = new NeedsYouService({
+        repos,
+        hub,
+        agents,
+        notify: () => undefined,
+        dnd: () => settings.get('notify.dnd'),
+      });
+      again.close();
+      expect(repos.needsYou.get(old.id)).toMatchObject({
+        kind: 'decision',
+        room: null,
+        question: 'Choose a plan for: Add a footer',
+        resolvedAt: null,
+      });
+    });
+
+    it('keeps the rooms a question is about', async () => {
+      const lead = agents.ensureLead();
+      void needsYou.ask(lead.id, 'Ship both?', undefined, [garden()]);
+      const [q] = needsYou.list();
+      expect(q && waitsIn(q)).toEqual([roomId]);
+    });
   });
 
   describe('the offer to archive agents a room can spare', () => {
@@ -466,6 +561,7 @@ describe('NeedsYouService', () => {
         rooms: () => repos.rooms.list(),
         spare: (id) => (id === roomId && spare.length ? [{ surplus, agents: spare }] : []),
         hears: () => false,
+        settled: () => false,
       });
 
     beforeEach(() => {

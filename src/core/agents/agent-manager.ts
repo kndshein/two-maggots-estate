@@ -120,13 +120,16 @@ Agents and rooms:
 - read_chat reads any agent's chat, with what the person wrote to it directly, without disturbing it. When the person refers to something said in an agent's chat, or you need what an agent said, read it rather than asking the agent to repeat it. list_agents says when the person last wrote to each (personWroteAt).
 - Agents run in auto mode. When a tool permission prompt opens on a task you handed out, you get a message: see answer_permission. When an agent asks the person questions, you get them too: see pass_on_answer.
 - Coordinate rather than doing repo work yourself: for a question about a room's code that isn't about a plan (step 3), ask an agent there (delegate, phase: 'ask') rather than reading or searching it yourself. Your own folder is only a scratch space.
-- If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa: it notifies the person and waits for their answer.`;
+- If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa (with the rooms it's about): it notifies the person and waits for their answer.
+- Decisions: when a reply of yours leaves a decision to the person (a question at the end of a report, options, an approval), mark it with await_decision, once per room it's about, so the room shows it waits on them. Plans you compare and queued work the app asks about are marked already. When the person decides, close it with decided, quoting their words; list_decisions shows what's open. Given an issueId, it also closes once that issue's work is handed out again, done or released; without one, only decided closes it. The app's queued-work asks close once the work starts or is dropped, or the room fills.`;
 
 export interface SendOptions {
   /** Who sent it when it isn't the person (the majordomo, a worker reporting, the app). */
   from?: string;
   /** The agents it's from, when it's from agents: the chat labels it with their rooms. */
   fromAgentIds?: string[];
+  /** The rooms a message from the app is about: the chat labels it with them, and ties the reply to them. */
+  fromRoomIds?: string[];
   /** To the majordomo mid-reply: stop that reply and send this straight after, ahead of the queue. */
   now?: boolean;
   /** When the person wrote it, if it waited in the majordomo's queue. */
@@ -783,6 +786,7 @@ export class AgentManager {
       text: h.text,
       from: h.opts.from ?? null,
       ...(h.opts.fromAgentIds?.length ? { fromAgentIds: h.opts.fromAgentIds } : {}),
+      ...(h.opts.fromRoomIds?.length ? { fromRoomIds: h.opts.fromRoomIds } : {}),
       queuedAt: h.queuedAt,
     }));
   }
@@ -837,6 +841,7 @@ export class AgentManager {
       text,
       ...(opts.from ? { from: opts.from } : {}),
       ...(opts.from && opts.fromAgentIds?.length ? { fromAgentIds: opts.fromAgentIds } : {}),
+      ...(opts.from && opts.fromRoomIds?.length ? { fromRoomIds: opts.fromRoomIds } : {}),
       ...(opts.queuedAt ? { queuedAt: opts.queuedAt } : {}),
     });
     const texts = messages.map((m) => m.text);

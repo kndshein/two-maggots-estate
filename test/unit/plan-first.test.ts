@@ -8,7 +8,7 @@ import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
 import { EventHub } from '../../src/core/events/event-hub';
 import { LeadService } from '../../src/core/lead/lead-service';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
-import type { Agent, IssueRef, MessageBody } from '../../src/shared/models';
+import type { Agent, Decision, IssueRef, MessageBody } from '../../src/shared/models';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
 import { FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
@@ -38,8 +38,8 @@ describe('plan first, then Claude works', () => {
   let majordomo: Agent;
   let agyReady: boolean;
   let answer: string;
-  /** What the majordomo's replies compared plans for (Needs-you hears this). */
-  let comparing: string[];
+  /** The decisions the majordomo's replies leave to the person (Needs-you hears these). */
+  let comparing: Decision[];
   let nameModel: ReturnType<typeof fakeNameModel>;
   /** Asks of the name model wait on it; `asking`: one is waiting or done. */
   let modelGate: Promise<void>;
@@ -84,7 +84,7 @@ describe('plan first, then Claude works', () => {
       repos,
       rooms,
       ask: async () => answer,
-      plansComing: (_id, task) => comparing.push(task),
+      decisions: { coming: (_id, d) => comparing.push(d), open: () => [], decided: () => {} },
     });
     agents.setLeadTools(() => lead.tools());
     majordomo = agents.ensureLead();
@@ -212,7 +212,13 @@ describe('plan first, then Claude works', () => {
     expect(bodies.slice(first, first + 2).every((b) => b.type === 'user' && b.from)).toBe(true);
     const replies = bodies.slice(first).filter((b) => b.type === 'turn_end' || b.type === 'user');
     expect(replies.map((b) => b.type)).toEqual(['user', 'user', 'turn_end']);
-    expect(comparing).toEqual(['Add a footer']);
+    expect(comparing).toEqual([
+      {
+        room: { id: pip.roomId, name: 'Garden' },
+        question: 'Choose a plan for "Add a footer"',
+        handOut: expect.any(String),
+      },
+    ]);
     await new Promise((r) => setTimeout(r, 5));
     await personSays("Go with Claude's plan.");
     await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);

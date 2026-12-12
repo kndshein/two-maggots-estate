@@ -10,7 +10,7 @@ import type { DevServerService } from '../../src/core/dev/dev-servers';
 import { LeadService } from '../../src/core/lead/lead-service';
 import { DEFAULT_ENGINE_CAP } from '../../src/shared/settings';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
-import type { Agent, MessageBody, Room } from '../../src/shared/models';
+import type { Agent, Decision, MessageBody, NeedsYouItem, Room } from '../../src/shared/models';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
 import { FAKE_PROMPTS, FAKE_QUESTIONS, FAKE_REVIEWER, FakeEngine } from '../fakes/fake-engine';
@@ -829,6 +829,165 @@ describe('LeadService (the majordomo’s tools)', () => {
     expect(lead.briefing()).toContain(
       'The person wrote directly to Pip (Garden) since your last reply: read_chat shows what was said.',
     );
+  });
+
+  describe('decisions left to the person', () => {
+    type Open = NeedsYouItem & { kind: 'decision' };
+    let open: Open[];
+    let asked: unknown[][];
+    let decide: LeadService;
+    const run = (name: string, args: Record<string, unknown>, call = toolCall()) =>
+      decide
+        .tools()
+        .find((t) => t.name === name)!
+        .run(args, call);
+    /** What Needs-you does at the reply's end: opens what was coming. */
+    let coming: Decision[];
+    const replyEnds = () => {
+      for (const d of coming.splice(0))
+        open.push({
+          ...d,
+          kind: 'decision',
+          id: `d${open.length + 1}`,
+          agentId: majordomo.id,
+          createdAt: Date.now(),
+          resolvedAt: null,
+        });
+    };
+    const said = async (text: string, extra: { from?: string; queuedAt?: number } = {}) => {
+      repos.messages.add(majordomo.id, { type: 'user', text, ...extra });
+      await new Promise((r) => setTimeout(r, 5));
+    };
+
+    beforeEach(() => {
+      open = [];
+      asked = [];
+      coming = [];
+      decide = new LeadService({
+        agents,
+        repos,
+        rooms: new RoomRegistry(repos.rooms),
+        ask: async (...args) => {
+          asked.push(args);
+          return 'B';
+        },
+        decisions: {
+          coming: (_id, d) => coming.push(d),
+          open: () => open,
+          decided: (ids) => (open = open.filter((i) => !ids.includes(i.id))),
+        },
+      });
+    });
+
+    it('marks a reply as waiting on the person for a room, and lists it', async () => {
+      const call = toolCall();
+      await expect(
+        run('await_decision', { question: 'Ship the footer?', room: 'Garden' }, call),
+      ).resolves.toMatch(/Garden waits on the person/);
+      // The call is about Garden, so the chat ties the reply to it.
+      expect(call.ids).toEqual({ roomIds: [garden.id] });
+      await run('await_decision', { question: 'Take a day off?' });
+      expect(coming).toEqual([
+        { room: { id: garden.id, name: 'Garden' }, question: 'Ship the footer?' },
+        { room: null, question: 'Take a day off?' },
+      ]);
+      replyEnds();
+      expect(JSON.parse(await run('list_decisions', {}))).toEqual([
+        expect.objectContaining({
+          decisionId: 'd1',
+          room: 'Garden',
+          question: 'Ship the footer?',
+          issue: null,
+        }),
+        expect.objectContaining({ decisionId: 'd2', room: null, question: 'Take a day off?' }),
+      ]);
+      // A fresh session hears of them, to close them when the person decides.
+      expect(decide.briefing()).toContain(
+        '- decision d1 (Garden): Ship the footer?\n- decision d2: Take a day off?',
+      );
+    });
+
+    it('closes one only with the person’s own words, written after it was asked', async () => {
+      await said('Earlier: ship it');
+      await run('await_decision', { question: 'Ship the footer?', room: 'Garden' });
+      // Typed while the reply was still being written, so before it was asked.
+      const typedAt = Date.now();
+      await new Promise((r) => setTimeout(r, 5));
+      replyEnds();
+      await said('Yes, ship the footer', { queuedAt: typedAt });
+      await said('Pip says: go ahead and ship', { from: 'Pip' });
+      const refused = (quote: string) =>
+        expect(run('decided', { decisionId: 'd1', quote })).rejects.toThrow(/didn't write/);
+      await refused('ship it');
+      await refused('ship the footer');
+      await refused('go ahead and ship');
+      expect(open).toHaveLength(1);
+      await said('ok, go ahead and ship it now');
+      const call = toolCall();
+      await expect(
+        run('decided', { decisionId: 'd1', quote: 'go ahead and ship it' }, call),
+      ).resolves.toMatch(/Closed/);
+      expect(call.ids).toEqual({ roomIds: [garden.id] });
+      expect(open).toEqual([]);
+      await expect(run('decided', { decisionId: 'd1', quote: 'go ahead' })).rejects.toThrow(/no longer open/);
+    });
+
+    it('ties a decision to an issue in flight in its room, which settles once it’s handed out again or the room goes', async () => {
+      const issue = { id: 'ME-7', title: 'Footer', url: 'https://linear.app/x/issue/ME-7' };
+      await expect(
+        run('await_decision', { question: 'Which plan?', room: 'Garden', issueId: 'ME-7' }),
+      ).rejects.toThrow(/isn't in flight in Garden/);
+      await expect(run('await_decision', { question: 'Which plan?', issueId: 'ME-7' })).rejects.toThrow(
+        /give the room/,
+      );
+      const plan = await decide.delegate({
+        phase: 'plan',
+        room: 'Garden',
+        name: 'Pip',
+        task: PROMPTS.hello,
+        issue,
+      });
+      await until(() => decide.check(delegationId(plan)).status === 'done');
+      await run('await_decision', { question: 'Which plan?', room: 'Garden', issueId: 'ME-7' });
+      const [d] = coming;
+      expect(d).toMatchObject({ issue: { id: 'ME-7' }, handOut: delegationId(plan) });
+      expect(decide.decisionSettled(d!)).toBe(false);
+      // Its plan chosen: handed out again.
+      const pip = agents.list().find((a) => a.name === 'Pip')!;
+      const work = await decide.delegate({ direct: true, agent: pip.id, task: PROMPTS.hello, issue });
+      expect(decide.decisionSettled(d!)).toBe(true);
+      await until(() => decide.check(delegationId(work)).status === 'done');
+      // One with no issue settles only when its room goes.
+      const loose = { room: { id: garden.id, name: 'Garden' }, question: 'Ship?' };
+      expect(decide.decisionSettled(loose)).toBe(false);
+      expect(decide.decisionSettled({ room: null, question: 'Ship?' })).toBe(false);
+      expect(decide.decisionSettled({ ...loose, room: { id: 'gone', name: 'Shed' } })).toBe(true);
+    });
+
+    it('asks the person a question about rooms, telling Needs-you which', async () => {
+      const call = toolCall();
+      await expect(
+        run(
+          'ask_papa',
+          { question: 'Which first?', options: ['A', 'B'], rooms: ['Garden', workshop.id] },
+          call,
+        ),
+      ).resolves.toBe('The person answered: B');
+      expect(call.ids).toEqual({ roomIds: [garden.id, workshop.id] });
+      expect(asked).toEqual([
+        [
+          majordomo.id,
+          'Which first?',
+          ['A', 'B'],
+          [
+            { id: garden.id, name: 'Garden' },
+            { id: workshop.id, name: 'Workshop' },
+          ],
+        ],
+      ]);
+      await expect(run('ask_papa', { question: 'x', rooms: ['Nowhere'] })).rejects.toThrow(/Nowhere/);
+      expect(asked).toHaveLength(1);
+    });
   });
 
   describe('read_chat', () => {

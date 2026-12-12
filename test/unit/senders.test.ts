@@ -41,6 +41,16 @@ describe('who a message is from', () => {
     expect(senderLabel('Majordomo', [], agents, rooms)).toBe('Majordomo');
   });
 
+  it('labels the app’s message about a room with that room, as it is now', () => {
+    expect(senderLabel('Two Maggots Estate', undefined, agents, rooms, ['r2'])).toBe(
+      'Two Maggots Estate · garden',
+    );
+    expect(senderLabel('Two Maggots Estate', [], agents, rooms, ['r1', 'r2', 'gone'])).toBe(
+      'Two Maggots Estate · two-maggots-estate & garden',
+    );
+    expect(senderLabel('Two Maggots Estate', undefined, agents, rooms, ['gone'])).toBe('Two Maggots Estate');
+  });
+
   it('shows the stored name when an agent isn’t known any more (archived)', () => {
     expect(senderLabel('Pip & Gone', ['a1', 'gone'], agents, rooms)).toBe('Pip & Gone');
   });

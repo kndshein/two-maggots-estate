@@ -11,7 +11,7 @@ import {
   type PrLink,
   type RoomIssues,
 } from '../../shared/linear';
-import { inFlightKey, type InFlightIssue, type QueuedWork, type Room } from '../../shared/models';
+import { inFlightKey, waitsIn, type InFlightIssue, type QueuedWork, type Room } from '../../shared/models';
 import { estate } from '../estate';
 import { NeedsYouCard } from '../needs-you/NeedsYouView';
 import { useAgents } from '../store/agents';
@@ -343,7 +343,12 @@ export function RoomPage({ roomId }: { roomId: string }) {
   const agentIds = useAgents(useShallow((s) => s.agents.filter((a) => a.roomId === roomId).map((a) => a.id)));
   const waiting = useNeedsYou(
     useShallow((s) =>
-      s.items.filter((i) => agentIds.includes(i.agentId) || (i.kind === 'crew' && i.room.id === roomId)),
+      s.items.filter(
+        (i) =>
+          agentIds.includes(i.agentId) ||
+          (i.kind === 'crew' && i.room.id === roomId) ||
+          waitsIn(i).includes(roomId),
+      ),
     ),
   );
   // What was fetched, and for which source and sign-in: a change shows Loading until the next comes.

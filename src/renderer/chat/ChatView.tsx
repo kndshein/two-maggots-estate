@@ -37,13 +37,22 @@ const FOCUS_MS = 2000;
 
 /**
  * Memoised: while a reply streams the chat re-renders often, and old messages don't change.
- * `about`: the rooms this is the majordomo's latest message about.
+ * `about`: the rooms this is the majordomo's latest message about. `asks`: the rooms
+ * (null: none) it asks an open decision for.
  */
-const Message = memo(function Message({ m, about }: { m: ChatMessage; about?: string[] }) {
-  if (!about?.length) return <MessageBody m={m} />;
+const Message = memo(function Message({
+  m,
+  about,
+  asks,
+}: {
+  m: ChatMessage;
+  about?: string[];
+  asks?: Array<string | null>;
+}) {
+  if (!about?.length && !asks?.length) return <MessageBody m={m} />;
   return (
     <div className="msg-about" data-msg={m.id}>
-      <RoomChips roomIds={about} />
+      <RoomChips latest={about} asks={asks} />
       <MessageBody m={m} />
     </div>
   );
@@ -56,10 +65,12 @@ function MessageBody({ m }: { m: ChatMessage }) {
     b.type === 'note' && b.agentId ? s.agents.find((a) => a.id === b.agentId) : undefined,
   );
   // Only messages labelled with rooms follow them, so a room change doesn't re-render every message.
-  const rooms = useRooms((s) => (b.type === 'user' && b.fromAgentIds?.length ? s.rooms : NO_ROOMS));
+  const rooms = useRooms((s) =>
+    b.type === 'user' && (b.fromAgentIds?.length || b.fromRoomIds?.length) ? s.rooms : NO_ROOMS,
+  );
   // A string, so a message re-renders only when its own label changes, not on every agent's status.
   const label = useAgents((s) =>
-    b.type === 'user' && b.from ? senderLabel(b.from, b.fromAgentIds, s.agents, rooms) : '',
+    b.type === 'user' && b.from ? senderLabel(b.from, b.fromAgentIds, s.agents, rooms, b.fromRoomIds) : '',
   );
   switch (b.type) {
     case 'user':
@@ -142,7 +153,9 @@ export function ChatView({ agent }: { agent: Agent }) {
   // Compared item by item, so agents' status changes don't re-render the chat.
   const queueLabels = useAgents(
     useShallow((s) =>
-      queued.map((q) => (q.from ? senderLabel(q.from, q.fromAgentIds, s.agents, rooms) : 'You')),
+      queued.map((q) =>
+        q.from ? senderLabel(q.from, q.fromAgentIds, s.agents, rooms, q.fromRoomIds) : 'You',
+      ),
     ),
   );
   const issue = useAgentIssue(agent);
@@ -157,6 +170,13 @@ export function ChatView({ agent }: { agent: Agent }) {
       by.set(r.messageId, [...(by.get(r.messageId) ?? []), r.roomId]);
     return by;
   }, [roomMessages]);
+  const asking = useMemo(() => {
+    const by = new Map<string, Array<string | null>>();
+    for (const i of allWaiting)
+      if (i.kind === 'decision' && i.agentId === agent.id && i.messageId)
+        by.set(i.messageId, [...(by.get(i.messageId) ?? []), i.room?.id ?? null]);
+    return by;
+  }, [allWaiting, agent.id]);
   const focus = useView((s) => (isLead ? s.focusMessage : null));
   const loaded = useChat((s) => Boolean(s.loaded[agent.id]));
   const scroller = useRef<HTMLDivElement>(null);
@@ -451,7 +471,7 @@ export function ChatView({ agent }: { agent: Agent }) {
             </div>
           )}
           {messages.map((m) => (
-            <Message key={m.id} m={m} about={aboutRooms.get(m.id)} />
+            <Message key={m.id} m={m} about={aboutRooms.get(m.id)} asks={asking.get(m.id)} />
           ))}
           {streaming && (
             <div className="msg msg-assistant msg-streaming">

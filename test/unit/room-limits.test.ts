@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { APP_SENDER } from '../../src/core/agents/agent-manager';
 import { createApp, type App } from '../../src/main/app';
 import type { Agent, IssueRef } from '../../src/shared/models';
 import { FakeEngine } from '../fakes/fake-engine';
@@ -275,6 +276,50 @@ describe('issues in flight per room', () => {
     await new Promise((r) => setTimeout(r, 100));
     expect(slots()).toHaveLength(3);
     expect([...startedFor(2), ...startedFor(3)]).toEqual([]);
+  });
+
+  it('asks in the room’s name, which then waits on the person until the queued work is dropped or started or the room fills', async () => {
+    app.settings.set('rooms.issueLimit', 1);
+    await finished(await work(pip, 1));
+    const a = queuedId(await work(moss, 2));
+    const b = queuedId(await work(moss, 3));
+    await app.time.done('ME-1', 'majordomo');
+    await until(() => slots().length === 1);
+    await settled();
+    const ask = app.repos.messages
+      .list(app.agents.lead()!.id)
+      .find((m) => m.body.type === 'user' && m.body.text.startsWith('A slot is free'))!.body;
+    expect(ask).toMatchObject({ from: APP_SENDER, fromRoomIds: [garden] });
+    const waiting = () => app.needsYou.decisions().map((d) => [d.room?.name, d.queuedId]);
+    await until(() => waiting().length === 1);
+    expect(app.needsYou.decisions()[0]).toMatchObject({
+      room: { id: garden, name: 'Garden' },
+      question: 'Start ME-2 "Issue 2" in Garden?',
+      issue: { id: 'ME-2' },
+    });
+    expect(waiting()).toEqual([['Garden', a]]);
+
+    // Dropped: the ask about the next one takes its place.
+    await tool('drop_queued', { queuedId: a });
+    expect(waiting()).toEqual([]);
+    await until(() => waiting().length === 1);
+    expect(waiting()).toEqual([['Garden', b]]);
+
+    // The room fills (the person starts other queued work): no longer the ask, at once.
+    await settled();
+    const other = queuedId(await work(pip, 4));
+    await finished(await app.lead.startQueued(other, { by: 'person' }));
+    expect(waiting()).toEqual([]);
+    await app.time.done('ME-4', 'majordomo');
+    await until(() => waiting().length === 1);
+    expect(waiting()).toEqual([['Garden', b]]);
+
+    // Started: nothing is left to decide.
+    await settled();
+    await finished(await app.lead.startQueued(b, { by: 'person' }));
+    await until(() => waiting().length === 0);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(waiting()).toEqual([]);
   });
 
   it('starts queued work as handed out, re-checking first, and tells the majordomo', async () => {

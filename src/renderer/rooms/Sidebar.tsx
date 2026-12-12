@@ -161,8 +161,12 @@ function MajordomoItem() {
   const panelOpen = useView((s) => s.panel !== null);
   const selected = useAgents((s) => Boolean(lead && s.selectedId === lead.id)) && !panelOpen;
   const select = useAgents((s) => s.select);
+  // A decision about a room shows on that room instead.
   const waiting = useNeedsYou((s) =>
-    Boolean(lead && s.items.some((i) => i.agentId === lead.id && isBlocking(i))),
+    Boolean(
+      lead &&
+      s.items.some((i) => i.agentId === lead.id && (isBlocking(i) || (i.kind === 'decision' && !i.room))),
+    ),
   );
   const needsYou = useChat((s) => Boolean(lead && (s.permissions[lead.id]?.length ?? 0) > 0)) || waiting;
   if (!lead) return null;
