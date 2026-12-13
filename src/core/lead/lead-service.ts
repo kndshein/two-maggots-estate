@@ -310,8 +310,9 @@ export class LeadService {
   /**
    * By agent: a task whose agent ended its turn with work still running in the
    * background (or just ended there). It stays open until a turn ends with
-   * none left. `awaited`: it ended a turn waiting on that work, so it's owed a
-   * nudge if it doesn't pick up by itself once the work ends. `reported`: the
+   * none left. `awaited`: the tasks it ended a turn waiting on; it's owed a
+   * nudge if it doesn't pick up by itself once they end (not if they turned
+   * out to be servers, which nobody waits on: see AgentManager.awaitedBackground). `reported`: the
    * task was reported at a check while the work still ran; it's held on until
    * the agent finishes, so the majordomo hears so once (see finished), unless
    * `stopped` (the person or majordomo stopped the work).
@@ -321,7 +322,7 @@ export class LeadService {
     string,
     {
       delegationId: string;
-      awaited: boolean;
+      awaited: Set<string>;
       nudged: boolean;
       wake?: ReturnType<typeof setTimeout>;
       reported?: boolean;
@@ -1480,7 +1481,13 @@ export class LeadService {
             // Newest first: the latest round, and any questions since.
             .slice(0, 4)
             .map((d) => `${name(d.workerAgentId)} (delegation ${d.id})`);
-          const state = t.waiting ? 'waits on the person' : t.growing ? 'an agent is on it' : 'idle';
+          const state = t.waiting
+            ? 'waits on the person'
+            : t.working
+              ? 'an agent is on it'
+              : t.growing
+                ? 'the person is timing UAT on it'
+                : 'idle';
           return `- ${issue(t.issue)}: ${state}${plans.length ? `; plans from ${plans.join(', ')}` : ''}`;
         }),
       );
@@ -2519,7 +2526,7 @@ export class LeadService {
     // Work it left running, or that ended as the turn did: the engine starts a turn about it.
     if (
       result === 'success' &&
-      (agents.backgroundTasks(agentId).length || agents.endedBackground(agentId).length)
+      (agents.awaitedBackground(agentId).length || agents.endedBackground(agentId).length)
     ) {
       this.hold(d, worker);
       return;
@@ -2543,12 +2550,16 @@ export class LeadService {
    */
   private hold(d: Delegation, worker: Agent): void {
     const { agents } = this.deps;
-    const tasks = agents.backgroundTasks(worker.id);
+    const tasks = agents.awaitedBackground(worker.id);
     const held = this.holding.get(worker.id);
     if (held) {
-      held.awaited ||= tasks.length > 0;
+      for (const t of tasks) held.awaited.add(t.id);
     } else {
-      this.holding.set(worker.id, { delegationId: d.id, awaited: tasks.length > 0, nudged: false });
+      this.holding.set(worker.id, {
+        delegationId: d.id,
+        awaited: new Set(tasks.map((t) => t.id)),
+        nudged: false,
+      });
       const lead = agents.get(d.leadAgentId);
       if (lead && tasks.length) {
         agents.note(
@@ -2582,7 +2593,7 @@ export class LeadService {
     const held = this.holding.get(agentId);
     if (!held) return;
     const { agents } = this.deps;
-    if (agents.isBusy(agentId) || agents.backgroundTasks(agentId).length) {
+    if (agents.isBusy(agentId) || agents.awaitedBackground(agentId).length) {
       if (held.wake) clearTimeout(held.wake);
       held.wake = undefined;
       return;
@@ -2604,7 +2615,7 @@ export class LeadService {
     // Closing: the next start ends every open task.
     if (agents.isClosing()) return;
     // A turn of its own (whose end decides) or new background work.
-    if (agents.isBusy(agentId) || agents.backgroundTasks(agentId).length) return;
+    if (agents.isBusy(agentId) || agents.awaitedBackground(agentId).length) return;
     const d = repos.delegations.get(held.delegationId);
     // Ended meanwhile (cancelled, say), or reported and then stopped or taken over by the person: nothing more to say.
     if (!d || (d.status !== 'running' && (!held.reported || held.stopped || !this.endedFor(agentId)))) {
@@ -2617,13 +2628,15 @@ export class LeadService {
       else this.letGo(agentId);
       return;
     }
-    if (held.awaited && !held.nudged) {
+    // Found to be servers since: they didn't end, so there's nothing to pick up about.
+    const ended = [...held.awaited].some((id) => !agents.isServer(agentId, id));
+    if (ended && !held.nudged) {
       held.nudged = true;
-      const ended = agents.endedBackground(agentId);
+      const summaries = agents.endedBackground(agentId);
       agents
         .send(
           agentId,
-          `The work you ran in the background has ended${ended.length ? `: ${ended.join('; ')}` : ''}. Carry on with your task, or if it's done, reply with your result.`,
+          `The work you ran in the background has ended${summaries.length ? `: ${summaries.join('; ')}` : ''}. Carry on with your task, or if it's done, reply with your result.`,
           { from: APP_SENDER },
         )
         // It can't be told: what it said last is all there is.
@@ -2655,7 +2668,7 @@ export class LeadService {
     const { agents } = this.deps;
     if (
       held.stopped ||
-      agents.backgroundTasks(worker.id).length ||
+      agents.awaitedBackground(worker.id).length ||
       agents.endedBackground(worker.id).length
     ) {
       this.backgroundChanged(worker.id);
@@ -2792,7 +2805,7 @@ export class LeadService {
     const { agents } = this.deps;
     // Interrupted: nothing to pass on. Background work still running: what it says once that ends.
     if (result === 'interrupted') return;
-    if (result === 'success' && agents.backgroundTasks(worker.id).length) return;
+    if (result === 'success' && agents.awaitedBackground(worker.id).length) return;
     // Not a new turn, always: a cancel's interrupt can come too late, and this is the turn it cancelled.
     const text =
       result === 'success'

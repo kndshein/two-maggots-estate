@@ -41,7 +41,8 @@ export function TimeView() {
             <div key={t.issue.id} className="time-card">
               <div className="time-card-head">
                 <IssueLink issue={t.issue} />
-                {t.growing && <span className="time-live">● an agent is on it</span>}
+                {t.working && <span className="time-live">● an agent is on it</span>}
+                {t.growing && !t.working && <span className="time-live">● timing UAT</span>}
                 {t.waiting && !t.growing && <span className="muted">waiting on you</span>}
               </div>
               <TimeControls time={t} now={Math.max(now, t.asOf)} />

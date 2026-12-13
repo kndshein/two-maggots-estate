@@ -211,15 +211,42 @@ export interface LongRunningWork {
 }
 
 /** An issue's time not yet logged, for the Time tab and the chat header. */
+/**
+ * Where a bit of activity came from: an agent working, the person in the
+ * app, the person's UAT timer, or time away the person chose to count.
+ */
+export type TimeSource = 'agent' | 'person' | 'uat' | 'away';
+
+/** The one UAT timer running: the person testing an issue outside the app. */
+export interface UatTimer {
+  issueId: string;
+  startedAt: number;
+  /** The last moment the app knew it was running. */
+  lastSeenAt: number;
+}
+
+/** The UAT timer running, as the app shows it. */
+export interface UatRun {
+  issue: IssueRef;
+  startedAt: number;
+}
+
+/** A UAT timer stops itself after this long, in case it was forgotten. */
+export const UAT_MAX_MS = 2 * 60 * 60_000;
+
 export interface IssueTime {
   issue: IssueRef;
   /** Kept by the app from activity, as of `asOf`. */
   trackedMs: number;
+  /** Of that, the UAT timer's (on its own: some may overlap other activity). */
+  uatMs: number;
   /** Added (or, below zero, taken off) by hand. */
   adjustMs: number;
   asOf: number;
-  /** An agent is working on it: the time keeps growing until the next update. */
+  /** Its time keeps growing until the next update: an agent works on it, or the UAT timer runs on it. */
   growing: boolean;
+  /** An agent is working on it. */
+  working: boolean;
   /** It waits on the person (the majordomo reported on it). */
   waiting: boolean;
 }

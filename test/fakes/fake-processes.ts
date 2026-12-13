@@ -6,4 +6,5 @@ import type { ProcessScanner } from '../../src/core/util/processes';
 export const noProcesses: ProcessScanner = {
   list: () => Promise.resolve([]),
   portOwners: () => Promise.resolve([]),
+  listening: () => Promise.resolve([]),
 };

@@ -22,6 +22,7 @@ import { killTree } from '../../util/kill-tree';
 import {
   descendants,
   leftoversText,
+  servingTasks,
   stopLeftovers,
   systemProcesses,
   type ProcessInfo,
@@ -680,6 +681,14 @@ class ClaudeSession implements AgentSession {
       graceMs: this.leftoverGraceMs,
       keepUnder: this.cliPid,
     });
+  }
+
+  async serving(): Promise<Set<string>> {
+    const pid = this.cliPid;
+    const tasks = this.mapper.background.filter((t) => t.command);
+    if (pid === undefined || !tasks.length || this.input.isClosed) return new Set();
+    const [list, listening] = await Promise.all([this.processes.list(), this.processes.listening()]);
+    return servingTasks(tasks, pid, list, new Set(listening));
   }
 
   /** What runs under the CLI (and the CLI itself, if asked); nothing if its pid isn't known. */

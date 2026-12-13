@@ -151,6 +151,8 @@ export interface AgentSession {
   stop(): Promise<void>; // graceful, then kill after timeout
   /** Stops the work it runs in the background, for engines that run any. */
   stopBackground?(): Promise<void>;
+  /** Which of its background tasks are servers (listening on a port), by id: nobody waits on those to end. */
+  serving?(): Promise<Set<string>>;
 }
 
 /**

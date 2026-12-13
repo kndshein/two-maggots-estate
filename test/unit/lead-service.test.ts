@@ -14,7 +14,7 @@ import type { Agent, Decision, IssueRef, MessageBody, NeedsYouItem, Room } from 
 import type { TimeKeeper } from '../../src/core/time/time-keeper';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
-import { FAKE_PROMPTS, FAKE_QUESTIONS, FAKE_REVIEWER, FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FAKE_QUESTIONS, FAKE_REVIEWER, FAKE_SERVER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 import { toolCall } from '../fakes/tool-call';
 import { fakeNameModel, madeUpName } from '../fakes/fake-names';
@@ -840,6 +840,35 @@ describe('LeadService (the majordomo’s tools)', () => {
       await until(() => transcript(pip.id).filter((b) => b.type === 'turn_end').length >= 2);
       await new Promise((r) => setTimeout(r, 60));
       expect(reportsFrom('Pip')).toHaveLength(1);
+    });
+
+    const nudges = (pip: Agent) =>
+      transcript(pip.id).filter((b) => b.type === 'user' && b.from === 'Two Maggots Estate');
+
+    it('a server isn’t waited on: once it’s found to be one, the task ends with the answer it gave, unnudged', async () => {
+      const { id, pip, session } = await start({ name: 'Pip', task: FAKE_PROMPTS.server });
+      expect(repos.delegations.get(id)?.status).toBe('running');
+      session.servers.add(FAKE_SERVER.id);
+      await agents.checkServing(pip.id);
+      await until(() => repos.delegations.get(id)?.status === 'done');
+      expect(repos.delegations.get(id)?.resultText).toContain('The dev server is up.');
+      await until(() => reportsFrom('Pip').length === 1);
+      expect(nudges(pip)).toHaveLength(0);
+      // Still running, for the person to try.
+      expect(agents.backgroundTasks(pip.id)).toEqual([FAKE_SERVER]);
+      expect(lead.longRunningWork()).toEqual([]);
+    });
+
+    it('work beside a server holds the task until it ends, and only that work is passed on', async () => {
+      const { id, pip, session } = await start({ name: 'Pip', task: FAKE_PROMPTS.serverAndReviewer });
+      session.servers.add(FAKE_SERVER.id);
+      await agents.checkServing(pip.id);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(repos.delegations.get(id)?.status).toBe('running');
+      session.finishBackground({ wake: false });
+      await until(() => repos.delegations.get(id)?.status === 'done');
+      expect(nudges(pip)).toHaveLength(1);
+      expect((nudges(pip)[0] as { text: string }).text).toContain(': No problems found.');
     });
 
     it('a stopped session takes its background work with it, and the task ends', async () => {

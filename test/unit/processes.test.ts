@@ -5,6 +5,7 @@ import {
   orphansUnder,
   parsePs,
   parseWindowsProcesses,
+  servingTasks,
   sameProcess,
   sharedScanner,
   stopLeftovers,
@@ -32,6 +33,7 @@ function machine(initial: ProcessInfo[]) {
       return Promise.resolve([...list]);
     },
     portOwners: () => Promise.resolve([]),
+    listening: () => Promise.resolve([]),
   };
   const kill = vi.fn((pid: number) => {
     const gone = new Set([pid, ...descendants(pid, list).map((d) => d.pid)]);
@@ -258,6 +260,7 @@ describe('a shared scanner', () => {
     const base: ProcessScanner = {
       list: () => new Promise((r) => results.push(r)),
       portOwners: () => Promise.resolve([]),
+      listening: () => Promise.resolve([]),
     };
     const shared = sharedScanner(base);
     const first = shared.list();
@@ -280,11 +283,47 @@ describe('a shared scanner', () => {
     const base: ProcessScanner = {
       list: () => (n++ === 0 ? Promise.reject(new Error('boom')) : Promise.resolve([p(1, 0, 'ok')])),
       portOwners: () => Promise.resolve([]),
+      listening: () => Promise.resolve([]),
     };
     const shared = sharedScanner(base);
     const first = shared.list();
     const second = shared.list();
     await expect(first).rejects.toThrow('boom');
     expect(await second).toHaveLength(1);
+  });
+});
+
+describe('servingTasks', () => {
+  const CLI = 100;
+  const list = [
+    p(CLI, 1, 'claude.exe'),
+    // Claude's shell around each command, quoted its own way.
+    p(200, CLI, `bash -c -l "eval 'npm run dev' < /dev/null"`),
+    p(201, 200, 'node vite.js'),
+    p(300, CLI, `bash -c -l "eval 'npm run build' < /dev/null"`),
+    p(400, CLI, `bash -c -l "eval 'npx vitest --ui' < /dev/null"`),
+    // The same command run by someone else: not this session's.
+    p(500, 1, `bash -c "npm run dev"`),
+    p(600, CLI, 'bash -c "ls"'),
+  ];
+  const tasks = [
+    { id: 'dev', command: 'npm run dev' },
+    { id: 'build', command: 'npm run build' },
+    { id: 'tests', command: 'npx vitest --ui' },
+    { id: 'short', command: 'ls' },
+    { id: 'agent' },
+  ];
+
+  it('finds the commands listening on a port, at any depth under the shell that runs them', () => {
+    expect(servingTasks(tasks, CLI, list, new Set([201]))).toEqual(new Set(['dev']));
+    expect(servingTasks(tasks, CLI, list, new Set([200]))).toEqual(new Set(['dev']));
+  });
+
+  it('never counts a test runner, a command too short to match, or one outside the session', () => {
+    expect(servingTasks(tasks, CLI, list, new Set([400, 600, 500]))).toEqual(new Set());
+  });
+
+  it('finds none when nothing listens', () => {
+    expect(servingTasks(tasks, CLI, list, new Set())).toEqual(new Set());
   });
 });

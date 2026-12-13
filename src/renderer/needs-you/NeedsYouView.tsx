@@ -12,6 +12,7 @@ import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
 import { awaitsMajordomo, useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
+import { useView } from '../store/view';
 import { decisionDraftKey, useDrafts } from '../store/drafts';
 import { summaryLine } from '../chat/report';
 import { saveSetting, useSettings } from '../store/settings';
@@ -249,6 +250,9 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
             </button>
           )
         )}
+        <button className="link" onClick={() => void timeUat(item.id)}>
+          Time UAT
+        </button>
         {(item.kind === 'done' || item.kind === 'error' || item.kind === 'decision') && (
           <button
             className="link"
@@ -261,6 +265,12 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
       </div>
     </li>
   );
+}
+
+/** Starts the UAT timer on what the card is about; with no issue to go on, the palette lists them to pick from. */
+async function timeUat(needsYouId: string): Promise<void> {
+  const started = await attempt(() => estate.invoke('time.uatStart', { needsYouId }));
+  if (started === null) useView.getState().setPalette(true, 'Time UAT');
 }
 
 export function NeedsYouView() {

@@ -37,6 +37,8 @@ export type AgentStatus =
 export interface BackgroundTask {
   id: string;
   description: string;
+  /** The shell command it runs, for a background command the main session started. */
+  command?: string;
 }
 
 /**

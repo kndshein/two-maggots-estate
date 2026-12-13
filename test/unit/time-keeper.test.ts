@@ -5,11 +5,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AgentManager } from '../../src/core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
-import { TimeKeeper } from '../../src/core/time/time-keeper';
+import { SAVE_EVERY_MS, TimeKeeper } from '../../src/core/time/time-keeper';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { AgentStatus } from '../../src/shared/agent-events';
-import type { Agent, IssueRef, MessageBody } from '../../src/shared/models';
-import { FAKE_PROMPTS, FakeEngine } from '../fakes/fake-engine';
+import { UAT_MAX_MS, type Agent, type IssueRef, type MessageBody } from '../../src/shared/models';
+import { FAKE_PROMPTS, FAKE_SERVER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
 const MIN = 60_000;
@@ -29,6 +29,7 @@ describe('time kept per issue', () => {
   let repos: Repos;
   let hub: EventHub;
   let agents: AgentManager;
+  let engine: FakeEngine;
   let time: TimeKeeper;
   let majordomo: Agent;
   let pip: Agent;
@@ -68,13 +69,14 @@ describe('time kept per issue', () => {
     mkdirSync(join(dir, 'garden'));
     repos = createRepos(openDatabase(':memory:'));
     hub = new EventHub();
+    engine = new FakeEngine();
     const rooms = new RoomRegistry(repos.rooms);
     const garden = rooms.createWorkspaceRoom({ path: join(dir, 'garden'), name: 'Garden' });
     agents = new AgentManager({
       repos,
       rooms,
       hub,
-      engines: { claude: new FakeEngine() },
+      engines: { claude: engine },
       loginStatus: () => ({ ok: true, detail: 'ok' }),
       leadDir: join(dir, 'majordomo'),
     });
@@ -95,7 +97,7 @@ describe('time kept per issue', () => {
     task(pip, ISSUE);
     status(pip, 'thinking');
     tick(20 * MIN);
-    expect(time.list()[0]).toMatchObject({ issue: ISSUE, growing: true });
+    expect(time.list()[0]).toMatchObject({ issue: ISSUE, growing: true, working: true });
     expect(minutes()).toBe(20);
     status(pip, 'waiting_permission');
     tick(30 * MIN); // Nobody answered for half an hour.
@@ -343,6 +345,19 @@ describe('time kept per issue', () => {
     expect(time.list()[0]?.growing).toBe(false);
   });
 
+  it('stops counting a worker’s background work once it’s found to be a server, which runs until stopped', async () => {
+    task(pip, ISSUE);
+    await agents.send(pip.id, FAKE_PROMPTS.server);
+    await until(() => repos.agents.get(pip.id)?.status === 'waiting_background');
+    tick(MIN); // Before the check finds it: counted, as nothing tells it apart yet.
+    engine.sessions.at(-1)!.servers.add(FAKE_SERVER.id);
+    await agents.checkServing(pip.id);
+    expect(repos.agents.get(pip.id)?.status).toBe('idle');
+    tick(60 * MIN);
+    expect(minutes()).toBe(1);
+    expect(time.list()[0]?.growing).toBe(false);
+  });
+
   it("never counts the majordomo's background work, so its next reply is only about its own issues", async () => {
     const marks = (id: string) => repos.issueTime.open(id).spans.length;
     const replies = () => repos.messages.list(majordomo.id).filter((m) => m.body.type === 'turn_end').length;
@@ -477,5 +492,172 @@ describe('time kept per issue', () => {
     tick(12 * MIN);
     time.close();
     expect(repos.issueTime.open(ISSUE.id).spans).toEqual([[now - 12 * MIN, now]]);
+  });
+
+  it("tags each row with who it's from, and joins a row only onto its own source's", () => {
+    task(pip, ISSUE);
+    status(pip, 'thinking');
+    time.setViewing(pip.id, true); // The person, in Pip's chat while it works.
+    tick(5 * MIN);
+    status(pip, 'idle');
+    const rows = () =>
+      repos.db.prepare('SELECT source, start_at, end_at FROM issue_time ORDER BY id').all() as Array<{
+        source: string;
+        start_at: number;
+        end_at: number;
+      }>;
+    expect(rows().map((r) => r.source)).toEqual(['agent', 'person']);
+    expect(minutes()).toBe(5); // Overlapping, they count once.
+  });
+
+  describe('the UAT timer', () => {
+    /** Save ticks every minute for `ms`, as the app's timer would while awake. */
+    const run = (ms: number) => {
+      for (let t = 0; t < ms; t += SAVE_EVERY_MS) {
+        tick(SAVE_EVERY_MS);
+        time.save();
+      }
+    };
+    const uatMinutes = (id = ISSUE.id) => (time.list().find((x) => x.issue.id === id)?.uatMs ?? 0) / MIN;
+
+    it('counts while it runs, with nothing else going on, and stops when asked', () => {
+      time.startUat(ISSUE);
+      expect(time.uat()).toEqual({ issue: ISSUE, startedAt: now });
+      // Growing from the start, and just after each save.
+      expect(time.list()[0]).toMatchObject({ growing: true, working: false });
+      run(25 * MIN); // No idle cutoff: nobody touched the app for 25 minutes.
+      expect(minutes()).toBe(25);
+      expect(time.list()[0]).toMatchObject({ growing: true });
+      tick(MIN / 2); // Not saved yet: still shows.
+      // Growing, but no agent is on it.
+      expect(time.list()[0]).toMatchObject({ growing: true, working: false });
+      expect(uatMinutes()).toBe(25.5);
+      time.stopUat();
+      expect(time.uat()).toBeNull();
+      tick(30 * MIN);
+      time.save();
+      expect(minutes()).toBe(25.5);
+    });
+
+    it('counts time overlapping an agent once, and says how much of it was UAT', () => {
+      task(pip, ISSUE);
+      status(pip, 'thinking');
+      time.startUat(ISSUE);
+      run(10 * MIN);
+      status(pip, 'idle');
+      run(5 * MIN);
+      time.stopUat();
+      expect(minutes()).toBe(15);
+      expect(uatMinutes()).toBe(15);
+    });
+
+    it('stops itself at its cap', () => {
+      time.startUat(ISSUE);
+      run(UAT_MAX_MS + 30 * MIN);
+      expect(time.uat()).toBeNull();
+      expect(minutes()).toBe(UAT_MAX_MS / MIN);
+    });
+
+    it('runs on one issue at a time: starting another stops the first', () => {
+      time.startUat(ISSUE);
+      run(10 * MIN);
+      time.startUat(OTHER);
+      run(5 * MIN);
+      expect(time.uat()?.issue).toEqual(OTHER);
+      expect(minutes(ISSUE.id)).toBe(10);
+      expect(minutes(OTHER.id)).toBe(5);
+    });
+
+    it('counts only up to the last save tick after the computer slept', () => {
+      time.startUat(ISSUE);
+      run(10 * MIN);
+      tick(8 * 60 * MIN); // Asleep overnight: no ticks, and suspend wasn't caught.
+      expect(minutes()).toBe(10); // Not shown growing meanwhile, either.
+      time.save();
+      expect(time.uat()).toBeNull();
+      expect(minutes()).toBe(10);
+      // Stop pressed after waking, before a tick: still only to the last tick.
+      time.startUat(ISSUE);
+      run(5 * MIN);
+      tick(30 * MIN);
+      time.stopUat();
+      expect(minutes()).toBe(15);
+    });
+
+    it('stops on suspend', () => {
+      time.startUat(ISSUE);
+      run(3 * MIN);
+      tick(MIN / 2);
+      time.suspend();
+      expect(time.uat()).toBeNull();
+      expect(minutes()).toBe(3.5);
+    });
+
+    it('after a crash, counts up to the last moment it was seen running', () => {
+      time.startUat(ISSUE);
+      run(7 * MIN);
+      tick((40 * SAVE_EVERY_MS) / 60); // Part of a minute more, never saved.
+      // The app dies without closing; it starts again an hour later.
+      tick(60 * MIN);
+      const again = new TimeKeeper({ repos, agents, hub, now: () => now });
+      expect(again.uat()).toBeNull();
+      expect(again.list().find((x) => x.issue.id === ISSUE.id)).toMatchObject({
+        trackedMs: 7 * MIN,
+        growing: false,
+      });
+      again.close();
+    });
+
+    it('stops with the app closing, counting up to then', () => {
+      time.startUat(ISSUE);
+      run(4 * MIN);
+      tick(MIN / 2);
+      time.close();
+      expect(repos.issueTime.uatTimer()).toBeNull();
+      expect(repos.issueTime.open(ISSUE.id).uatSpans).toEqual([[now - 4.5 * MIN, now]]);
+      time = new TimeKeeper({ repos, agents, hub, now: () => now }); // For afterEach.
+    });
+
+    it('on a done issue, starts its rework; marking the issue done stops it and logs its time', async () => {
+      time.startUat(ISSUE);
+      run(20 * MIN);
+      await time.done(ISSUE.id, 'majordomo');
+      expect(time.uat()).toBeNull();
+      expect(repos.issueTime.entries()[0]?.days).toEqual([{ date: '2026-12-03', hours: 0.33 }]);
+      expect(time.list()).toEqual([]);
+      tick(60 * MIN);
+      time.startUat(ISSUE); // Back to test it again: rework.
+      run(6 * MIN);
+      expect(minutes()).toBe(6);
+    });
+
+    it("starts from a Needs-you card: its decision's issue, else its agent's latest task's, else none", () => {
+      const decision = repos.needsYou.add(majordomo.id, {
+        kind: 'decision',
+        room: null,
+        question: 'Ship it?',
+        issue: OTHER,
+      });
+      expect(time.startUatFor(decision.id)).toEqual(OTHER);
+      expect(time.uat()?.issue).toEqual(OTHER);
+      task(pip, ISSUE);
+      const done = repos.needsYou.add(pip.id, { kind: 'done', summary: 'Built it' });
+      expect(time.startUatFor(done.id)).toEqual(ISSUE);
+      expect(time.uat()?.issue).toEqual(ISSUE);
+      const error = repos.needsYou.add(majordomo.id, { kind: 'error', message: 'Oops' });
+      expect(time.startUatFor(error.id)).toBeNull();
+      expect(time.uat()?.issue).toEqual(ISSUE); // Left running: the person picks one instead.
+      expect(() => time.startUatFor('missing')).toThrow(/No Needs-you item/);
+      expect(() => time.startUatOn('NOPE-1')).toThrow(/No issue/);
+    });
+
+    it('tells the window what it is doing', () => {
+      const seen: unknown[] = [];
+      const off = hub.subscribe((e) => e.type === 'time-changed' && seen.push(e.uat));
+      time.startUat(ISSUE);
+      time.stopUat();
+      off();
+      expect(seen).toEqual([{ issue: ISSUE, startedAt: now }, null]);
+    });
   });
 });

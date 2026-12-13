@@ -1,5 +1,6 @@
-// Work workers leave running in the background (a reviewer, a CI watch). Its
-// time counts toward the issue until it ends (see TimeKeeper), and nothing
+// Work workers leave running in the background (a reviewer, a CI watch) and
+// wait on: not servers, which run until stopped (AgentManager.awaitedBackground).
+// Its time counts toward the issue until it ends (see TimeKeeper), and nothing
 // stops it by itself: instead, every CHECK_EVERY_MS while it runs, it's checked
 // on, so the person and the majordomo can tell real work from stuck.
 
@@ -63,7 +64,7 @@ export class BackgroundWatch {
   private running(agentId: string): boolean {
     const { agents } = this.deps;
     const agent = agents.get(agentId);
-    return !!agent && agent.role !== 'lead' && agents.backgroundTasks(agentId).length > 0;
+    return !!agent && agent.role !== 'lead' && agents.awaitedBackground(agentId).length > 0;
   }
 
   private schedule(agentId: string, since: number, checks: number): void {
@@ -89,7 +90,7 @@ export class BackgroundWatch {
       agentId,
       since,
       runningMs: checks * this.every(),
-      tasks: this.deps.agents.backgroundTasks(agentId).map((t) => t.description),
+      tasks: this.deps.agents.awaitedBackground(agentId).map((t) => t.description),
     };
   }
 

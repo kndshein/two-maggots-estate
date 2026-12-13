@@ -10,6 +10,10 @@
 //   Their messages about the issue count too, from when they wrote them (a
 //   message that waited in the majordomo's queue counts from then), and so does
 //   their answer to a decision about it from Needs-you.
+// - The person's UAT timer counts while it runs (one at a time, on one issue),
+//   for testing done outside the app. It has no idle cutoff, but stops itself
+//   after UAT_MAX_MS, and on sleep or a crash counts only up to the last moment
+//   the app knew it was running.
 // - Gaps of over ten minutes without either don't count (see spans.ts).
 // - When the issue is done, its time goes to the majordomo to log, one Harvest
 //   entry per day. Work after that is rework: a new entry of its own.
@@ -18,7 +22,15 @@ import type { Repos } from '../db';
 import { APP_SENDER, type AgentManager } from '../agents/agent-manager';
 import type { EventHub } from '../events/event-hub';
 import type { AgentStatus } from '../../shared/agent-events';
-import type { IssueEntry, IssueRef, IssueTime, TimeHistory } from '../../shared/models';
+import {
+  UAT_MAX_MS,
+  type IssueEntry,
+  type IssueRef,
+  type IssueTime,
+  type TimeHistory,
+  type UatRun,
+  type UatTimer,
+} from '../../shared/models';
 import { byDay, dayOf, totalMs, type Span } from './spans';
 
 /** Statuses in which an agent is working: not starting a session, nor waiting on a permission prompt. */
@@ -69,6 +81,9 @@ export class TimeKeeper {
       this.leadInTurn = false;
       this.leadTurn.clear();
     });
+    // A timer left from a crash: its time is saved up to when it was last seen running.
+    const left = deps.repos.issueTime.uatTimer();
+    if (left) deps.repos.issueTime.stopUat(left.lastSeenAt);
     this.saver = setInterval(() => this.save(), SAVE_EVERY_MS);
     this.saver.unref?.();
   }
@@ -78,10 +93,86 @@ export class TimeKeeper {
     const now = this.now();
     for (const w of this.working.values()) {
       for (const [id, since] of w) {
-        this.deps.repos.issueTime.addActivity(id, since, now);
+        this.deps.repos.issueTime.addActivity(id, since, now, 'agent');
         w.set(id, now);
       }
     }
+    this.saveUat(now);
+  }
+
+  /** The UAT timer running, for the status bar. */
+  uat(): UatRun | null {
+    const t = this.deps.repos.issueTime.uatTimer();
+    const issue = t && this.deps.repos.issueTime.issue(t.issueId);
+    return t && issue
+      ? { issue: { id: issue.id, title: issue.title, url: issue.url }, startedAt: t.startedAt }
+      : null;
+  }
+
+  /** Starts the UAT timer on the issue, stopping any other: on a done issue, that's rework. */
+  startUat(issue: IssueRef): void {
+    const { issueTime } = this.deps.repos;
+    const now = this.now();
+    issueTime.upsertIssue(issue);
+    this.endUat(now);
+    issueTime.startUat(issue.id, now);
+    this.publish();
+  }
+
+  /**
+   * Starts the UAT timer on what a Needs-you card is about: its decision's
+   * issue, else its agent's latest task's. Null if that's none.
+   */
+  startUatFor(needsYouId: string): IssueRef | null {
+    const { repos } = this.deps;
+    const item = repos.needsYou.get(needsYouId);
+    if (!item) throw new Error(`No Needs-you item ${needsYouId}.`);
+    const issue =
+      (item.kind === 'decision' ? item.issue : undefined) ??
+      repos.delegations.list({ workerAgentId: item.agentId })[0]?.issue ??
+      null;
+    if (issue) this.startUat(issue);
+    return issue;
+  }
+
+  /** Starts the UAT timer on an issue the app knows. */
+  startUatOn(issueId: string): IssueRef {
+    const issue = this.deps.repos.issueTime.issue(issueId);
+    if (!issue) throw new Error(`No issue ${issueId}.`);
+    const ref = { id: issue.id, title: issue.title, url: issue.url };
+    this.startUat(ref);
+    return ref;
+  }
+
+  stopUat(): void {
+    if (this.endUat(this.now())) this.publish();
+  }
+
+  /**
+   * The computer is going to sleep: the timer stops, as sleep isn't testing
+   * (and a laptop closed overnight would otherwise count up to its cap).
+   */
+  suspend(): void {
+    this.stopUat();
+  }
+
+  /** Saves the UAT timer's time, or stops it if it outran its cap or the app stopped seeing it. */
+  private saveUat(now: number): void {
+    const t = this.deps.repos.issueTime.uatTimer();
+    if (!t) return;
+    const end = uatEnd(t, now);
+    if (end < now) {
+      this.deps.repos.issueTime.stopUat(end);
+      this.publish();
+    } else this.deps.repos.issueTime.uatSeen(now);
+  }
+
+  /** Stops the UAT timer, counting what `uatEnd` allows; says whether one ran. */
+  private endUat(now: number): boolean {
+    const t = this.deps.repos.issueTime.uatTimer();
+    if (!t) return false;
+    this.deps.repos.issueTime.stopUat(uatEnd(t, now));
+    return true;
   }
 
   /** Open issues and their time so far, for the Time tab and the chat header. */
@@ -89,13 +180,16 @@ export class TimeKeeper {
     const now = this.now();
     return this.deps.repos.issueTime.openIssues().map((issue) => {
       const open = this.deps.repos.issueTime.open(issue.id);
-      const live = this.liveSpans(issue.id, now);
+      const agents = this.agentSpans(issue.id, now);
+      const live = [...agents, ...this.liveUat(issue.id, now)];
       return {
         issue: { id: issue.id, title: issue.title, url: issue.url },
         trackedMs: totalMs([...open.spans, ...live]),
+        uatMs: totalMs([...open.uatSpans, ...this.liveUat(issue.id, now)]),
         adjustMs: open.adjustMs,
         asOf: now,
         growing: live.length > 0,
+        working: agents.length > 0,
         waiting: issue.waitingSince !== null,
       };
     });
@@ -140,7 +234,7 @@ export class TimeKeeper {
     let any = false;
     for (const id of issues) {
       if (!id || !open.has(id)) continue;
-      this.deps.repos.issueTime.addActivity(id, now, now);
+      this.deps.repos.issueTime.addActivity(id, now, now, 'person');
       any = true;
     }
     if (any) this.publish();
@@ -219,12 +313,14 @@ export class TimeKeeper {
     const issue = repos.issueTime.issue(issueId);
     if (!issue) throw new Error(`The app has no time for ${issueId}.`);
     const now = this.now();
+    // Its UAT timer's time goes in, and it stops: testing it is over.
+    if (repos.issueTime.uatTimer()?.issueId === issueId) this.endUat(now);
     // Agents still on it: their time so far goes in.
     const still: string[] = [];
     for (const [agentId, w] of this.working) {
       const since = w.get(issueId);
       if (since === undefined) continue;
-      repos.issueTime.addActivity(issueId, since, now);
+      repos.issueTime.addActivity(issueId, since, now, 'agent');
       w.delete(issueId);
       if (agents.get(agentId)?.role !== 'lead') still.push(agentId);
     }
@@ -249,7 +345,7 @@ export class TimeKeeper {
     // A worker that keeps going is reworking it. (The majordomo, logging it, isn't.)
     for (const agentId of still) {
       this.working.get(agentId)?.set(issueId, now);
-      repos.issueTime.addActivity(issueId, now, now);
+      repos.issueTime.addActivity(issueId, now, now, 'agent');
     }
     this.publish();
     const text = logText(issue, entry, by);
@@ -279,6 +375,7 @@ export class TimeKeeper {
   close(): void {
     clearInterval(this.saver);
     this.save();
+    this.endUat(this.now());
     this.working.clear();
     this.unsubscribe();
   }
@@ -310,19 +407,19 @@ export class TimeKeeper {
       const on = new Map(issues.filter((i): i is string => Boolean(i)).map((i) => [i, now]));
       this.working.set(agentId, on);
       // Opens a done issue again (rework), and shows it ticking.
-      for (const id of on.keys()) this.deps.repos.issueTime.addActivity(id, now, now);
+      for (const id of on.keys()) this.deps.repos.issueTime.addActivity(id, now, now, 'agent');
       if (on.size) this.publish();
       return;
     }
     if (!was) return;
     this.working.delete(agentId);
-    for (const [id, since] of was) this.deps.repos.issueTime.addActivity(id, since, now);
+    for (const [id, since] of was) this.deps.repos.issueTime.addActivity(id, since, now, 'agent');
     if (was.size) this.publish();
   }
 
   private activity(issueId: string | null, at: number, opts: { publish?: boolean } = {}): void {
     if (!issueId) return;
-    this.deps.repos.issueTime.addActivity(issueId, at, at);
+    this.deps.repos.issueTime.addActivity(issueId, at, at, 'person');
     if (opts.publish !== false) this.publish();
   }
 
@@ -343,19 +440,43 @@ export class TimeKeeper {
 
   /** Work under way on the issue, up to now. */
   private liveSpans(issueId: string, now: number): Span[] {
+    return [...this.agentSpans(issueId, now), ...this.liveUat(issueId, now)];
+  }
+
+  /** What agents working on it now have done since their last save. */
+  private agentSpans(issueId: string, now: number): Span[] {
     return [...this.working.values()].flatMap((w) => {
       const since = w.get(issueId);
       return since === undefined ? [] : [[since, now] as Span];
     });
   }
 
+  /** The UAT timer's time on the issue not saved yet, as `saveUat` will count it. */
+  private liveUat(issueId: string, now: number): Span[] {
+    const t = this.deps.repos.issueTime.uatTimer();
+    if (t?.issueId !== issueId) return [];
+    const end = uatEnd(t, now);
+    // Still running (not cut off by sleep or the cap): live even just after a save, so the time keeps growing.
+    return end === now || end > t.lastSeenAt ? [[t.lastSeenAt, end]] : [];
+  }
+
   private publish(): void {
-    this.deps.hub.publish({ type: 'time-changed', issues: this.list() });
+    this.deps.hub.publish({ type: 'time-changed', issues: this.list(), uat: this.uat() });
   }
 
   private now(): number {
     return (this.deps.now ?? Date.now)();
   }
+}
+
+/**
+ * How far a UAT timer counts, asked at `now`: up to its cap, and no further
+ * than it was last seen running if the save ticks stopped (asleep, or the app
+ * hung), as nothing after that is known real. Earlier than `now` means it's over.
+ */
+function uatEnd(t: UatTimer, now: number): number {
+  if (now - t.lastSeenAt > 2 * SAVE_EVERY_MS) return t.lastSeenAt;
+  return Math.min(now, t.startedAt + UAT_MAX_MS);
 }
 
 /** When the person wrote their latest message to the majordomo: before it was delivered, if it was queued. */

@@ -1,5 +1,6 @@
-// Looks at other processes on this machine: only when a port clashes and at
-// the cleanup moments, never on a timer.
+// Looks at other processes on this machine: when a port clashes, at the
+// cleanup moments, and a few times after an agent starts background work (to
+// tell a server from work it waits on); never on a timer.
 
 import { execFile } from 'node:child_process';
 import { agentWorktrees, type Agent } from '../../shared/models';
@@ -19,6 +20,8 @@ export interface ProcessScanner {
   list(): Promise<ProcessInfo[]>;
   /** Pids listening on this TCP port on this machine. */
   portOwners(port: number): Promise<number[]>;
+  /** Pids listening on any TCP port on this machine. */
+  listening(): Promise<number[]>;
 }
 
 const SCAN_TIMEOUT_MS = 15_000;
@@ -116,23 +119,64 @@ export const systemProcesses: ProcessScanner = {
     if (process.platform === 'win32') return windowsProcesses();
     return parsePs(await run('ps', PS_ARGS));
   },
-  async portOwners(port) {
-    const out =
-      process.platform === 'win32'
-        ? await powershell(
-            `Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess`,
-          )
-        : await run('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t']);
-    return [
-      ...new Set(
-        out
-          .split(/\s+/)
-          .map(Number)
-          .filter((n) => Number.isInteger(n) && n > 0),
-      ),
-    ];
-  },
+  portOwners: (port) => listeners(port),
+  listening: () => listeners(),
 };
+
+/** Pids listening on TCP: on `port`, or on any port. */
+async function listeners(port?: number): Promise<number[]> {
+  const out =
+    process.platform === 'win32'
+      ? await powershell(
+          `Get-NetTCPConnection -State Listen${port === undefined ? '' : ` -LocalPort ${port}`} -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess`,
+        )
+      : await run('lsof', ['-nP', port === undefined ? '-iTCP' : `-iTCP:${port}`, '-sTCP:LISTEN', '-t']);
+  return [
+    ...new Set(
+      out
+        .split(/\s+/)
+        .map(Number)
+        .filter((n) => Number.isInteger(n) && n > 0),
+    ),
+  ];
+}
+
+/**
+ * Test runners start servers of their own while they run, but the agent waits
+ * on their result: they're never servers.
+ */
+const TEST_RUNNER =
+  /\b(vitest|jest|playwright|cypress|mocha|pytest|karma)\b|\b(npm|pnpm|yarn|bun)\s+(run\s+)?test\b/i;
+
+/** A command line reduced to letters and digits: shells quote and escape a command differently. */
+const bare = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
+
+/**
+ * The background tasks that are servers: a command whose process (found under
+ * the session's CLI by its command line), or anything it started, listens on a
+ * TCP port. A server runs until stopped, so nobody waits on it to end.
+ */
+export function servingTasks(
+  tasks: ReadonlyArray<{ id: string; command?: string }>,
+  cliPid: number,
+  list: ProcessInfo[],
+  listening: ReadonlySet<number>,
+): Set<string> {
+  const under = descendants(cliPid, list);
+  const found = new Set<string>();
+  for (const t of tasks) {
+    const want = t.command && !TEST_RUNNER.test(t.command) ? bare(t.command) : '';
+    // Too short to tell apart from other command lines.
+    if (want.length < 4) continue;
+    const runs = under.filter((p) => bare(p.commandLine).includes(want));
+    const pids = new Set(runs.map((p) => p.pid));
+    // The topmost of them: what's under it is the command's too.
+    const tops = runs.filter((p) => !pids.has(p.ppid));
+    if (tops.some((p) => listening.has(p.pid) || descendants(p.pid, list).some((d) => listening.has(d.pid))))
+      found.add(t.id);
+  }
+  return found;
+}
 
 /** Every process started under `pid`, at any depth. */
 export function descendants(pid: number, list: ProcessInfo[]): ProcessInfo[] {
@@ -362,6 +406,7 @@ export function sharedScanner(scanner: ProcessScanner): ProcessScanner {
       return next;
     },
     portOwners: (port) => scanner.portOwners(port),
+    listening: () => scanner.listening(),
   };
 }
 
