@@ -31,8 +31,8 @@ export function summaryLine(text: string, max = 200): string {
 }
 
 /**
- * `nameClass`: the ME-93 lab's colour for who it's from. `from` left out: the ME-93 lab's
- * round six names the sender beside the report's tab instead (r6-name-tab).
+ * `nameClass` colours the sender's name by role. `from` is left out where the sender is
+ * named beside the report's tab instead.
  */
 export function Report({ from, text, nameClass }: { from?: string; text: string; nameClass?: string }) {
   const [open, setOpen] = useState(false);

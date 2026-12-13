@@ -1,0 +1,219 @@
+// A chat's header, in one row: the agent's name, its room and branch, then the
+// Chat | Terminal toggle, its permission mode and a ⋯ menu for the rest. The issue
+// it's on, with the time kept for it, is a row of its own under it.
+
+import type { PermissionMode } from '../../shared/agent-events';
+import type { Agent, IssueRef, IssueTime, Room } from '../../shared/models';
+import type { OpenTerminal } from '../../shared/ipc';
+import { formatMs, IssueLink, issueMs } from '../issue-time';
+import { Icon } from '../icons';
+import { Menu } from '../Menu';
+import { acronyms } from '../rooms/acronyms';
+import { switchDevServer } from '../rooms/RunningPanel';
+import { BUSY_STATUSES, ENGINE_LABEL, PERMISSION_LABEL, permissionShort, STATUS_LABEL } from '../status';
+import { estate } from '../estate';
+import { attempt } from '../store/app';
+import { useRooms } from '../store/rooms';
+import { archiveAgent, freshSession } from './agent-actions';
+import { nameClass } from './names';
+
+interface ChatHeaderProps {
+  agent: Agent;
+  room: Room | undefined;
+  issue: IssueRef | null;
+  issueTime: IssueTime | undefined;
+  now: number;
+  tab: 'chat' | 'terminal';
+  setTab(tab: 'chat' | 'terminal'): void;
+  terminal: OpenTerminal | undefined;
+  queued: number;
+  devServer: boolean;
+}
+
+/** The room in the header: as its acronym, the collapsed sidebar's, with the full name and path on hover. */
+function RoomName({ room }: { room: Room | undefined }) {
+  const short = useRooms((s) => (room ? acronyms(s.rooms).get(room.id) : undefined));
+  if (!room) return <span>Unknown room</span>;
+  return (
+    <span className="header-acro" title={`${room.name}\n${room.path}`}>
+      {short}
+    </span>
+  );
+}
+
+/**
+ * The agent's permission mode: the bar shows the chosen mode short and only as wide as
+ * that, with the full names in the list. A native select is as wide
+ * as its longest option and shows the option's own text, so the short name is drawn
+ * over an invisible select that still takes the clicks and keys.
+ */
+function ModeSelect({ agent }: { agent: Agent }) {
+  const mode = agent.permissionMode;
+  const select = (
+    <select
+      aria-label="Permissions"
+      title={`How it asks before using tools: ${PERMISSION_LABEL[mode]}`}
+      value={mode}
+      onChange={(e) =>
+        void attempt(() =>
+          estate.invoke('agents.setPermissionMode', { id: agent.id, mode: e.target.value as PermissionMode }),
+        )
+      }
+    >
+      {(Object.keys(PERMISSION_LABEL) as PermissionMode[]).map((m) => (
+        <option key={m} value={m}>
+          {PERMISSION_LABEL[m]}
+        </option>
+      ))}
+    </select>
+  );
+  return (
+    <span className="fit-select">
+      <span className="fit-select-face" aria-hidden>
+        {permissionShort(mode)}
+        <Icon name="down" />
+      </span>
+      {select}
+    </span>
+  );
+}
+
+export function ChatHeader(p: ChatHeaderProps) {
+  const { agent, room, issue, issueTime, now, tab, setTab, terminal } = p;
+  const isLead = agent.role === 'lead';
+  const busy = BUSY_STATUSES.includes(agent.status);
+  const status = terminal ? 'In the terminal' : STATUS_LABEL[agent.status];
+  const closeTerminal = () => {
+    if (terminal) void attempt(() => estate.invoke('terminal.close', { id: terminal.id }));
+    setTab('chat');
+  };
+  return (
+    <>
+      <header className="chat-header agent-header">
+        <h2 className="header-name">
+          {/* The majordomo's status colours its crown, in the dot's place. */}
+          <span
+            className={`${isLead ? 'crown' : 'dot'} status-${agent.status}`}
+            title={status}
+            aria-label={status}
+            role="img"
+          />
+          <span className={nameClass(agent.role)}>{agent.name}</span>
+        </h2>
+        <div className="header-details">
+          {isLead ? <span>Hands your goals to the agents</span> : <RoomName room={room} />}
+          {agent.engine !== 'claude' && <span className="engine-tag">{ENGINE_LABEL[agent.engine]}</span>}
+          {agent.branch && (
+            <code className="branch" title={agent.worktreePath ?? undefined}>
+              {agent.branch}
+            </code>
+          )}
+        </div>
+        <div className="chat-actions">
+          {!isLead && (
+            <div className="seg" role="tablist">
+              <button
+                role="tab"
+                aria-selected={tab === 'chat'}
+                className={tab === 'chat' ? 'on' : ''}
+                onClick={() => setTab('chat')}
+              >
+                Chat
+              </button>
+              <button
+                role="tab"
+                aria-selected={tab === 'terminal'}
+                className={tab === 'terminal' ? 'on' : ''}
+                onClick={() => setTab('terminal')}
+              >
+                Terminal{terminal ? ' ●' : ''}
+              </button>
+              {terminal && (
+                <button
+                  className="seg-close"
+                  data-intent="danger"
+                  title="Close the terminal"
+                  aria-label="Close the terminal"
+                  onClick={closeTerminal}
+                >
+                  <Icon name="close" />
+                </button>
+              )}
+            </div>
+          )}
+          <ModeSelect agent={agent} />
+          <Menu>
+            {(close) => (
+              <>
+                {busy && !terminal && (
+                  <button
+                    role="menuitem"
+                    className="menu-danger"
+                    onClick={() => (
+                      void attempt(() => estate.invoke('agents.interrupt', { id: agent.id })),
+                      close()
+                    )}
+                  >
+                    Interrupt
+                  </button>
+                )}
+                {isLead && (
+                  <button
+                    role="menuitem"
+                    disabled={busy || p.queued > 0}
+                    title={
+                      busy || p.queued > 0
+                        ? 'Wait for it to finish replying (and its queue to empty), or interrupt it'
+                        : undefined
+                    }
+                    onClick={() => (void freshSession(agent), close())}
+                  >
+                    New session
+                  </button>
+                )}
+                {!isLead && agent.worktreePath && !p.devServer && (
+                  <button role="menuitem" onClick={() => (void switchDevServer(agent.id), close())}>
+                    Start dev server
+                  </button>
+                )}
+                {agent.repoWorktrees.length > 0 && (
+                  <div className="menu-info">
+                    Repo worktrees:{' '}
+                    {agent.repoWorktrees.map((w, i) => (
+                      <span key={w.path}>
+                        {i > 0 && ', '}
+                        <code title={w.path}>{w.repo.split(/[\\/]/).pop()}</code>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {!isLead && (
+                  <button
+                    role="menuitem"
+                    className="menu-danger"
+                    disabled={Boolean(terminal) || busy}
+                    title={busy ? 'Wait for it to finish, or interrupt it, to archive it' : undefined}
+                    onClick={() => (void archiveAgent(agent), close())}
+                  >
+                    Archive
+                  </button>
+                )}
+              </>
+            )}
+          </Menu>
+        </div>
+      </header>
+      {issue && (
+        <div className="issue-bar">
+          <IssueLink issue={issue} />
+          {issueTime && (
+            <span className="issue-bar-time" title="Time kept for this issue, not yet logged">
+              {issueTime.growing ? '● ' : ''}
+              {formatMs(issueMs(issueTime, Math.max(now, issueTime.asOf)))}
+            </span>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
