@@ -10,6 +10,9 @@ describe('what an agent waits on', () => {
   let checks: number[];
   let waits: Waits;
   let start: number;
+  /** A check that finds the dev server, listening since then. */
+  const found = (since: number, id = 'dev') =>
+    waits.found('a', new Map([[id, since]]), Date.now(), Date.now());
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -35,7 +38,7 @@ describe('what an agent waits on', () => {
     expect(checks).toEqual([]);
     waits.update('a', [review, dev], false);
     vi.advanceTimersByTime(0);
-    expect(waits.found('a', new Map([['dev', 0]]), Date.now())).toEqual([]);
+    expect(found(0)).toEqual([]);
     vi.advanceTimersByTime(60 * MIN);
     expect(checks).toHaveLength(1);
     waits.update('b', [build], false);
@@ -57,18 +60,70 @@ describe('what an agent waits on', () => {
     vi.advanceTimersByTime(8 * MIN);
     waits.update('a', [dev], false); // The build ends.
     vi.advanceTimersByTime(4 * MIN);
-    const found = waits.found('a', new Map([['dev', start + 2 * MIN]]), Date.now());
-    expect(found).toEqual([[start + 8 * MIN, start + 12 * MIN]]);
+    expect(found(start + 2 * MIN)).toEqual([[start + 8 * MIN, start + 12 * MIN]]);
     // Once only.
-    expect(waits.found('a', new Map([['dev', start + 2 * MIN]]), Date.now())).toBeNull();
+    expect(found(start + 2 * MIN)).toBeNull();
   });
 
   it('a server that stopped doesn’t come back as one when a new command takes its id', () => {
     waits.update('a', [dev], false);
-    waits.found('a', new Map([['dev', 0]]), Date.now());
+    found(0);
     waits.update('a', [], false);
     expect(waits.isServer('a', 'dev')).toBe(false);
     waits.update('a', [dev], false);
     expect(waits.isServer('a', 'dev')).toBe(false);
+  });
+
+  describe('a background subagent that waits on a command', () => {
+    const on = (...waitsOn: Array<typeof dev>) => ({ ...review, waitsOn });
+
+    it('counts as that command while it does, and as itself before and after', () => {
+      waits.update('a', [review], false);
+      vi.advanceTimersByTime(5 * MIN);
+      waits.update('a', [on(dev)], false);
+      expect(waits.background('a')).toEqual([on(dev)]);
+      expect(waits.backgroundWorks('a')).toBe(true); // Not known to be a server yet.
+      vi.advanceTimersByTime(14_000);
+      expect(checks).toEqual([]); // As most commands end within seconds.
+      vi.advanceTimersByTime(10 * MIN - 14_000);
+      expect(checks[0]).toBe(5 * MIN + 15_000);
+      expect(found(start + 7 * MIN)).toEqual([[start + 7 * MIN, start + 15 * MIN]]);
+      expect(waits.backgroundWorks('a')).toBe(false);
+      expect(waits.isServer('a', 'review')).toBe(false); // It goes on once its command is cut off.
+      waits.update('a', [review], false);
+      expect(waits.backgroundWorks('a')).toBe(true);
+    });
+
+    it('keeps the time of other work, and of itself, off what its server takes away', () => {
+      waits.update('a', [on(dev)], false);
+      vi.advanceTimersByTime(4 * MIN);
+      waits.update('a', [on(dev), build], false);
+      vi.advanceTimersByTime(4 * MIN);
+      waits.update('a', [on(dev)], false);
+      vi.advanceTimersByTime(4 * MIN);
+      expect(found(start + MIN)).toEqual([
+        [start + MIN, start + 4 * MIN],
+        [start + 8 * MIN, start + 12 * MIN],
+      ]);
+    });
+
+    it('is free of a server moved to the background, which stays one', () => {
+      waits.update('a', [on(dev)], false);
+      vi.advanceTimersByTime(2 * MIN);
+      found(start);
+      waits.update('a', [review, { ...dev, id: 'task-1', heldAs: 'dev' }], false);
+      expect(waits.isServer('a', 'task-1')).toBe(true);
+      expect(waits.backgroundWorks('a')).toBe(true);
+    });
+  });
+
+  it('keeps when it waited on work whose id came back, until no command beside it can be a server', () => {
+    waits.update('a', [dev, review], false);
+    vi.advanceTimersByTime(3 * MIN);
+    waits.update('a', [dev], false);
+    vi.advanceTimersByTime(3 * MIN);
+    waits.update('a', [dev, review], false);
+    vi.advanceTimersByTime(3 * MIN);
+    expect(found(start)).toEqual([[start + 3 * MIN, start + 6 * MIN]]);
   });
 });

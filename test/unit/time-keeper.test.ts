@@ -19,7 +19,7 @@ import {
   type MessageBody,
   type Panel,
 } from '../../src/shared/models';
-import { FAKE_PROMPTS, FAKE_SERVER, FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FAKE_REVIEWER, FAKE_SERVER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
 const MIN = 60_000;
@@ -44,6 +44,9 @@ describe('time kept per issue', () => {
   let majordomo: Agent;
   let pip: Agent;
   let now: number;
+  /** The clock moves a millisecond each time it's read. */
+  let running: boolean;
+  const clock = () => (running ? now++ : now);
   let turnEnd: Array<Parameters<AgentManager['onTurnEnd']>[0]>;
 
   const tick = (ms: number) => (now += ms);
@@ -92,18 +95,19 @@ describe('time kept per issue', () => {
       engines: { claude: engine },
       loginStatus: () => ({ ok: true, detail: 'ok' }),
       leadDir: join(dir, 'majordomo'),
-      now: () => now,
+      now: clock,
     });
     majordomo = agents.ensureLead();
     pip = await agents.create({ roomId: garden.id, name: 'Pip' });
     now = new Date(2026, 11, 3, 10).getTime();
+    running = false;
     turnEnd = [];
     const onTurnEnd = agents.onTurnEnd.bind(agents);
     agents.onTurnEnd = (listener) => {
       turnEnd.push(listener);
       onTurnEnd(listener);
     };
-    time = new TimeKeeper({ repos, agents, hub, now: () => now });
+    time = new TimeKeeper({ repos, agents, hub, now: clock });
   });
 
   afterEach(async () => {
@@ -298,7 +302,8 @@ describe('time kept per issue', () => {
 
   it('done twice at once logs once, though it looks for servers in between', async () => {
     task(pip, ISSUE);
-    status(pip, 'waiting_background');
+    await agents.send(pip.id, FAKE_PROMPTS.background);
+    await until(() => repos.agents.get(pip.id)?.status === 'waiting_background');
     tick(30 * MIN);
     const said = await Promise.all([time.done(ISSUE.id, 'person'), time.done(ISSUE.id, 'majordomo')]);
     expect(said[0]).toMatch(/0\.5 h/);
@@ -484,6 +489,46 @@ describe('time kept per issue', () => {
       await until(() => agents.backgroundTasks(pip.id).length === 1 && agents.turnDoes(pip.id) === 'works');
       expect(agents.isServer(pip.id, 'task-1')).toBe(true);
       expect(agents.awaitedBackground(pip.id)).toEqual([]);
+    });
+
+    it('a background subagent sits on stop counting, though the task stays open for it', async () => {
+      task(pip, ISSUE);
+      await agents.send(pip.id, FAKE_PROMPTS.background);
+      await until(() => repos.agents.get(pip.id)?.status === 'waiting_background');
+      const session = engine.sessions.at(-1)!;
+      const start = now;
+      tick(10 * MIN);
+      session.runInBackground([{ ...FAKE_REVIEWER, waitsOn: [HELD] }]);
+      await until(() => Boolean(agents.backgroundTasks(pip.id)[0]?.waitsOn));
+      tick(10 * MIN);
+      expect(minutes()).toBe(20); // A long command is work.
+      session.servers.set(HELD.id, start + 12 * MIN);
+      await agents.checkServing(pip.id);
+      expect(minutes()).toBe(12);
+      expect(time.list()[0]?.growing).toBe(false);
+      expect(agents.isWaiting(pip.id)).toBe(true);
+      tick(10 * MIN);
+      expect(minutes()).toBe(12);
+      // Its command was cut off: it goes on.
+      session.runInBackground([FAKE_REVIEWER]);
+      await until(() => agents.backgroundWorks(pip.id));
+      expect(time.list()[0]?.growing).toBe(true);
+      tick(20 * MIN);
+      expect(minutes()).toBe(32);
+    });
+
+    it('leave nothing behind, however the clock moves while they’re taken off', async () => {
+      const session = await waitsOn(FAKE_PROMPTS.server);
+      tick(20 * MIN);
+      time.save();
+      const rows = () =>
+        repos.db.prepare('SELECT COUNT(*) FROM issue_time WHERE waiting_agent IS NOT NULL').pluck().get();
+      expect(rows()).toBe(1);
+      session.servers.set(FAKE_SERVER.id, 0);
+      running = true;
+      await agents.checkServing(pip.id);
+      running = false;
+      expect(rows()).toBe(0);
     });
 
     it('are looked for as the issue is done, before its time is logged', async () => {

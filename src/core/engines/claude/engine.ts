@@ -685,7 +685,10 @@ class ClaudeSession implements AgentSession {
 
   async serving(): Promise<Map<string, number>> {
     const pid = this.cliPid;
-    const tasks = [...this.mapper.background, ...this.mapper.holding].filter((t) => t.command);
+    const { background, holding } = this.mapper;
+    const tasks = [...background, ...background.flatMap((t) => t.waitsOn ?? []), ...holding].filter(
+      (t) => t.command,
+    );
     if (pid === undefined || !tasks.length || this.input.isClosed) return new Map();
     const [list, listening] = await Promise.all([this.processes.list(), this.processes.listening()]);
     // The CLI itself runs: without it, the scan failed.

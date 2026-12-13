@@ -316,7 +316,7 @@ export class AgentManager {
   private promptListeners: Array<(p: OpenPermission) => void> = [];
   private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
   private backgroundListeners: Array<(agentId: string) => void> = [];
-  private waitListeners: Array<(agentId: string, serverTime: Span[]) => void> = [];
+  private waitListeners: Array<(agentId: string, serverTime: Span[], now: number) => void> = [];
   private stoppingListeners: Array<(agentId: string, stopping: Promise<void>) => void> = [];
   private sessionErrorListeners: Array<(agentId: string, message: string) => void> = [];
   /** The work each agent's session runs in the background and the commands holding its turn, servers told apart. */
@@ -424,11 +424,12 @@ export class AgentManager {
   }
 
   /**
-   * Calls `listener` when what an agent's turn waits on changes (turnDoes), or
-   * a server is found among what it waited on: `serverTime` is when it waited
-   * on nothing else since that started listening, which isn't work.
+   * Calls `listener` when what an agent waits on changes (turnDoes,
+   * backgroundWorks), or a server is found among what it waited on:
+   * `serverTime` is when it waited on nothing else since that started
+   * listening, up to `now`, which isn't work.
    */
-  onWaitChange(listener: (agentId: string, serverTime: Span[]) => void): void {
+  onWaitChange(listener: (agentId: string, serverTime: Span[], now: number) => void): void {
     this.waitListeners.push(listener);
   }
 
@@ -725,7 +726,16 @@ export class AgentManager {
   turnDoes(agentId: string): 'works' | 'waits' | null {
     const held = this.waits.heldBy(agentId);
     if (!held) return 'works';
-    return held === 'commands' || this.awaitedBackground(agentId).length ? 'waits' : null;
+    return held === 'commands' || this.backgroundWorks(agentId) ? 'waits' : null;
+  }
+
+  /**
+   * Whether any background work it waits on gets anywhere now. A subagent
+   * sitting on a server of its own doesn't, so that isn't time, but it's still
+   * awaited: it goes on once its command is cut off or moved to the background.
+   */
+  backgroundWorks(agentId: string): boolean {
+    return this.waits.backgroundWorks(agentId);
   }
 
   /** Whether that task of its is a server (see awaitedBackground). */
@@ -747,9 +757,11 @@ export class AgentManager {
       return; // The next check may see it.
     }
     if (this.live.get(agentId) !== live) return;
-    const serverTime = this.waits.found(agentId, found, at);
+    // One moment for all of it: what's taken off ends where the time counted does.
+    const now = this.now();
+    const serverTime = this.waits.found(agentId, found, at, now);
     if (!serverTime) return;
-    callEach(this.waitListeners, agentId, serverTime);
+    callEach(this.waitListeners, agentId, serverTime, now);
     this.syncWaiting(agentId);
     this.emitBackground(agentId);
   }
@@ -1976,12 +1988,13 @@ export class AgentManager {
       case 'background': {
         this.waits.update(agentId, event.tasks, false);
         this.syncWaiting(agentId);
+        callEach(this.waitListeners, agentId, [], this.now());
         this.emitBackground(agentId);
         break;
       }
       case 'holding':
         this.waits.update(agentId, event.commands, true);
-        callEach(this.waitListeners, agentId, []);
+        callEach(this.waitListeners, agentId, [], this.now());
         break;
       case 'background_done': {
         // A server stopping isn't work it waited on ending: nothing to pick up about. It stays

@@ -41,6 +41,8 @@ export interface BackgroundTask {
   command?: string;
   /** For a command that held the turn before it was moved to the background: its id then. */
   heldAs?: string;
+  /** For a subagent: the shell commands it waits on now, when it does nothing else. */
+  waitsOn?: BackgroundTask[];
 }
 
 /**

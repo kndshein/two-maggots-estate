@@ -1,6 +1,7 @@
 // Claude wire format → AgentEvent. The only place (with engine.ts) that knows
 // the Agent SDK's message shapes.
 
+import { isDeepStrictEqual } from 'node:util';
 import type { ModelUsage, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import {
   DEFAULT_PERMISSION_MODE,
@@ -95,10 +96,10 @@ export class ClaudeEventMapper {
   private unreported = new Set<string>();
   /**
    * Shell commands the session or its subagents run, by tool call, and the
-   * tool call each task came from: what a task runs, to tell a server from
-   * work it waits on. Foreground ones too, as one that runs long is moved to
-   * the background. Kept small: entries go once their task leaves the list
-   * (or a foreground one ends), and only the newest are kept of the rest.
+   * tool call each task came from, a subagent's too: what a task runs, to tell
+   * a server from work it waits on. Foreground ones too, as one that runs long
+   * is moved to the background. Kept small: entries go once their task leaves
+   * the list (or a foreground one ends), and only the newest are kept of the rest.
    */
   private commands = new Map<string, { text: string; foreground: boolean }>();
   private taskCalls = new Map<string, string>();
@@ -152,34 +153,34 @@ export class ClaudeEventMapper {
         }
         if (msg.subtype === 'background_tasks_changed') {
           const live = new Set(msg.tasks.map((t) => t.task_id));
-          // Only what was listed: a foreground command has a task too, and may be listed later.
+          // Only what was listed: foreground work has a task too, and may be listed later.
           for (const t of this.background) if (!live.has(t.id)) this.forgetTask(t.id);
           // Ambient tasks (watchers the CLI starts itself) aren't work the agent waits on.
           this.background = msg.tasks
             .filter((t) => !t.ambient)
-            .map((t) => ({ id: t.task_id, description: t.description, ...this.commandOf(t.task_id) }));
+            .map((t) => ({ id: t.task_id, description: t.description }));
           for (const t of this.background) {
             this.unreported.add(t.id);
-            // Moved to the background: the turn no longer waits on it.
-            if (t.heldAs !== undefined) this.open.delete(t.heldAs);
+            // Moved to the background: what made the call no longer waits on it.
+            const call = this.taskCalls.get(t.id);
+            if (call !== undefined) this.open.delete(call);
           }
+          this.background = this.background.map((t) => this.described(t));
           // The list first: it ties the command to the one that held the turn.
           return [{ kind: 'background', tasks: [...this.background] }, ...this.checkHolding()];
         }
         if (msg.subtype === 'task_started') {
-          if (msg.tool_use_id === undefined || !this.commands.has(msg.tool_use_id)) return [];
+          if (msg.tool_use_id === undefined) return [];
           this.taskCalls.set(msg.task_id, msg.tool_use_id);
           // A task that starts in the background is usually listed before this comes.
-          const listed = this.background.find((t) => t.id === msg.task_id);
-          if (!listed || listed.command) return [];
-          this.background = this.background.map((t) =>
-            t === listed ? { ...t, ...this.commandOf(t.id) } : t,
-          );
-          return [{ kind: 'background', tasks: [...this.background] }];
+          return this.checkBackground();
         }
         if (msg.subtype === 'task_notification') {
           // Foreground commands and subagents report their end too: only background work counts.
-          if (!this.unreported.delete(msg.task_id)) return [];
+          if (!this.unreported.delete(msg.task_id)) {
+            if (!this.background.some((t) => t.id === msg.task_id)) this.forgetTask(msg.task_id);
+            return [];
+          }
           return [{ kind: 'background_done', taskId: msg.task_id, status: msg.status, summary: msg.summary }];
         }
         return [];
@@ -323,7 +324,7 @@ export class ClaudeEventMapper {
         this.callStarted(block.id, block.name, block.input, msg.parent_tool_use_id);
     }
     // Subagent (Task tool) chatter stays inside the Task tool card.
-    if (msg.parent_tool_use_id !== null) return this.checkHolding();
+    if (msg.parent_tool_use_id !== null) return this.checkWaits();
     // A turn Claude starts by itself may open with this (an API error, with no
     // stream event before it): it's working, so an error here is the turn's.
     const out: AgentEvent[] = this.status === 'idle' ? this.setStatus('thinking') : [];
@@ -335,7 +336,7 @@ export class ClaudeEventMapper {
         out.push({ kind: 'tool_start', toolUseId: block.id, tool: block.name, input: block.input });
       }
     }
-    out.push(...this.checkHolding());
+    out.push(...this.checkWaits());
     if (msg.error) {
       if (msg.error === 'rate_limit') this.limited = true;
       out.push({ kind: 'error', message: assistantErrorText(msg.error) });
@@ -377,39 +378,69 @@ export class ClaudeEventMapper {
     return command ? { command: command.text, ...(command.foreground ? { heldAs: call } : {}) } : {};
   }
 
-  /** Whether the turn waits on the call, rather than on none (a background subagent's). */
-  private inTurn(parent: string | null): boolean {
-    if (parent === null) return true;
-    const call = this.open.get(parent);
-    return call !== undefined && this.inTurn(call.parent);
+  /**
+   * What waits on a call made in `parent`: the turn (null), or a background
+   * subagent, by the call that started it, which ended as it went to the background.
+   */
+  private waiter(parent: string | null): string | null {
+    const call = parent === null ? undefined : this.open.get(parent);
+    return call ? this.waiter(call.parent) : parent;
   }
 
   /**
-   * Says when what the turn waits on changed. It waits on commands alone when
-   * every call under way is one, or a subagent's call with only those under it
-   * (a subagent with none under way is working).
+   * The commands the turn (null) or a background subagent waits on, if they're
+   * all it does: when every call under way is one, or a subagent's call with
+   * only those under it (a subagent with none under way is working).
    */
-  private checkHolding(): AgentEvent[] {
-    const calls = [...this.open].filter(([, c]) => this.inTurn(c.parent));
+  private waitsOn(waiter: string | null): BackgroundTask[] {
+    const calls = [...this.open].filter(([, c]) => this.waiter(c.parent) === waiter);
     const parents = new Set(calls.map(([, c]) => c.parent));
     const leaves = calls.filter(([id]) => !parents.has(id));
-    const held = leaves.every(([, c]) => c.command !== undefined) ? leaves : [];
-    if (held.length === this.holding.length && held.every(([id], i) => id === this.holding[i]?.id)) return [];
-    this.holding = held.map(([id, c]) => ({ id, description: c.command ?? '', command: c.command }));
-    return [{ kind: 'holding', commands: [...this.holding] }];
+    if (!leaves.every(([, c]) => c.command !== undefined)) return [];
+    return leaves.map(([id, c]) => ({ id, description: c.command ?? '', command: c.command }));
+  }
+
+  /** Says when what the turn waits on changed. */
+  private checkHolding(): AgentEvent[] {
+    const held = this.waitsOn(null);
+    if (isDeepStrictEqual(held, this.holding)) return [];
+    this.holding = held;
+    return [{ kind: 'holding', commands: [...held] }];
+  }
+
+  /** The listed task with what's known of it now: its command, or what it waits on, for a subagent. */
+  private described({ id, description }: BackgroundTask): BackgroundTask {
+    const call = this.taskCalls.get(id);
+    const waitsOn = call === undefined ? [] : this.waitsOn(call);
+    return { id, description, ...this.commandOf(id), ...(waitsOn.length ? { waitsOn } : {}) };
+  }
+
+  /** Says when what's known of the background work changed, its list being the same. */
+  private checkBackground(): AgentEvent[] {
+    const tasks = this.background.map((t) => this.described(t));
+    if (isDeepStrictEqual(tasks, this.background)) return [];
+    this.background = tasks;
+    return [{ kind: 'background', tasks: [...tasks] }];
+  }
+
+  private checkWaits(): AgentEvent[] {
+    return [...this.checkBackground(), ...this.checkHolding()];
   }
 
   private forgetTask(taskId: string): void {
     const call = this.taskCalls.get(taskId);
     this.taskCalls.delete(taskId);
-    if (call !== undefined) this.commands.delete(call);
+    if (call === undefined) return;
+    this.commands.delete(call);
+    // A subagent's calls cut off with it may get no result.
+    for (const [id] of [...this.open].filter(([, c]) => this.waiter(c.parent) === call)) this.open.delete(id);
   }
 
   private mapUser(msg: Extract<SDKMessage, { type: 'user' }>): AgentEvent[] {
     const content = msg.message.content;
     if (typeof content === 'string') return [];
     for (const block of content) if (block.type === 'tool_result') this.callEnded(block.tool_use_id);
-    const out = this.checkHolding();
+    const out = this.checkWaits();
     if (msg.parent_tool_use_id !== null) return out;
     let ended = false;
     for (const block of content) {
@@ -443,7 +474,7 @@ export class ClaudeEventMapper {
     }
     out.push(...this.tokens(msg));
     // A call cut off with the turn may get no result.
-    for (const [id] of [...this.open].filter(([, c]) => this.inTurn(c.parent))) this.callEnded(id);
+    for (const [id] of [...this.open].filter(([, c]) => this.waiter(c.parent) === null)) this.callEnded(id);
     if (interrupted) {
       // Background work outlives an interrupt; the app stops it task by task (AgentManager.interrupt).
       out.push({ kind: 'turn_end', result: 'interrupted' });

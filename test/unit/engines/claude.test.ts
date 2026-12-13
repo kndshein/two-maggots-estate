@@ -364,10 +364,68 @@ describe('ClaudeEventMapper', () => {
       ]);
       mapper.map(result('s1', 'a1'));
       expect(held(mapper)).toEqual([]);
+    });
+
+    it('says what a background subagent waits on with the subagent, not as the turn’s', () => {
+      const mapper = new ClaudeEventMapper();
+      const agent = { id: 't1', description: 't1' };
+      const listed = (...waitsOn: Array<{ id: string; command: string }>) => ({
+        kind: 'background',
+        tasks: [
+          waitsOn.length
+            ? { ...agent, waitsOn: waitsOn.map((c) => ({ ...c, description: c.command })) }
+            : agent,
+        ],
+      });
+      mapper.map(call('a1', 'Agent', { prompt: 'Review', run_in_background: true }));
+      expect(mapper.map(tasks('t1'))).toEqual([listed()]);
+      expect(mapper.map(started('t1', 'a1'))).toEqual([]);
       mapper.map(result('a1'));
-      // A background subagent's: the turn doesn't wait on it.
-      mapper.map(call('s2', 'Bash', { command: 'npm start' }, 'a1'));
+      const server = { id: 's1', command: 'npm start' };
+      expect(mapper.map(call('s1', 'Bash', { command: 'npm start' }, 'a1'))).toEqual([listed(server)]);
       expect(held(mapper)).toEqual([]);
+      // The turn's own command is the turn's alone.
+      mapper.map(call('c1', 'Bash', { command: 'npm test' }));
+      expect(held(mapper)).toEqual(['c1']);
+      // Doing something else beside it, it's working.
+      expect(mapper.map(call('s2', 'Read', { file_path: 'a' }, 'a1'))).toEqual([listed()]);
+      expect(mapper.map(result('s2', 'a1'))).toEqual([listed(server)]);
+      // The turn ending cuts off its own calls only.
+      const end = mapper.map(
+        m({ type: 'result', ...base, subtype: 'success', is_error: false, result: 'Started' }),
+      );
+      expect(end).toContainEqual({
+        kind: 'turn_end',
+        result: 'success',
+        text: 'Started',
+        background: listed(server).tasks,
+      });
+      // Run long, its command goes to the background, beside it.
+      mapper.map(started('t2', 's1'));
+      expect(mapper.map(tasks('t1', 't2'))).toEqual([
+        {
+          kind: 'background',
+          tasks: [agent, { id: 't2', description: 't2', command: 'npm start', heldAs: 's1' }],
+        },
+      ]);
+    });
+
+    it('follows a subagent moved to the background with the command it waits on', () => {
+      const mapper = new ClaudeEventMapper();
+      mapper.map(call('a1', 'Agent', { prompt: 'Review' }));
+      mapper.map(started('t1', 'a1'));
+      mapper.map(call('s1', 'Bash', { command: 'npm start' }, 'a1'));
+      expect(held(mapper)).toEqual(['s1']);
+      const s1 = { id: 's1', description: 'npm start', command: 'npm start' };
+      expect(mapper.map(tasks('t1'))).toEqual([
+        { kind: 'background', tasks: [{ id: 't1', description: 't1', waitsOn: [s1] }] },
+        { kind: 'holding', commands: [] },
+      ]);
+      // Stopped, its calls get no results; started again (under the same call), it's working.
+      mapper.map(tasks());
+      mapper.map(tasks('t1'));
+      mapper.map(started('t1', 'a1'));
+      expect(mapper.background).toEqual([{ id: 't1', description: 't1' }]);
     });
 
     it('is over with the turn, after the turn is said to be idle', () => {

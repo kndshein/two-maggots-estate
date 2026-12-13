@@ -140,14 +140,14 @@ export class TimeKeeper {
       this.person.settle();
       this.publish();
     });
-    deps.agents.onWaitChange((agentId, serverTime) => {
+    deps.agents.onWaitChange((agentId, serverTime, now) => {
       if (serverTime.length) {
         // Its time up to now has to be there to come off.
-        this.save();
+        this.save(now);
         deps.repos.issueTime.removeWaiting(agentId, serverTime);
       }
       const status = this.statuses.get(agentId);
-      if (status) this.status(agentId, status);
+      if (status) this.status(agentId, status, now);
       if (serverTime.length) this.publish();
     });
     // A timer left from a crash: its time is saved up to when it was last seen running.
@@ -158,8 +158,7 @@ export class TimeKeeper {
   }
 
   /** Saves agents' work so far; each picks up from now (the spans join up again). */
-  save(): void {
-    const now = this.now();
+  save(now = this.now()): void {
     for (const [agentId, { on }] of this.working) {
       for (const id of on.keys()) {
         this.count(agentId, id, now);
@@ -854,11 +853,14 @@ export class TimeKeeper {
     if (WORKING.has(status)) return this.deps.agents.turnDoes(agent.id);
     // Not the majordomo's: its time is per reply, for the issues that reply is about. Counted past the
     // reply's end, those would keep counting while it moved on to others.
-    return status === 'waiting_background' && agent.role !== 'lead' ? 'waits' : null;
+    return status === 'waiting_background' &&
+      agent.role !== 'lead' &&
+      this.deps.agents.backgroundWorks(agent.id)
+      ? 'waits'
+      : null;
   }
 
-  private status(agentId: string, status: AgentStatus): void {
-    const now = this.now();
+  private status(agentId: string, status: AgentStatus, now = this.now()): void {
     this.statuses.set(agentId, status);
     const was = this.working.get(agentId);
     const agent = this.deps.agents.get(agentId);
