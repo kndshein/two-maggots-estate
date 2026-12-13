@@ -205,6 +205,10 @@ export function createApp(opts: {
     autoStart: () => settings.get('rooms.autoStartQueued'),
     longRunningChanged: () => hub.publish({ type: 'long-running-changed', work: lead.longRunningWork() }),
     limits: (engine) => loginBoard.get(engine)?.limits ?? [],
+    // Made further down: only called once hand-outs start, after setup.
+    priority: (issueId) => linear.priority(issueId),
+    knownPriority: (issueId) => linear.knownPriority(issueId),
+    urgentHelpers: () => settings.get('rooms.urgentHelpers'),
   });
   /**
    * Issues in flight, a queue, or space for one may have changed: the window
@@ -218,11 +222,13 @@ export function createApp(opts: {
     // Whatever kept a due paused task waiting (a terminal, an archive, a used-up limit) may have cleared.
     lead.resumePaused();
     lead.announceFreeSlots();
+    // A helper's issue may be done or released, or the helper free now.
+    lead.retireHelpers();
   }
   hub.subscribe((e) => {
-    // A limit, a room, an agent (archived, say), an engine's sign-in (checked after startup) or a terminal (its agent can't take work while open) changed.
+    // A limit (or whether urgent work may bring in a helper), a room, an agent (archived, say), an engine's sign-in (checked after startup) or a terminal (its agent can't take work while open) changed.
     if (
-      (e.type === 'settings-changed' && e.key === 'rooms.issueLimit') ||
+      (e.type === 'settings-changed' && (e.key === 'rooms.issueLimit' || e.key === 'rooms.urgentHelpers')) ||
       e.type === 'rooms-changed' ||
       e.type === 'agents-changed' ||
       e.type === 'login-changed' ||

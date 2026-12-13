@@ -112,6 +112,14 @@ export function ChatHeader(p: ChatHeaderProps) {
         <div className="header-details">
           {isLead ? <span>Hands your goals to the agents</span> : <RoomName room={room} />}
           {agent.engine !== 'claude' && <span className="engine-tag">{ENGINE_LABEL[agent.engine]}</span>}
+          {agent.helperFor && (
+            <span
+              className="engine-tag"
+              title="Brought in for urgent work: archived once the issue is done or released"
+            >
+              Helper for {agent.helperFor}
+            </span>
+          )}
           {agent.branch && (
             <code className="branch" title={agent.worktreePath ?? undefined}>
               {agent.branch}

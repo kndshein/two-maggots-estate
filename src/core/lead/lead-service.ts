@@ -19,18 +19,26 @@
 // in flight there always go through. Once there's space, queued work starts on
 // its own if the person's setting says so (rooms.autoStartQueued); otherwise
 // the majordomo is told (announceFreeSlots), asks the person, and starts it
-// (start_queued) only if they say yes.
+// (start_queued) only if they say yes. A plan or work on an issue that's Urgent
+// in Linear (deps.priority) skips the room's limit and its queue, but never an
+// engine's cap.
 //
 // Each room keeps a crew (crewSize): a Claude agent per issue it may have in
 // flight, and one Antigravity agent. A task for a room and no particular agent
 // goes to a free crew agent (crewAgent); a new one is made only while the crew
-// is short, and with none free it's refused (or waits in the queue).
+// is short, and with none free it's refused (or waits in the queue). For an
+// urgent issue, a helper agent is made outside the crew instead (if the
+// person's setting allows: rooms.urgentHelpers); it takes tasks on that issue
+// only, and is archived once the issue is done or released (retireHelpers).
 //
 // Plan first, then work (the person's way of working): `plan` asks a Claude
 // and an Antigravity agent for a plan each; the majordomo compares them for the
 // person. Work goes only to Claude agents, and only once the person has
-// replied after a plan (or for a short, direct command). Antigravity only plans
-// and researches.
+// replied after the issue's latest plan (planChosen), to its planner or another
+// agent (or for a short, direct command). Antigravity only plans and
+// researches. The person can approve an issue's later steps (merge, release)
+// ahead: decided records that (issue_approvals), and list_rooms shows it, so
+// the majordomo goes on without asking again.
 
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -53,8 +61,10 @@ import { agentUncommitted, currentBranch, readableRepoWorktrees, uncommittedFile
 import {
   inFlightKey,
   agentWorktrees,
+  APPROVAL_STEPS,
   MAX_FAILURES_IN_A_ROW,
   type Agent,
+  type ApprovalStep,
   type ChatMessage,
   type Decision,
   type Delegation,
@@ -117,6 +127,11 @@ const REPORTED_AS: Record<EndedStatus, string> = {
 export const RESUME_RETRY_MS = 30 * 60_000;
 /** setTimeout's longest wait: a later resume is waited for in steps. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** Linear's priority for Urgent. */
+const URGENT_PRIORITY = 1;
+/** How a step of an issue is named, in the person's words or the decision's question, to be approved. */
+const STEP_NAMED: Record<ApprovalStep, RegExp> = { merge: /\bmerg/i, release: /\brelease/i };
 
 /** How long the engine's error says until its limit resets ("Resets in 41h36m"), in ms. */
 export function resetsIn(text: string): number | undefined {
@@ -246,6 +261,12 @@ interface ReadChatArgs {
 // Only if it hasn't started: rework after issue_done, or the person's own status, mustn't go back.
 const startsNow = (issue: IssueRef) =>
   `${issue.id} starts now: if it hasn't started in Linear (unstarted or backlog), set it to its team's started status.`;
+/** The `making` key of a helper being made for the issue (startMaking). */
+const helperKey = (room: Room, engine: EngineId, issue: IssueRef) =>
+  `${room.id}:${engine}:helper:${issue.id}`;
+
+const overLimit = (room: Room, issue: IssueRef) =>
+  `Started over ${room.name}'s limit on issues in flight: ${issue.id} is Urgent in Linear. Tell the person.`;
 
 interface DelegateArgs {
   task: string;
@@ -273,17 +294,21 @@ interface CheckOpts {
   call?: ToolCall;
   /** A plan's planner, got before any was asked (askAll): used instead of finding one. */
   planner?: CrewPick;
+  /** Its issue is Urgent in Linear: it skips the room's limit and queue, and may bring in a helper. */
+  urgent?: boolean;
 }
 
 /**
  * Who does a task for a room (crewAgent): a free agent of its crew, claimed,
  * or a new one, counted toward the crew until `making` is called, and its
- * name if already held.
+ * name if already held. `helper`: the new one is a helper for that urgent
+ * issue, outside the crew (counted as that issue's helper until `making` is called).
  */
 interface CrewPick {
   agent?: Agent;
   making?: () => void;
   held?: HeldName;
+  helper?: string;
 }
 
 interface Checked {
@@ -301,6 +326,8 @@ interface Checked {
   counted: { room: Room; key: string; draft?: string; link?: string } | null;
   /** Queue it instead: the room is full, or other queued work there could start first. */
   wait: 'full' | 'behind' | null;
+  /** It goes over the room's limit, being urgent. */
+  over: boolean;
   /** It puts its issue in flight in the room, so the issue starts in Linear. */
   starts: boolean;
 }
@@ -346,6 +373,14 @@ export class LeadService {
   private announced = new Map<string, Set<string>>();
   /** Queued work being started: a second Start mustn't run it twice. */
   private starting = new Set<string>();
+  /**
+   * Helpers being archived (retireHelpers); ones that couldn't be, not tried
+   * again until a turn of theirs ends (they may have committed); and ones the
+   * majordomo was told were kept, once.
+   */
+  private retiring = new Set<string>();
+  private keptHelpers = new Set<string>();
+  private toldKept = new Set<string>();
   /**
    * By agent: a task whose agent ended its turn with work still running in the
    * background (or just ended there). It stays open until a turn ends with
@@ -420,6 +455,12 @@ export class LeadService {
       longRunningChanged?: () => void;
       /** The engine's usage limits as last reported (the status bar's), for when a paused task carries on. */
       limits?: (engine: EngineId) => UsageLimit[];
+      /** The issue's priority in Linear (1: Urgent), or null when Linear can't say. */
+      priority?: (issueId: string) => Promise<number | null>;
+      /** The issue's priority as Linear last told it, without asking, for checks that can't wait (blockedBy). */
+      knownPriority?: (issueId: string) => number | null;
+      /** A helper agent is brought in for urgent work when the crew has none free (the person's setting). */
+      urgentHelpers?: () => boolean;
       /** Tests shorten these. */
       checkEveryMs?: number;
       wakeMs?: number;
@@ -432,6 +473,7 @@ export class LeadService {
       everyMs: () => this.checkEveryMs(),
     });
     deps.agents.onTurnEnd((agentId, result) => {
+      this.keptHelpers.delete(agentId);
       this.turnEnded(agentId, result);
       // Before queued work: a paused task waiting on its agent or its engine's cap goes first.
       this.resumePaused();
@@ -455,7 +497,7 @@ export class LeadService {
       {
         name: 'list_rooms',
         description:
-          'Lists the rooms: each is a git repo or a workspace folder, with the agents in it, the issues in flight there (inFlight: each from its first plan or work there until issue_done or release_issue, and plans with no issue yet), its limit on them (limit, null for none) and how many wait in its queue (queued).',
+          'Lists the rooms: each is a git repo or a workspace folder, with the agents in it (helpers: each helper agent brought in for an urgent issue, and that issue), the issues in flight there (inFlight: each from its first plan or work there until issue_done or release_issue, and plans with no issue yet), the later steps of each the person has approved ahead (approved: like {"GRN-42": ["merge"]}; see decided), its limit on them (limit, null for none) and how many wait in its queue (queued).',
         input: {},
         run: async () => json(this.listRooms()),
       },
@@ -469,7 +511,7 @@ export class LeadService {
       {
         name: 'start_queued',
         description:
-          "Starts queued work now, as it was handed out: a queued plan asks for plans as plan does, anything else hands it out as delegate does. Only when the person says so in chat. It refuses while the room is full, unless force is set: only when the person asks in chat to start it anyway, over the room's limit (never over an engine's cap). Replies as plan or delegate would.",
+          "Starts queued work now, as it was handed out: a queued plan asks for plans as plan does, anything else hands it out as delegate does. Only when the person says so in chat. It refuses while the room is full, unless force is set (only when the person asks in chat to start it anyway, over the room's limit, never over an engine's cap) or its issue is Urgent in Linear. Replies as plan or delegate would.",
         input: {
           queuedId: z.string().min(1).max(100).describe('From list_queue.'),
           force: z
@@ -528,7 +570,7 @@ export class LeadService {
       {
         name: 'plan',
         description:
-          "Asks for plans before any work: a Claude agent and an Antigravity agent in `room` each plan the task separately: free agents of the room's crew (see delegate). You get one message when both are in; compare them for the person. Nothing is changed while planning. Planning starts the issue: it counts toward the room's limit on issues in flight from now (both planners as one), and so does a plan with no issue until work on it names one. A plan on a new issue (or with no issue) for a room that's full is queued instead: the reply says so.",
+          "Asks for plans before any work: a Claude agent and an Antigravity agent in `room` each plan the task separately: free agents of the room's crew (see delegate). You get one message when both are in; compare them for the person. Nothing is changed while planning. Planning starts the issue: it counts toward the room's limit on issues in flight from now (both planners as one), and so does a plan with no issue until work on it names one. A plan on a new issue (or with no issue) for a room that's full is queued instead, unless the issue is Urgent in Linear: the reply says which.",
         input: {
           task: z.string().min(1).max(20_000).describe('What to plan, with enough context to do it alone.'),
           room: z.string().max(200).describe('Room id or name.'),
@@ -539,7 +581,7 @@ export class LeadService {
       {
         name: 'delegate',
         description:
-          "Hands a task to an agent. `phase: 'ask'` asks it a question about its room, to answer without changing anything (any engine, no issue; never counted toward a room's limit or queued). `phase: 'plan'` asks it to plan (any engine), or asks the agent that planned a question about its plan: it joins that plan. `phase: 'work'` (the default) has it do the work: Claude agents only, and only after the person has replied to a plan from that agent, or with `direct: true` for a short, direct command from the person. Give `agent` to use an existing one in its own room, or just `room` to have the app pick a free agent of that room's crew: one already on the issue's branch or that worked on the issue first. Each room keeps a crew of a Claude agent per issue it may have in flight and one Antigravity agent; the app makes a new one only while the crew is short, and refuses if none is free: wait, or ask the person whether to add one. Pass `name` (with `room`) to make a new agent anyway: only when the person asks for one. Agents stay in the room they were created in and never move: for another room, use an agent there or create one, and put what it needs to know in `task` (read_chat shows what was said in another agent's chat). Returns a delegation id. You get a message when the agent finishes. A plan or work on a new issue (or a plan with no issue) for a room that's full (its limit on issues in flight) is queued instead: the reply says so. A plan with no issue to an agent whose last plan had none counts as that plan; once the person replied to it, name the issue on the follow-up plan or work, and it counts as that issue from then.",
+          "Hands a task to an agent. `phase: 'ask'` asks it a question about its room, to answer without changing anything (any engine, no issue; never counted toward a room's limit or queued). `phase: 'plan'` asks it to plan (any engine), or asks the agent that planned a question about its plan: it joins that plan. `phase: 'work'` (the default) has it do the work: Claude agents only, and only after the person has replied to the issue's latest plan (for work with no issue, the agent's own latest plan), or with `direct: true` for a short, direct command from the person. Any Claude agent in the room may do it: the agent that planned it has the plan, so give it that one (or just `room`, which picks it first) if it's free; any other needs the chosen plan in full in `task`. Give `agent` to use an existing one in its own room, or just `room` to have the app pick a free agent of that room's crew: one already on the issue's branch or that worked on the issue first. Each room keeps a crew of a Claude agent per issue it may have in flight and one Antigravity agent; the app makes a new one only while the crew is short, and refuses if none is free: wait, or ask the person whether to add one. For an issue that's Urgent in Linear it brings in a helper agent instead, outside the crew (if the person's setting allows): it takes tasks on that issue only, and is archived once the issue is done or released. Pass `name` (with `room`) to make a new agent anyway: only when the person asks for one. Agents stay in the room they were created in and never move: for another room, use an agent there or create one, and put what it needs to know in `task` (read_chat shows what was said in another agent's chat). Returns a delegation id. You get a message when the agent finishes. A plan or work on a new issue (or a plan with no issue) for a room that's full (its limit on issues in flight) is queued instead, unless the issue is Urgent in Linear (never over an engine's cap, though): the reply says which. A plan with no issue to an agent whose last plan had none counts as that plan; once the person replied to it, name the issue on the follow-up plan or work, and it counts as that issue from then.",
         input: {
           task: z.string().min(1).max(20_000).describe('What to do, with enough context to do it alone.'),
           room: z.string().max(200).optional().describe('Room id or name.'),
@@ -969,10 +1011,17 @@ export class LeadService {
       {
         name: 'decided',
         description:
-          "Closes decisions (list_decisions) the person has made, in chat or from Needs-you. Never from your own judgment. However the person answers is up to them: work out which open decisions their words settle. One message may settle several (across rooms), part of one, or none: close only those it settles, all with one call if one quote settles them, and leave the rest open. quote: the person's own words, word for word, from one message they wrote you (or one ask_papa answer) after the reply that asked it ended, that make the decision (not the app's note of which decision an answer is to). An answer from a Needs-you card answers that card's decision only: it can't close another.",
+          "Closes decisions (list_decisions) the person has made, in chat or from Needs-you. Never from your own judgment. However the person answers is up to them: work out which open decisions their words settle. One message may settle several (across rooms), part of one, or none: close only those it settles, all with one call if one quote settles them, and leave the rest open. quote: the person's own words, word for word, from one message they wrote you (or one ask_papa answer) after the reply that asked it ended, that make the decision (not the app's note of which decision an answer is to). An answer from a Needs-you card answers that card's decision only: it can't close another. approves: the later steps of each decision's issue the person approved ahead with these words (like \"merge it when CI passes\"), each named in the quote or the decision's question; each decision needs an issue in flight (tell_papa's issueId). list_rooms shows them until the issue is done or released: go ahead with those steps without asking again.",
         input: {
           decisionIds: z.array(z.string().min(1).max(100)).min(1).max(20),
           quote: z.string().min(1).max(2_000).describe("The person's words that decide them, word for word."),
+          approves: z
+            .array(z.enum(APPROVAL_STEPS))
+            .max(APPROVAL_STEPS.length)
+            .optional()
+            .describe(
+              "Steps of the decisions' issues the person approved ahead, only when their words say so.",
+            ),
         },
         run: async (a, call) => {
           const lead = this.deps.agents.lead();
@@ -988,6 +1037,25 @@ export class LeadService {
           const roomIds = [...new Set(ds.flatMap((d) => (d.room ? [d.room.id] : [])))];
           if (roomIds.length) call.about({ roomIds });
           const quote = String(a.quote);
+          const approves = [...new Set((a.approves as ApprovalStep[] | undefined) ?? [])];
+          if (approves.length) {
+            // Approvals are listed only while the issue is in flight in its room (list_rooms), from when it started.
+            const bare = ds.find((d) => !d.issue || !d.room || !this.inFlightIn(d.room.id).has(d.issue.id));
+            if (bare)
+              throw new Error(
+                `"${clip(bare.question, 120)}" isn't about an issue in flight, so it can't approve its steps: leave out approves, or ask again with tell_papa's issueId. Nothing was closed.`,
+              );
+            // Only a sanity check that the words are about that step: the majordomo still reads them.
+            for (const d of ds) {
+              const unnamed = approves.filter(
+                (s) => !STEP_NAMED[s].test(quote) && !STEP_NAMED[s].test(d.question),
+              );
+              if (unnamed.length)
+                throw new Error(
+                  `Neither the person's words nor "${clip(d.question, 120)}" name ${unnamed.join(' or ')}: only approve what they approved. Nothing was closed.`,
+                );
+            }
+          }
           const theirs = this.theirMessages(lead.id);
           const at = (m: ChatMessage) => (m.body as { queuedAt?: number }).queuedAt ?? m.createdAt;
           const answers = (m: ChatMessage) => (m.body as { answering?: string }).answering;
@@ -1008,10 +1076,25 @@ export class LeadService {
                 : `The person didn't write "${clip(quote.trim(), 200)}" to you, word for word, since you asked "${clip(d.question, 120)}": it still waits on them. Nothing was closed.`,
             );
           });
+          // Before closing: the approval holds even if closing fails partway.
+          if (approves.length)
+            this.deps.repos.approvals.add(
+              found.flatMap(({ d, m }) =>
+                approves.map((step) => ({
+                  step,
+                  decisionId: d.id,
+                  messageId: m.id,
+                })),
+              ),
+              Date.now(),
+            );
           decisions.decided(ids);
           // Their message was about each decision's issue (one answered from Needs-you counted already).
           for (const { d, m } of found) if (d.issue && !answers(m)) this.deps.time?.about(d.issue, at(m));
-          return `Closed: ${ds.map((d) => `"${clip(d.question, 120)}"`).join(', ')}.`;
+          const ok = approves.length
+            ? ` The person approved ${approves.join(' and ')} for ${[...new Set(ds.map((d) => (d.issue as IssueRef).id))].join(', ')}: go ahead with ${approves.length === 1 ? 'it' : 'them'} when the time comes, without asking again.`
+            : '';
+          return `Closed: ${ds.map((d) => `"${clip(d.question, 120)}"`).join(', ')}.${ok}`;
         },
       },
     ];
@@ -1168,18 +1251,36 @@ export class LeadService {
     const load = this.roomLoad();
     return this.deps.rooms.list().map((r) => {
       const l = load.find((x) => x.roomId === r.id);
+      const here = workers.filter((a) => a.roomId === r.id);
+      const helpers = Object.fromEntries(here.flatMap((a) => (a.helperFor ? [[a.name, a.helperFor]] : [])));
+      const approved = this.approvedIn(l?.inFlight ?? []);
       return {
         id: r.id,
         name: r.name,
         kind: r.kind,
         path: r.path,
         repos: r.repos,
-        agents: workers.filter((a) => a.roomId === r.id).map((a) => a.name),
+        agents: here.map((a) => a.name),
+        ...(Object.keys(helpers).length ? { helpers } : {}),
         inFlight: l?.inFlight.map((f) => this.flightName(f)) ?? [],
+        ...(Object.keys(approved).length ? { approved } : {}),
         limit: l?.limit ?? null,
         queued: l?.queue.length ?? 0,
       };
     });
+  }
+
+  /** By issue in flight, the later steps the person approved ahead since it was first handed out (decided). */
+  private approvedIn(inFlight: InFlightIssue[]): Record<string, ApprovalStep[]> {
+    return Object.fromEntries(
+      inFlight.flatMap((f) => {
+        if (!f.issue) return [];
+        const steps = [
+          ...new Set(this.deps.repos.approvals.list(f.issue.id, f.roomId, f.since).map((x) => x.step)),
+        ];
+        return steps.length ? [[f.issue.id, steps]] : [];
+      }),
+    );
   }
 
   /** Each room's issues in flight against its limit, and its queue. */
@@ -1546,7 +1647,13 @@ export class LeadService {
 
     const rooms = this.roomLoad().map((l) => {
       const room = this.deps.rooms.get(l.roomId);
-      const flying = l.inFlight.map((f) => this.flightName(f)).join(', ');
+      const approved = this.approvedIn(l.inFlight);
+      const flying = l.inFlight
+        .map((f) => {
+          const steps = f.issue && approved[f.issue.id];
+          return `${this.flightName(f)}${steps ? ` [${steps.join(' and ')} approved ahead]` : ''}`;
+        })
+        .join(', ');
       return `${room?.name ?? '?'}: ${l.inFlight.length}${l.limit === null ? '' : `/${l.limit}`} in flight${flying ? ` (${flying})` : ''}${l.queue.length ? `, ${l.queue.length} queued` : ''}`;
     });
     if (rooms.length) lines.push(`Rooms: ${rooms.join('; ')}.`);
@@ -1639,7 +1746,8 @@ export class LeadService {
    * `delegate`, and starting queued work: that keeps the goal it was handed out
    * under, isn't queued again, and with `anyway` goes over the room's limit.
    */
-  private async dispatch(args: DelegateArgs, opts: CheckOpts): Promise<string> {
+  private async dispatch(args: DelegateArgs, given: CheckOpts): Promise<string> {
+    const opts = { ...given, urgent: given.urgent ?? (await this.urgent(args.issue)) };
     // Checked and reserved with no await between: a second delegate can't slip in.
     const ok = this.vet(args, opts);
     const { counted } = ok;
@@ -1676,15 +1784,18 @@ export class LeadService {
       // For the room, not an agent: a free one of its crew (claimed), else a new one while it's short.
       // What it counts as stays a new task's (countedAs without it): it was picked, not asked for.
       let held: HeldName | undefined;
+      let helper: string | undefined;
       if (!existing && !name) {
         ({
           agent: existing,
           making,
           held,
+          helper,
         } = opts.planner ??
         (await this.crewAgent(ok.room as Room, ok.engine, {
           issue: args.issue,
           work: ok.phase === 'work',
+          urgent: opts.urgent,
         })));
         // A planner picked before the plan's other waits: it may have been given something since, or archived.
         const picked = opts.planner?.agent;
@@ -1696,7 +1807,14 @@ export class LeadService {
         }
         this.checkGoalAgents(ok.goalId, existing, opts.queued?.id);
       }
-      return await this.handOver(args, { ...ok, existing, held, queued: opts.queued, call: opts.call });
+      return await this.handOver(args, {
+        ...ok,
+        existing,
+        held,
+        helper,
+        queued: opts.queued,
+        call: opts.call,
+      });
     } finally {
       // A plan's planner is the plan's to let go (askAll): another hand-out may claim it after this one.
       if (existing && existing !== opts.planner?.agent) this.claimed.delete(existing.id);
@@ -1798,9 +1916,9 @@ export class LeadService {
           `Work goes to Claude agents only; ${existing?.name ?? 'Antigravity'} only plans and researches. Hand the work to the Claude agent that planned it.`,
         );
       }
-      if (!args.direct && !(existing && this.planChosen(lead.id, existing.id, args.issue))) {
+      if (!args.direct && !this.planChosen(lead.id, args.issue, existing, room)) {
         throw new Error(
-          'Work starts only once the person has seen a plan and replied: use plan first, report back, then hand the work to the Claude agent that planned it after they answer. For a short, direct command from the person, pass direct: true.',
+          `Work starts only once the person has seen a plan and replied (${args.issue ? `to ${args.issue.id}'s latest plan, by any agent of the room` : "to that agent's latest plan"}): use plan first, report back, then hand out the work after they answer, to the Claude agent that planned it if it's free (any other needs the chosen plan in full). For a short, direct command from the person, pass direct: true.`,
         );
       }
     }
@@ -1810,8 +1928,12 @@ export class LeadService {
     // Running delegations per engine, up to its cap: a full Claude doesn't stop Antigravity planning.
     const cap = agents.cap(engine);
     if (this.tasksOut(engine) >= cap) {
+      const urgent =
+        opts.urgent && args.issue
+          ? `${args.issue.id} is Urgent in Linear, which takes it over a room's limit but never an engine's cap, so it waits on that: `
+          : '';
       throw new Error(
-        `${cap} ${this.engineName(engine)} task${cap === 1 ? ' is' : 's are'} already out. Wait for one to finish (you'll get a message), or cancel one.`,
+        `${urgent}${cap} ${this.engineName(engine)} task${cap === 1 ? ' is' : 's are'} already out. Wait for one to finish (you'll get a message), or cancel one.`,
       );
     }
 
@@ -1824,14 +1946,20 @@ export class LeadService {
           `${existing.name}'s session is open in the terminal. Wait until the person closes it.`,
         );
       }
-      // A plan for another issue would become its latest plan, so its queued work couldn't
-      // start (planChosen). One on the queued issue itself is refused by roomWait, as it would start it counting.
+      // The agent is kept for its queued work: a plan for another issue would replace its latest plan,
+      // which queued work planned as a draft (no issue) starts on (planChosen). A plan on the queued
+      // issue itself is left to roomWait, which refuses it: it would start the issue counting.
       const waiting =
         phase === 'plan' &&
         repos.workQueue.list().find((q) => agentOf(q) === existing.id && q.args.issue?.id !== args.issue?.id);
       if (waiting) {
         throw new Error(
           `${existing.name} has ${this.queuedName(waiting, false, 'queued work on ')}: ask another agent, or drop that first (drop_queued).`,
+        );
+      }
+      if (existing.helperFor && (phase === 'ask' || args.issue?.id !== existing.helperFor)) {
+        throw new Error(
+          `${existing.name} is a helper brought in for ${existing.helperFor}: it takes plans and work on that issue only, and is archived once it's done or released. Use another agent.`,
         );
       }
       if (this.blocked(existing.id)) {
@@ -1866,9 +1994,10 @@ export class LeadService {
 
     // The limit on issues in flight in the room, last.
     const counted = this.countedAs(args, phase, existing ? agents.roomOf(existing) : room, existing, lead);
-    const wait = counted ? this.roomWait(counted, args.issue, opts) : null;
+    const waits = counted ? this.roomWait(counted, args.issue, opts) : null;
     const starts = this.starts(counted?.room, args.issue);
-    return { phase, engine, lead, room, existing, goalId, counted, wait, starts };
+    const wait = waits === 'over' ? null : waits;
+    return { phase, engine, lead, room, existing, goalId, counted, wait, over: waits === 'over', starts };
   }
 
   /**
@@ -1891,7 +2020,7 @@ export class LeadService {
    * checked and holds. A plan with no issue to an agent whose latest plan had
    * none joins that plan's draft (a follow-up question); otherwise it starts
    * one. A plan or work naming an issue, once the person replied to that plan
-   * (planChosen), links it to the issue.
+   * (planAnswered), links it to the issue.
    */
   private countedAs(
     args: DelegateArgs,
@@ -1901,18 +2030,14 @@ export class LeadService {
     lead: Agent,
   ): Checked['counted'] {
     if (!room || (args.planGroup && this.openGroups.has(args.planGroup))) return null;
-    const lastPlan =
-      existing &&
-      this.deps.repos.delegations.list({ workerAgentId: existing.id }).find((d) => d.phase === 'plan');
+    const lastPlan = existing && this.latestPlanOf(existing.id);
     // The agent's latest plan, if it has no issue yet: a follow-up naming one gives it that issue.
     const draftOf = lastPlan && !lastPlan.issue ? (lastPlan.draft ?? undefined) : undefined;
     // A plan or work naming an issue takes over that plan only once the person
     // replied to it (they chose it, or said what it's for): an unrelated new task
     // for the same agent mustn't.
     const link =
-      existing && draftOf && !args.planGroup && this.planChosen(lead.id, existing.id, args.issue)
-        ? draftOf
-        : undefined;
+      lastPlan && draftOf && !args.planGroup && this.planAnswered(lead.id, lastPlan) ? draftOf : undefined;
     if (phase === 'plan') {
       if (args.issue) return { room, key: args.issue.id, ...(link ? { link } : {}) };
       const draft = (!args.planGroup && draftOf) || args.planGroup || randomUUID();
@@ -1925,14 +2050,15 @@ export class LeadService {
   /**
    * Whether a hand-out should wait in its room's queue: the room is full, or
    * other queued work there could start first. Never for what's already in
-   * flight there. Throws if it's queued already, or if queued work being
+   * flight there, nor for an urgent issue: 'over' if that goes over the
+   * room's limit. Throws if it's queued already, or if queued work being
    * started can't go yet.
    */
   private roomWait(
     counted: NonNullable<Checked['counted']>,
     issue: IssueRef | undefined,
     opts: CheckOpts,
-  ): Checked['wait'] {
+  ): Checked['wait'] | 'over' {
     const { room, key, link } = counted;
     const flying = this.inFlightIn(room.id);
     if (flying.has(key) || (link && flying.has(inFlightKey({ issue: null, draft: link })))) return null;
@@ -1946,13 +2072,14 @@ export class LeadService {
     const full = this.full(room);
     if (opts.queued) {
       // The person may start any queued work, in any order, while there's space.
-      if (full && !opts.anyway) {
+      if (full && !opts.anyway && !opts.urgent) {
         throw new Error(
           `${this.fullText(room)}. Wait for one to be done. To go over the limit, the person can ask the Majordomo to start it anyway.`,
         );
       }
-      return null;
+      return full && !opts.anyway ? 'over' : null;
     }
+    if (opts.urgent) return full ? 'over' : null;
     if (full) return 'full';
     // Earlier work that could start goes first; work that can't (its agent archived, say) doesn't hold the room.
     return others.some((q) => this.startable(q)) ? 'behind' : null;
@@ -1966,13 +2093,17 @@ export class LeadService {
   /** Why queued work wouldn't start now (its room being full included), or null. */
   private blockedBy(q: QueuedWork, opts: { anyway?: boolean } = {}): string | null {
     if (this.starting.has(q.id)) return 'It is starting.';
-    const how = { goalId: q.args.goalId, queued: q, anyway: opts.anyway };
+    // As last told: starting it asks again.
+    const urgent = !!q.args.issue && this.deps.knownPriority?.(q.args.issue.id) === URGENT_PRIORITY;
+    const how = { goalId: q.args.goalId, queued: q, anyway: opts.anyway, urgent };
     const vetted = (args: DelegateArgs) => {
       try {
         const ok = this.vet(args, how);
         // For no particular agent: a crew agent has to be free for it, or one may be added.
         // (Uncommitted changes that stop one switching branches only show as it starts.)
-        return !ok.existing && !args.name?.trim() && ok.room ? this.noCrewFree(ok.room, ok.engine) : null;
+        return !ok.existing && !args.name?.trim() && ok.room
+          ? this.noCrewFree(ok.room, ok.engine, undefined, { issue: args.issue, urgent })
+          : null;
       } catch (err) {
         return (err as Error).message;
       }
@@ -2033,7 +2164,7 @@ export class LeadService {
 
   private async handOver(
     args: DelegateArgs,
-    ctx: Checked & { queued?: QueuedWork; call?: ToolCall; held?: HeldName },
+    ctx: Checked & { queued?: QueuedWork; call?: ToolCall; held?: HeldName; helper?: string },
   ): Promise<string> {
     const { agents, repos } = this.deps;
     const { phase, engine, lead, room, existing, goalId } = ctx;
@@ -2042,7 +2173,12 @@ export class LeadService {
     let worker =
       existing ??
       (await agents.create(
-        { roomId: (room as Room).id, ...(args.name?.trim() ? { name: args.name } : {}), engine },
+        {
+          roomId: (room as Room).id,
+          ...(args.name?.trim() ? { name: args.name } : {}),
+          engine,
+          ...(ctx.helper ? { helperFor: ctx.helper } : {}),
+        },
         { queuedId, held: ctx.held },
       ));
     ctx.call?.about({ agentIds: [worker.id] });
@@ -2128,9 +2264,13 @@ export class LeadService {
     );
     return [
       `${asked} ${worker.name} (${this.engineName(worker.engine)}) in ${roomName}${worker.branch ? ` (branch ${worker.branch})` : ''}.`,
+      ctx.helper
+        ? `${worker.name} is a helper brought in for ${ctx.helper}, as ${roomName}'s crew had none free: it takes tasks on ${ctx.helper} only, and is archived once it's done or released. Tell the person.`
+        : '',
       fallback ? `${fallback} ${worker.name} has been told; tell the person.` : '',
       `Delegation id: ${d.id}`,
-      // A plan round says it once, for all its planners (plan).
+      // A plan round says these once, for all its planners (plan).
+      ctx.over && ctx.counted && args.issue && !args.planGroup ? overLimit(ctx.counted.room, args.issue) : '',
       ctx.starts && args.issue && !args.planGroup ? startsNow(args.issue) : '',
       "You'll get a message here when it's done.",
     ]
@@ -2142,16 +2282,18 @@ export class LeadService {
    * Asks a Claude and an Antigravity agent in the room to plan the task, each
    * on its own: free agents of its crew (crewAgent).
    */
-  async plan(args: { task: string; room: string; issue?: IssueRef }, opts: CheckOpts = {}): Promise<string> {
+  async plan(args: { task: string; room: string; issue?: IssueRef }, given: CheckOpts = {}): Promise<string> {
     const room = this.findRoom(args.room);
-    opts.call?.about({ roomIds: [room.id] });
+    given.call?.about({ roomIds: [room.id] });
+    const opts = { ...given, urgent: given.urgent ?? (await this.urgent(args.issue)) };
     const planGroup = randomUUID();
     // The round counts once in the room: as its issue, or as a draft (its group) with none.
     const counted = {
       room,
       key: args.issue ? args.issue.id : inFlightKey({ issue: null, draft: planGroup }),
     };
-    const wait = this.roomWait(counted, args.issue, opts);
+    const waits = this.roomWait(counted, args.issue, opts);
+    const wait = waits === 'over' ? null : waits;
     if (wait) {
       // Queued only if it could go once there's space: delegate's checks (goal caps, engines) first.
       const blocked = this.planBlockedBy(args.task, room.id, args.issue, (a) => {
@@ -2192,6 +2334,7 @@ export class LeadService {
     if (!asked) throw new Error(out.join('\n'));
     const group = this.deps.repos.delegations.group(planGroup);
     if (group.length && group.every((g) => g.status !== 'running')) this.report(group.at(-1)!.id);
+    if (waits === 'over' && args.issue) out.push(overLimit(room, args.issue));
     if (starts && args.issue) out.push(startsNow(args.issue));
     out.push(asked > 1 ? "You'll get one message when all the plans are in." : '');
     return out.filter(Boolean).join('\n\n');
@@ -2219,7 +2362,11 @@ export class LeadService {
           // For the room: a free crew agent of the engine plans it, else a new one.
           planners.set(engine, {
             name: ready.name,
-            planner: await this.crewAgent(room, engine, { issue: args.issue, work: false }),
+            planner: await this.crewAgent(room, engine, {
+              issue: args.issue,
+              work: false,
+              urgent: opts.urgent,
+            }),
           });
         } catch (err) {
           out.push(`${ready.name} couldn't be asked: ${(err as Error).message}`);
@@ -2263,14 +2410,42 @@ export class LeadService {
     return crewSize(room, engine, this.deps.issueLimit?.() ?? DEFAULT_ROOM_LIMIT);
   }
 
-  /** The room's agents of the engine: its crew, and any made beyond it. */
+  /** The room's agents of the engine: its crew, and any made beyond it (not helpers: they're outside it). */
   private crewOf(room: Room, engine: EngineId): Agent[] {
-    return this.workers().filter((a) => a.roomId === room.id && a.engine === engine);
+    return this.workers().filter((a) => a.roomId === room.id && a.engine === engine && !a.helperFor);
   }
 
-  /** Counts an agent being made for the room's crew until it exists (or fails); returns what stops that. */
-  private startMaking(room: Room, engine: EngineId): () => void {
-    const key = `${room.id}:${engine}`;
+  /** The room's helpers of the engine brought in for the issue. */
+  private helpersOf(room: Room, engine: EngineId, issue: IssueRef | undefined): Agent[] {
+    if (!issue) return [];
+    return this.workers().filter(
+      (a) => a.roomId === room.id && a.engine === engine && a.helperFor === issue.id,
+    );
+  }
+
+  /**
+   * The urgent issue a helper would be brought in for: the person's setting
+   * allows it, and the issue has none of the engine in the room yet (or being
+   * made): one per issue, so a busy or blocked one waits like the crew.
+   */
+  private helperFor(
+    room: Room,
+    engine: EngineId,
+    task: { issue?: IssueRef; urgent?: boolean },
+  ): string | undefined {
+    const { issue } = task;
+    if (!task.urgent || !issue || !this.deps.urgentHelpers?.()) return undefined;
+    if (this.helpersOf(room, engine, issue).length || this.making.has(helperKey(room, engine, issue)))
+      return undefined;
+    return issue.id;
+  }
+
+  /**
+   * Counts an agent being made for the room's crew (or, given `issue`, as that
+   * issue's helper) until it exists (or fails); returns what stops that.
+   */
+  private startMaking(room: Room, engine: EngineId, issue?: IssueRef): () => void {
+    const key = issue ? helperKey(room, engine, issue) : `${room.id}:${engine}`;
     this.making.set(key, (this.making.get(key) ?? 0) + 1);
     let counted = true;
     // Once only: a plan's planner is let go by its hand-out and by the plan (askAll).
@@ -2298,6 +2473,7 @@ export class LeadService {
     if (agents.isBusy(agent.id)) return 'working';
     if (this.occupied(agent.id)) return 'waiting on its background work';
     if (!claimedOk && this.claimed.has(agent.id)) return 'being handed a task';
+    if (this.retiring.has(agent.id)) return 'being archived';
     if (agents.isInTerminal(agent.id)) return 'open in the terminal';
     if (agents.isResetting(agent.id)) return 'starting a fresh session';
     if (queuedFor.has(agent.id)) return 'kept for its queued work';
@@ -2326,9 +2502,10 @@ export class LeadService {
   }
 
   /**
-   * The room's crew agents of the engine free for a task, best first: for work
-   * on an issue's branch, one already on it; then one that worked on the issue;
-   * then one holding nothing else in flight; then the least recently used.
+   * The room's crew agents of the engine (and helpers for the issue) free for a
+   * task, best first: for work on an issue's branch, one already on it; then one
+   * that worked on the issue; then one holding nothing else in flight; then the
+   * least recently used.
    */
   private freeCrew(room: Room, engine: EngineId, issue: IssueRef | undefined, work: boolean): Agent[] {
     const queuedFor = this.queuedFor();
@@ -2342,7 +2519,7 @@ export class LeadService {
       this.lastUsed(a),
     ];
     const byRank = (x: number[], y: number[]) => x.reduce((c, v, i) => c || v - (y[i] ?? 0), 0);
-    return this.crewOf(room, engine)
+    return [...this.crewOf(room, engine), ...this.helpersOf(room, engine, issue)]
       .filter((a) => !this.notFree(a, queuedFor) && !this.blocked(a.id))
       .map((a) => ({ a, rank: rank(a) }))
       .sort((x, y) => byRank(x.rank, y.rank))
@@ -2353,13 +2530,14 @@ export class LeadService {
    * The best free agent of the room's crew for a task (freeCrew), claimed for
    * it: the caller lets it go. Without one, a new one is to be made (while the
    * crew is short, or with no limit), counted toward the crew until `making` is
-   * called. Throws when none is free and the crew is full. One that would have
-   * to switch branches for the work is passed over if it has uncommitted changes.
+   * called. With none free and the crew full, a helper for an urgent issue
+   * (helperFor), else it throws. One that would have to switch branches for
+   * the work is passed over if it has uncommitted changes.
    */
   private async crewAgent(
     room: Room,
     engine: EngineId,
-    task: { issue?: IssueRef; work: boolean },
+    task: { issue?: IssueRef; work: boolean; urgent?: boolean },
   ): Promise<CrewPick> {
     const dirty = new Map<string, string>();
     for (const a of this.freeCrew(room, engine, task.issue, task.work)) {
@@ -2381,8 +2559,12 @@ export class LeadService {
       if (files === null) dirty.set(a.id, "couldn't have its worktree checked for changes");
       else if (files.length) dirty.set(a.id, 'has uncommitted changes');
     }
-    const why = this.noCrewFree(room, engine, dirty);
+    const why = this.noCrewFree(room, engine, dirty, task);
     if (why) throw new Error(why);
+    // None free and the crew full (noCrewFree let it through for the urgent issue): outside the crew, so not counted toward it.
+    const helper = this.crewFull(room, engine) === null ? undefined : this.helperFor(room, engine, task);
+    // Counted from now too, so a hand-out alongside makes no second helper.
+    if (helper) return { helper, making: this.startMaking(room, engine, task.issue) };
     // Counted from now, with no await between: a hand-out alongside sees the crew this one makes.
     return { making: this.startMaking(room, engine) };
   }
@@ -2403,15 +2585,31 @@ export class LeadService {
   }
 
   /**
-   * Why no agent of the room's crew can take a task and none may be added, or
-   * null. `dirty`: why agents were passed over that would have had to switch
-   * branches (uncommitted changes, or a worktree that couldn't be checked).
-   * Agents being made for the crew count toward it.
+   * The room's crew size for the engine once it has that many (agents being
+   * made for it count), else null: one may be added.
    */
-  private noCrewFree(room: Room, engine: EngineId, dirty = new Map<string, string>()): string | null {
+  private crewFull(room: Room, engine: EngineId): number | null {
     const need = this.crewSizeOf(room, engine);
-    const crew = this.crewOf(room, engine);
-    if (need === null || crew.length + (this.making.get(`${room.id}:${engine}`) ?? 0) < need) return null;
+    const have = this.crewOf(room, engine).length + (this.making.get(`${room.id}:${engine}`) ?? 0);
+    return need !== null && have >= need ? need : null;
+  }
+
+  /**
+   * Why no agent of the room's crew (or helper for the task's issue) can take a
+   * task and none may be added, or null. `dirty`: why agents were passed over
+   * that would have had to switch branches (uncommitted changes, or a worktree
+   * that couldn't be checked). For an urgent issue a helper may be added
+   * (helperFor), so that's null too.
+   */
+  private noCrewFree(
+    room: Room,
+    engine: EngineId,
+    dirty = new Map<string, string>(),
+    task: { issue?: IssueRef; urgent?: boolean } = {},
+  ): string | null {
+    const need = this.crewFull(room, engine);
+    if (need === null) return null;
+    const crew = [...this.crewOf(room, engine), ...this.helpersOf(room, engine, task.issue)];
     const queuedFor = this.queuedFor();
     const why = (a: Agent): string | null => {
       const passed = dirty.get(a.id);
@@ -2422,8 +2620,15 @@ export class LeadService {
     };
     const busy = crew.map((a) => ({ a, why: why(a) }));
     if (busy.some((b) => b.why === null)) return null;
+    const blocked = busy.some((b) => b.why === BLOCKED_WHY);
+    // A blocked agent is the person's to look at first, so no helper goes round it.
+    if (!blocked && this.helperFor(room, engine, task)) return null;
     const kind = this.engineName(engine);
-    return `${room.name} keeps ${need} ${kind} agent${need === 1 ? '' : 's'} (its crew), and none is free for this: ${busy.map((b) => `${b.a.name} ${b.why}`).join('; ')}. Try again once one is free, or ask the person whether to add another ${kind} agent to ${room.name}; if they say yes, pass name to make one.${busy.some((b) => b.why === BLOCKED_WHY) ? ` ${UNBLOCK_HOW}` : ''}`;
+    const off =
+      task.urgent && task.issue && !this.deps.urgentHelpers?.()
+        ? ` (${task.issue.id} is Urgent in Linear, but bringing in a helper agent for urgent work is off in the person's Settings.)`
+        : '';
+    return `${room.name} keeps ${need} ${kind} agent${need === 1 ? '' : 's'} (its crew), and none is free for this: ${busy.map((b) => `${b.a.name} ${b.why}`).join('; ')}. Try again once one is free, or ask the person whether to add another ${kind} agent to ${room.name}; if they say yes, pass name to make one.${off}${blocked ? ` ${UNBLOCK_HOW}` : ''}`;
   }
 
   /**
@@ -2454,21 +2659,47 @@ export class LeadService {
     });
   }
 
+  /** The agent's latest plan, if it has had one. */
+  private latestPlanOf(workerId: string): Delegation | undefined {
+    return this.deps.repos.delegations.list({ workerAgentId: workerId }).find((d) => d.phase === 'plan');
+  }
+
   /**
-   * The person has written to the majordomo since its reply about this agent's
-   * latest plan (for a plan group, the comparison of all of them) ended, so
+   * Whether work may start (vet), short of a direct command: the person replied
+   * to a plan for it (planAnswered). On an issue: the latest plan on it by any
+   * agent of the room, archived ones too, so the work may go to another agent
+   * than its planner, or to its planner after it planned something else; or
+   * the agent's own latest plan, if that has no issue yet (the work names it:
+   * countedAs). With no issue: the agent's own latest plan.
+   */
+  private planChosen(
+    leadId: string,
+    issue: IssueRef | undefined,
+    existing: Agent | undefined,
+    room: Room | undefined,
+  ): boolean {
+    const own = existing && this.latestPlanOf(existing.id);
+    if (!issue) return !!own && this.planAnswered(leadId, own);
+    const roomId = existing?.roomId ?? room?.id;
+    const plan = roomId ? this.deps.repos.delegations.latestPlan(issue.id, roomId) : undefined;
+    if (plan && this.planAnswered(leadId, plan)) return true;
+    return !!own && !own.issue && this.planAnswered(leadId, own);
+  }
+
+  /**
+   * The plan is done (for a plan group, any of them: the issue's latest plan
+   * may be the other planner's, which failed or paused), and the person has
+   * written to the majordomo since its
+   * reply about it (for a plan group, the comparison of all of them) ended, so
    * they could have read it: a message typed while it was still writing
    * doesn't count. Only a message they typed counts: an ask_papa answer may be
-   * about something else (like which Harvest project). A plan for a different
-   * issue doesn't count, nor an answer from Needs-you to a decision about
-   * something else: it answers only that decision.
+   * about something else (like which Harvest project), as may an answer from
+   * Needs-you to a decision about something else: it answers only that decision.
    */
-  private planChosen(leadId: string, workerId: string, issue?: IssueRef): boolean {
+  private planAnswered(leadId: string, planned: Delegation): boolean {
     const { repos } = this.deps;
-    const planned = repos.delegations.list({ workerAgentId: workerId }).find((d) => d.phase === 'plan');
-    if (planned?.status !== 'done') return false;
-    if (issue && planned.issue && planned.issue.id !== issue.id) return false;
     const group = planned.planGroup ? repos.delegations.group(planned.planGroup) : [planned];
+    if (!group.some((g) => g.status === 'done')) return false;
     if (group.some((g) => g.reportedAt === null)) return false;
     const reached = Math.max(...group.map((g) => g.reportedAt ?? Infinity));
     // In transcript order, not by time: a report can arrive in the same
@@ -2483,7 +2714,7 @@ export class LeadService {
     if (report < 0 || replied < 0) return false;
     const shown = msgs[replied]!.createdAt;
     // The plan's decision: asked about one of these plans as handed out, or about its issue in its room.
-    const roomId = this.deps.agents.get(workerId)?.roomId;
+    const roomId = repos.agents.get(planned.workerAgentId)?.roomId;
     const aboutThis = (decisionId: string) => {
       const d = repos.needsYou.get(decisionId);
       if (d?.kind !== 'decision') return false;
@@ -2500,6 +2731,55 @@ export class LeadService {
           (m.body.queuedAt ?? m.createdAt) >= shown &&
           (!m.body.answering || aboutThis(m.body.answering)),
       );
+  }
+
+  /** Whether the issue is Urgent in Linear (deps.priority); not when Linear can't say. */
+  private async urgent(issue: IssueRef | undefined): Promise<boolean> {
+    if (!issue || !this.deps.priority) return false;
+    const priority = await this.deps.priority(issue.id).catch(() => null);
+    return priority === URGENT_PRIORITY;
+  }
+
+  /**
+   * Archives each helper (Agent.helperFor) whose issue is no longer in flight
+   * in its room (done or released; one being handed out is reserved, so it
+   * counts), once it's free. One that can't be (uncommitted changes, say) is
+   * kept, and the majordomo told once, to ask the person. Run whenever issues
+   * in flight or agents change (app.ts's roomsChanged).
+   */
+  retireHelpers(): void {
+    const { agents } = this.deps;
+    const queuedFor = this.queuedFor();
+    for (const a of this.workers()) {
+      if (!a.helperFor || !a.roomId || this.retiring.has(a.id) || this.keptHelpers.has(a.id)) continue;
+      if (this.inFlightIn(a.roomId).has(a.helperFor)) continue;
+      if (this.notFree(a, queuedFor) || this.runningDelegation(a.id)) continue;
+      const issueId = a.helperFor;
+      this.retiring.add(a.id);
+      agents
+        .archive(a.id)
+        .then(
+          () => {
+            const lead = agents.lead();
+            if (lead)
+              agents.note(
+                lead.id,
+                `Archived ${a.name}, the helper brought in for ${issueId}: it's no longer in flight in ${this.roomName(a)}.`,
+              );
+          },
+          (err: Error) => {
+            if (!agents.get(a.id)) return;
+            this.keptHelpers.add(a.id);
+            if (this.toldKept.has(a.id)) return;
+            this.toldKept.add(a.id);
+            this.tellLead(
+              a,
+              `${a.name}, the helper brought in for ${issueId} in ${this.roomName(a)}, wasn't archived now that ${issueId} is no longer in flight: ${err.message} Ask the person what to do with it (they can archive it from its menu).`,
+            );
+          },
+        )
+        .finally(() => this.retiring.delete(a.id));
+    }
   }
 
   check(delegationId: string) {
