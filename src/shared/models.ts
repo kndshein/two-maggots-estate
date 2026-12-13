@@ -350,6 +350,9 @@ export interface Decision {
   queuedId?: string;
 }
 
+/** A decision looked up by id, open or closed: what an answer to it reads as, and the message that asked it. */
+export type AskedDecision = Pick<Decision, 'question' | 'room' | 'messageId'>;
+
 /**
  * What Needs-you shows with a decision, looked up as it's listed (never
  * stored with it): the message that asks it, when the person last answered
@@ -376,9 +379,10 @@ export function isBlocking(item: NeedsYouItem): boolean {
 }
 
 /** Whether one of the majordomo's items waits on the person as the majordomo's own: anything
-    blocking, or a decision not about a room (one about a room shows on that room instead). */
+    blocking, or a decision not about a room that they haven't answered (one about a room shows
+    on that room instead; an answered one waits on the majordomo now). */
 export function waitsOnMajordomo(item: NeedsYouItem): boolean {
-  return isBlocking(item) || (item.kind === 'decision' && !item.room);
+  return isBlocking(item) || (item.kind === 'decision' && !item.room && !item.answeredAt);
 }
 
 /** Something waiting on the person. Open until resolved. */

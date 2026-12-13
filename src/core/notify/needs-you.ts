@@ -20,6 +20,7 @@ import { agentUncommitted } from '../rooms/worktrees';
 import type { AppEvent } from '../../shared/ipc';
 import type {
   Agent,
+  AskedDecision,
   ChatMessage,
   Decision,
   DoNotDisturb,
@@ -215,11 +216,12 @@ export class NeedsYouService {
   }
 
   /** The decisions asked, open or closed (closed ones are kept), by id. */
-  decisionsById(ids: string[]): Record<string, Pick<Decision, 'question' | 'room'>> {
-    const by: Record<string, Pick<Decision, 'question' | 'room'>> = {};
+  decisionsById(ids: string[]): Record<string, AskedDecision> {
+    const by: Record<string, AskedDecision> = {};
     for (const id of ids) {
       const item = this.deps.repos.needsYou.get(id);
-      if (item?.kind === 'decision') by[id] = { question: item.question, room: item.room };
+      if (item?.kind === 'decision')
+        by[id] = { question: item.question, room: item.room, messageId: item.messageId };
     }
     return by;
   }

@@ -8,6 +8,7 @@ import type { EffortLevel as SdkEffortLevel } from '@anthropic-ai/claude-agent-s
 import { z } from 'zod';
 import { AVAILABLE_ENGINES, DEFAULT_PERMISSION_MODE, PERMISSION_MODES, type EngineId } from './agent-events';
 import type { DoNotDisturb } from './models';
+import { DEFAULT_EDITOR, editorCommand } from './editors';
 
 export type AvailableEngine = (typeof AVAILABLE_ENGINES)[number];
 
@@ -108,6 +109,16 @@ export const SETTINGS = {
     default: false,
     label: 'Start queued work automatically',
   }),
+  'rooms.editor': define<string>({
+    schema: z
+      .string()
+      .trim()
+      .min(1, 'Name a command.')
+      .max(260, 'Keep it to 260 characters.')
+      .regex(editorCommand, 'Use a command or a path, without quotes or symbols like & or |.'),
+    default: DEFAULT_EDITOR,
+    label: 'Code editor',
+  }),
   'agents.permissionMode': define({
     schema: z.enum(PERMISSION_MODES),
     default: DEFAULT_PERMISSION_MODE,
@@ -128,6 +139,7 @@ export const SETTINGS = {
     default: DEFAULT_DND,
     label: 'Do not disturb',
   }),
+  'appearance.dark': define({ schema: z.boolean(), default: false, label: 'Dark theme' }),
 };
 
 // Every engine the app runs has a cap: adding an engine without one fails to compile.
