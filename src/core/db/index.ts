@@ -972,6 +972,40 @@ const toEntry = (r: EntryRow): IssueEntry => ({
   sentAt: r.sent_at,
 });
 
+interface AwayRow {
+  id: string;
+  start_at: number;
+  end_at: number;
+  answered_at: number | null;
+}
+
+type ActivityRow = { source: TimeSource | null; start_at: number; end_at: number };
+
+/** Activity rows as the time rules take them: time away counted apart, since it joins nothing. */
+function bySource(rows: readonly ActivityRow[]) {
+  const span = (r: ActivityRow): [number, number] => [r.start_at, r.end_at];
+  return {
+    spans: rows.filter((r) => r.source !== 'away').map(span),
+    uatSpans: rows.filter((r) => r.source === 'uat').map(span),
+    awaySpans: rows.filter((r) => r.source === 'away').map(span),
+  };
+}
+
+/** A time the person was away from the app (ME-152). */
+export interface AwayRecord {
+  id: string;
+  startAt: number;
+  endAt: number;
+  answeredAt: number | null;
+}
+
+const toAway = (r: AwayRow): AwayRecord => ({
+  id: r.id,
+  startAt: r.start_at,
+  endAt: r.end_at,
+  answeredAt: r.answered_at,
+});
+
 /** Time per Linear issue. Rows with no entry are the time not yet logged. */
 export class IssueTimeRepo {
   constructor(private readonly db: Db) {}
@@ -1032,10 +1066,15 @@ export class IssueTimeRepo {
       .run(issueId, at, at, Math.round(ms));
   }
 
-  /** The issue's time not yet logged: activity spans (and the UAT timer's alone) and the net manual adjustment. */
+  /**
+   * The issue's time not yet logged: activity spans that join across short gaps
+   * (the UAT timer's among them, and on their own too), time away counted, which
+   * joins nothing (see spans.ts), and the net manual adjustment.
+   */
   open(issueId: string): {
     spans: Array<[number, number]>;
     uatSpans: Array<[number, number]>;
+    awaySpans: Array<[number, number]>;
     adjustMs: number;
   } {
     const rows = this.db
@@ -1049,12 +1088,114 @@ export class IssueTimeRepo {
       end_at: number;
       adjust_ms: number;
     }>;
-    const activity = rows.filter((r) => r.kind === 'activity');
     return {
-      spans: activity.map((r) => [r.start_at, r.end_at]),
-      uatSpans: activity.filter((r) => r.source === 'uat').map((r) => [r.start_at, r.end_at]),
+      ...bySource(rows.filter((r) => r.kind === 'activity')),
       adjustMs: rows.reduce((t, r) => t + (r.kind === 'manual' ? r.adjust_ms : 0), 0),
     };
+  }
+
+  /** All the issue's activity, logged or not: what it has counted at any point. */
+  allActivity(issueId: string): { spans: Array<[number, number]>; awaySpans: Array<[number, number]> } {
+    return bySource(
+      this.db
+        .prepare("SELECT source, start_at, end_at FROM issue_time WHERE issue_id = ? AND kind = 'activity'")
+        .all(issueId) as ActivityRow[],
+    );
+  }
+
+  /**
+   * The person's own time on any issue, logged or not, overlapping `start`–`end`:
+   * time away they counted, and the UAT timer. They can't have spent it twice.
+   */
+  personTimeIn(start: number, end: number): Array<[number, number]> {
+    return (
+      this.db
+        .prepare(
+          "SELECT start_at, end_at FROM issue_time WHERE kind = 'activity' AND source IN ('away', 'uat') AND start_at < ? AND end_at > ?",
+        )
+        .all(end, start) as Array<{ start_at: number; end_at: number }>
+    ).map((r) => [r.start_at, r.end_at]);
+  }
+
+  /** Whether any time away, logged or not, was counted on any issue between `start` and `end`. */
+  awayCountedIn(start: number, end: number): boolean {
+    return !!this.db
+      .prepare(
+        "SELECT 1 FROM issue_time WHERE kind = 'activity' AND source = 'away' AND start_at >= ? AND end_at <= ? LIMIT 1",
+      )
+      .get(start, end);
+  }
+
+  /**
+   * Issues the person was on within `withinMs` before `start` (when they left)
+   * or after `end` (when they came back): in a chat on it, or timing UAT on it.
+   */
+  issuesAround(start: number, end: number, withinMs: number): string[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT DISTINCT issue_id FROM issue_time WHERE kind = 'activity' AND source IN ('person', 'uat')
+             AND ((start_at <= ? AND end_at >= ?) OR (start_at <= ? AND end_at >= ?)) ORDER BY issue_id`,
+        )
+        .all(start, start - withinMs, end + withinMs, end) as Array<{ issue_id: string }>
+    ).map((r) => r.issue_id);
+  }
+
+  /** The person was seen using the app at `at`. Returns when they were last seen before that, if ever. */
+  seen(at: number): number | null {
+    return this.db.transaction(() => {
+      const r = this.db.prepare('SELECT last_seen_at FROM presence WHERE id = 1').get() as
+        { last_seen_at: number } | undefined;
+      this.db
+        .prepare(
+          'INSERT INTO presence (id, last_seen_at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET last_seen_at = MAX(last_seen_at, excluded.last_seen_at)',
+        )
+        .run(at);
+      return r?.last_seen_at ?? null;
+    })();
+  }
+
+  addAway(start: number, end: number): string {
+    const id = randomUUID();
+    this.db.prepare('INSERT INTO time_away (id, start_at, end_at) VALUES (?, ?, ?)').run(id, start, end);
+    return id;
+  }
+
+  away(id: string): AwayRecord | undefined {
+    const r = this.db.prepare('SELECT * FROM time_away WHERE id = ?').get(id) as AwayRow | undefined;
+    return r && toAway(r);
+  }
+
+  /** Time away still asked about, oldest first. */
+  openAways(): AwayRecord[] {
+    return (
+      this.db
+        .prepare('SELECT * FROM time_away WHERE answered_at IS NULL ORDER BY start_at, rowid')
+        .all() as AwayRow[]
+    ).map(toAway);
+  }
+
+  answerAway(id: string, at: number): void {
+    this.db.prepare('UPDATE time_away SET answered_at = ? WHERE id = ? AND answered_at IS NULL').run(at, id);
+  }
+
+  /** Time away counted on the issue: rows of their own (not joined onto others), so Undo can find them. */
+  addAwayTime(issueId: string, spans: ReadonlyArray<readonly [number, number]>): void {
+    const insert = this.db.prepare(
+      "INSERT INTO issue_time (issue_id, kind, start_at, end_at, source) VALUES (?, 'activity', ?, ?, 'away')",
+    );
+    this.db.transaction(() => {
+      for (const [s, e] of spans) insert.run(issueId, s, e);
+    })();
+  }
+
+  /** Undoes time away counted on the issue between `start` and `end`, unless it's been logged. */
+  uncountAway(issueId: string, start: number, end: number): void {
+    this.db
+      .prepare(
+        "DELETE FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND source = 'away' AND entry_id IS NULL AND start_at >= ? AND end_at <= ?",
+      )
+      .run(issueId, start, end);
   }
 
   /** Issues the app knows, latest worked on first (rowid: newest known first, among ones with no time). */

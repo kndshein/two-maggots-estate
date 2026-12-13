@@ -12,6 +12,7 @@ import {
 } from './agent-events';
 import {
   ADJUST_STEPS,
+  AWAY_STEPS,
   type Agent,
   type AskedDecision,
   type ChatMessage,
@@ -21,6 +22,7 @@ import {
   type NeedsYouItem,
   type PermissionContext,
   type QueuedMessage,
+  type TimeAway,
   type TimeHistory,
   type TokenReport,
   type UatRun,
@@ -187,6 +189,21 @@ export const schemas = {
   'time.uatStop': z.object({}),
   /** Issues a UAT timer can be started on, latest first. */
   'time.issues': z.object({}),
+  /** Time away from the app still asked about (ME-152). */
+  'time.away': z.object({}),
+  /** Counts a time away on an issue: all it can, or that many minutes of it from when the person left. */
+  'time.countAway': z.object({
+    awayId: id,
+    issueId: id,
+    minutes: z
+      .number()
+      .refine((m) => AWAY_STEPS.includes(m), `Count ${AWAY_STEPS.join(', ')} minutes, or all of it.`)
+      .optional(),
+  }),
+  /** Takes off what was counted on the issue from a time away. */
+  'time.uncountAway': z.object({ awayId: id, issueId: id }),
+  /** "Not work": stops asking about a time away. */
+  'time.dismissAway': z.object({ awayId: id }),
   'settings.list': z.object({}),
   /** Only the person's settings: the value is checked against the setting's own type in main. */
   'settings.set': z.object({ key: z.enum(SETTING_KEYS), value: z.unknown() }),
@@ -289,6 +306,10 @@ export interface Outputs {
   'time.uatStart': IssueRef | null;
   'time.uatStop': void;
   'time.issues': IssueRef[];
+  'time.away': TimeAway[];
+  'time.countAway': void;
+  'time.uncountAway': void;
+  'time.dismissAway': void;
   'settings.list': Settings;
   'settings.set': void;
   'system.pickFolder': string | null;
@@ -325,8 +346,8 @@ export type AppEvent =
   | { type: 'linear-changed'; linear: LinearSignIn }
   /** A setting changed (`key`); `settings` has them all. */
   | { type: 'settings-changed'; key: SettingKey; settings: Settings }
-  /** Time kept per open issue, or the UAT timer, changed. */
-  | { type: 'time-changed'; issues: IssueTime[]; uat: UatRun | null }
+  /** Time kept per open issue, the UAT timer, or time away asked about, changed. */
+  | { type: 'time-changed'; issues: IssueTime[]; uat: UatRun | null; away: TimeAway[] }
   /** Which agents have their terminal open. */
   | { type: 'terminals-changed'; terminals: OpenTerminal[] }
   /** The dev servers the app runs changed. */

@@ -175,11 +175,14 @@ export function loadInputs(
 /** The stored time, one group per issue's open time and per entry. */
 export function storedGroups(db: Db): StoredGroup[] {
   const rows = db
-    .prepare('SELECT id, issue_id, kind, start_at, end_at, adjust_ms, entry_id FROM issue_time ORDER BY id')
+    .prepare(
+      'SELECT id, issue_id, kind, source, start_at, end_at, adjust_ms, entry_id FROM issue_time ORDER BY id',
+    )
     .all() as Array<{
     id: number;
     issue_id: string;
     kind: string;
+    source: string | null;
     start_at: number;
     end_at: number;
     adjust_ms: number;
@@ -199,12 +202,14 @@ export function storedGroups(db: Db): StoredGroup[] {
         issueId: r.issue_id,
         entryId: r.entry_id,
         rows: [],
+        away: [],
         adjustMs: 0,
         logged: r.entry_id ? (logged.get(r.entry_id) ?? []) : null,
       };
       groups.set(key, g);
     }
-    if (r.kind === 'activity') g.rows.push({ id: r.id, span: [r.start_at, r.end_at] });
+    if (r.kind === 'activity' && r.source === 'away') g.away.push([r.start_at, r.end_at]);
+    else if (r.kind === 'activity') g.rows.push({ id: r.id, span: [r.start_at, r.end_at] });
     else g.adjustMs += r.adjust_ms;
   }
   return [...groups.values()];

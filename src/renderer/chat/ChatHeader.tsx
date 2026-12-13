@@ -11,14 +11,15 @@ import {
   type Room,
 } from '../../shared/models';
 import type { OpenTerminal } from '../../shared/ipc';
-import { formatMs, IssueLink, issueMs } from '../issue-time';
+import { issueMs } from '../issue-clock';
+import { formatMs, IssueLink } from '../issue-time';
 import { Icon } from '../icons';
 import { Menu } from '../Menu';
 import { acronyms } from '../rooms/acronyms';
 import { switchDevServer } from '../rooms/RunningPanel';
 import { BUSY_STATUSES, ENGINE_LABEL, PERMISSION_LABEL, permissionShort, STATUS_LABEL } from '../status';
 import { estate } from '../estate';
-import { attempt } from '../store/app';
+import { attempt, useAppState } from '../store/app';
 import { useRooms } from '../store/rooms';
 import { laterClock } from '../usage-format';
 import { archiveAgent, freshSession } from './agent-actions';
@@ -87,6 +88,7 @@ function ModeSelect({ agent }: { agent: Agent }) {
 
 export function ChatHeader(p: ChatHeaderProps) {
   const { agent, room, issue, issueTime, now, tab, setTab, terminal } = p;
+  const uat = useAppState((s) => s.uat);
   const isLead = agent.role === 'lead';
   const busy = BUSY_STATUSES.includes(agent.status);
   const blocked = useRooms((s) => (agent.roomId ? s.load[agent.roomId]?.blocked.includes(agent.id) : false));
@@ -262,7 +264,7 @@ export function ChatHeader(p: ChatHeaderProps) {
           {issueTime && (
             <span className="issue-bar-time" title="Time kept for this issue, not yet logged">
               {issueTime.growing ? '● ' : ''}
-              {formatMs(issueMs(issueTime, Math.max(now, issueTime.asOf)))}
+              {formatMs(issueMs(issueTime, Math.max(now, issueTime.asOf), uat))}
             </span>
           )}
         </div>

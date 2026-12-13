@@ -7,7 +7,7 @@ import { current, loginLabel, loginTooltip, nextReset, resetClock } from './usag
 import { ENGINE_LABEL } from './status';
 import { ENGINE_ICON, Icon } from './icons';
 import { formatMs } from './issue-time';
-import { UAT_MAX_MS } from '../shared/models';
+import { UAT_MAX_MS, uatEnd } from '../shared/models';
 
 export function StatusBar() {
   const logins = useAppState((s) => s.logins);
@@ -136,7 +136,8 @@ function UatEntry() {
     await attempt(() => estate.invoke('time.uatStop', {}));
     setStopping(false);
   };
-  const ms = Math.min(Math.max(0, now - uat.startedAt), UAT_MAX_MS);
+  // Only what counts: not past the cap, nor on past when main last saw it run (the app hung).
+  const ms = Math.max(0, uatEnd(uat, now) - uat.startedAt);
   return (
     <span
       className="uat-timer"

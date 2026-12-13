@@ -11,15 +11,8 @@ import {
   plan,
   readRunEnds,
 } from '../../src/core/time/server-fix';
-import {
-  fixGroups,
-  intersect,
-  serverOnlyTime,
-  subtract,
-  union,
-  type BackgroundRun,
-  type Inputs,
-} from '../../src/core/time/server-time';
+import { fixGroups, serverOnlyTime, type BackgroundRun, type Inputs } from '../../src/core/time/server-time';
+import { intersect, subtract, union } from '../../src/core/time/spans';
 
 const MIN = 60_000;
 const T = Date.UTC(2026, 11, 10, 15); // 10:00 local in New York, well clear of midnight
@@ -200,6 +193,7 @@ describe('fixGroups', () => {
           issueId: 'GRN-1',
           entryId: 'e1',
           rows: [{ id: 1, span: [T, T + 90 * MIN] }],
+          away: [],
           adjustMs: 0,
           logged: [{ date: '2026-12-10', hours: 2 }],
         },
@@ -222,6 +216,29 @@ describe('fixGroups', () => {
     expect(fix?.logged).toEqual([{ date: '2026-12-10', hours: 1 }]);
   });
 
+  it('leaves time away the person counted as it is: never trimmed, joined to nothing', () => {
+    const removals = serverOnlyTime(inputs());
+    const [fix] = fixGroups(
+      [
+        {
+          issueId: 'GRN-1',
+          entryId: null,
+          rows: [{ id: 1, span: [T, T + 90 * MIN] }],
+          away: [[T + 95 * MIN, T + 101 * MIN]],
+          adjustMs: 0,
+          logged: null,
+        },
+      ],
+      removals,
+      T,
+    );
+    expect(fix?.rows.map((r) => r.id)).toEqual([1]);
+    expect(fix?.removedMs).toBe(60 * MIN);
+    // 90 + 6 before; after, the 6 still don't join the row's end 5 minutes before them.
+    expect(fix?.before).toEqual([{ date: '2026-12-10', hours: 1.6 }]);
+    expect(fix?.after).toEqual([{ date: '2026-12-10', hours: 0.6 }]);
+  });
+
   it('leaves out groups whose time comes out the same (gaps of up to 10 minutes still join)', () => {
     const removals = serverOnlyTime(inputs({ counted: new Map([['GRN-1', [[T, T + 15 * MIN]]]]) }));
     const groups = [
@@ -232,6 +249,7 @@ describe('fixGroups', () => {
           { id: 1, span: [T, T + 15 * MIN] as const },
           { id: 2, span: [T + 20 * MIN, T + 30 * MIN] as const },
         ],
+        away: [],
         adjustMs: 0,
         logged: null,
       },
