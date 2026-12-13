@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { RoomKind } from '../../shared/models';
 import { attempt } from '../store/app';
 import { estate } from '../estate';
+import { r5Danger } from '../lab/flags';
 
 function baseName(p: string): string {
   return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
@@ -96,7 +97,11 @@ export function AddRoomDialog({ onClose }: { onClose: () => void }) {
             {repos.map((r) => (
               <div className="field-row repo-row" key={r}>
                 <code>{r}</code>
-                <button className="link" onClick={() => setRepos(repos.filter((x) => x !== r))}>
+                <button
+                  className="link"
+                  data-intent={r5Danger()}
+                  onClick={() => setRepos(repos.filter((x) => x !== r))}
+                >
                   Remove
                 </button>
               </div>

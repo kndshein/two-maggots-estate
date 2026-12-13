@@ -25,8 +25,8 @@ import { noteText } from '../../shared/notes';
 import { useShallow } from 'zustand/react/shallow';
 import { sendKey } from './composer-keys';
 import { decisionDraftKey, useDrafts } from '../store/drafts';
-import { BUSY_STATUSES, ENGINE_LABEL, PERMISSION_LABEL, STATUS_LABEL } from '../status';
-import { lab, labAny, labNameClass } from '../lab/flags';
+import { BUSY_STATUSES, ENGINE_LABEL, PERMISSION_LABEL, permissionLabel, STATUS_LABEL } from '../status';
+import { lab, labAny, labNameClass, r5Danger } from '../lab/flags';
 import { LabChatHeader } from '../lab/ChatHeader';
 import { LabSidebarToggle } from '../lab/Sidebar';
 import { LabRow, useLabTranscript } from '../lab/transcript';
@@ -61,7 +61,9 @@ const Message = memo(function Message({
   asks?: Array<string | null>;
   answers?: string;
 }) {
-  const room = m.body.type === 'assistant' ? m.body.roomId : undefined;
+  // A string or undefined, so the message re-renders only when its report's room changes.
+  const fromRoom = useAgents((s) => reportRoom(m.body, s.agents));
+  const room = m.body.type === 'assistant' ? m.body.roomId : fromRoom;
   if (m.body.type === 'user' && !m.body.from && m.body.answering) {
     return (
       <div className="msg-answer">
@@ -78,6 +80,21 @@ const Message = memo(function Message({
     </div>
   );
 });
+
+/**
+ * ME-93 lab, round five (r5-report-tab): the one room a report is from, which goes on
+ * its file tab as the majordomo's rooms do, rather than in its name line. None when
+ * it's from several rooms or none, or the flag is off.
+ */
+function reportRoom(b: ChatMessage['body'], agents: Agent[]): string | undefined {
+  if (!lab('r5-report-tab') || b.type !== 'user' || !b.from) return undefined;
+  // As senderLabel reads them: the agents' rooms when it names agents, else the rooms it names.
+  const ids = b.fromAgentIds?.length
+    ? b.fromAgentIds.map((id) => agents.find((a) => a.id === id)?.roomId ?? null)
+    : (b.fromRoomIds ?? []);
+  const one = new Set(ids);
+  return one.size === 1 ? ([...one][0] ?? undefined) : undefined;
+}
 
 /** A decision's question, with its room as named now (else as it was). */
 function decisionLine(d: Pick<Decision, 'question' | 'room'>, rooms: Room[]): string {
@@ -98,9 +115,18 @@ function MessageBody({ m, jumpable }: { m: ChatMessage; jumpable?: boolean }) {
     b.type === 'user' && (b.fromAgentIds?.length || b.fromRoomIds?.length) ? s.rooms : NO_ROOMS,
   );
   // A string, so a message re-renders only when its own label changes, not on every agent's status.
-  const label = useAgents((s) =>
-    b.type === 'user' && b.from ? senderLabel(b.from, b.fromAgentIds, s.agents, rooms, b.fromRoomIds) : '',
-  );
+  const label = useAgents((s) => {
+    if (b.type !== 'user' || !b.from) return '';
+    // Its room is on its tab instead (r5-report-tab), so the name line leaves it out.
+    const tabbed = reportRoom(b, s.agents) !== undefined;
+    return senderLabel(
+      b.from,
+      b.fromAgentIds,
+      s.agents,
+      tabbed ? NO_ROOMS : rooms,
+      tabbed ? undefined : b.fromRoomIds,
+    );
+  });
   // The ME-93 lab's name colour. The app's own notices get none, even about a worker; the
   // majordomo's messages carry no ids, so only its name tells them apart.
   const nameRole = useAgents((s) => {
@@ -446,13 +472,14 @@ export function ChatView({ agent }: { agent: Agent }) {
               >
                 {(Object.keys(PERMISSION_LABEL) as PermissionMode[]).map((m) => (
                   <option key={m} value={m}>
-                    {PERMISSION_LABEL[m]}
+                    {permissionLabel(m)}
                   </option>
                 ))}
               </select>
               {busy && !terminal && (
                 <button
                   className="btn"
+                  data-intent={r5Danger()}
                   onClick={() => void attempt(() => estate.invoke('agents.interrupt', { id: agent.id }))}
                 >
                   Interrupt
@@ -484,6 +511,7 @@ export function ChatView({ agent }: { agent: Agent }) {
               {!isLead && (
                 <button
                   className="btn"
+                  data-intent={r5Danger()}
                   onClick={() => void archiveAgent(agent)}
                   disabled={Boolean(terminal) || busy}
                   title={busy ? 'Wait for it to finish, or interrupt it, to archive it' : undefined}
@@ -527,6 +555,7 @@ export function ChatView({ agent }: { agent: Agent }) {
             {terminal && (
               <button
                 className="btn small tab-action"
+                data-intent={r5Danger()}
                 onClick={() => {
                   void attempt(() => estate.invoke('terminal.close', { id: terminal.id }));
                   setTab('chat');

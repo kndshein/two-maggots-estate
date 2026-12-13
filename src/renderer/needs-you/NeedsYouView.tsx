@@ -18,7 +18,7 @@ import { summaryLine } from '../chat/report';
 import { saveSetting, useSettings } from '../store/settings';
 import { useView } from '../store/view';
 import { showInChat } from '../rooms/RoomMessage';
-import { lab, labAny, labNameClass } from '../lab/flags';
+import { lab, labAny, labNameClass, r5Danger } from '../lab/flags';
 import { LabSidebarToggle } from '../lab/Sidebar';
 import { whenShort } from '../lab/transcript';
 import { groupByRoom, labGroupRoom, labNeedsYouOrder } from '../lab/needs-you';
@@ -283,6 +283,7 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
         {(item.kind === 'done' || item.kind === 'error' || item.kind === 'decision') && (
           <button
             className="link"
+            data-intent={r5Danger()}
             onClick={() => void attempt(() => estate.invoke('needsYou.dismiss', { id: item.id }))}
           >
             Dismiss

@@ -14,7 +14,7 @@ import { RoomWaiting } from './RoomMessage';
 import { RoomCount } from './RoomWork';
 import { RunningPanel } from './RunningPanel';
 import { useView } from '../store/view';
-import { lab, labAny, useLabView } from '../lab/flags';
+import { lab, labAny, useLabView, r5Danger } from '../lab/flags';
 import { LabFoldButton, LabFoldedSummary, SHORT_STATUS } from '../lab/Sidebar';
 
 /**
@@ -136,7 +136,13 @@ function RoomItem({ room }: { room: Room }) {
         <RoomWaiting roomId={room.id} />
         <RoomCount roomId={room.id} />
         <span className="room-kind">{room.kind}</span>
-        <button className="icon" title="Remove room" aria-label={`Remove ${room.name}`} onClick={remove}>
+        <button
+          className="icon"
+          data-intent={r5Danger()}
+          title="Remove room"
+          aria-label={`Remove ${room.name}`}
+          onClick={remove}
+        >
           ×
         </button>
       </div>

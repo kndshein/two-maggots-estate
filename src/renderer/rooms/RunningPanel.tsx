@@ -8,7 +8,7 @@ import { estate } from '../estate';
 import { attempt, useAppState } from '../store/app';
 import { useAgents } from '../store/agents';
 import { useRooms } from '../store/rooms';
-import { lab } from '../lab/flags';
+import { lab, r5Danger } from '../lab/flags';
 
 /**
  * Starts the agent's server on its room's port, replacing whichever agent's
@@ -80,7 +80,7 @@ function ServerRow({ server }: { server: DevServerInfo }) {
             {up ? 'Switch' : 'Restart'}
           </button>
         )}
-        <button className="link" onClick={stop}>
+        <button className="link" data-intent={up ? r5Danger() : undefined} onClick={stop}>
           {up ? 'Stop' : 'Clear'}
         </button>
       </div>
@@ -109,6 +109,7 @@ function WorkRow({ work }: { work: LongRunningWork }) {
       <div className="running-row-actions">
         <button
           className="link"
+          data-intent={r5Danger()}
           onClick={() => void attempt(() => estate.invoke('agents.stopBackground', { id: work.agentId }))}
           title="Stop the work it runs in the background"
         >

@@ -21,6 +21,7 @@ import { useRooms } from '../store/rooms';
 import { LatestFromMajordomo } from './RoomMessage';
 import { LabSidebarToggle } from '../lab/Sidebar';
 import { labNeedsYouOrder } from '../lab/needs-you';
+import { r5Danger } from '../lab/flags';
 
 const PRIORITY = ['', 'Urgent', 'High', 'Medium', 'Low'];
 
@@ -142,6 +143,7 @@ function LinearSource({ room, issues }: { room: Room; issues: RoomIssues | null 
       </button>
       <button
         className="link rp-sign-out"
+        data-intent={r5Danger()}
         disabled={busy}
         onClick={() => void run(() => estate.invoke('linear.signOut', {}))}
       >
@@ -204,6 +206,7 @@ function InFlightRow({ f, issue, prs }: { f: InFlightIssue; issue?: LinearIssue;
         )}
         <button
           className="btn small"
+          data-intent={r5Danger()}
           disabled={busy}
           title="It was abandoned: it stops counting toward this room's limit"
           onClick={() => void release()}
@@ -273,6 +276,7 @@ function QueuedRow({
         </button>
         <button
           className="btn small"
+          data-intent={r5Danger()}
           disabled={busy}
           onClick={() => void run(() => estate.invoke('queue.drop', { id: q.id }))}
         >

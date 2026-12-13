@@ -19,7 +19,7 @@ import {
   type Settings,
 } from '../../shared/settings';
 import { estate } from '../estate';
-import { PERMISSION_LABEL } from '../status';
+import { permissionLabel } from '../status';
 import { attempt, useAppState } from '../store/app';
 import { useRooms } from '../store/rooms';
 import { saveSetting, useSettings } from '../store/settings';
@@ -330,7 +330,7 @@ function NewAgentMode({ value }: { value: PermissionMode }) {
       >
         {PERMISSION_MODES.map((m) => (
           <option key={m} value={m}>
-            {PERMISSION_LABEL[m]}
+            {permissionLabel(m)}
           </option>
         ))}
       </select>
