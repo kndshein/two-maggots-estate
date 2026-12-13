@@ -25,7 +25,14 @@ import { noteText } from '../../shared/notes';
 import { useShallow } from 'zustand/react/shallow';
 import { sendKey } from './composer-keys';
 import { decisionDraftKey, useDrafts } from '../store/drafts';
-import { BUSY_STATUSES, ENGINE_LABEL, PERMISSION_LABEL, permissionLabel, STATUS_LABEL } from '../status';
+import {
+  BUSY_STATUSES,
+  ENGINE_LABEL,
+  PERMISSION_LABEL,
+  permissionLabel,
+  permissionTitle,
+  STATUS_LABEL,
+} from '../status';
 import { lab, labAny, labNameClass, r5Danger } from '../lab/flags';
 import { LabChatHeader } from '../lab/ChatHeader';
 import { LabSidebarToggle } from '../lab/Sidebar';
@@ -459,7 +466,7 @@ export function ChatView({ agent }: { agent: Agent }) {
               <select
                 className="mode-select"
                 aria-label="Permissions"
-                title="How it asks before using tools"
+                title={permissionTitle(agent.permissionMode, 'How it asks before using tools')}
                 value={agent.permissionMode}
                 onChange={(e) =>
                   void attempt(() =>

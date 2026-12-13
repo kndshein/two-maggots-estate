@@ -19,7 +19,7 @@ import {
   type Settings,
 } from '../../shared/settings';
 import { estate } from '../estate';
-import { permissionLabel } from '../status';
+import { permissionLabel, permissionTitle } from '../status';
 import { attempt, useAppState } from '../store/app';
 import { useRooms } from '../store/rooms';
 import { saveSetting, useSettings } from '../store/settings';
@@ -325,6 +325,7 @@ function NewAgentMode({ value }: { value: PermissionMode }) {
       <select
         id="agents.permissionMode"
         className="mode-select"
+        title={permissionTitle(value)}
         value={value}
         onChange={(e) => void saveSetting('agents.permissionMode', e.target.value as PermissionMode)}
       >

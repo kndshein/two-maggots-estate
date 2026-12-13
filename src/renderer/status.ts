@@ -17,10 +17,14 @@ export const PERMISSION_LABEL: Record<PermissionMode, string> = {
 
 /**
  * A mode's name in the menus. ME-93 lab, round five (r5-mode-short): without the
- * bracketed explanation, which the menu's tooltip gives instead.
+ * bracketed explanation, which `permissionTitle` puts in the menu's tooltip instead.
  */
 export const permissionLabel = (mode: PermissionMode): string =>
   lab('r5-mode-short') ? PERMISSION_LABEL[mode].replace(/ \(.*\)$/, '') : PERMISSION_LABEL[mode];
+
+/** A mode menu's tooltip: `fallback`, or under r5-mode-short the chosen mode in full. */
+export const permissionTitle = (mode: PermissionMode, fallback?: string): string | undefined =>
+  lab('r5-mode-short') ? `How it asks before using tools: ${PERMISSION_LABEL[mode]}` : fallback;
 
 export const STATUS_LABEL: Record<AgentStatus, string> = {
   queued: 'Queued',
