@@ -138,10 +138,11 @@ export const schemas = {
   'needsYou.dismiss': z.object({ id }),
   'needsYou.answer': z.object({ id, answer: z.string().trim().min(1).max(20_000) }),
   'needsYou.reply': z.object({ id, text: z.string().trim().min(1).max(20_000) }),
-  /** Which agent's chat the person has open, or the panel showing in its place, and whether the window has focus. */
+  /** Which agent's chat the person has open, or the panel showing in its place (and whose, if a room's), and whether the window has focus. */
   'ui.viewing': z.object({
     agentId: id.nullable(),
     panel: z.enum(PANELS).nullable(),
+    roomId: id.nullable(),
     focused: z.boolean(),
   }),
   /** The person used the window (sent at most every so often while they do). */

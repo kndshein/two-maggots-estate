@@ -155,6 +155,8 @@ export function createApp(opts: {
       roomsChanged();
       void needsYou.reviewCrew(true);
     },
+    // Made further down: only called once the window is open.
+    clientOf: (roomId) => linear.knownClient(repos.rooms.get(roomId)?.linear ?? null),
   });
   /** What the app stopped (or couldn't) of an agent's: in its chat, and to the majordomo. */
   function report(agentId: string | null, text: string): void {

@@ -82,6 +82,8 @@ export class LinearService {
   /** Issues' priorities as Linear last told them (a room's issues, or get_issue), and when. */
   private priorities = new Map<string, { at: number; priority: number }>();
   private sources: LinearSourceOption[] | null = null;
+  /** Each source's client, as Linear last told it: each client is an initiative. */
+  private clients = new Map<string, string>();
 
   private readonly serverUrl: string;
 
@@ -117,6 +119,7 @@ export class LinearService {
     this.issues.clear();
     this.priorities.clear();
     this.sources = null;
+    this.clients.clear();
     this.setState({ state: 'signed-out' });
   }
 
@@ -125,6 +128,13 @@ export class LinearService {
     const [initiatives, projects] = await Promise.all([
       this.paged('list_initiatives', { fields: ['id', 'name'], limit: 250 }, 'initiatives'),
       this.paged('list_projects', { fields: ['id', 'name', 'initiatives', 'status'], limit: 50 }, 'projects'),
+    ]);
+    this.clients = new Map([
+      ...initiatives.map((i) => [`initiative:${str(i.id)}`, str(i.name)] as const),
+      // Under several, which one it's for isn't known.
+      ...projects
+        .filter((p) => Array.isArray(p.initiatives) && p.initiatives.length === 1)
+        .map((p) => [`project:${str(p.id)}`, names(p.initiatives)] as const),
     ]);
     this.sources = [
       ...initiatives.map((i) => ({ kind: 'initiative' as const, id: str(i.id), name: str(i.name) })),
@@ -138,6 +148,11 @@ export class LinearService {
         })),
     ].sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
     return this.sources;
+  }
+
+  /** The client a room's source is for, as Linear last told it, without asking. Null if never told. */
+  knownClient(source: LinearSource | null): string | null {
+    return (source && this.clients.get(`${source.kind}:${source.id}`)) || null;
   }
 
   /** A source's open issues: from memory if fetched in the last minute, unless `refresh`. */

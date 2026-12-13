@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { JOIN_MS, stretches, subtract, type Span } from '../time/spans';
+import type { Target, View } from '../time/person-time';
 import { midnight } from '../../shared/days';
 import type { LinearSource } from '../../shared/linear';
 import {
@@ -1401,6 +1402,7 @@ interface PersonTimeRow {
   start_at: number;
   end_at: number;
   client: string | null;
+  seen_in: View;
   message_id: string | null;
 }
 
@@ -1428,9 +1430,15 @@ function spansBy<R extends PersonTimeRow, K>(
   return out;
 }
 
+/** Where the person read something, and the client of its room, if known. */
+export interface ReadIn {
+  seenIn: View;
+  client: string | null;
+}
+
 /** Where the person's time that's on no issue is (see 024_person_time.sql). */
 export type OffIssue =
-  | { place: 'held'; messageId: string | null }
+  | ({ place: 'held'; messageId: string | null } & ReadIn)
   | { place: 'unplaced'; messageId: string }
   | { place: 'business'; client: string | null };
 
@@ -1444,24 +1452,25 @@ export class PersonTimeRepo {
   }
 
   add(spans: ReadonlyArray<readonly [number, number]>, to: OffIssue): void {
-    const client = to.place === 'business' ? to.client : null;
+    const client = to.place === 'unplaced' ? null : to.client;
+    const seenIn = to.place === 'held' ? to.seenIn : null;
     const messageId = to.place === 'business' ? null : to.messageId;
     const touching = this.db.prepare(
-      'SELECT id, start_at FROM person_time WHERE end_at = ? AND place = ? AND client IS ? AND message_id IS ? AND entry_id IS NULL ORDER BY id DESC LIMIT 1',
+      'SELECT id, start_at FROM person_time WHERE end_at = ? AND place = ? AND client IS ? AND seen_in IS ? AND message_id IS ? AND entry_id IS NULL ORDER BY id DESC LIMIT 1',
     );
     const extend = this.db.prepare('UPDATE person_time SET end_at = ? WHERE id = ?');
     const insert = this.db.prepare(
-      'INSERT INTO person_time (start_at, end_at, place, client, message_id) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO person_time (start_at, end_at, place, client, seen_in, message_id) VALUES (?, ?, ?, ?, ?, ?)',
     );
     this.change(() => {
       for (const [start, end] of spans) {
         for (let s = start; s < end;) {
           // Each day's is handed over on its own, so a row never crosses midnight.
           const e = Math.min(end, midnight(s, 1));
-          const last = touching.get(s, to.place, client, messageId) as
+          const last = touching.get(s, to.place, client, seenIn, messageId) as
             { id: number; start_at: number } | undefined;
           if (last && midnight(last.start_at) === midnight(s)) extend.run(e, last.id);
-          else insert.run(s, e, to.place, client, messageId);
+          else insert.run(s, e, to.place, client, seenIn, messageId);
           s = e;
         }
       }
@@ -1469,26 +1478,71 @@ export class PersonTimeRepo {
   }
 
   /** Takes out the time no message or response has claimed yet, from `after` up to `upTo`. */
-  takeHeld(after: number, upTo: number): Array<[number, number]> {
+  takeHeld(after: number, upTo: number): Array<ReadIn & { span: [number, number] }> {
     return this.change(() => {
       const rows = this.take("place = 'held' AND message_id IS NULL AND start_at < ? AND end_at > ?", [
         upTo,
         after,
       ]);
-      const out: Array<[number, number]> = [];
-      for (const r of rows) {
+      return rows.map((r) => {
         const [s, e] = [Math.max(r.start_at, after), Math.min(r.end_at, upTo)];
-        out.push([s, e]);
+        const readIn = { seenIn: r.seen_in, client: r.client };
         this.add(
           [
             [r.start_at, s],
             [e, r.end_at],
           ],
-          { place: 'held', messageId: null },
+          { place: 'held', messageId: null, ...readIn },
         );
-      }
-      return out;
+        return { span: [s, e], ...readIn };
+      });
     });
+  }
+
+  /** The message never went: the time it claimed is claimed by nothing again, and it was no response. */
+  unsent(messageId: string): void {
+    this.change(() => {
+      this.db
+        .prepare("UPDATE person_time SET message_id = NULL WHERE place = 'held' AND message_id = ?")
+        .run(messageId);
+      this.db.prepare('DELETE FROM person_responses WHERE message_id = ?').run(messageId);
+    });
+  }
+
+  /** The person responded, with this in front of them: about these, or with a message that will tell. */
+  responded(givenIn: View, at: number, what: { on: readonly Target[] } | { messageId: string }): void {
+    if (givenIn === null) return;
+    this.db
+      .prepare('INSERT INTO person_responses (given_in, at, message_id, targets_json) VALUES (?, ?, ?, ?)')
+      .run(
+        givenIn,
+        at,
+        'messageId' in what ? what.messageId : null,
+        'on' in what ? JSON.stringify(what.on) : null,
+      );
+  }
+
+  /** What these messages of theirs were about, unless that was known already. */
+  messagesWereAbout(messageIds: readonly string[], on: readonly Target[]): void {
+    this.db
+      .prepare(
+        'UPDATE person_responses SET targets_json = ? WHERE targets_json IS NULL AND message_id IN (SELECT value FROM json_each(?))',
+      )
+      .run(JSON.stringify(on), JSON.stringify(messageIds));
+  }
+
+  /** The last response they gave there. `on` null: a message (`messageId`) nothing is known about yet. */
+  lastResponse(givenIn: View): { messageId: string | null; on: Target[] | null } | null {
+    const row = this.db
+      .prepare(
+        'SELECT message_id, targets_json FROM person_responses WHERE given_in = ? ORDER BY at DESC, id DESC LIMIT 1',
+      )
+      .get(givenIn) as { message_id: string | null; targets_json: string | null } | undefined;
+    if (!row) return null;
+    return {
+      messageId: row.message_id,
+      on: row.targets_json === null ? null : (JSON.parse(row.targets_json) as Target[]),
+    };
   }
 
   /** Takes out the time these messages claimed that's on nothing yet. */
@@ -1554,7 +1608,9 @@ export class PersonTimeRepo {
   clients(): string[] {
     return (
       this.db
-        .prepare('SELECT DISTINCT client FROM person_time WHERE client IS NOT NULL ORDER BY client')
+        .prepare(
+          "SELECT DISTINCT client FROM person_time WHERE place = 'business' AND client IS NOT NULL ORDER BY client",
+        )
         .all() as Array<{ client: string }>
     ).map((r) => r.client);
   }

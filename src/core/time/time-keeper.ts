@@ -53,7 +53,7 @@ import {
 } from '../../shared/models';
 import type { AwayRecord } from '../db';
 import { JOIN_MS, byDay, dayOf, firstOf, lengthMs, stretches, subtract, totalMs, type Span } from './spans';
-import { PersonTime, messageText, refOf, writtenAt, type Target } from './person-time';
+import { PersonTime, messageText, refOf, writtenAt, type Target, type View } from './person-time';
 
 /** Statuses in which an agent is working: not starting a session, nor waiting on a permission prompt. */
 const WORKING = new Set<AgentStatus>(['thinking', 'reading', 'editing', 'running_command']);
@@ -71,9 +71,6 @@ export interface MessageAbout {
   /** An earlier message, whose time is still unplaced; unset: the one it's replying to. */
   messageId?: string;
 }
-
-/** The app's own time pages: being on one is on no issue. */
-const OWN_PAGES: ReadonlySet<Panel | null> = new Set<Panel | null>(['time', 'settings']);
 
 /** How much of a message the Time tab and the majordomo get, to tell which it is. */
 const QUOTE_MAX = 300;
@@ -104,6 +101,8 @@ export class TimeKeeper {
       hub: EventHub;
       /** An issue was marked done. */
       onDone?: (issue: IssueRef) => void;
+      /** The client whose room it is, if known. */
+      clientOf?: (roomId: string) => string | null;
       now?: () => number;
     },
   ) {
@@ -118,6 +117,11 @@ export class TimeKeeper {
         const lead = deps.agents.lead();
         const queued = lead ? deps.agents.queued(lead.id) : [];
         return queued.filter((q) => !q.from).map((q) => q.queuedAt);
+      },
+      clientOf: (view) => {
+        const [kind, id] = view?.split(':') ?? [];
+        const roomId = kind === 'agent' ? deps.agents.get(id!)?.roomId : kind === 'room' ? id : null;
+        return (roomId && deps.clientOf?.(roomId)) || null;
       },
     });
     // Messages whose reply a crash cut off.
@@ -350,12 +354,33 @@ export class TimeKeeper {
     this.publish();
   }
 
-  setViewing(agentId: string | null, focused: boolean, panel: Panel | null = null): void {
+  /** What the window shows: a panel (`roomId`: the room's page, if it's that), else the agent's chat. */
+  setViewing(
+    agentId: string | null,
+    focused: boolean,
+    panel: Panel | null = null,
+    roomId: string | null = null,
+  ): void {
     this.focused = focused;
     // Not presence: the app changes the view by itself too (an archived agent's chat falls back to
     // the majordomo's), and the person coming back always moves the mouse or types, which
     // personActive hears. With another window in front, the app is still on the same thing.
-    this.person.look(OWN_PAGES.has(panel) ? 'estate' : { agentId }, this.now());
+    this.person.look(this.viewOf(agentId, panel, roomId), this.now());
+  }
+
+  private viewOf(agentId: string | null, panel: Panel | null, roomId: string | null): View {
+    switch (panel) {
+      case 'time':
+      case 'settings':
+        return 'estate';
+      case 'needs-you':
+        return 'needs-you';
+      case 'room':
+        return roomId ? `room:${roomId}` : null;
+      case null:
+        if (!agentId) return null;
+        return this.deps.agents.get(agentId)?.role === 'lead' ? 'majordomo' : `agent:${agentId}`;
+    }
   }
 
   /** The person used the window (the window sends this at most every so often while they do). */

@@ -711,8 +711,13 @@ describe('time kept per issue', () => {
 
   describe("where the person's time goes", () => {
     /** They keep using the app for `min` minutes, with this in front of them. */
-    const use = (min: number, agent: Agent | null = majordomo, panel: Panel | null = null) => {
-      time.setViewing(panel ? null : (agent?.id ?? null), true, panel);
+    const use = (
+      min: number,
+      agent: Agent | null = majordomo,
+      panel: Panel | null = null,
+      room = pip.roomId,
+    ) => {
+      time.setViewing(panel ? null : (agent?.id ?? null), true, panel, panel === 'room' ? room : null);
       time.personActive();
       for (let i = 0; i < min; i++) {
         tick(MIN);
@@ -1073,6 +1078,150 @@ describe('time kept per issue', () => {
       tick(30 * MIN);
       time.personActive();
       expect([person(), business()]).toEqual([7, 4]);
+    });
+
+    describe('left unanswered, it goes by where they read it', () => {
+      const leave = () => {
+        tick(30 * MIN);
+        time.personActive();
+      };
+      /** They read here for a minute, and respond about the issue. */
+      const respond = (issue: IssueRef, ...where: [(Agent | null)?, (Panel | null)?, string?]) => {
+        time.about(issue);
+        use(1, ...where);
+        time.respondTo([issue.id]);
+      };
+
+      it('each room’s page, Needs-you and the majordomo’s chat to what they last responded to there', () => {
+        respond(ISSUE, null, 'room', 'a');
+        respond(OTHER, null, 'needs-you');
+        use(5, null, 'room', 'a');
+        use(3, null, 'needs-you');
+        use(2, null, 'room', 'b'); // Never responded to anything there,
+        use(4); // nor here.
+        leave();
+        expect([person(ISSUE.id), person(OTHER.id), business(), held()]).toEqual([6, 4, 6, 0]);
+        say('GRN-42 looks right'); // In the majordomo's chat.
+        about({ issues: [ISSUE] });
+        replied();
+        use(7);
+        leave();
+        expect(person(ISSUE.id)).toBe(13);
+      });
+
+      it('but a response still claims all they read before it, wherever that was', () => {
+        respond(ISSUE, null, 'room', 'a');
+        use(5, null, 'room', 'a');
+        respond(OTHER, null, 'needs-you');
+        leave();
+        expect([person(ISSUE.id), person(OTHER.id)]).toEqual([1, 6]);
+      });
+
+      it('a message counts as a response where they wrote it, and in the majordomo’s chat', () => {
+        use(1, null, 'needs-you');
+        say('Yes');
+        about({ issues: [ISSUE] });
+        replied();
+        use(2, null, 'needs-you');
+        use(3);
+        leave();
+        expect([person(), business()]).toEqual([6, 0]);
+      });
+
+      it('one that waited in the queue, where they were when they wrote it', async () => {
+        vi.useFakeTimers({ toFake: ['Date'], now });
+        onTestFinished(() => void vi.useRealTimers());
+        await agents.send(majordomo.id, PROMPTS.long);
+        await until(() => repos.agents.get(majordomo.id)?.status === 'thinking');
+        use(1, null, 'room', 'a');
+        vi.setSystemTime(now);
+        const wrote = now;
+        const queued = agents.send(majordomo.id, 'About GRN-42').catch(() => undefined);
+        await until(() => agents.queued(majordomo.id).length === 1);
+        tick(MIN); // Still on that page a while.
+        use(2, null, 'room', 'b');
+        agents.unqueue(majordomo.id, agents.queued(majordomo.id)[0]!.id);
+        await queued;
+        replied(); // To the first.
+        say('About GRN-42', wrote);
+        about({ issues: [ISSUE] });
+        replied();
+        use(3, null, 'room', 'a');
+        use(4, null, 'room', 'b');
+        leave();
+        expect([person(), business()]).toEqual([5, 6]);
+        await agents.interrupt(majordomo.id);
+      });
+
+      it('after a message nothing is known about yet, with that message', () => {
+        use(2);
+        const id = say('Hm?');
+        use(1);
+        leave(); // While it's replied to,
+        replied();
+        use(3);
+        leave(); // and after.
+        expect(unplaced()).toEqual([['Hm?', 6]]);
+        time.place(id, { issueId: (time.about(ISSUE), ISSUE.id) });
+        use(4);
+        leave();
+        expect([person(), business()]).toEqual([10, 0]);
+      });
+
+      it('said once its time was placed or had none, the majordomo’s word still tells what they responded to', () => {
+        say('Hm?'); // Straight away: no time of its own.
+        replied();
+        about({ issues: [ISSUE] }); // Late.
+        use(4);
+        leave();
+        expect([person(), unplaced()]).toEqual([4, []]);
+      });
+
+      it('a message that never went was no response', () => {
+        respond(ISSUE);
+        const id = say('Hello?');
+        const body = { type: 'note', text: 'Not sent', unsent: { reason: 'Not signed in' } } as const;
+        hub.publish({ type: 'message', message: { ...repos.messages.get(id)!, body } });
+        use(5);
+        leave();
+        expect(person()).toBe(6);
+      });
+
+      it('on no open issue, in a client’s room (or its agent’s chat), that client’s Business Operations', async () => {
+        let client: string | null = 'Moonbeam Pickles';
+        time.close();
+        const start = () =>
+          new TimeKeeper({
+            repos,
+            agents,
+            hub,
+            now: clock,
+            clientOf: (id) => (id === pip.roomId ? client : null),
+          });
+        time = start();
+        respond(ISSUE, null, 'room');
+        await time.done(ISSUE.id, 'majordomo');
+        use(5, null, 'room');
+        use(2, pip);
+        use(3, null, 'room', 'b');
+        // They quit, and Linear hasn't told the clients yet on the next start.
+        time.close();
+        client = null;
+        time = start();
+        time.setViewing(majordomo.id, true);
+        leave();
+        expect([business('Moonbeam Pickles'), business(), person()]).toEqual([7, 3, 1]);
+      });
+
+      it('the last response there is still known after a restart', () => {
+        respond(ISSUE, null, 'needs-you');
+        use(5, null, 'needs-you');
+        time.close();
+        time = new TimeKeeper({ repos, agents, hub, now: clock });
+        time.setViewing(majordomo.id, true);
+        leave();
+        expect([person(), business()]).toEqual([6, 0]);
+      });
     });
 
     it('every active minute is in exactly one place', async () => {

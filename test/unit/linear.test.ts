@@ -143,6 +143,29 @@ describe('LinearService', () => {
     expect(most).toBe(1);
   });
 
+  it('knows the client of a source it has listed: its initiative, or a project’s only one', async () => {
+    const { svc } = withClient(async (name) =>
+      name === 'list_initiatives'
+        ? text({ initiatives: [{ id: 'i1', name: 'Moonbeam Pickles' }] })
+        : text({
+            projects: [
+              { id: 'P-1', name: 'Q4', initiatives: [{ name: 'Moonbeam Pickles' }] },
+              { id: 'P-2', name: 'Shared', initiatives: [{ name: 'Moonbeam Pickles' }, { name: 'Snorkelby' }] },
+              { id: 'P-3', name: 'Loose' },
+            ],
+          }),
+    );
+    expect(svc.knownClient({ kind: 'initiative', id: 'i1' })).toBeNull(); // Not told yet.
+    await svc.listSources();
+    expect(svc.knownClient({ kind: 'initiative', id: 'i1' })).toBe('Moonbeam Pickles');
+    expect(svc.knownClient({ kind: 'project', id: 'P-1' })).toBe('Moonbeam Pickles');
+    expect(svc.knownClient({ kind: 'project', id: 'P-2' })).toBeNull();
+    expect(svc.knownClient({ kind: 'project', id: 'P-3' })).toBeNull();
+    expect(svc.knownClient(null)).toBeNull();
+    await svc.signOut();
+    expect(svc.knownClient({ kind: 'initiative', id: 'i1' })).toBeNull();
+  });
+
   it("tells an issue's priority as told in the last minute, else asks Linear, else as last told", async () => {
     const calls: string[] = [];
     let failing = false;

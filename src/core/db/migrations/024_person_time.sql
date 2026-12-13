@@ -26,8 +26,11 @@ CREATE TABLE person_time (
   -- unplaced: the majordomo didn't say, and nothing else tells.
   -- business: Business Operations, on no issue.
   place TEXT NOT NULL CHECK (place IN ('held', 'unplaced', 'business')),
-  -- Business Operations for this client; null: the person's own.
+  -- Business Operations for this client; null: the person's own. Held: the
+  -- client of the room they read it in, should it end up as that.
   client TEXT,
+  -- Held: what they had in front of them (a View: see person-time.ts).
+  seen_in TEXT,
   -- The person's message (or the question they answered) the time went to.
   message_id TEXT,
   entry_id TEXT REFERENCES business_entries(id), -- null until handed over
@@ -35,3 +38,16 @@ CREATE TABLE person_time (
   asked_in TEXT REFERENCES business_entries(id)
 );
 CREATE INDEX person_time_open ON person_time(entry_id, place);
+
+-- What the person responded to, and where: reading after it, in the same
+-- place, goes with it if they leave without another.
+CREATE TABLE person_responses (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  given_in TEXT NOT NULL, -- a View, as in seen_in
+  at INTEGER NOT NULL,
+  -- The message to the majordomo it was, if so.
+  message_id TEXT,
+  targets_json TEXT -- [{issueId}|{client}]; null: a message nothing is known about yet
+);
+CREATE INDEX person_responses_last ON person_responses(given_in, at);
+CREATE INDEX person_responses_message ON person_responses(message_id);

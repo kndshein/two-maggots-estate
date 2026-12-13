@@ -156,9 +156,14 @@ function handlers(app: App): Handlers {
       app.time.respondToQuestion(input.id);
     },
     'needsYou.reply': (input: { id: string; text: string }) => app.needsYou.reply(input.id, input.text),
-    'ui.viewing': (input: { agentId: string | null; panel: Panel | null; focused: boolean }) => {
+    'ui.viewing': (input: {
+      agentId: string | null;
+      panel: Panel | null;
+      roomId: string | null;
+      focused: boolean;
+    }) => {
       app.needsYou.setViewing(input.agentId, input.focused);
-      app.time.setViewing(input.agentId, input.focused, input.panel);
+      app.time.setViewing(input.agentId, input.focused, input.panel, input.roomId);
     },
     'ui.activity': () => app.time.personActive(),
     'ui.setBadge': (input: { count: number; image: string | null }) => setBadge(input.count, input.image),

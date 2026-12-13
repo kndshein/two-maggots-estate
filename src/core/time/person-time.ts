@@ -6,7 +6,8 @@
 // - On the Time page or in Settings: Business Operations.
 // - Anywhere else (the majordomo's chat, a room's page, Needs-you): held until
 //   they respond to something, then on the issue that's about. So what they
-//   read before a response counts with it, wherever they read it.
+//   read before a response counts with it, wherever they read it. If they leave
+//   without one, see placeLeftover.
 // - A message to the majordomo claims the time up to when they wrote it, and
 //   the majordomo says what it was about by the end of its reply: issues,
 //   clients (Business Operations) or neither. Several share it evenly. If it
@@ -15,12 +16,16 @@
 //   majordomo can still place it.
 // - Time with the UAT timer running is the timer's.
 
-import type { Repos } from '../db';
+import type { ReadIn, Repos } from '../db';
 import type { ChatMessage, IssueRef } from '../../shared/models';
 import { IDLE_MS, shares, subtract, type Span } from './spans';
 
-/** What the person has in front of them: an agent's chat (or no agent's), or the estate's own pages. */
-export type View = { agentId: string | null } | 'estate';
+/**
+ * What the person has in front of them: an agent's chat, a room's page, or the
+ * estate's own pages (the Time page, Settings). Null: nothing known. Stored
+ * (024_person_time.sql), so don't rename one.
+ */
+export type View = 'majordomo' | 'needs-you' | 'estate' | `agent:${string}` | `room:${string}` | null;
 
 /** What a piece of the person's time is for: an issue, or Business Operations (null: their own). */
 export type Target = { issueId: string } | { client: string | null };
@@ -36,8 +41,6 @@ interface Batch {
   known: Set<string>;
 }
 
-const sameView = (a: View, b: View) => (a === 'estate' || b === 'estate' ? a === b : a.agentId === b.agentId);
-
 const sameTarget = (a: Target, b: Target) =>
   'issueId' in a
     ? 'issueId' in b && a.issueId === b.issueId
@@ -46,11 +49,12 @@ const sameTarget = (a: Target, b: Target) =>
 export class PersonTime {
   /** When they last used the app, since it started. */
   private last: number | null = null;
-  /** What they've had in front of them since then, each from when: the last is what they have now. */
-  private views: Array<{ view: View; from: number }> = [{ view: { agentId: null }, from: 0 }];
+  /**
+   * What they've had in front of them since then, or since they wrote a message still in the
+   * majordomo's queue, each from when: the last is what they have now.
+   */
+  private views: Array<{ view: View; from: number }> = [{ view: null, from: 0 }];
   private batch: Batch | null = null;
-  /** What they last responded to. */
-  private lastOn: Target[] = [];
 
   constructor(
     private readonly deps: {
@@ -61,12 +65,14 @@ export class PersonTime {
       liveUat: () => Span[];
       /** When the person wrote each message still waiting for the majordomo. */
       queuedAt: () => number[];
+      /** The client whose room it is (or is in), if the app knows. */
+      clientOf: (view: View) => string | null;
     },
   ) {}
 
   /** They have something else in front of them. Not activity: the app changes the view by itself too. */
   look(view: View, now: number): void {
-    if (!sameView(this.views.at(-1)!.view, view)) this.views.push({ view, from: now });
+    if (this.views.at(-1)!.view !== view) this.views.push({ view, from: now });
   }
 
   /**
@@ -84,11 +90,16 @@ export class PersonTime {
       else if (from !== null) this.count(from, at);
     });
     this.last = at;
-    const now = this.views.findLastIndex((v) => v.from <= at);
-    this.views = this.views.slice(Math.max(now, 0));
-    this.views[0] = { view: this.views[0]!.view, from: Math.min(at, this.views[0]!.from) };
+    const since = Math.min(at, ...this.deps.queuedAt());
+    this.views = this.views.slice(
+      Math.max(
+        this.views.findLastIndex((v) => v.from <= since),
+        0,
+      ),
+    );
+    this.views[0] = { view: this.views[0]!.view, from: Math.min(since, this.views[0]!.from) };
     // Seen on the issue now: shows it's what they left, or came back to (issuesAround).
-    const issue = this.openIssueIn(this.views[0]!.view);
+    const issue = this.openIssueIn(this.viewAt(at));
     if (issue) issueTime.addPersonTime(issue, [[at, at]]);
     return away;
   }
@@ -111,13 +122,15 @@ export class PersonTime {
         issueTime.issue(id) && (opts.rework || this.isOpen(id) || issueTime.lastCompletedAt(id) === null),
     );
     if (!on.length) return;
-    personTime.change(() =>
+    const targets = on.map((issueId) => ({ issueId }));
+    personTime.change(() => {
+      personTime.responded(this.viewAt(at), at, { on: targets });
       this.place(
-        this.takeHeld(at),
-        on.map((issueId) => ({ issueId })),
+        this.takeHeld(at).map((h) => h.span),
+        targets,
         at,
-      ),
-    );
+      );
+    });
   }
 
   /**
@@ -133,16 +146,20 @@ export class PersonTime {
     if (!this.batch.messages.includes(id)) this.batch.messages.push(id);
     this.batch.at = Math.max(this.batch.at, at);
     for (const i of known) this.batch.known.add(i);
-    personTime.change(() => personTime.add(this.takeHeld(at), { place: 'held', messageId: id }));
+    personTime.change(() => {
+      // Sent from Needs-you or a room's page, it's in the majordomo's chat too.
+      for (const view of new Set<View>(['majordomo', this.viewAt(at)]))
+        personTime.responded(view, at, { messageId: id });
+      for (const { span, ...readIn } of this.takeHeld(at))
+        personTime.add([span], { place: 'held', messageId: id, ...readIn });
+    });
   }
 
   /** Their message never went after all: its time waits for what they do next. */
   unsent(messageId: string): void {
     const { personTime } = this.deps.repos;
     if (!this.batch?.messages.includes(messageId)) return;
-    personTime.change(() =>
-      personTime.add(personTime.takeMessages([messageId]), { place: 'held', messageId: null }),
-    );
+    personTime.unsent(messageId);
     this.batch.messages = this.batch.messages.filter((id) => id !== messageId);
     if (!this.batch.messages.length) this.batch = null;
   }
@@ -212,6 +229,7 @@ export class PersonTime {
     if (!on.length) return false;
     return personTime.change(() => {
       const spans = personTime.takeMessages([messageId]);
+      personTime.messagesWereAbout([messageId], on);
       if (!spans.length) return false;
       this.place(spans, on, null);
       return true;
@@ -238,7 +256,10 @@ export class PersonTime {
         }));
     const targets = first.filter((t) => !this.doneSince(t, at));
     personTime.change(() => {
-      if (targets.length) return this.place(personTime.takeMessages(ids), targets, null);
+      if (targets.length) {
+        personTime.messagesWereAbout(ids, targets);
+        return this.place(personTime.takeMessages(ids), targets, null);
+      }
       for (const id of ids)
         personTime.add(personTime.takeMessages([id]), { place: 'unplaced', messageId: id });
     });
@@ -247,7 +268,6 @@ export class PersonTime {
   /** Puts time on these, evenly. `at`: when they were on them, which opens the issues even with no time. */
   private place(spans: readonly Span[], targets: readonly Target[], at: number | null): void {
     const { issueTime, personTime } = this.deps.repos;
-    this.lastOn = [...targets];
     const parts = shares(spans, targets.length);
     targets.forEach((t, i) => {
       const part = parts[i]!;
@@ -266,20 +286,32 @@ export class PersonTime {
    * Time waiting for a response, up to `at`. What they spent up to writing a
    * message that's still in the majordomo's queue is left for that message.
    */
-  private takeHeld(at: number): Span[] {
+  private takeHeld(at: number): Array<ReadIn & { span: Span }> {
     const queued = this.deps.queuedAt().filter((q) => q <= at);
     return this.deps.repos.personTime.takeHeld(Math.max(0, ...queued), at);
   }
 
   /**
    * They left (over IDLE_MS) without responding to what they'd been reading:
-   * it goes to what they last responded to, if it's still open, else Business
-   * Operations. The one place this rule is.
+   * each place's goes to what they last responded to there, if it's still
+   * open (with a message nothing is known about yet, if that's what it was).
+   * Else it's Business Operations: of the client whose room it is, if known.
+   * The one place this rule is.
    */
   private placeLeftover(): void {
-    const on = this.lastOn.filter((t) => !('issueId' in t) || this.isOpen(t.issueId));
-    const spans = this.takeHeld(Infinity);
-    if (spans.length) this.place(spans, on.length ? on : [{ client: null }], null);
+    const { personTime } = this.deps.repos;
+    for (const { span, seenIn, client } of this.takeHeld(Infinity)) {
+      const last = personTime.lastResponse(seenIn);
+      if (last?.messageId && !last.on) {
+        const { messageId } = last;
+        // With the message's own time, which settle (or placing it) takes.
+        if (this.replying(messageId)) personTime.add([span], { place: 'held', messageId, seenIn, client });
+        else personTime.add([span], { place: 'unplaced', messageId });
+        continue;
+      }
+      const on = (last?.on ?? []).filter((t) => !('issueId' in t) || this.isOpen(t.issueId));
+      this.place([span], on.length ? on : [{ client: client ?? this.deps.clientOf(seenIn) }], null);
+    }
   }
 
   /** Counts the time from `from` to `to` on what they had in front of them, but for UAT. */
@@ -293,14 +325,26 @@ export class PersonTime {
       const issue = this.openIssueIn(view);
       if (issue) issueTime.addPersonTime(issue, spans);
       else if (view === 'estate') personTime.add(spans, { place: 'business', client: null });
-      else personTime.add(spans, { place: 'held', messageId: null });
+      // The client as of now: after a restart, Linear may not have told it yet.
+      else
+        personTime.add(spans, {
+          place: 'held',
+          messageId: null,
+          seenIn: view,
+          client: this.deps.clientOf(view),
+        });
     });
   }
 
   /** The issue of the chat they have open, if it's still open: looking back at a done one isn't rework. */
   private openIssueIn(view: View): string | null {
-    const id = view !== 'estate' && view.agentId ? this.deps.issueOf(view.agentId) : null;
+    const id = view?.startsWith('agent:') ? this.deps.issueOf(view.slice('agent:'.length)) : null;
     return id && this.isOpen(id) ? id : null;
+  }
+
+  /** What they had in front of them at `at`. */
+  private viewAt(at: number): View {
+    return (this.views.findLast((v) => v.from <= at) ?? this.views[0]!).view;
   }
 
   private isOpen(issueId: string): boolean {
