@@ -330,11 +330,41 @@ export interface IssueEntry {
   sentAt: number | null;
 }
 
+/** A day's Business Operations time for one client (null: the person's own). */
+export interface ClientDay extends DayTime {
+  client: string | null;
+}
+
+/** Business Operations time handed to the majordomo to log, once a day. */
+export interface BusinessEntry {
+  id: string;
+  createdAt: number;
+  days: ClientDay[];
+  sentAt: number | null;
+}
+
+/** The person's time in the app that's on no issue, as the Time tab shows it. */
+export interface OwnTime {
+  /** Business Operations time not handed over yet, per client (null: the person's own). */
+  business: Array<{ client: string | null; ms: number }>;
+  /** Messages of theirs (or questions they answered) the majordomo didn't say the subject of, oldest first. */
+  unplaced: Array<{ messageId: string; text: string; at: number; ms: number }>;
+  /** Waiting for what they respond to next, or for the majordomo to say what their message is about. */
+  heldMs: number;
+}
+
 /** What the Time tab shows: today so far, and each entry handed to the majordomo to log. */
 export interface TimeHistory {
   today: DayTime;
   entries: Array<IssueEntry & { issue: IssueRef }>;
+  business: BusinessEntry[];
+  /** Clients Business Operations time can go to without typing one. */
+  clients: string[];
 }
+
+/** What shows in place of an agent's chat. */
+export const PANELS = ['needs-you', 'time', 'settings', 'room'] as const;
+export type Panel = (typeof PANELS)[number];
 
 /** How many days what agents used in tokens is kept. */
 export const TOKEN_USE_KEEP_DAYS = 90;
@@ -410,6 +440,8 @@ export type NeedsYouPayload =
       question: string;
       options?: string[];
       rooms?: RoomTag[];
+      /** The issues it's about: the time spent answering it counts on them. */
+      issues?: IssueRef[];
       messageId?: string;
       /** The person's answer, once given (as they resolved it): kept as their words to the majordomo. */
       answer?: string;

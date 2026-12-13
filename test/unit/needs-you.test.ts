@@ -447,6 +447,10 @@ describe('NeedsYouService', () => {
       expect.objectContaining({ id: q!.id, answer: 'Garden' }),
     ]);
     expect(() => needsYou.answer(q?.id ?? '', 'again')).toThrow(/no longer open/);
+    // The issues it's about, so the time the person spends on it counts there.
+    const issues = [{ id: 'ME-7', title: 'Footer', url: 'https://linear.app/x/issue/ME-7' }];
+    void needsYou.ask(lead.id, 'Ship it?', undefined, undefined, undefined, issues);
+    expect(needsYou.list()[0]).toMatchObject({ question: 'Ship it?', issues });
   });
 
   it('tells a waiting question that no answer came when the turn ends', async () => {

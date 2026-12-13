@@ -95,6 +95,7 @@ describe('database', () => {
       { name: '021_helpers_and_approvals.sql' },
       { name: '022_time_sources.sql' },
       { name: '023_time_away.sql' },
+      { name: '024_person_time.sql' },
     ]);
   });
 
@@ -286,6 +287,7 @@ describe('database', () => {
         [1000, 5000],
         [5000, 12000],
       ],
+      exactSpans: [],
       uatSpans: [],
       awaySpans: [],
       adjustMs: 60000,

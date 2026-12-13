@@ -1,0 +1,34 @@
+-- The person's time as one timeline (ME-186): each minute they're active in
+-- the app lands in exactly one place. On an issue it's a row in issue_time
+-- with source 'person'; everything else is in person_time.
+
+-- Counts as exactly its span, joining nothing across a gap (see spans.ts):
+-- the person's minutes before and after belong to whatever they were on then.
+-- The person's rows from before this joined across gaps, and still do.
+ALTER TABLE issue_time ADD COLUMN exact INTEGER NOT NULL DEFAULT 0 CHECK (exact IN (0, 1));
+
+-- A day's Business Operations time handed to the majordomo to log.
+CREATE TABLE business_entries (
+  id TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  days_json TEXT NOT NULL, -- [{client, date, hours}], one Harvest entry each
+  -- When the majordomo was handed it; null: hand it over on the next start.
+  sent_at INTEGER
+);
+
+CREATE TABLE person_time (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  start_at INTEGER NOT NULL,
+  end_at INTEGER NOT NULL, -- within start_at's day: a longer stretch is two rows
+  -- held: waits for what the person does next, or (message_id set) for the
+  --   majordomo to say what that message of theirs was about.
+  -- unplaced: the majordomo didn't say, and nothing else tells.
+  -- business: Business Operations, on no issue.
+  place TEXT NOT NULL CHECK (place IN ('held', 'unplaced', 'business')),
+  -- Business Operations for this client; null: the person's own.
+  client TEXT,
+  -- The person's message (or the question they answered) the time went to.
+  message_id TEXT,
+  entry_id TEXT REFERENCES business_entries(id) -- null until handed over
+);
+CREATE INDEX person_time_open ON person_time(entry_id, place);

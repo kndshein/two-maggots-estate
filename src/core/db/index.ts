@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { JOIN_MS } from '../time/spans';
+import { midnight } from '../../shared/days';
 import type { LinearSource } from '../../shared/linear';
 import {
   DEFAULT_PERMISSION_MODE,
@@ -16,7 +17,9 @@ import {
   roleForBody,
   type Agent,
   type ApprovalStep,
+  type BusinessEntry,
   type ChatMessage,
+  type ClientDay,
   type DayTime,
   type Delegation,
   type InFlightIssue,
@@ -979,13 +982,19 @@ interface AwayRow {
   answered_at: number | null;
 }
 
-type ActivityRow = { source: TimeSource | null; start_at: number; end_at: number };
+type ActivityRow = { source: TimeSource | null; start_at: number; end_at: number; exact: 0 | 1 };
 
-/** Activity rows as the time rules take them: time away counted apart, since it joins nothing. */
+/**
+ * Activity rows as the time rules take them: `spans`, which join across short
+ * gaps, and `exactSpans`, which join nothing (the person's own time in the app,
+ * and time away they counted).
+ */
 function bySource(rows: readonly ActivityRow[]) {
   const span = (r: ActivityRow): [number, number] => [r.start_at, r.end_at];
+  const exact = (r: ActivityRow) => r.exact === 1 || r.source === 'away';
   return {
-    spans: rows.filter((r) => r.source !== 'away').map(span),
+    spans: rows.filter((r) => !exact(r)).map(span),
+    exactSpans: rows.filter(exact).map(span),
     uatSpans: rows.filter((r) => r.source === 'uat').map(span),
     awaySpans: rows.filter((r) => r.source === 'away').map(span),
   };
@@ -1005,6 +1014,10 @@ const toAway = (r: AwayRow): AwayRecord => ({
   endAt: r.end_at,
   answeredAt: r.answered_at,
 });
+
+/** An issue with time not logged yet, or waiting on the person. */
+const OPEN_ISSUE =
+  'waiting_since IS NOT NULL OR EXISTS (SELECT 1 FROM issue_time t WHERE t.issue_id = issues.id AND t.entry_id IS NULL)';
 
 /** Time per Linear issue. Rows with no entry are the time not yet logged. */
 export class IssueTimeRepo {
@@ -1026,21 +1039,21 @@ export class IssueTimeRepo {
 
   /** Issues with time not yet logged, or waiting on the person. */
   openIssues(): Array<IssueRef & { waitingSince: number | null }> {
-    return (
-      this.db
-        .prepare(
-          'SELECT * FROM issues WHERE waiting_since IS NOT NULL OR EXISTS (SELECT 1 FROM issue_time t WHERE t.issue_id = issues.id AND t.entry_id IS NULL) ORDER BY id',
-        )
-        .all() as IssueRow[]
-    ).map(toIssue);
+    return (this.db.prepare(`SELECT * FROM issues WHERE ${OPEN_ISSUE} ORDER BY id`).all() as IssueRow[]).map(
+      toIssue,
+    );
+  }
+
+  isOpen(id: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM issues WHERE id = ? AND (${OPEN_ISSUE})`).get(id));
   }
 
   setWaiting(id: string, since: number | null): void {
     this.db.prepare('UPDATE issues SET waiting_since = ? WHERE id = ?').run(since, id);
   }
 
-  /** Activity from `source`; joined onto that source's latest row when close enough. */
-  addActivity(issueId: string, start: number, end: number, source: TimeSource): void {
+  /** Work from `source`; joined onto that source's latest row when close enough. */
+  addActivity(issueId: string, start: number, end: number, source: 'agent' | 'uat'): void {
     const last = this.db
       .prepare(
         "SELECT id, start_at, end_at FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND source = ? AND entry_id IS NULL ORDER BY id DESC LIMIT 1",
@@ -1058,6 +1071,28 @@ export class IssueTimeRepo {
       .run(issueId, start, Math.max(start, end), source);
   }
 
+  /**
+   * The person's own time on the issue, exactly these spans: a span joins the
+   * one before only where they touch. An empty span (a moment) counts nothing,
+   * but shows they were on it then, and opens it.
+   */
+  addPersonTime(issueId: string, spans: ReadonlyArray<readonly [number, number]>): void {
+    const touching = this.db.prepare(
+      "SELECT id FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND source = 'person' AND exact = 1 AND entry_id IS NULL AND start_at <= ? AND end_at >= ? ORDER BY id DESC LIMIT 1",
+    );
+    const extend = this.db.prepare('UPDATE issue_time SET end_at = MAX(end_at, ?) WHERE id = ?');
+    const insert = this.db.prepare(
+      "INSERT INTO issue_time (issue_id, kind, start_at, end_at, source, exact) VALUES (?, 'activity', ?, ?, 'person', 1)",
+    );
+    this.db.transaction(() => {
+      for (const [s, e] of spans) {
+        const last = touching.get(issueId, s, s) as { id: number } | undefined;
+        if (last) extend.run(e, last.id);
+        else insert.run(issueId, s, e);
+      }
+    })();
+  }
+
   addManual(issueId: string, at: number, ms: number): void {
     this.db
       .prepare(
@@ -1068,26 +1103,22 @@ export class IssueTimeRepo {
 
   /**
    * The issue's time not yet logged: activity spans that join across short gaps
-   * (the UAT timer's among them, and on their own too), time away counted, which
-   * joins nothing (see spans.ts), and the net manual adjustment.
+   * (the UAT timer's among them, and on their own too), those that join nothing
+   * (see spans.ts; time away counted is among them, and on its own too), and the
+   * net manual adjustment.
    */
   open(issueId: string): {
     spans: Array<[number, number]>;
+    exactSpans: Array<[number, number]>;
     uatSpans: Array<[number, number]>;
     awaySpans: Array<[number, number]>;
     adjustMs: number;
   } {
     const rows = this.db
       .prepare(
-        'SELECT kind, source, start_at, end_at, adjust_ms FROM issue_time WHERE issue_id = ? AND entry_id IS NULL',
+        'SELECT kind, source, start_at, end_at, exact, adjust_ms FROM issue_time WHERE issue_id = ? AND entry_id IS NULL',
       )
-      .all(issueId) as Array<{
-      kind: string;
-      source: TimeSource | null;
-      start_at: number;
-      end_at: number;
-      adjust_ms: number;
-    }>;
+      .all(issueId) as Array<ActivityRow & { kind: string; adjust_ms: number }>;
     return {
       ...bySource(rows.filter((r) => r.kind === 'activity')),
       adjustMs: rows.reduce((t, r) => t + (r.kind === 'manual' ? r.adjust_ms : 0), 0),
@@ -1095,23 +1126,39 @@ export class IssueTimeRepo {
   }
 
   /** All the issue's activity, logged or not: what it has counted at any point. */
-  allActivity(issueId: string): { spans: Array<[number, number]>; awaySpans: Array<[number, number]> } {
+  allActivity(issueId: string): { spans: Array<[number, number]>; exactSpans: Array<[number, number]> } {
     return bySource(
       this.db
-        .prepare("SELECT source, start_at, end_at FROM issue_time WHERE issue_id = ? AND kind = 'activity'")
+        .prepare(
+          "SELECT source, start_at, end_at, exact FROM issue_time WHERE issue_id = ? AND kind = 'activity'",
+        )
         .all(issueId) as ActivityRow[],
     );
   }
 
   /**
-   * The person's own time on any issue, logged or not, overlapping `start`–`end`:
-   * time away they counted, and the UAT timer. They can't have spent it twice.
+   * The person's own time, logged or not, overlapping `start`–`end`: on any
+   * issue (in the app, time away they counted, or the UAT timer) or none. They
+   * can't have spent it twice.
    */
   personTimeIn(start: number, end: number): Array<[number, number]> {
     return (
       this.db
         .prepare(
-          "SELECT start_at, end_at FROM issue_time WHERE kind = 'activity' AND source IN ('away', 'uat') AND start_at < ? AND end_at > ?",
+          `SELECT start_at, end_at FROM issue_time
+             WHERE kind = 'activity' AND (source IN ('away', 'uat') OR exact = 1) AND start_at < ? AND end_at > ?
+           UNION ALL SELECT start_at, end_at FROM person_time WHERE start_at < ? AND end_at > ?`,
+        )
+        .all(end, start, end, start) as Array<{ start_at: number; end_at: number }>
+    ).map((r) => [r.start_at, r.end_at]);
+  }
+
+  /** The UAT timer's saved time, on any issue, overlapping `start`–`end`. */
+  uatTimeIn(start: number, end: number): Array<[number, number]> {
+    return (
+      this.db
+        .prepare(
+          "SELECT start_at, end_at FROM issue_time WHERE kind = 'activity' AND source = 'uat' AND start_at < ? AND end_at > ?",
         )
         .all(end, start) as Array<{ start_at: number; end_at: number }>
     ).map((r) => [r.start_at, r.end_at]);
@@ -1298,6 +1345,198 @@ export class IssueTimeRepo {
   release(issue: IssueRef, at: number): void {
     this.upsertIssue(issue);
     this.db.prepare('UPDATE issues SET released_at = ? WHERE id = ?').run(at, issue.id);
+  }
+}
+
+interface PersonTimeRow {
+  id: number;
+  start_at: number;
+  end_at: number;
+  client: string | null;
+  message_id: string | null;
+}
+
+interface BusinessEntryRow {
+  id: string;
+  created_at: number;
+  days_json: string;
+  sent_at: number | null;
+}
+
+const toBusinessEntry = (r: BusinessEntryRow): BusinessEntry => ({
+  id: r.id,
+  createdAt: r.created_at,
+  days: JSON.parse(r.days_json) as ClientDay[],
+  sentAt: r.sent_at,
+});
+
+/** The rows' spans, by what `key` makes of each, in the order they come. */
+function spansBy<R extends PersonTimeRow, K>(
+  rows: readonly R[],
+  key: (r: R) => K,
+): Map<K, Array<[number, number]>> {
+  const out = new Map<K, Array<[number, number]>>();
+  for (const r of rows) out.set(key(r), [...(out.get(key(r)) ?? []), [r.start_at, r.end_at]]);
+  return out;
+}
+
+/** Where the person's time that's on no issue is (see 024_person_time.sql). */
+export type OffIssue =
+  | { place: 'held'; messageId: string | null }
+  | { place: 'unplaced'; messageId: string }
+  | { place: 'business'; client: string | null };
+
+/** The person's time in the app that isn't on an issue. */
+export class PersonTimeRepo {
+  constructor(private readonly db: Db) {}
+
+  /** Runs `fn` as one change: time taken from one place is never lost before it's in the next. */
+  change<T>(fn: () => T): T {
+    return this.db.transaction(fn)();
+  }
+
+  add(spans: ReadonlyArray<readonly [number, number]>, to: OffIssue): void {
+    const client = to.place === 'business' ? to.client : null;
+    const messageId = to.place === 'business' ? null : to.messageId;
+    const touching = this.db.prepare(
+      'SELECT id, start_at FROM person_time WHERE end_at = ? AND place = ? AND client IS ? AND message_id IS ? AND entry_id IS NULL ORDER BY id DESC LIMIT 1',
+    );
+    const extend = this.db.prepare('UPDATE person_time SET end_at = ? WHERE id = ?');
+    const insert = this.db.prepare(
+      'INSERT INTO person_time (start_at, end_at, place, client, message_id) VALUES (?, ?, ?, ?, ?)',
+    );
+    this.change(() => {
+      for (const [start, end] of spans) {
+        for (let s = start; s < end;) {
+          // Each day's is handed over on its own, so a row never crosses midnight.
+          const e = Math.min(end, midnight(s, 1));
+          const last = touching.get(s, to.place, client, messageId) as
+            { id: number; start_at: number } | undefined;
+          if (last && midnight(last.start_at) === midnight(s)) extend.run(e, last.id);
+          else insert.run(s, e, to.place, client, messageId);
+          s = e;
+        }
+      }
+    });
+  }
+
+  /** Takes out the time no message or response has claimed yet, from `after` up to `upTo`. */
+  takeHeld(after: number, upTo: number): Array<[number, number]> {
+    return this.change(() => {
+      const rows = this.take("place = 'held' AND message_id IS NULL AND start_at < ? AND end_at > ?", [
+        upTo,
+        after,
+      ]);
+      const out: Array<[number, number]> = [];
+      for (const r of rows) {
+        const [s, e] = [Math.max(r.start_at, after), Math.min(r.end_at, upTo)];
+        out.push([s, e]);
+        this.add(
+          [
+            [r.start_at, s],
+            [e, r.end_at],
+          ],
+          { place: 'held', messageId: null },
+        );
+      }
+      return out;
+    });
+  }
+
+  /** Takes out the time these messages claimed that's on nothing yet. */
+  takeMessages(messageIds: readonly string[]): Array<[number, number]> {
+    return this.take("place IN ('held', 'unplaced') AND message_id IN (SELECT value FROM json_each(?))", [
+      JSON.stringify(messageIds),
+    ]).map((r) => [r.start_at, r.end_at]);
+  }
+
+  private take(where: string, params: unknown[]): PersonTimeRow[] {
+    return this.change(() => {
+      const rows = this.db
+        .prepare(`SELECT * FROM person_time WHERE ${where} ORDER BY start_at`)
+        .all(...params) as PersonTimeRow[];
+      const del = this.db.prepare('DELETE FROM person_time WHERE id = ?');
+      for (const r of rows) del.run(r.id);
+      return rows;
+    });
+  }
+
+  /** Messages whose time waited on the majordomo's reply when the app last quit, oldest first. */
+  waitingMessages(): string[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT message_id FROM person_time WHERE place = 'held' AND message_id IS NOT NULL GROUP BY message_id ORDER BY MIN(start_at)",
+        )
+        .all() as Array<{ message_id: string }>
+    ).map((r) => r.message_id);
+  }
+
+  /** Time claimed by nothing yet. */
+  held(): Array<[number, number]> {
+    return (
+      this.db
+        .prepare("SELECT start_at, end_at FROM person_time WHERE place = 'held' ORDER BY start_at")
+        .all() as PersonTimeRow[]
+    ).map((r) => [r.start_at, r.end_at]);
+  }
+
+  /** Time per message nothing is known about, oldest first. */
+  unplaced(): Array<{ messageId: string; spans: Array<[number, number]> }> {
+    const rows = this.db
+      .prepare("SELECT * FROM person_time WHERE place = 'unplaced' ORDER BY start_at")
+      .all() as Array<PersonTimeRow & { message_id: string }>;
+    return [...spansBy(rows, (r) => r.message_id)].map(([messageId, spans]) => ({ messageId, spans }));
+  }
+
+  /** Business Operations time not handed over yet, per client. */
+  business(): Array<{ client: string | null; spans: Array<[number, number]> }> {
+    const rows = this.db
+      .prepare("SELECT * FROM person_time WHERE place = 'business' AND entry_id IS NULL ORDER BY start_at")
+      .all() as PersonTimeRow[];
+    return [...spansBy(rows, (r) => r.client)].map(([client, spans]) => ({ client, spans }));
+  }
+
+  /** Clients there has been Business Operations time for, by name. */
+  clients(): string[] {
+    return (
+      this.db
+        .prepare('SELECT DISTINCT client FROM person_time WHERE client IS NOT NULL ORDER BY client')
+        .all() as Array<{ client: string }>
+    ).map((r) => r.client);
+  }
+
+  /** Hands over the Business Operations time from before `before`, as `days` (which the caller worked out from it). */
+  handOver(at: number, before: number, days: ClientDay[]): BusinessEntry {
+    const id = randomUUID();
+    this.change(() => {
+      this.db
+        .prepare('INSERT INTO business_entries (id, created_at, days_json) VALUES (?, ?, ?)')
+        .run(id, at, JSON.stringify(days));
+      this.db
+        .prepare(
+          "UPDATE person_time SET entry_id = ? WHERE place = 'business' AND entry_id IS NULL AND end_at <= ?",
+        )
+        .run(id, before);
+    });
+    return toBusinessEntry(
+      this.db.prepare('SELECT * FROM business_entries WHERE id = ?').get(id) as BusinessEntryRow,
+    );
+  }
+
+  /** Every entry, newest first. */
+  entries(limit = 500): BusinessEntry[] {
+    return (
+      this.db
+        .prepare('SELECT * FROM business_entries ORDER BY created_at DESC, rowid DESC LIMIT ?')
+        .all(limit) as BusinessEntryRow[]
+    ).map(toBusinessEntry);
+  }
+
+  markSent(entryId: string, at: number): void {
+    this.db
+      .prepare('UPDATE business_entries SET sent_at = ? WHERE id = ? AND sent_at IS NULL')
+      .run(at, entryId);
   }
 }
 
@@ -1622,6 +1861,7 @@ export interface Repos {
   needsYou: NeedsYouRepo;
   delegations: DelegationRepo;
   issueTime: IssueTimeRepo;
+  personTime: PersonTimeRepo;
   workQueue: WorkQueueRepo;
   namePool: NamePoolRepo;
   rooms: RoomRepo;
@@ -1638,6 +1878,7 @@ export function createRepos(db: Db): Repos {
     devServers: new DevServerRepo(db),
     delegations: new DelegationRepo(db),
     issueTime: new IssueTimeRepo(db),
+    personTime: new PersonTimeRepo(db),
     workQueue: new WorkQueueRepo(db),
     namePool: new NamePoolRepo(db),
     needsYou: new NeedsYouRepo(db),

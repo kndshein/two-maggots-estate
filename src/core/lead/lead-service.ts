@@ -82,6 +82,7 @@ import { crewSize, DEFAULT_ROOM_LIMIT, issueLimitOf } from '../../shared/setting
 import type { Question } from '../../shared/questions';
 import { senderLabel, senders } from '../../shared/senders';
 import type { TimeKeeper } from '../time/time-keeper';
+import { writtenAt } from '../time/person-time';
 import { DEFAULT_LIMIT, MAX_LIMIT, chatPage, readMessage, searchChats, type Chat } from './chat-reader';
 import { BackgroundWatch, CHECK_EVERY_MS, type LongRunningWork } from '../agents/background-watch';
 
@@ -419,6 +420,7 @@ export class LeadService {
       /**
        * Asks the person (Needs-you item + notification), about `rooms` if any;
        * resolves with the answer. `messageId`: the asking call's card in the chat.
+       * `issues`: what answering it counts time on.
        */
       ask?: (
         agentId: string,
@@ -426,6 +428,7 @@ export class LeadService {
         options?: string[],
         rooms?: RoomTag[],
         messageId?: string,
+        issues?: IssueRef[],
       ) => Promise<string>;
       /** Keeps the time per issue. */
       time?: TimeKeeper;
@@ -742,12 +745,35 @@ export class LeadService {
       {
         name: 'about_issue',
         description:
-          "Says the person's latest message is about this Linear issue (look it up with get_issue first), so the time they spend on it counts. Call it for every message of theirs about an issue, before anything else: plan and delegate with issue do it too. Don't call it for messages about something else.",
-        input: { issue: issueInput.unwrap() },
+          "Says what the person's latest message is about, so the time they spent on it counts there. Call it for every message of theirs, before anything else: with the Linear issues it's about (look them up with get_issue first), the clients when it's about a client's work but no issue (that's the client's Business Operations), or none: true when it's about neither (their own Business Operations). About several, name them all: they share the time evenly. What you name replaces what the app would work out itself (from plan and delegate with issue, or a decision it answers). With message, it's about an earlier message of theirs the app asked you about.",
+        input: {
+          issues: z.array(issueInput.unwrap()).max(20).optional(),
+          clients: z
+            .array(z.string().trim().min(1).max(200))
+            .max(10)
+            .optional()
+            .describe(
+              'Client names, as Linear names their initiatives. A client needs no room here. The same name every time.',
+            ),
+          none: z.boolean().optional().describe("It's about no issue and no client."),
+          message: z
+            .string()
+            .min(1)
+            .max(100)
+            .optional()
+            .describe('Only for a message the app asked you about: its id. Leave it out for the latest one.'),
+        },
         run: async (a) => {
-          const time = this.requireTime();
-          time.about(a.issue as IssueRef);
-          return `Noted: the person's message is about ${(a.issue as IssueRef).id}.`;
+          const issues = (a.issues as IssueRef[] | undefined) ?? [];
+          const clients = (a.clients as string[] | undefined) ?? [];
+          const none = a.none === true;
+          this.requireTime().saysAbout({ issues, clients, none, messageId: a.message as string | undefined });
+          const what = [
+            ...issues.map((i) => i.id),
+            ...clients.map((c) => `${c}'s Business Operations`),
+            ...(none ? ['no issue or client'] : []),
+          ];
+          return `Noted: the person's message is about ${what.join(', ')}.`;
         },
       },
       {
@@ -769,6 +795,11 @@ export class LeadService {
             .max(10)
             .optional()
             .describe('Rooms (by name or id) the question is about: they show it waits on the person.'),
+          issues: z
+            .array(issueInput.unwrap())
+            .max(20)
+            .optional()
+            .describe('The Linear issues it is about: the time the person spends answering counts on them.'),
         },
         run: async (a, call) => {
           const lead = this.deps.agents.lead();
@@ -784,6 +815,7 @@ export class LeadService {
             a.options as string[] | undefined,
             rooms.map(tagOf),
             card?.id,
+            a.issues as IssueRef[] | undefined,
           );
           return `The person answered: ${answer}`;
         },
@@ -1058,11 +1090,10 @@ export class LeadService {
             }
           }
           const theirs = this.theirMessages(lead.id);
-          const at = (m: ChatMessage) => (m.body as { queuedAt?: number }).queuedAt ?? m.createdAt;
           const answers = (m: ChatMessage) => (m.body as { answering?: string }).answering;
           const found = ds.map((d) => {
             // Written after it was asked: one typed while the reply was still being written doesn't count.
-            const after = theirs.filter((m) => at(m) >= d.createdAt);
+            const after = theirs.filter((m) => writtenAt(m) >= d.createdAt);
             // A Needs-you answer goes with its own card's decision only.
             const m = after.findLast((x) => (!answers(x) || answers(x) === d.id) && quotedFrom([x], quote));
             if (m) return { d, m };
@@ -1091,7 +1122,10 @@ export class LeadService {
             );
           decisions.decided(ids);
           // Their message was about each decision's issue (one answered from Needs-you counted already).
-          for (const { d, m } of found) if (d.issue && !answers(m)) this.deps.time?.about(d.issue, at(m));
+          const about = new Map<ChatMessage, IssueRef[]>();
+          for (const { d, m } of found)
+            if (d.issue && !answers(m)) about.set(m, [...(about.get(m) ?? []), d.issue]);
+          for (const [m, issues] of about) this.deps.time?.decided(m, issues);
           const ok = approves.length
             ? ` The person approved ${approves.join(' and ')} for ${[...new Set(ds.map((d) => (d.issue as IssueRef).id))].join(', ')}: go ahead with ${approves.length === 1 ? 'it' : 'them'} when the time comes, without asking again.`
             : '';
@@ -1780,8 +1814,9 @@ export class LeadService {
       );
     }
 
-    // Handing out a task for an issue answers the person's message about it.
-    if (args.issue) this.deps.time?.about(args.issue);
+    // The majordomo handing out a task for an issue answers the person's message about it. Queued work
+    // the person (or the app) starts doesn't.
+    if (args.issue) this.deps.time?.about(args.issue, !opts.queued || Boolean(opts.call));
     let existing = ok.existing;
     let making: (() => void) | undefined;
     if (existing) this.claimed.add(existing.id);

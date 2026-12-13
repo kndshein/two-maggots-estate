@@ -1,11 +1,11 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AgentManager } from '../../src/core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
-import { TimeKeeper } from '../../src/core/time/time-keeper';
+import { TimeKeeper, type MessageAbout } from '../../src/core/time/time-keeper';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { AgentStatus } from '../../src/shared/agent-events';
 import {
@@ -14,8 +14,10 @@ import {
   UAT_MAX_MS,
   uatEnd,
   type Agent,
+  type ChatMessage,
   type IssueRef,
   type MessageBody,
+  type Panel,
 } from '../../src/shared/models';
 import { FAKE_PROMPTS, FAKE_SERVER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
@@ -42,6 +44,7 @@ describe('time kept per issue', () => {
   let majordomo: Agent;
   let pip: Agent;
   let now: number;
+  let turnEnd: Array<Parameters<AgentManager['onTurnEnd']>[0]>;
 
   const tick = (ms: number) => (now += ms);
   const status = (agent: Agent, s: AgentStatus) =>
@@ -62,6 +65,8 @@ describe('time kept per issue', () => {
     repos.db.prepare('UPDATE delegations SET created_at = ? WHERE id = ?').run(now, d.id);
     return d;
   };
+  /** The majordomo's reply ends (its messages here are published, not sent). */
+  const replied = () => turnEnd.forEach((f) => f(majordomo.id, 'success'));
   const totalOpen = () => {
     const spans = repos.issueTime.open(ISSUE.id).spans;
     return spans.reduce((t, [a, b]) => t + b - a, 0) / MIN;
@@ -91,6 +96,12 @@ describe('time kept per issue', () => {
     majordomo = agents.ensureLead();
     pip = await agents.create({ roomId: garden.id, name: 'Pip' });
     now = new Date(2026, 11, 3, 10).getTime();
+    turnEnd = [];
+    const onTurnEnd = agents.onTurnEnd.bind(agents);
+    agents.onTurnEnd = (listener) => {
+      turnEnd.push(listener);
+      onTurnEnd(listener);
+    };
     time = new TimeKeeper({ repos, agents, hub, now: () => now });
   });
 
@@ -120,6 +131,7 @@ describe('time kept per issue', () => {
     task(pip, ISSUE);
     time.about(ISSUE); // As delegating it does.
     time.setViewing(pip.id, true);
+    time.personActive();
     tick(8 * MIN);
     time.personActive(); // 8 minutes later: counts.
     tick(25 * MIN);
@@ -133,40 +145,39 @@ describe('time kept per issue', () => {
     task(pip, ISSUE);
     status(pip, 'thinking');
     status(pip, 'idle'); // Opens the issue.
-    time.setViewing(majordomo.id, true); // Another chat: GRN-42 isn't waiting on them.
-    tick(11 * MIN);
+    time.setViewing(majordomo.id, true); // Another chat.
+    time.personActive();
+    tick(5 * MIN);
     time.personActive();
     time.setViewing(pip.id, false); // Pip's chat, but another window in front.
     tick(11 * MIN);
     time.personActive();
     expect(minutes()).toBe(0);
     time.setViewing(pip.id, true);
+    time.personActive();
     tick(5 * MIN);
     time.personActive();
     expect(minutes()).toBe(5);
   });
 
-  it("counts reading in the majordomo's chat while the issue waits on the person, until they write about it", () => {
+  it("an issue waits on the person until the majordomo has their word on it; reading meanwhile isn't its time yet", () => {
     time.waitsOnPerson(ISSUE);
     time.setViewing(majordomo.id, true);
+    time.personActive();
     tick(4 * MIN);
     time.personActive();
-    expect(minutes()).toBe(4);
     expect(time.list()[0]?.waiting).toBe(true);
-    // Their next message about it counts, and ends the wait.
-    tick(MIN);
+    expect(minutes()).toBe(0);
     time.about(ISSUE);
     expect(time.list()[0]?.waiting).toBe(false);
-    expect(minutes()).toBe(5);
-    tick(3 * MIN);
-    time.personActive(); // Now the majordomo's chat doesn't count for it.
-    expect(minutes()).toBe(5);
   });
 
   it("counts the person's messages to an agent for its issue", async () => {
     task(pip, ISSUE);
     status(pip, 'thinking');
     status(pip, 'idle');
+    time.setViewing(majordomo.id, true);
+    time.personActive();
     tick(6 * MIN);
     await agents.send(pip.id, 'One more thing.');
     expect(minutes()).toBe(6);
@@ -181,10 +192,11 @@ describe('time kept per issue', () => {
 
     task(pip, ISSUE);
     status(pip, 'thinking');
-    time.waitsOnPerson(OTHER);
-    time.setViewing(majordomo.id, true);
+    const moss = repos.agents.create({ roomId: pip.roomId, name: 'Moss', engine: 'claude' });
+    task(moss, OTHER);
+    status(moss, 'thinking');
     tick(10 * MIN);
-    time.personActive();
+    status(moss, 'idle');
     status(pip, 'idle');
     expect(minutes(ISSUE.id)).toBe(10);
     expect(minutes(OTHER.id)).toBe(10);
@@ -308,20 +320,29 @@ describe('time kept per issue', () => {
     // Written 4 minutes in, while the majordomo was busy; it got it 6 minutes in.
     tick(6 * MIN);
     answer(about.id, start + 4 * MIN);
+    expect(time.list().some((t) => t.waiting)).toBe(false);
+    replied();
     expect(minutes()).toBe(4);
-    expect(time.list()[0]?.waiting).toBe(false);
     // One about no issue counts toward none.
     answer(loose.id, now);
+    replied();
     expect(time.list().map((t) => t.issue.id)).toEqual([ISSUE.id]);
     expect(minutes()).toBe(4);
   });
 
   it('counts the person’s message to the majordomo from when they wrote it, not when it got its turn', () => {
-    time.about(ISSUE);
+    time.setViewing(majordomo.id, true);
+    time.personActive();
     const start = now;
-    repos.messages.add(majordomo.id, { type: 'user', text: 'About GRN-42', queuedAt: start + 3 * MIN });
     tick(8 * MIN);
-    time.about(ISSUE);
+    const message = repos.messages.add(majordomo.id, {
+      type: 'user',
+      text: 'The header',
+      queuedAt: start + 3 * MIN,
+    });
+    hub.publish({ type: 'message', message });
+    time.saysAbout({ issues: [ISSUE], clients: [], none: false });
+    replied();
     expect(minutes()).toBe(3);
   });
 
@@ -335,7 +356,7 @@ describe('time kept per issue', () => {
     tick(MIN);
     await time.done(ISSUE.id, 'majordomo');
     tick(MIN);
-    time.about(ISSUE); // The majordomo, still on that message.
+    time.saysAbout({ issues: [ISSUE], clients: [], none: false }); // The majordomo, still on that message.
     expect(time.list()).toEqual([]);
   });
 
@@ -506,7 +527,9 @@ describe('time kept per issue', () => {
     task(pip, ISSUE);
     status(pip, 'thinking');
     time.setViewing(pip.id, true); // The person, in Pip's chat while it works.
+    time.personActive();
     tick(5 * MIN);
+    time.personActive();
     status(pip, 'idle');
     const rows = () =>
       repos.db.prepare('SELECT source, start_at, end_at FROM issue_time ORDER BY id').all() as Array<{
@@ -516,6 +539,449 @@ describe('time kept per issue', () => {
       }>;
     expect(rows().map((r) => r.source)).toEqual(['agent', 'person']);
     expect(minutes()).toBe(5); // Overlapping, they count once.
+  });
+
+  describe("where the person's time goes", () => {
+    /** They keep using the app for `min` minutes, with this in front of them. */
+    const use = (min: number, agent: Agent | null = majordomo, panel: Panel | null = null) => {
+      time.setViewing(panel ? null : (agent?.id ?? null), true, panel);
+      time.personActive();
+      for (let i = 0; i < min; i++) {
+        tick(MIN);
+        time.save(); // As the app does every minute.
+        time.personActive();
+      }
+    };
+    /** Their message reaches the majordomo now; `at`: when they wrote it, if it waited. */
+    const say = (text: string, at = now, body: { answering?: string } = {}) => {
+      const message = repos.messages.add(majordomo.id, { type: 'user', text, queuedAt: at, ...body });
+      hub.publish({ type: 'message', message });
+      return message.id;
+    };
+    const about = (what: Partial<MessageAbout>) =>
+      time.saysAbout({ issues: [], clients: [], none: false, ...what });
+    const business = (client: string | null = null) =>
+      (time.own().business.find((b) => b.client === client)?.ms ?? 0) / MIN;
+    const held = () => time.own().heldMs / MIN;
+    const unplaced = () => time.own().unplaced.map((u) => [u.text, u.ms / MIN]);
+    const person = (id = ISSUE.id) =>
+      (
+        repos.db
+          .prepare(
+            "SELECT COALESCE(SUM(end_at - start_at), 0) AS ms FROM issue_time WHERE issue_id = ? AND source = 'person'",
+          )
+          .get(id) as { ms: number }
+      ).ms / MIN;
+    /** Every minute of theirs, wherever it is. */
+    const everywhere = () =>
+      (
+        repos.db
+          .prepare(
+            `SELECT (SELECT COALESCE(SUM(end_at - start_at), 0) FROM person_time)
+               + (SELECT COALESCE(SUM(end_at - start_at), 0) FROM issue_time WHERE source IN ('person', 'uat')) AS ms`,
+          )
+          .get() as { ms: number }
+      ).ms / MIN;
+
+    it("reading, then a message: all of it goes to the issue it's about, and to no other that waits", () => {
+      time.waitsOnPerson(ISSUE);
+      time.waitsOnPerson(OTHER);
+      use(7);
+      use(3, null, 'room'); // A room's page, read before the same message.
+      use(2);
+      expect(held()).toBe(12);
+      say('The header looks right.');
+      about({ issues: [ISSUE] });
+      replied();
+      expect([person(ISSUE.id), person(OTHER.id), held()]).toEqual([12, 0, 0]);
+      expect(time.list().find((t) => t.issue.id === OTHER.id)?.waiting).toBe(true);
+    });
+
+    it('one about several issues and a client shares the time evenly', () => {
+      use(12);
+      say('Both, and the client call.');
+      about({ issues: [ISSUE, OTHER] });
+      about({ clients: ['Moonbeam Pickles'] }); // Named in a second call: it adds up.
+      replied();
+      expect([person(ISSUE.id), person(OTHER.id), business('Moonbeam Pickles')]).toEqual([4, 4, 4]);
+    });
+
+    it("one about a client and no issue is that client's Business Operations; about neither, their own", () => {
+      use(6);
+      say('When does Moonbeam Pickles renew?');
+      about({ clients: ['Moonbeam Pickles'] });
+      replied();
+      use(4);
+      say('And theirs again');
+      about({ clients: ['moonbeam pickles '] }); // Written differently: still the one client.
+      replied();
+      use(3);
+      say('What time is it?');
+      about({ none: true });
+      replied();
+      expect(time.own().business).toEqual([
+        { client: 'Moonbeam Pickles', ms: 10 * MIN },
+        { client: null, ms: 3 * MIN },
+      ]);
+      expect(time.list()).toEqual([]);
+    });
+
+    it("what the majordomo says replaces what its reply did; unsaid, that's what counts", () => {
+      use(5);
+      say('Go ahead.');
+      time.about(OTHER); // It handed out work on GRN-43.
+      about({ issues: [ISSUE] });
+      replied();
+      expect([person(ISSUE.id), person(OTHER.id)]).toEqual([5, 0]);
+      use(5);
+      say('Go ahead.');
+      time.about(OTHER);
+      replied();
+      expect([person(ISSUE.id), person(OTHER.id)]).toEqual([5, 5]);
+    });
+
+    it('unsaid, the issues it names (that the app knows) count; else it stays unplaced until one of them places it', () => {
+      repos.issueTime.upsertIssue(ISSUE);
+      use(5);
+      say('GRN-42 and UTF-8 both look off');
+      replied();
+      expect(person()).toBe(5);
+      use(4);
+      const id = say('Hm, the other thing?');
+      replied();
+      use(2);
+      const second = say('And this?');
+      replied();
+      expect(unplaced()).toEqual([
+        ['Hm, the other thing?', 4],
+        ['And this?', 2],
+      ]);
+      about({ clients: ['Moonbeam Pickles'], messageId: id }); // The majordomo, later.
+      time.place(second, { issueId: ISSUE.id }); // The person, on the Time page.
+      expect(unplaced()).toEqual([]);
+      expect([business('Moonbeam Pickles'), person()]).toEqual([4, 7]);
+      expect(() => time.place(second, { client: null })).toThrow(/placed already/);
+      expect(() => time.place(id, { issueId: 'NOPE-1' })).toThrow(/No issue/);
+      expect(() => about({ none: true, messageId: id })).toThrow(/no time left/);
+      expect(() => about({})).toThrow(/say none/);
+    });
+
+    it('messages in a row each get the time up to when they were written', () => {
+      use(3);
+      const first = now;
+      say('One');
+      about({ issues: [ISSUE] });
+      use(4); // Writing the next while the first is replied to.
+      replied();
+      expect([person(ISSUE.id), held()]).toEqual([3, 4]);
+      const second = now;
+      use(5); // It waited 5 minutes for its turn.
+      say('Two', second);
+      about({ issues: [OTHER] });
+      replied();
+      expect([person(ISSUE.id), person(OTHER.id), held()]).toEqual([3, 4, 5]);
+      expect(second - first).toBe(4 * MIN);
+    });
+
+    it("time up to a message still in the majordomo's queue is left for it", async () => {
+      // The queue is on the machine's clock, not the test's: kept level with it here.
+      vi.useFakeTimers({ toFake: ['Date'], now });
+      onTestFinished(() => void vi.useRealTimers());
+      task(pip, OTHER);
+      await agents.send(majordomo.id, PROMPTS.long);
+      await until(() => repos.agents.get(majordomo.id)?.status === 'thinking');
+      use(5);
+      vi.setSystemTime(now);
+      const queued = agents.send(majordomo.id, 'About GRN-42').catch(() => undefined);
+      await until(() => agents.queued(majordomo.id).length === 1);
+      const before = person(OTHER.id);
+      await agents.send(pip.id, 'Keep going.');
+      expect(person(OTHER.id) - before).toBe(0);
+      expect(held()).toBe(5);
+      agents.unqueue(majordomo.id, agents.queued(majordomo.id)[0]!.id);
+      await queued;
+      await agents.interrupt(majordomo.id);
+    });
+
+    it('a message that never went leaves its time for what they do next', () => {
+      use(5);
+      const id = say('Hello?');
+      hub.publish({
+        type: 'message',
+        message: {
+          ...repos.messages.get(id)!,
+          body: { type: 'note', text: 'Not sent', unsent: { reason: 'Not signed in' } },
+        },
+      });
+      expect(held()).toBe(5);
+      time.respondTo([ISSUE.id]); // No issue the app knows: left waiting.
+      expect(held()).toBe(5);
+      time.about(ISSUE);
+      time.respondTo([ISSUE.id]);
+      expect([held(), person()]).toEqual([0, 5]);
+    });
+
+    it("an agent's chat with an issue open is that issue's, with no response needed; a done one's isn't", async () => {
+      task(pip, ISSUE);
+      status(pip, 'thinking');
+      status(pip, 'idle');
+      use(5, pip);
+      expect([person(), held()]).toEqual([5, 0]);
+      await time.done(ISSUE.id, 'majordomo');
+      use(4, pip);
+      expect([person(), held()]).toEqual([5, 4]);
+      expect(time.list()).toEqual([]);
+      await agents.send(pip.id, 'One more change.'); // That's rework, with the reading before it.
+      expect(person()).toBe(9);
+      expect(minutes()).toBeGreaterThanOrEqual(4);
+    });
+
+    it('the Time page and Settings are their own Business Operations; the rest waits', () => {
+      use(4, null, 'time');
+      use(3, null, 'settings');
+      use(2, null, 'needs-you');
+      expect([business(), held()]).toEqual([7, 2]);
+    });
+
+    it('answers and clicks are responses: a permission, a card, a question that names its issues', () => {
+      task(pip, ISSUE);
+      time.about(ISSUE);
+      use(3);
+      time.respondToAgent(pip.id);
+      expect(person()).toBe(3);
+      use(2);
+      const card = repos.needsYou.add(pip.id, { kind: 'done', summary: 'Built it' });
+      time.respondToCard(card.id);
+      expect(person()).toBe(5);
+      use(4);
+      const asked = repos.needsYou.add(majordomo.id, {
+        kind: 'question',
+        question: 'Which?',
+        issues: [ISSUE, OTHER],
+      });
+      time.respondToQuestion(asked.id);
+      expect([person(ISSUE.id), person(OTHER.id)]).toEqual([7, 2]);
+      // About a room's spare agents, not their last issue: it waits for what's next.
+      use(1);
+      const crew = repos.needsYou.add(pip.id, {
+        kind: 'crew',
+        room: { id: 'r', name: 'Garden' },
+        agentIds: [pip.id],
+      });
+      time.respondToCard(crew.id);
+      time.respondToCard('gone');
+      expect(held()).toBe(1);
+    });
+
+    it('a question that names no issue: the majordomo says, or closes its decision with the answer', () => {
+      const card = repos.messages.add(majordomo.id, {
+        type: 'tool',
+        toolUseId: 't',
+        tool: 'ask_papa',
+        input: { question: 'Plan A or B?' },
+        startedAt: now,
+      });
+      const ask = (messageId?: string) =>
+        repos.needsYou.add(majordomo.id, {
+          kind: 'question',
+          question: 'Plan A or B?',
+          ...(messageId ? { messageId } : {}),
+        });
+      say('Plan it');
+      use(6);
+      const asked = ask(card.id);
+      time.respondToQuestion(asked.id);
+      const answer: ChatMessage = { ...card, id: asked.id, body: { type: 'user', text: 'B' } };
+      time.decided(answer, [ISSUE]);
+      replied();
+      expect(person()).toBe(6);
+      // Unsaid, it's listed by its question.
+      say('Next');
+      use(2);
+      time.respondToQuestion(ask(card.id).id);
+      replied();
+      expect(unplaced()).toEqual([['Plan A or B?', 2]]);
+      // With no card, it goes with the message being replied to.
+      say('More');
+      use(3);
+      time.respondToQuestion(ask().id);
+      about({ clients: ['Moonbeam Pickles'] });
+      replied();
+      expect(business('Moonbeam Pickles')).toBe(3);
+    });
+
+    it("closing decisions places the earlier message they were settled with, if it's still unplaced", () => {
+      use(6);
+      const id = say('Yes to both');
+      replied();
+      expect(unplaced()).toEqual([['Yes to both', 6]]);
+      time.decided(repos.messages.get(id)!, [ISSUE, OTHER]);
+      expect([person(ISSUE.id), person(OTHER.id)]).toEqual([3, 3]);
+      time.decided(repos.messages.get(id)!, [ISSUE]); // Nothing left: nothing counted twice.
+      expect(person(ISSUE.id)).toBe(3);
+    });
+
+    it('the Done button claims what they read before it; the majordomo closing it, the message it is replying to', async () => {
+      time.about(ISSUE);
+      use(6);
+      await time.done(ISSUE.id, 'person');
+      expect(repos.issueTime.entries()[0]?.days).toEqual([{ date: '2026-12-03', hours: 0.1 }]);
+      time.about(OTHER);
+      use(12);
+      say('Ship it');
+      expect(await time.done(OTHER.id, 'majordomo')).toMatch(/0\.2 h/);
+      replied();
+      expect(time.list()).toEqual([]);
+      // It said the message was about something else: that isn't logged with this one.
+      use(6);
+      say('Moonbeam Pickles renewed. Also ship GRN-42');
+      about({ clients: ['Moonbeam Pickles'] });
+      expect(await time.done(ISSUE.id, 'majordomo')).toMatch(/nothing to log/);
+      replied();
+      expect(business('Moonbeam Pickles')).toBe(6);
+    });
+
+    it("a click on a done issue isn't rework, but starting its queued work or UAT is", async () => {
+      time.about(ISSUE);
+      await time.done(ISSUE.id, 'majordomo');
+      use(3);
+      time.respondTo([ISSUE.id]);
+      expect([time.list().length, held()]).toEqual([0, 3]);
+      time.respondTo([ISSUE.id], { rework: true });
+      expect([minutes(), held()]).toEqual([3, 0]);
+    });
+
+    it('time with the UAT timer running is the timer’s, wherever they look', () => {
+      use(2);
+      time.startUat(ISSUE); // A response itself.
+      use(10, null, 'settings');
+      use(5);
+      time.stopUat();
+      use(1);
+      expect([person(), time.list()[0]?.uatMs, business(), held()]).toEqual([2, 15 * MIN, 0, 1]);
+    });
+
+    it('left unanswered, it goes to what they last responded to if still open, else their own', async () => {
+      time.about(ISSUE);
+      use(2);
+      time.respondTo([ISSUE.id]);
+      use(5);
+      tick(30 * MIN);
+      time.personActive();
+      expect([person(), held()]).toEqual([7, 0]);
+      await time.done(ISSUE.id, 'majordomo');
+      use(4);
+      tick(30 * MIN);
+      time.personActive();
+      expect([person(), business()]).toEqual([7, 4]);
+    });
+
+    it('every active minute is in exactly one place', async () => {
+      task(pip, ISSUE);
+      time.about(ISSUE);
+      let active = 0;
+      const spend = (min: number, ...where: [(Agent | null)?, (Panel | null)?]) => {
+        use(min, ...where);
+        active += min;
+      };
+      spend(7);
+      spend(4, pip);
+      say('Which first?');
+      spend(3, null, 'time');
+      about({ issues: [OTHER, ISSUE], clients: ['Moonbeam Pickles'] });
+      replied();
+      spend(6, null, 'room');
+      time.startUat(OTHER);
+      for (let i = 0; i < 4; i++) {
+        spend(3, null, 'settings');
+      }
+      time.stopUat();
+      spend(5);
+      say('Hm');
+      replied();
+      spend(2);
+      await time.done(ISSUE.id, 'person');
+      spend(8);
+      expect(everywhere()).toBe(active);
+      tick(45 * MIN); // Away: not active.
+      time.personActive();
+      expect(everywhere()).toBe(active);
+      const spans = [...repos.issueTime.personTimeIn(0, now + 1).filter(([s, e]) => e > s)].sort(
+        ([a], [b]) => a - b,
+      );
+      for (let i = 1; i < spans.length; i++) expect(spans[i]![0]).toBeGreaterThanOrEqual(spans[i - 1]![1]);
+    });
+
+    it('a reply a restart cut off: its message goes by what it names, and held time waits on', () => {
+      repos.issueTime.upsertIssue(ISSUE);
+      use(5);
+      say('GRN-42 again');
+      use(2);
+      // The app dies without closing.
+      const again = new TimeKeeper({ repos, agents, hub, now: () => now });
+      expect(person()).toBe(5);
+      expect(again.own()).toMatchObject({ unplaced: [], heldMs: 2 * MIN });
+      again.close();
+    });
+
+    describe('handed over once a day', () => {
+      it('each client’s Business Operations time from before today, as they start the day', async () => {
+        use(30, null, 'settings');
+        use(60);
+        say('About the renewal');
+        about({ clients: ['Moonbeam Pickles'] });
+        replied();
+        use(6);
+        const id = say('Hm?');
+        replied();
+        expect(toMajordomo()).toEqual([]); // Not yesterday's: today's isn't over.
+        tick(24 * 60 * MIN);
+        use(5, null, 'time');
+        await until(() => toMajordomo().length === 1);
+        const text = toMajordomo()[0]!.text;
+        expect(text).toMatch(/- No client \(their own\): 0\.5 h on 2026-12-03/);
+        expect(text).toMatch(/- Moonbeam Pickles: 1 h on 2026-12-03/);
+        expect(text).toContain(`message ${id} (2026-12-03): "Hm?"`);
+        expect(time.own().business).toEqual([{ client: null, ms: 5 * MIN }]); // Today's stays.
+        expect(time.history()).toMatchObject({
+          today: { date: '2026-12-04', hours: 0.08 },
+          clients: ['Moonbeam Pickles'],
+          business: [{ days: [{ client: null }, { client: 'Moonbeam Pickles' }] }],
+        });
+        await until(() => repos.personTime.entries()[0]?.sentAt !== null);
+        // Once a day, however often they come back, or the app restarts.
+        use(20, null, 'settings');
+        const again = new TimeKeeper({ repos, agents, hub, now: () => now });
+        again.setViewing(null, true, 'time');
+        again.personActive();
+        again.close();
+        expect(toMajordomo()).toHaveLength(1);
+      });
+
+      it('one the majordomo never got is handed over on the next start', async () => {
+        repos.personTime.handOver(now, now, [{ client: null, date: '2026-12-02', hours: 0.5 }]);
+        time.resendUnsent();
+        await until(() => repos.personTime.entries()[0]?.sentAt !== null);
+        expect(toMajordomo()[0]?.text).toMatch(/0\.5 h on 2026-12-02/);
+      });
+
+      it('a stretch across midnight is split by day', async () => {
+        now = new Date(2026, 11, 3, 23, 48).getTime();
+        use(24, null, 'settings');
+        await until(() => toMajordomo().length === 1);
+        expect(toMajordomo()[0]?.text).toMatch(/0\.2 h on 2026-12-03/);
+        expect(business()).toBe(12);
+      });
+
+      it('with nothing to log or ask about, nothing is sent', () => {
+        use(5, pip);
+        tick(24 * 60 * MIN);
+        repos.db.exec('DELETE FROM person_time');
+        time.personActive();
+        expect(toMajordomo()).toEqual([]);
+        expect(repos.personTime.entries()).toEqual([]);
+      });
+    });
   });
 
   describe('the UAT timer', () => {
@@ -863,12 +1329,12 @@ describe('time kept per issue', () => {
       task(pip, ISSUE);
       time.waitsOnPerson(ISSUE);
       time.waitsOnPerson(OTHER);
-      look(majordomo.id); // Both wait on the person: both are suggested.
+      look(pip.id);
       back(25 * MIN);
       const away = only();
       expect(away.offers.map((o) => [o.issue.id, o.suggested])).toEqual([
         [ISSUE.id, true],
-        [OTHER.id, true],
+        [OTHER.id, false],
       ]);
       time.countAway(away.id, ISSUE.id, 10);
       expect(minutes(ISSUE.id)).toBe(10);

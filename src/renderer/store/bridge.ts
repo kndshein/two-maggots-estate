@@ -38,6 +38,7 @@ export function handleEvent(e: AppEvent): void {
       useAppState.getState().setIssueTimes(e.issues);
       useAppState.getState().setUat(e.uat);
       useAppState.getState().setAway(e.away);
+      useAppState.getState().setOwn(e.own);
       break;
     case 'terminals-changed':
       useAppState.getState().setTerminals(e.terminals);
@@ -104,6 +105,7 @@ export function connect(): () => void {
       issueTimes,
       uat,
       away,
+      own,
       update,
     ] = await Promise.all([
       estate.invoke('rooms.list', {}),
@@ -117,6 +119,7 @@ export function connect(): () => void {
       estate.invoke('time.list', {}),
       estate.invoke('time.uat', {}),
       estate.invoke('time.away', {}),
+      estate.invoke('time.own', {}),
       estate.invoke('updates.status', {}),
     ]);
     // A change may have come in first: keep the newer.
@@ -125,6 +128,7 @@ export function connect(): () => void {
       useAppState.getState().setIssueTimes(issueTimes);
       useAppState.getState().setUat(uat);
       useAppState.getState().setAway(away);
+      useAppState.getState().setOwn(own);
     }
     useNeedsYou.getState().setItems(needsYou);
     useAppState.getState().setTerminals(terminals);

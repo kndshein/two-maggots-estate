@@ -5,7 +5,7 @@ import { BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { INVOKE_CHANNEL } from '../shared/channels';
 import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/ipc';
 import type { EngineId, PermissionMode } from '../shared/agent-events';
-import { agentWorktrees, type RoomDevConfig } from '../shared/models';
+import { agentWorktrees, type Panel, type RoomDevConfig } from '../shared/models';
 import type { LinearSource } from '../shared/linear';
 import { midnight } from '../shared/days';
 import { setBadge } from './notifier';
@@ -25,6 +25,11 @@ function handlers(app: App): Handlers {
     if (!room) throw new Error('That room no longer exists.');
     return room;
   };
+  /** The issue queued work is for, if any: what the person does with it counts their time there. */
+  const queuedIssue = (id: string) => repos.workQueue.get(id)?.args.issue?.id;
+  /** Whose permission prompt or questions these are. */
+  const askedBy = (requestId: string) =>
+    agents.openPermissions().find((p) => p.requestId === requestId)?.agentId;
   const publishRooms = () => hub.publish({ type: 'rooms-changed', rooms: rooms.list() });
 
   const h = {
@@ -89,16 +94,23 @@ function handlers(app: App): Handlers {
       await agents.send(lead.id, `Plan ${input.issueId}${title} in ${room.name}.`);
     },
     'queue.start': async (input: { id: string; anyway?: boolean }) => {
+      const issue = queuedIssue(input.id);
       await app.lead.startQueued(input.id, { by: 'person', anyway: input.anyway });
+      app.time.respondTo([issue], { rework: true });
     },
     'queue.drop': (input: { id: string }) => {
+      const issue = queuedIssue(input.id);
       app.lead.dropQueued(input.id, 'person');
+      app.time.respondTo([issue]);
     },
     'queue.move': (input: { id: string; by: -1 | 1 }) => {
-      app.lead.moveQueued(input.id, input.by);
+      app.time.respondTo([app.lead.moveQueued(input.id, input.by).args.issue?.id]);
     },
     'issues.release': (input: { issueId: string } | { delegationId: string }) => {
       app.lead.release(input, 'person');
+      app.time.respondTo([
+        'issueId' in input ? input.issueId : repos.delegations.get(input.delegationId)?.issue?.id,
+      ]);
     },
     'agents.list': () => agents.list(),
     'agents.create': (input: { roomId: string; name: string; model?: string; engine?: EngineId }) =>
@@ -111,8 +123,16 @@ function handlers(app: App): Handlers {
       repos.delegations.list({ workerAgentId: input.id })[0]?.issue ?? null,
     'agents.unqueue': (input: { id: string; queuedId: string }) => agents.unqueue(input.id, input.queuedId),
     'agents.interrupt': (input: { id: string }) => agents.interrupt(input.id),
-    'agents.releaseTasks': (input: { id: string }) => app.lead.releaseTasks(input.id, 'person'),
-    'agents.resumeTask': (input: { id: string }) => app.lead.resumeTaskOf(input.id),
+    'agents.releaseTasks': (input: { id: string }) => {
+      const said = app.lead.releaseTasks(input.id, 'person');
+      app.time.respondToAgent(input.id);
+      return said;
+    },
+    'agents.resumeTask': (input: { id: string }) => {
+      const said = app.lead.resumeTaskOf(input.id);
+      app.time.respondToAgent(input.id);
+      return said;
+    },
     'agents.stop': (input: { id: string }) => agents.stop(input.id),
     'agents.stopBackground': async (input: { id: string }) => {
       await agents.stopBackground(input.id);
@@ -127,12 +147,18 @@ function handlers(app: App): Handlers {
       agents.setPermissionMode(input.id, input.mode),
     'needsYou.list': () => app.needsYou.list(),
     'needsYou.decisions': (input: { ids: string[] }) => app.needsYou.decisionsById(input.ids),
-    'needsYou.dismiss': (input: { id: string }) => app.needsYou.dismiss(input.id),
-    'needsYou.answer': (input: { id: string; answer: string }) => app.needsYou.answer(input.id, input.answer),
+    'needsYou.dismiss': (input: { id: string }) => {
+      app.needsYou.dismiss(input.id);
+      app.time.respondToCard(input.id);
+    },
+    'needsYou.answer': (input: { id: string; answer: string }) => {
+      app.needsYou.answer(input.id, input.answer);
+      app.time.respondToQuestion(input.id);
+    },
     'needsYou.reply': (input: { id: string; text: string }) => app.needsYou.reply(input.id, input.text),
-    'ui.viewing': (input: { agentId: string | null; focused: boolean }) => {
+    'ui.viewing': (input: { agentId: string | null; panel: Panel | null; focused: boolean }) => {
       app.needsYou.setViewing(input.agentId, input.focused);
-      app.time.setViewing(input.agentId, input.focused);
+      app.time.setViewing(input.agentId, input.focused, input.panel);
     },
     'ui.activity': () => app.time.personActive(),
     'ui.setBadge': (input: { count: number; image: string | null }) => setBadge(input.count, input.image),
@@ -146,9 +172,15 @@ function handlers(app: App): Handlers {
     'permissions.respond': (input: {
       requestId: string;
       decision: { behavior: 'allow' } | { behavior: 'deny'; message: string };
-    }) => agents.respondPermission(input.requestId, input.decision),
+    }) => {
+      const agentId = askedBy(input.requestId);
+      agents.respondPermission(input.requestId, input.decision);
+      if (agentId) app.time.respondToAgent(agentId);
+    },
     'permissions.answer': (input: { requestId: string; answers: string[] }) => {
+      const agentId = askedBy(input.requestId);
       agents.answerQuestion(input.requestId, input.answers);
+      if (agentId) app.time.respondToAgent(agentId);
     },
     'permissions.context': (input: { requestId: string }) => agents.permissionContext(input.requestId),
     'engines.loginStatus': (input: { refresh?: boolean }) =>
@@ -175,6 +207,9 @@ function handlers(app: App): Handlers {
     'time.uncountAway': (input: { awayId: string; issueId: string }) =>
       app.time.uncountAway(input.awayId, input.issueId),
     'time.dismissAway': (input: { awayId: string }) => app.time.dismissAway(input.awayId),
+    'time.own': () => app.time.own(),
+    'time.place': (input: { messageId: string; to: { issueId: string } | { client: string | null } }) =>
+      app.time.place(input.messageId, input.to),
     'settings.list': () => app.settings.all(),
     'settings.set': (input: { key: string; value: unknown }) => app.settings.set(input.key, input.value),
     'system.pickFolder': async (input: { title?: string }) => {

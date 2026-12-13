@@ -5,13 +5,35 @@ import { estate } from './estate';
 import { IssueLink, TimeControls, useTimeNow } from './issue-time';
 import { TokenUse } from './TokenUse';
 import { AwayPrompt } from './TimeAway';
+import { OwnTimeSection, clientName } from './OwnTime';
 
 const hours = (h: number) => `${h.toFixed(2)} h`;
+
+/** What was handed over to log, newest first: a line per day, and per client for Business Operations. */
+function loggedLines(history: TimeHistory) {
+  const issues = history.entries.map((e) => ({
+    ...e,
+    at: e.completedAt,
+    lines: (e.days.length ? e.days : [{ date: '', hours: 0 }]).map((d) => ({
+      ...d,
+      what: <IssueLink issue={e.issue} />,
+    })),
+  }));
+  const business = history.business.map((e) => ({
+    ...e,
+    at: e.createdAt,
+    lines: e.days.map((d) => ({ ...d, what: <>Business Operations: {clientName(d.client)}</> })),
+  }));
+  return [...issues, ...business]
+    .sort((a, b) => b.at - a.at)
+    .flatMap((e) => e.lines.map((l, i) => ({ ...l, key: `${e.id}-${i}`, sentAt: e.sentAt })));
+}
 
 /** The Time tab: today so far, issues with time still open, and what's been handed over to log. */
 export function TimeView() {
   const issues = useAppState((s) => s.issueTimes);
   const away = useAppState((s) => s.away);
+  const own = useAppState((s) => s.own);
   const now = useTimeNow(issues);
   const [history, setHistory] = useState<TimeHistory | null>(null);
   // Open time changes as work goes on, and an issue done adds an entry: both show here.
@@ -21,7 +43,9 @@ export function TimeView() {
     return () => {
       current = false;
     };
-  }, [issues]);
+  }, [issues, own]);
+
+  const logged = history ? loggedLines(history) : [];
 
   return (
     <section className="time-view">
@@ -64,32 +88,33 @@ export function TimeView() {
         </div>
       )}
 
+      {own && <OwnTimeSection own={own} clients={history?.clients ?? []} />}
+
       <h3>Logged</h3>
-      {!history?.entries.length ? (
-        <p className="muted">Nothing yet. When an issue is done, its time shows here, one line per day.</p>
+      {!logged.length ? (
+        <p className="muted">
+          Nothing yet. When an issue is done, its time shows here, one line per day, as does each day&apos;s
+          Business Operations time.
+        </p>
       ) : (
         <table className="time-table">
           <thead>
             <tr>
               <th>Date</th>
-              <th>Issue</th>
+              <th>For</th>
               <th>Hours</th>
               <th>Handed to the majordomo</th>
             </tr>
           </thead>
           <tbody>
-            {history.entries.flatMap((e) =>
-              (e.days.length ? e.days : [{ date: '', hours: 0 }]).map((d, i) => (
-                <tr key={`${e.id}-${i}`}>
-                  <td>{d.date || '—'}</td>
-                  <td>
-                    <IssueLink issue={e.issue} />
-                  </td>
-                  <td className="num">{d.date ? hours(d.hours) : 'nothing to log'}</td>
-                  <td>{e.sentAt ? new Date(e.sentAt).toLocaleString() : 'Not yet: on the next start'}</td>
-                </tr>
-              )),
-            )}
+            {logged.map((l) => (
+              <tr key={l.key}>
+                <td>{l.date || '—'}</td>
+                <td>{l.what}</td>
+                <td className="num">{l.date ? hours(l.hours) : 'nothing to log'}</td>
+                <td>{l.sentAt ? new Date(l.sentAt).toLocaleString() : 'Not yet: on the next start'}</td>
+              </tr>
+            ))}
           </tbody>
         </table>
       )}
