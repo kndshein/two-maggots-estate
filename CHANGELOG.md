@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.19.0 — A compact layout in a frameless window, the room's repos for workspace agents, and clickable localhost links
+
+- **A compact layout with consistent spacing.** Every header (chat, room, Time, Settings) is the same height, with the same padding. Sections and rows share one spacing throughout.
+  - **A frameless window.** Minimise, maximise and close sit at the top right. The window's background follows light or dark, so it doesn't flash the other colour at its edges.
+  - **The sidebar.** The majordomo, Needs you and Time sit at the top, and each room has a card. A card shows its workers as pills, what they're running, and buttons to open the room's folder in File Explorer or in your code editor. Collapsed (Ctrl+B), the sidebar becomes a strip: the crown, the Needs you count, Time, and a tile per room with its acronym.
+  - **Room pages and chats.** The room's top bar shows its agents as pills, and the majordomo's pill isn't coloured. An agent's chat header puts the issue link and the issue name on a row under the agent. A message's time sits flush with the bottom of its chat box. When a chat box turns yellow, its file tab does too.
+  - **Needs you.** Items are grouped in a box per room, which names the room once. "Waiting on you" rows line up with the room page's other rows, with no dot.
+  - **Settings.** Pick your code editor from the ones the app knows, with the ones found on this computer listed, or type any command. The Node version and the command are checked as you save.
+- **Workspace agents get the room's repos.** An agent in a workspace room gets its own git worktree of each repo attached to the room, on its own `estate/<name>` branch. Claude, Antigravity and the terminal all get these worktrees. A repo detached since then has its clean worktree removed. A worktree with changes is kept, with a note to the agent. Archiving or removing a room cleans these worktrees up. The same repo can't be attached twice.
+- **Issue branches when the remote can't be reached.** The app now uses the copy of the issue's branch that the repo already has, instead of starting a new, untracked branch from main. The agent is told where the branch came from, and asked to merge in the remote's work before pushing.
+- **No two rooms with one name.** Adding or renaming a room to a name another room already has is refused, whatever the case, spacing or Unicode form. The majordomo can then always find a room by its name.
+- **Links in chat open in the browser.** `http://` and `https://` links open in your default browser, `localhost` and IPv6 included. Other schemes, such as `mailto:` and `file:`, stay plain text.
+- **More reliable tests.** Database tests run in memory unless they test the file itself, and the fake engines' long-prompt tests run until they're interrupted.
+
 ## 0.18.0 — A message per room from the Majordomo, decisions answered from Needs you, and "Waiting" only while a decision is open
 
 - **A room waits on you only while a decision is open.** A room shows **Waiting** only while a decision about it is open in **Needs you**. The app no longer guesses from the chat, so a room stops waiting as soon as its decision closes, and writing about something else doesn't clear it. A decision opens when:
