@@ -63,7 +63,10 @@ function DoNotDisturbStatus() {
           onChange={(e) => void saveSetting('notify.dnd', { ...dnd, enabled: e.target.checked })}
         />
         Do not disturb
-        {dnd.enabled && inDoNotDisturb(dnd, now) && <span className="muted">on now</span>}
+        {/* Round six (r6-dnd-short): the switch says it's on; the hours are in its tooltip. */}
+        {dnd.enabled && inDoNotDisturb(dnd, now) && !lab('r6-dnd-short') && (
+          <span className="muted">on now</span>
+        )}
       </label>
     );
   const text = dnd.enabled

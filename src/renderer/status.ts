@@ -15,12 +15,17 @@ export const PERMISSION_LABEL: Record<PermissionMode, string> = {
   plan: 'Plan only (no changes)',
 };
 
+/** A mode's name without its bracketed explanation. */
+export const permissionShort = (mode: PermissionMode): string =>
+  PERMISSION_LABEL[mode].replace(/ \(.*\)$/, '');
+
 /**
- * A mode's name in the menus. ME-93 lab, round five (r5-mode-short): without the
- * bracketed explanation, which `permissionTitle` puts in the menu's tooltip instead.
+ * A mode's name in the menus. ME-93 lab, round five (r5-mode-short): short, with the
+ * explanation in the menu's tooltip (`permissionTitle`). Round six (r6-mode) puts it
+ * back in the list: only the chat bar's chosen mode is short (LabModeSelect).
  */
 export const permissionLabel = (mode: PermissionMode): string =>
-  lab('r5-mode-short') ? PERMISSION_LABEL[mode].replace(/ \(.*\)$/, '') : PERMISSION_LABEL[mode];
+  lab('r5-mode-short') && !lab('r6-mode') ? permissionShort(mode) : PERMISSION_LABEL[mode];
 
 /** A mode menu's tooltip: `fallback`, or under r5-mode-short the chosen mode in full. */
 export const permissionTitle = (mode: PermissionMode, fallback?: string): string | undefined =>

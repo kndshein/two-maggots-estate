@@ -30,14 +30,17 @@ export function summaryLine(text: string, max = 200): string {
   return line.length > max ? `${line.slice(0, max).trimEnd()}…` : line;
 }
 
-/** `nameClass`: the ME-93 lab's colour for who it's from. */
-export function Report({ from, text, nameClass }: { from: string; text: string; nameClass?: string }) {
+/**
+ * `nameClass`: the ME-93 lab's colour for who it's from. `from` left out: the ME-93 lab's
+ * round six names the sender beside the report's tab instead (r6-name-tab).
+ */
+export function Report({ from, text, nameClass }: { from?: string; text: string; nameClass?: string }) {
   const [open, setOpen] = useState(false);
   const fromClass = nameClass ? `from ${nameClass}` : 'from';
   if (!isLong(text)) {
     return (
       <div className="msg msg-report">
-        <div className={fromClass}>{from}</div>
+        {from !== undefined && <div className={fromClass}>{from}</div>}
         <Markdown text={text} />
       </div>
     );
@@ -45,8 +48,10 @@ export function Report({ from, text, nameClass }: { from: string; text: string; 
   return (
     <details className="msg msg-report" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>
-        <span className={fromClass}>{from}</span>
+        {from !== undefined && <span className={fromClass}>{from}</span>}
         {!open && <span className="report-summary">{summaryLine(text)}</span>}
+        {/* With no name the opened summary row would hold only its arrow. */}
+        {open && from === undefined && <span className="report-summary">Hide</span>}
       </summary>
       {/* Rendered only when opened: a report of plans can be thousands of characters of Markdown. */}
       {open && <Markdown text={text} />}

@@ -370,6 +370,17 @@ export function waitsIn(item: NeedsYouItem): string[] {
   return [];
 }
 
+/** Items that block an agent until the person acts: prompts and questions. */
+export function isBlocking(item: NeedsYouItem): boolean {
+  return item.kind === 'permission' || item.kind === 'question';
+}
+
+/** Whether one of the majordomo's items waits on the person as the majordomo's own: anything
+    blocking, or a decision not about a room (one about a room shows on that room instead). */
+export function waitsOnMajordomo(item: NeedsYouItem): boolean {
+  return isBlocking(item) || (item.kind === 'decision' && !item.room);
+}
+
 /** Something waiting on the person. Open until resolved. */
 export type NeedsYouItem = NeedsYouPayload & {
   id: string;

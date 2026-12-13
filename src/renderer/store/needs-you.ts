@@ -1,7 +1,9 @@
 import { create } from 'zustand';
 import { estate } from '../estate';
 import { useDrafts } from './drafts';
-import { waitsIn, type Decision, type NeedsYouItem } from '../../shared/models';
+import { isBlocking, waitsIn, type Decision, type NeedsYouItem } from '../../shared/models';
+
+export { isBlocking };
 
 type Asked = Pick<Decision, 'question' | 'room'>;
 /** As many as needsYou.decisions takes at once. */
@@ -41,11 +43,6 @@ export const useNeedsYou = create<NeedsYouState>((set, get) => ({
 /** Whether anything open waits on the person in the room: a decision, or a question about it. */
 export function useWaitsIn(roomId: string): boolean {
   return useNeedsYou((s) => s.items.some((i) => waitsIn(i).includes(roomId)));
-}
-
-/** Items that block an agent until the person acts: prompts and questions. */
-export function isBlocking(item: NeedsYouItem): boolean {
-  return item.kind === 'permission' || item.kind === 'question';
 }
 
 /** Whether the agent waits on the person: a permission prompt of theirs, or an item that blocks it. */

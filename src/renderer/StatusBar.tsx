@@ -5,6 +5,7 @@ import { useRestartToUpdate } from './update-actions';
 import { loginEntry, loginLabel, loginTooltip, nextReset } from './usage-format';
 import { lab } from './lab/flags';
 import { LabClock, LabLogin } from './lab/StatusBits';
+import { glyph } from './lab/icons';
 
 export function StatusBar() {
   const logins = useAppState((s) => s.logins);
@@ -62,7 +63,7 @@ export function StatusBar() {
         aria-disabled={checking}
         onClick={() => void refresh()}
       >
-        ⟳
+        {glyph('refresh', '⟳')}
       </button>
       {updateReady && (
         <button

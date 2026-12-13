@@ -36,6 +36,7 @@ import {
 import { lab, labAny, labNameClass, r5Danger } from '../lab/flags';
 import { LabChatHeader } from '../lab/ChatHeader';
 import { LabSidebarToggle } from '../lab/Sidebar';
+import { glyph } from '../lab/icons';
 import { LabRow, useLabTranscript } from '../lab/transcript';
 
 const NO_MESSAGES: ChatMessage[] = [];
@@ -80,43 +81,23 @@ const Message = memo(function Message({
     );
   }
   if (!about?.length && !asks?.length && !room) return <MessageBody m={m} jumpable />;
+  // Round six (r6-name-tab): a report on its room's tab has its sender's name beside the tab.
+  const nameBeside = Boolean(fromRoom) && lab('r6-name-tab');
   return (
     <div className="msg-about" data-msg={m.id}>
-      <RoomChips room={room} latest={about} asks={asks} />
-      <MessageBody m={m} />
+      <RoomChips
+        room={room}
+        latest={about}
+        asks={asks}
+        sender={nameBeside ? <Sender b={m.body} /> : undefined}
+      />
+      <MessageBody m={m} nameBeside={nameBeside} />
     </div>
   );
 });
 
-/**
- * ME-93 lab, round five (r5-report-tab): the one room a report is from, which goes on
- * its file tab as the majordomo's rooms do, rather than in its name line. None when
- * it's from several rooms or none, or the flag is off.
- */
-function reportRoom(b: ChatMessage['body'], agents: Agent[]): string | undefined {
-  if (!lab('r5-report-tab') || b.type !== 'user' || !b.from) return undefined;
-  // As senderLabel reads them: the agents' rooms when it names agents, else the rooms it names.
-  const ids = b.fromAgentIds?.length
-    ? b.fromAgentIds.map((id) => agents.find((a) => a.id === id)?.roomId ?? null)
-    : (b.fromRoomIds ?? []);
-  const one = new Set(ids);
-  return one.size === 1 ? ([...one][0] ?? undefined) : undefined;
-}
-
-/** A decision's question, with its room as named now (else as it was). */
-function decisionLine(d: Pick<Decision, 'question' | 'room'>, rooms: Room[]): string {
-  if (!d.room) return d.question;
-  return `${d.question} · ${rooms.find((r) => r.id === d.room!.id)?.name ?? d.room.name}`;
-}
-
-/** `jumpable`: it holds the message's id, for the chat to scroll to it (focusMessage). */
-function MessageBody({ m, jumpable }: { m: ChatMessage; jumpable?: boolean }) {
-  const jump = jumpable ? m.id : undefined;
-  const b = m.body;
-  const select = useAgents((s) => s.select);
-  const linked = useAgents((s) =>
-    b.type === 'note' && b.agentId ? s.agents.find((a) => a.id === b.agentId) : undefined,
-  );
+/** Who sent a report, as its name line reads, and the ME-93 lab's colour for them. */
+function useSender(b: ChatMessage['body']): { label: string; nameClass: string | undefined } {
   // Only messages labelled with rooms follow them, so a room change doesn't re-render every message.
   const rooms = useRooms((s) =>
     b.type === 'user' && (b.fromAgentIds?.length || b.fromRoomIds?.length) ? s.rooms : NO_ROOMS,
@@ -141,16 +122,66 @@ function MessageBody({ m, jumpable }: { m: ChatMessage; jumpable?: boolean }) {
     if (b.fromAgentIds?.length) return 'worker';
     return s.agents.some((a) => a.role === 'lead' && a.name === b.from) ? 'lead' : null;
   });
-  const nameClass = labNameClass(nameRole);
+  return { label, nameClass: labNameClass(nameRole) };
+}
+
+/** Round six (r6-name-tab): the sender's name beside its report's tab. */
+function Sender({ b }: { b: ChatMessage['body'] }) {
+  const { label, nameClass } = useSender(b);
+  return <span className={`lab-tab-aside lab-tab-name ${nameClass ?? ''}`}>{label}</span>;
+}
+
+/**
+ * ME-93 lab, round five (r5-report-tab): the one room a report is from, which goes on
+ * its file tab as the majordomo's rooms do, rather than in its name line. None when
+ * it's from several rooms or none, or the flag is off.
+ */
+function reportRoom(b: ChatMessage['body'], agents: Agent[]): string | undefined {
+  if (!lab('r5-report-tab') || b.type !== 'user' || !b.from) return undefined;
+  // As senderLabel reads them: the agents' rooms when it names agents, else the rooms it names.
+  const ids = b.fromAgentIds?.length
+    ? b.fromAgentIds.map((id) => agents.find((a) => a.id === id)?.roomId ?? null)
+    : (b.fromRoomIds ?? []);
+  const one = new Set(ids);
+  return one.size === 1 ? ([...one][0] ?? undefined) : undefined;
+}
+
+/** A decision's question, with its room as named now (else as it was). */
+function decisionLine(d: Pick<Decision, 'question' | 'room'>, rooms: Room[]): string {
+  if (!d.room) return d.question;
+  return `${d.question} · ${rooms.find((r) => r.id === d.room!.id)?.name ?? d.room.name}`;
+}
+
+/**
+ * `jumpable`: it holds the message's id, for the chat to scroll to it (focusMessage).
+ * `nameBeside`: its sender's name is beside its tab (r6-name-tab), so not in it.
+ */
+function MessageBody({
+  m,
+  jumpable,
+  nameBeside,
+}: {
+  m: ChatMessage;
+  jumpable?: boolean;
+  nameBeside?: boolean;
+}) {
+  const jump = jumpable ? m.id : undefined;
+  const b = m.body;
+  const select = useAgents((s) => s.select);
+  const linked = useAgents((s) =>
+    b.type === 'note' && b.agentId ? s.agents.find((a) => a.id === b.agentId) : undefined,
+  );
+  const sender = useSender(b);
+  const from = nameBeside ? undefined : sender.label;
   switch (b.type) {
     case 'user':
       if (b.from)
         return jump ? (
           <div data-msg={jump}>
-            <Report from={label} text={b.text} nameClass={nameClass} />
+            <Report from={from} text={b.text} nameClass={sender.nameClass} />
           </div>
         ) : (
-          <Report from={label} text={b.text} nameClass={nameClass} />
+          <Report from={from} text={b.text} nameClass={sender.nameClass} />
         );
       return (
         <div className="msg msg-user">
@@ -706,7 +737,7 @@ ${d}`
                     })
                   }
                 >
-                  ×
+                  {glyph('close', '×')}
                 </button>
               )}
             </div>

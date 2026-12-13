@@ -6,7 +6,8 @@ import { ENGINE_LABEL, STATUS_LABEL } from '../status';
 import { useAgents } from '../store/agents';
 import { attempt, useAppState } from '../store/app';
 import { useChat } from '../store/chat';
-import { agentNeedsYou, isBlocking, useNeedsYou } from '../store/needs-you';
+import { agentNeedsYou, useNeedsYou } from '../store/needs-you';
+import { waitsOnMajordomo } from '../../shared/models';
 import { useRooms } from '../store/rooms';
 import { estate } from '../estate';
 import { AddRoomDialog } from './AddRoomDialog';
@@ -16,6 +17,7 @@ import { RunningPanel } from './RunningPanel';
 import { useView } from '../store/view';
 import { lab, labAny, useLabView, r5Danger } from '../lab/flags';
 import { LabFoldButton, LabFoldedSummary, SHORT_STATUS } from '../lab/Sidebar';
+import { glyph } from '../lab/icons';
 
 /**
  * The lab's shorter labels with Moss's sidebar (ME-93 comparison lab). Read at
@@ -143,7 +145,7 @@ function RoomItem({ room }: { room: Room }) {
           aria-label={`Remove ${room.name}`}
           onClick={remove}
         >
-          ×
+          {glyph('close', '×')}
         </button>
       </div>
       {folded && <LabFoldedSummary roomId={room.id} />}
@@ -178,12 +180,8 @@ function RoomItem({ room }: { room: Room }) {
 
 /** Whether the majordomo waits on the person: a prompt, a blocking question, or a decision not about a room. */
 export function useMajordomoNeedsYou(lead: Agent | undefined): boolean {
-  // A decision about a room shows on that room instead.
   const waiting = useNeedsYou((s) =>
-    Boolean(
-      lead &&
-      s.items.some((i) => i.agentId === lead.id && (isBlocking(i) || (i.kind === 'decision' && !i.room))),
-    ),
+    Boolean(lead && s.items.some((i) => i.agentId === lead.id && waitsOnMajordomo(i))),
   );
   return useChat((s) => Boolean(lead && (s.permissions[lead.id]?.length ?? 0) > 0)) || waiting;
 }
@@ -247,7 +245,7 @@ export function SidebarHead({ before }: { before?: ReactNode }) {
           aria-label="Settings"
           aria-pressed={settingsOpen}
         >
-          ⚙
+          {glyph('settings', '⚙')}
         </button>
       </div>
     </div>

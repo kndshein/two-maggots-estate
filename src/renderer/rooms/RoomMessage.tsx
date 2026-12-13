@@ -6,7 +6,7 @@
 
 import { Markdown } from '../chat/Markdown';
 import { useAgents } from '../store/agents';
-import { useRef } from 'react';
+import { useRef, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useNeedsYou, useWaitsIn } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
@@ -115,10 +115,13 @@ export function RoomChips({
   room: about,
   latest = [],
   asks = [],
+  sender,
 }: {
   room?: string;
   latest?: string[];
   asks?: Array<string | null>;
+  /** ME-93 lab, round six (r6-name-tab): who sent it, after the tabs. */
+  sender?: ReactNode;
 }) {
   const rooms = useRooms((s) => s.rooms);
   const showRoom = useView((s) => s.showRoom);
@@ -159,8 +162,9 @@ export function RoomChips({
           </button>
         );
       })}
+      {sender}
       {mark && waitsHere && (
-        <span className="lab-waiting-mark" title="This message waits on your decision">
+        <span className="lab-waiting-mark lab-tab-aside" title="This message waits on your decision">
           Waiting on you
         </span>
       )}

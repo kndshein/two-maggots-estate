@@ -10,6 +10,7 @@ import { connect } from './store/bridge';
 import { useRooms } from './store/rooms';
 import { estate } from './estate';
 import { NeedsYouView } from './needs-you/NeedsYouView';
+import { glyph } from './lab/icons';
 import { SettingsView } from './settings/SettingsView';
 import { useNeedsYou } from './store/needs-you';
 import { useView } from './store/view';
@@ -115,7 +116,7 @@ function Toast() {
     <div className="toast" role="alert">
       <span>{error}</span>
       <button className="icon" aria-label="Dismiss" onClick={() => showError(null)}>
-        ×
+        {glyph('close', '×')}
       </button>
     </div>
   );
