@@ -1,0 +1,3 @@
+claude-color.svg, antigravity-color.svg and codex-color.svg: from LobeHub Icons (@lobehub/icons-static-svg 1.107.0),
+https://github.com/lobehub/lobe-icons, MIT licence. The marks are trademarks of their owners
+(Anthropic; Google; OpenAI) and are used only to say which engine an agent runs on.
