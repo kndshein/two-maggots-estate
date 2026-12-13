@@ -21,8 +21,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:live": "node scripts/run-live.mjs",
-    "check:native": "node scripts/check-native.mjs",
-    "mockups": "vite --config vite.renderer.config.mts --open /mockups/"
+    "check:native": "node scripts/check-native.mjs"
   },
   "devDependencies": {
     "@electron-forge/cli": "^8.0.1",
