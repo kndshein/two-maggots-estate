@@ -123,7 +123,12 @@ export function RunningPanel() {
   const all = useAppState((s) => s.devServers);
   // Round two's room cards show each room's servers.
   const servers = lab('r2-sidebar') ? [] : all;
-  const work = useAppState((s) => s.longRunning);
+  const allWork = useAppState((s) => s.longRunning);
+  const agents = useAgents((s) => s.agents);
+  // Round four's room cards show their agents' background work too; only room-less agents' stays here.
+  const work = lab('r4-tasks')
+    ? allWork.filter((w) => !agents.find((a) => a.id === w.agentId)?.roomId)
+    : allWork;
   if (servers.length === 0 && work.length === 0) return null;
   return (
     <section className="running" aria-label="Running">

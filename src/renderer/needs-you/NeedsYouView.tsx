@@ -15,7 +15,7 @@ import { awaitsMajordomo, useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { decisionDraftKey, useDrafts } from '../store/drafts';
 import { summaryLine } from '../chat/report';
-import { useSettings } from '../store/settings';
+import { saveSetting, useSettings } from '../store/settings';
 import { useView } from '../store/view';
 import { showInChat } from '../rooms/RoomMessage';
 import { lab, labAny, labNameClass } from '../lab/flags';
@@ -48,6 +48,23 @@ function DoNotDisturbStatus() {
     return () => clearInterval(t);
   }, []);
   if (!dnd) return null;
+  // Round four (r4-toggle): a switch, as every on/off in the app is; the hours stay in Settings.
+  if (lab('r4-toggle'))
+    return (
+      <label
+        className="lab-switch-row dnd-status"
+        title={`${dnd.start}–${dnd.end}. Change the hours in Settings.`}
+      >
+        <input
+          type="checkbox"
+          role="switch"
+          checked={dnd.enabled}
+          onChange={(e) => void saveSetting('notify.dnd', { ...dnd, enabled: e.target.checked })}
+        />
+        Do not disturb
+        {dnd.enabled && inDoNotDisturb(dnd, now) && <span className="muted">on now</span>}
+      </label>
+    );
   const text = dnd.enabled
     ? `Do not disturb ${dnd.start}–${dnd.end}${inDoNotDisturb(dnd, now) ? ' (on now)' : ''}`
     : 'Do not disturb: off';
@@ -99,7 +116,7 @@ function CrewCard({ item }: { item: Extract<NeedsYouItem, { kind: 'crew' }> }) {
             : 'Their worktrees are removed; their branches, commits and chats are kept.'}
       </p>
       <div className="ny-actions">
-        <button className="btn small" disabled={busy} onClick={() => void archiveAll()}>
+        <button className="btn small" data-intent="danger" disabled={busy} onClick={() => void archiveAll()}>
           Archive {one ? 'it' : 'them'}
         </button>
         <button

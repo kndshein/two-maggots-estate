@@ -9,7 +9,7 @@ import { ENGINE_LABEL } from './status';
 const ORDER: UsageLimit['window'][] = ['weekly', '5-hour'];
 
 /** A limit from an earlier report whose window has since reset says nothing about now. */
-function current(l: EngineLogin, w: UsageLimit['window'], now: number): UsageLimit | undefined {
+export function current(l: EngineLogin, w: UsageLimit['window'], now: number): UsageLimit | undefined {
   const limit = l.limits?.find((x) => x.window === w);
   return limit && !(limit.resetsAt && limit.resetsAt <= now) ? limit : undefined;
 }

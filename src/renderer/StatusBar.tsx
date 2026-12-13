@@ -3,6 +3,8 @@ import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
 import { useRestartToUpdate } from './update-actions';
 import { loginEntry, loginLabel, loginTooltip, nextReset } from './usage-format';
+import { lab } from './lab/flags';
+import { LabClock, LabLogin } from './lab/StatusBits';
 
 export function StatusBar() {
   const logins = useAppState((s) => s.logins);
@@ -41,8 +43,14 @@ export function StatusBar() {
           role="img"
           aria-label={loginLabel(l, now)}
         >
-          <span className="dot" aria-hidden />
-          {loginEntry(l, now)}
+          {lab('r4-footer') ? (
+            <LabLogin l={l} now={now} />
+          ) : (
+            <>
+              <span className="dot" aria-hidden />
+              {loginEntry(l, now)}
+            </>
+          )}
         </span>
       ))}
       {/* aria-disabled, not disabled: a disabled button drops keyboard focus, and its new label wouldn't be read. */}
@@ -66,6 +74,7 @@ export function StatusBar() {
           {restarting ? 'Restarting…' : '↑ Restart to update'}
         </button>
       )}
+      {lab('r4-footer') && <LabClock />}
     </footer>
   );
 }

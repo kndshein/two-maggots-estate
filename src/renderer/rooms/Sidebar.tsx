@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import type { EngineId } from '../../shared/agent-events';
-import type { Room } from '../../shared/models';
+import type { Agent, Room } from '../../shared/models';
 import { useShallow } from 'zustand/react/shallow';
 import { ENGINE_LABEL, STATUS_LABEL } from '../status';
 import { useAgents } from '../store/agents';
@@ -170,11 +170,8 @@ function RoomItem({ room }: { room: Room }) {
   );
 }
 
-export function MajordomoItem() {
-  const lead = useAgents((s) => s.agents.find((a) => a.role === 'lead'));
-  const panelOpen = useView((s) => s.panel !== null);
-  const selected = useAgents((s) => Boolean(lead && s.selectedId === lead.id)) && !panelOpen;
-  const select = useAgents((s) => s.select);
+/** Whether the majordomo waits on the person: a prompt, a blocking question, or a decision not about a room. */
+export function useMajordomoNeedsYou(lead: Agent | undefined): boolean {
   // A decision about a room shows on that room instead.
   const waiting = useNeedsYou((s) =>
     Boolean(
@@ -182,7 +179,15 @@ export function MajordomoItem() {
       s.items.some((i) => i.agentId === lead.id && (isBlocking(i) || (i.kind === 'decision' && !i.room))),
     ),
   );
-  const needsYou = useChat((s) => Boolean(lead && (s.permissions[lead.id]?.length ?? 0) > 0)) || waiting;
+  return useChat((s) => Boolean(lead && (s.permissions[lead.id]?.length ?? 0) > 0)) || waiting;
+}
+
+export function MajordomoItem() {
+  const lead = useAgents((s) => s.agents.find((a) => a.role === 'lead'));
+  const panelOpen = useView((s) => s.panel !== null);
+  const selected = useAgents((s) => Boolean(lead && s.selectedId === lead.id)) && !panelOpen;
+  const select = useAgents((s) => s.select);
+  const needsYou = useMajordomoNeedsYou(lead);
   if (!lead) return null;
   return (
     <div className="majordomo-row">

@@ -26,13 +26,20 @@ import { saveSetting, useSettings } from '../store/settings';
 import { canCheck, checkForUpdate, useRestartToUpdate } from '../update-actions';
 import type { UpdateStatus } from '../../shared/ipc';
 import { LabSidebarToggle } from '../lab/Sidebar';
+import { lab } from '../lab/flags';
+import { LabAppearance, LabOpening, LabSettingsIntro } from '../lab/SettingsBits';
 
 // One section per area. Later ones (theme, Lobby retention) go in the same list.
 function Section({ title, intro, children }: { title: string; intro?: ReactNode; children: ReactNode }) {
   return (
     <section className="settings-section">
       <h3>{title}</h3>
-      {intro && <p className="settings-intro">{intro}</p>}
+      {intro &&
+        (lab('r4-settings') && typeof intro === 'string' ? (
+          <LabSettingsIntro text={intro} />
+        ) : (
+          <p className="settings-intro">{intro}</p>
+        ))}
       {children}
     </section>
   );
@@ -501,6 +508,19 @@ function Updates() {
 function Sections({ settings }: { settings: Settings }) {
   return (
     <>
+      {lab('r4-theme') && (
+        <Section title="Appearance">
+          <LabAppearance />
+        </Section>
+      )}
+      {lab('r4-open') && (
+        <Section
+          title="Opening rooms"
+          intro="The editor a room card’s code button opens the room’s folder in. Explorer’s button always opens File Explorer."
+        >
+          <LabOpening />
+        </Section>
+      )}
       <Section
         title="Engines"
         intro="How many turns each engine runs at once, and how many tasks the Majordomo can have out on it. More wait in a queue. Raising a cap starts queued turns straight away; lowering it doesn't stop work under way."

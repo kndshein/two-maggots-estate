@@ -125,9 +125,13 @@ export function RoomChips({
   const ids = [
     ...new Set([...(about ? [about] : []), ...latest, ...asks.filter((a): a is string => a !== null)]),
   ];
+  // ME-93 lab, round four (r4-waiting): "Waiting on you" isn't a name, so it isn't a
+  // chip (r3-tab draws chips as name tabs) but a status mark after them.
+  const mark = lab('r4-waiting');
+  const waitsHere = asks.length > 0;
   return (
     <div className="room-chips">
-      {asks.includes(null) && (
+      {asks.includes(null) && !mark && (
         <span className="room-chip waiting" title="This message waits on your decision">
           Waiting on you
         </span>
@@ -146,7 +150,7 @@ export function RoomChips({
         return (
           <button
             key={id}
-            className={`room-chip ${waiting ? 'waiting' : ''}`}
+            className={`room-chip ${waiting && !mark ? 'waiting' : ''}`}
             title={`${what}. Open its page`}
             onClick={() => showRoom(id)}
           >
@@ -155,6 +159,11 @@ export function RoomChips({
           </button>
         );
       })}
+      {mark && waitsHere && (
+        <span className="lab-waiting-mark" title="This message waits on your decision">
+          Waiting on you
+        </span>
+      )}
     </div>
   );
 }
