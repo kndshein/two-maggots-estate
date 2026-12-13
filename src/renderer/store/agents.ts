@@ -31,3 +31,8 @@ export const useAgents = create<AgentsState>((set) => ({
     set({ selectedId });
   },
 }));
+
+/** Whether the agent shows on the room's card: its workers do. What no card shows, the Running panel does. */
+export function onRoomCard(agent: Agent, roomId: string): boolean {
+  return agent.roomId === roomId && agent.role !== 'lead';
+}

@@ -19,9 +19,8 @@ import { attempt, useAppState } from '../store/app';
 import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { LatestFromMajordomo } from './RoomMessage';
-import { LabSidebarToggle } from '../lab/Sidebar';
-import { labNeedsYouOrder } from '../lab/needs-you';
-import { r5Danger } from '../lab/flags';
+import { needsYouOrder } from '../needs-you/grouping';
+import { useLinearNames } from '../store/linear-names';
 
 const PRIORITY = ['', 'Urgent', 'High', 'Medium', 'Low'];
 
@@ -126,7 +125,9 @@ function LinearSource({ room, issues }: { room: Room; issues: RoomIssues | null 
   }
   const pick = () =>
     run(async () => {
-      setOptions(await estate.invoke('linear.sources', {}));
+      const list = await estate.invoke('linear.sources', {});
+      useLinearNames.getState().set(list);
+      setOptions(list);
     });
   return (
     <div className="rp-source">
@@ -143,7 +144,7 @@ function LinearSource({ room, issues }: { room: Room; issues: RoomIssues | null 
       </button>
       <button
         className="link rp-sign-out"
-        data-intent={r5Danger()}
+        data-intent="danger"
         disabled={busy}
         onClick={() => void run(() => estate.invoke('linear.signOut', {}))}
       >
@@ -206,7 +207,7 @@ function InFlightRow({ f, issue, prs }: { f: InFlightIssue; issue?: LinearIssue;
         )}
         <button
           className="btn small"
-          data-intent={r5Danger()}
+          data-intent="danger"
           disabled={busy}
           title="It was abandoned: it stops counting toward this room's limit"
           onClick={() => void release()}
@@ -276,7 +277,7 @@ function QueuedRow({
         </button>
         <button
           className="btn small"
-          data-intent={r5Danger()}
+          data-intent="danger"
           disabled={busy}
           onClick={() => void run(() => estate.invoke('queue.drop', { id: q.id }))}
         >
@@ -419,7 +420,6 @@ export function RoomPage({ roomId }: { roomId: string }) {
   return (
     <section className="room-page">
       <header className="chat-header">
-        <LabSidebarToggle />
         <div>
           <h2>{room.name}</h2>
           <div className="chat-sub" title={room.path}>
@@ -441,7 +441,7 @@ export function RoomPage({ roomId }: { roomId: string }) {
           <>
             <h3>Waiting on you</h3>
             <ul className="ny-list rp-waiting">
-              {labNeedsYouOrder(waiting).map((i) => (
+              {needsYouOrder(waiting).map((i) => (
                 <NeedsYouCard key={i.id} item={i} />
               ))}
             </ul>

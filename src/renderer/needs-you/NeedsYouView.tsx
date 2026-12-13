@@ -1,9 +1,8 @@
-// The Needs-you panel: everything waiting on the person, oldest first.
+// The Needs-you panel: everything waiting on the person, in a box per room, oldest first.
 // Permission prompts here work the same as in chat.
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { agentWorktrees, type Agent, type NeedsYouItem } from '../../shared/models';
-import { inDoNotDisturb } from '../../shared/settings';
 import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
 import { QuestionForm } from '../chat/QuestionForm';
@@ -16,12 +15,9 @@ import { useRooms } from '../store/rooms';
 import { decisionDraftKey, useDrafts } from '../store/drafts';
 import { summaryLine } from '../chat/report';
 import { saveSetting, useSettings } from '../store/settings';
-import { useView } from '../store/view';
 import { showInChat } from '../rooms/RoomMessage';
-import { lab, labAny, labNameClass, r5Danger } from '../lab/flags';
-import { LabSidebarToggle } from '../lab/Sidebar';
-import { whenShort } from '../lab/transcript';
-import { groupByRoom, labGroupRoom, labNeedsYouOrder } from '../lab/needs-you';
+import { NamePill } from '../rooms/AgentPill';
+import { groupByRoom, groupRoom, needsYouOrder } from './grouping';
 import { crewAgents } from './crew';
 import { sendKey } from '../chat/composer-keys';
 
@@ -37,45 +33,20 @@ export function QuestionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'qu
   );
 }
 
-/** Do-not-disturb is set in Settings: here it says whether it's on and links there (round four's
-    r4-toggle makes it a switch that sets it). */
-function DoNotDisturbStatus() {
+/** Do-not-disturb as a switch, as every on/off in the app is; its hours are set in Settings. */
+function DoNotDisturbSwitch() {
   const dnd = useSettings((s) => s.settings?.['notify.dnd']);
-  const show = useView((s) => s.show);
-  // Checked again each minute, so "on now" follows the clock.
-  const [now, setNow] = useState(() => new Date());
-  useEffect(() => {
-    const t = setInterval(() => setNow(new Date()), 60_000);
-    return () => clearInterval(t);
-  }, []);
   if (!dnd) return null;
-  // Round four (r4-toggle): a switch, as every on/off in the app is; the hours stay in Settings.
-  if (lab('r4-toggle'))
-    return (
-      <label
-        className="lab-switch-row dnd-status"
-        title={`${dnd.start}–${dnd.end}. Change the hours in Settings.`}
-      >
-        <input
-          type="checkbox"
-          role="switch"
-          checked={dnd.enabled}
-          onChange={(e) => void saveSetting('notify.dnd', { ...dnd, enabled: e.target.checked })}
-        />
-        Do not disturb
-        {/* Round six (r6-dnd-short): the switch says it's on; the hours are in its tooltip. */}
-        {dnd.enabled && inDoNotDisturb(dnd, now) && !lab('r6-dnd-short') && (
-          <span className="muted">on now</span>
-        )}
-      </label>
-    );
-  const text = dnd.enabled
-    ? `Do not disturb ${dnd.start}–${dnd.end}${inDoNotDisturb(dnd, now) ? ' (on now)' : ''}`
-    : 'Do not disturb: off';
   return (
-    <button className="link dnd-status" title="Change it in Settings" onClick={() => show('settings')}>
-      {text}
-    </button>
+    <label className="switch-row dnd-status" title={`${dnd.start}–${dnd.end}. Change the hours in Settings.`}>
+      <input
+        type="checkbox"
+        role="switch"
+        checked={dnd.enabled}
+        onChange={(e) => void saveSetting('notify.dnd', { ...dnd, enabled: e.target.checked })}
+      />
+      Do not disturb
+    </label>
   );
 }
 
@@ -222,7 +193,7 @@ function DecisionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'decision'
         {unsent
           ? `Your last answer wasn't sent (${unsent.reason}).${draft.includes(unsent.text) ? " It's back in the box to send again." : ` It was: “${summaryLine(unsent.text)}”`}`
           : item.answeredAt
-            ? `You answered ${lab('time-b') ? whenShort(item.answeredAt) : `at ${clock(item.answeredAt)}`}. It stays here until the majordomo closes it.`
+            ? `You answered at ${clock(item.answeredAt)}. It stays here until the majordomo closes it.`
             : 'Or reply in the majordomo’s chat.'}
       </p>
     </div>
@@ -241,22 +212,17 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
   const room = useRooms((s) => s.rooms.find((r) => r.id === roomId));
   const select = useAgents((s) => s.select);
   const name = agent?.name ?? 'An agent';
-  // Round two greys it too: answered, and waiting on the majordomo to close it.
-  const answered = awaitsMajordomo(item) && labAny('grey-m', 'grey-mix', 'r2-grey');
+  // Greyed once answered, while it waits on the majordomo to close it.
+  const answered = awaitsMajordomo(item);
   return (
-    <li className={`ny-item ny-${item.kind}${answered ? ' lab-answered' : ''}`}>
+    <li className={`ny-item ny-${item.kind}${answered ? ' answered' : ''}`}>
       <div className="ny-head">
-        <strong className={labNameClass(agent?.role ?? null)}>{name}</strong>
+        {agent ? <NamePill agent={agent} /> : <strong>{name}</strong>}
         {room && <span className="ny-room">{room.name}</span>}
         <span className="ny-kind">
           {item.kind === 'permission' && item.questions ? KIND_LABEL.question : KIND_LABEL[item.kind]}
         </span>
-        <span
-          className="ny-time"
-          title={lab('time-b') ? new Date(item.createdAt).toLocaleString() : undefined}
-        >
-          {lab('time-b') ? whenShort(item.createdAt) : clock(item.createdAt)}
-        </span>
+        <span className="ny-time">{clock(item.createdAt)}</span>
       </div>
       {item.kind === 'permission' && <PermissionPrompt p={item} />}
       {item.kind === 'question' && <QuestionCard item={item} />}
@@ -286,7 +252,7 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
         {(item.kind === 'done' || item.kind === 'error' || item.kind === 'decision') && (
           <button
             className="link"
-            data-intent={r5Danger()}
+            data-intent="danger"
             onClick={() => void attempt(() => estate.invoke('needsYou.dismiss', { id: item.id }))}
           >
             Dismiss
@@ -298,43 +264,36 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
 }
 
 export function NeedsYouView() {
-  const items = labNeedsYouOrder(useNeedsYou((s) => s.items));
+  const items = needsYouOrder(useNeedsYou((s) => s.items));
   return (
     <section className="needs-you">
       <header className="chat-header">
-        <LabSidebarToggle />
         <div>
           <h2>Needs you</h2>
           <div className="chat-sub">
             Prompts, questions, decisions to make, errors, finished work and agents to spare, oldest first
           </div>
         </div>
-        <DoNotDisturbStatus />
+        <DoNotDisturbSwitch />
       </header>
       {items.length === 0 ? (
         <div className="empty">
           <p>Nothing needs you right now.</p>
           <p className="hint">You'll get a notification when something does.</p>
         </div>
-      ) : lab('r3-ny-group') ? (
-        <LabRoomGroups items={items} />
       ) : (
-        <ul className="ny-list">
-          {items.map((i) => (
-            <NeedsYouCard key={i.id} item={i} />
-          ))}
-        </ul>
+        <RoomGroups items={items} />
       )}
     </section>
   );
 }
 
-/** ME-93 lab, round three: a box per room, its items as rows inside it. */
-function LabRoomGroups({ items }: { items: NeedsYouItem[] }) {
+/** A box per room, its items as rows inside it. */
+function RoomGroups({ items }: { items: NeedsYouItem[] }) {
   const agents = useAgents((s) => s.agents);
   const rooms = useRooms((s) => s.rooms);
   const groups = groupByRoom(items, (i) =>
-    labGroupRoom(
+    groupRoom(
       i,
       agents.find((a) => a.id === i.agentId),
     ),
@@ -349,9 +308,9 @@ function LabRoomGroups({ items }: { items: NeedsYouItem[] }) {
         : undefined) ??
     'Not about a room';
   return (
-    <ul className="ny-list lab-ny-groups">
+    <ul className="ny-list ny-groups">
       {groups.map((g) => (
-        <li key={g.roomId ?? ''} className="lab-ny-group">
+        <li key={g.roomId ?? ''} className="ny-group">
           <h3>{groupName(g.roomId, g.items[0])}</h3>
           <ul>
             {g.items.map((i) => (
