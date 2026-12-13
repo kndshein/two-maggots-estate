@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { byDay, firstOf, IDLE_MS, totalMs } from '../../src/core/time/spans';
+import { byDay, firstOf, IDLE_MS, totalMs, type Span } from '../../src/core/time/spans';
 
 const MIN = 60_000;
 const H = 60 * MIN;
@@ -38,6 +38,31 @@ describe('time from activity', () => {
         [95 * MIN, 95 * MIN],
       ]),
     ).toBe(95 * MIN);
+  });
+
+  it('counts time away the person counted as just that, joined to nothing across a gap', () => {
+    const away: Span[] = [[5 * MIN, 10 * MIN]];
+    // Activity at 0 and 18: 18 minutes apart, so neither joins the 5 counted in between.
+    expect(
+      totalMs(
+        [
+          [0, 0],
+          [18 * MIN, 18 * MIN],
+        ],
+        away,
+      ),
+    ).toBe(5 * MIN);
+    // Activity at 0 and 8 joins on its own (0 to 8); the 5 counted overlap it, so they count once: 0 to 10.
+    expect(
+      totalMs(
+        [
+          [0, 0],
+          [8 * MIN, 8 * MIN],
+        ],
+        away,
+      ),
+    ).toBe(10 * MIN);
+    expect(byDay([], 0, 0, [[NOON, NOON + 30 * MIN]])).toEqual([{ date: '2026-12-03', hours: 0.5 }]);
   });
 
   it('a lone moment of activity is no time at all', () => {

@@ -34,6 +34,7 @@ export function handleEvent(e: AppEvent): void {
       useAppState.getState().setLinear(e.linear);
       break;
     case 'time-changed':
+      timeChanged = true;
       useAppState.getState().setIssueTimes(e.issues);
       useAppState.getState().setUat(e.uat);
       useAppState.getState().setAway(e.away);
@@ -83,8 +84,12 @@ export function handleEvent(e: AppEvent): void {
   }
 }
 
+/** A time change came in while connecting: it's newer than the snapshot being loaded. */
+let timeChanged = false;
+
 /** Subscribes to main's events and loads the initial state. Returns the unsubscribe. */
 export function connect(): () => void {
+  timeChanged = false;
   const off = estate.onEvent(handleEvent);
   void attempt(async () => {
     const [
@@ -116,9 +121,11 @@ export function connect(): () => void {
     ]);
     // A change may have come in first: keep the newer.
     if (!useAppState.getState().update) useAppState.getState().setUpdate(update);
-    useAppState.getState().setIssueTimes(issueTimes);
-    useAppState.getState().setUat(uat);
-    useAppState.getState().setAway(away);
+    if (!timeChanged) {
+      useAppState.getState().setIssueTimes(issueTimes);
+      useAppState.getState().setUat(uat);
+      useAppState.getState().setAway(away);
+    }
     useNeedsYou.getState().setItems(needsYou);
     useAppState.getState().setTerminals(terminals);
     useAppState.getState().setDevServers(devServers);

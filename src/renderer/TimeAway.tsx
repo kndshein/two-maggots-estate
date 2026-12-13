@@ -1,8 +1,8 @@
 // "Count the time away?" (ME-152): the bar above the status bar shows the
 // latest time away, and the Time page lists them all, with the same controls.
 
-import { useState } from 'react';
-import type { AwayOffer, TimeAway } from '../shared/models';
+import { useEffect, useState } from 'react';
+import { AWAY_MIN_MS, type AwayOffer, type TimeAway } from '../shared/models';
 import { midnight } from '../shared/days';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
@@ -38,12 +38,12 @@ function OfferRow({
 }) {
   const count = (minutes?: number) =>
     run(() => estate.invoke('time.countAway', { awayId: away.id, issueId: offer.issue.id, minutes }));
-  const canCount = offer.maxMs >= 60_000;
+  const canCount = offer.maxMs >= AWAY_MIN_MS;
   return (
     <div className="away-offer">
       <IssueLink issue={offer.issue} />
       <div className="away-offer-btns">
-        {offer.all && (
+        {canCount && (
           <button className="btn small primary" disabled={busy} onClick={() => count()}>
             Count {formatMs(offer.maxMs)}
           </button>
@@ -54,9 +54,6 @@ function OfferRow({
               {m}m
             </button>
           ))}
-        {canCount && !offer.all && offer.minutes.length === 0 && (
-          <span className="muted">None of it can count here without counting more than you were away.</span>
-        )}
         {offer.countedMs > 0 && (
           <span className="muted">
             {formatMs(offer.countedMs)} counted ·{' '}
@@ -84,10 +81,16 @@ export function AwayPrompt({ away }: { away: TimeAway }) {
     setBusy(true);
     void attempt(fn).finally(() => setBusy(false));
   };
-  const [now] = useState(() => Date.now());
+  // For "yesterday": a prompt can stay up past midnight.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(t);
+  }, []);
   const shown = away.offers.filter((o) => o.suggested || o.countedMs > 0 || picked.includes(o.issue.id));
   const others = away.offers.filter((o) => !shown.includes(o));
-  const counted = away.endAt - away.startAt - away.leftMs >= 60_000;
+  const counted = away.endAt - away.startAt - away.leftMs >= AWAY_MIN_MS;
+  const left = away.leftMs >= AWAY_MIN_MS;
 
   return (
     <div className="away-prompt">
@@ -95,8 +98,9 @@ export function AwayPrompt({ away }: { away: TimeAway }) {
         <strong>
           You were away {formatMs(away.endAt - away.startAt)} ({awayWhen(away.startAt, away.endAt, now)}).
         </strong>{' '}
-        {counted ? `${formatMs(away.leftMs)} of it isn't counted yet. ` : ''}
-        Count it on an issue? Part of it counts from when you left.
+        {!left
+          ? 'All of it is counted.'
+          : `${counted ? `${formatMs(away.leftMs)} of it isn't counted yet. ` : ''}Count it on an issue? Part of it counts from when you left.`}
       </p>
       {shown.map((o) => (
         <OfferRow key={o.issue.id} away={away} offer={o} busy={busy} run={run} />
@@ -123,7 +127,7 @@ export function AwayPrompt({ away }: { away: TimeAway }) {
           disabled={busy}
           onClick={() => run(() => estate.invoke('time.dismissAway', { awayId: away.id }))}
         >
-          {counted ? "The rest wasn't work" : "Wasn't work"}
+          {!left ? 'Done' : counted ? "The rest wasn't work" : "Wasn't work"}
         </button>
       </div>
     </div>

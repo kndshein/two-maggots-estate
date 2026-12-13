@@ -953,6 +953,18 @@ interface AwayRow {
   answered_at: number | null;
 }
 
+type ActivityRow = { source: TimeSource | null; start_at: number; end_at: number };
+
+/** Activity rows as the time rules take them: time away counted apart, since it joins nothing. */
+function bySource(rows: readonly ActivityRow[]) {
+  const span = (r: ActivityRow): [number, number] => [r.start_at, r.end_at];
+  return {
+    spans: rows.filter((r) => r.source !== 'away').map(span),
+    uatSpans: rows.filter((r) => r.source === 'uat').map(span),
+    awaySpans: rows.filter((r) => r.source === 'away').map(span),
+  };
+}
+
 /** A time the person was away from the app (ME-152). */
 export interface AwayRecord {
   id: string;
@@ -1029,8 +1041,9 @@ export class IssueTimeRepo {
   }
 
   /**
-   * The issue's time not yet logged: activity spans (and, on their own, the UAT
-   * timer's and time away counted) and the net manual adjustment.
+   * The issue's time not yet logged: activity spans that join across short gaps
+   * (the UAT timer's among them, and on their own too), time away counted, which
+   * joins nothing (see spans.ts), and the net manual adjustment.
    */
   open(issueId: string): {
     spans: Array<[number, number]>;
@@ -1049,22 +1062,19 @@ export class IssueTimeRepo {
       end_at: number;
       adjust_ms: number;
     }>;
-    const activity = rows.filter((r) => r.kind === 'activity');
     return {
-      spans: activity.map((r) => [r.start_at, r.end_at]),
-      uatSpans: activity.filter((r) => r.source === 'uat').map((r) => [r.start_at, r.end_at]),
-      awaySpans: activity.filter((r) => r.source === 'away').map((r) => [r.start_at, r.end_at]),
+      ...bySource(rows.filter((r) => r.kind === 'activity')),
       adjustMs: rows.reduce((t, r) => t + (r.kind === 'manual' ? r.adjust_ms : 0), 0),
     };
   }
 
   /** All the issue's activity, logged or not: what it has counted at any point. */
-  allSpans(issueId: string): Array<[number, number]> {
-    return (
+  allActivity(issueId: string): { spans: Array<[number, number]>; awaySpans: Array<[number, number]> } {
+    return bySource(
       this.db
-        .prepare("SELECT start_at, end_at FROM issue_time WHERE issue_id = ? AND kind = 'activity'")
-        .all(issueId) as Array<{ start_at: number; end_at: number }>
-    ).map((r) => [r.start_at, r.end_at]);
+        .prepare("SELECT source, start_at, end_at FROM issue_time WHERE issue_id = ? AND kind = 'activity'")
+        .all(issueId) as ActivityRow[],
+    );
   }
 
   /**

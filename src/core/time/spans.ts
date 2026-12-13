@@ -3,6 +3,11 @@
 // moment, start = end). Time between two bits of activity counts only when the
 // next one came within IDLE_MS; a longer gap counts nothing, so time stops at
 // the last activity. Overlapping work on one issue counts once.
+//
+// Time away the person counted (ME-152) is the exception: it counts as exactly
+// what they said, so it joins nothing across a gap, before or after. Otherwise
+// "5m" counted after leaving would join the issue's next activity up to ten
+// minutes later and count more, minutes they may have spent on another issue.
 
 import type { DayTime } from '../../shared/models';
 import { midnight } from '../../shared/days';
@@ -14,20 +19,23 @@ export const JOIN_MS = 60_000;
 
 export type Span = readonly [start: number, end: number];
 
-/** The stretches of work: spans joined across overlaps and gaps of at most IDLE_MS. */
-export function stretches(spans: readonly Span[], idleMs = IDLE_MS): Span[] {
+/**
+ * The stretches of work: spans joined across overlaps and gaps of at most
+ * IDLE_MS, together with `exact` spans (time away counted), which join nothing.
+ */
+export function stretches(spans: readonly Span[], exact: readonly Span[] = []): Span[] {
   const sorted = [...spans].sort((a, b) => a[0] - b[0]);
   const out: Array<[number, number]> = [];
   for (const [s, e] of sorted) {
     const last = out.at(-1);
-    if (last && s - last[1] <= idleMs) last[1] = Math.max(last[1], e);
+    if (last && s - last[1] <= IDLE_MS) last[1] = Math.max(last[1], e);
     else out.push([s, Math.max(s, e)]);
   }
-  return out;
+  return exact.length ? union([...out, ...exact]) : out;
 }
 
-export function totalMs(spans: readonly Span[], idleMs = IDLE_MS): number {
-  return stretches(spans, idleMs).reduce((t, [s, e]) => t + e - s, 0);
+export function totalMs(spans: readonly Span[], exact: readonly Span[] = []): number {
+  return lengthMs(stretches(spans, exact));
 }
 
 /** Local calendar day, as Harvest takes it (YYYY-MM-DD). */
@@ -45,10 +53,15 @@ const hours = (ms: number) => Math.round((ms / 3_600_000) * 100) / 100;
  * had takes the rest from the days before it. Days that round to nothing are
  * left out.
  */
-export function byDay(spans: readonly Span[], adjustMs: number, now: number, idleMs = IDLE_MS): DayTime[] {
+export function byDay(
+  spans: readonly Span[],
+  adjustMs: number,
+  now: number,
+  exact: readonly Span[] = [],
+): DayTime[] {
   const ms = new Map<string, number>();
   const add = (date: string, v: number) => ms.set(date, (ms.get(date) ?? 0) + v);
-  for (const [s, e] of stretches(spans, idleMs)) {
+  for (const [s, e] of stretches(spans, exact)) {
     for (let from = s; from < e;) {
       const to = Math.min(e, midnight(from, 1));
       add(dayOf(from), to - from);
@@ -88,3 +101,50 @@ export function firstOf(spans: readonly Span[], ms: number): Span[] {
 
 /** The length of spans that don't overlap. */
 export const lengthMs = (spans: readonly Span[]): number => spans.reduce((t, [s, e]) => t + e - s, 0);
+
+/** Overlapping or touching spans as one; empty ones dropped. */
+export function union(spans: readonly Span[]): Span[] {
+  const sorted = spans.filter(([s, e]) => e > s).sort((a, b) => a[0] - b[0]);
+  const out: Array<[number, number]> = [];
+  for (const [s, e] of sorted) {
+    const last = out.at(-1);
+    if (last && s <= last[1]) last[1] = Math.max(last[1], e);
+    else out.push([s, e]);
+  }
+  return out;
+}
+
+export function intersect(a: readonly Span[], b: readonly Span[]): Span[] {
+  const x = union(a);
+  const y = union(b);
+  const out: Span[] = [];
+  for (let i = 0, j = 0, p = x[0], q = y[0]; p && q; p = x[i], q = y[j]) {
+    const s = Math.max(p[0], q[0]);
+    const e = Math.min(p[1], q[1]);
+    if (e > s) out.push([s, e]);
+    if (p[1] < q[1]) i++;
+    else j++;
+  }
+  return out;
+}
+
+/** `a` with `b` taken out. Zero-length spans in `a` (moments) stay unless strictly inside `b`. */
+export function subtract(a: readonly Span[], b: readonly Span[]): Span[] {
+  const cut = union(b);
+  const out: Span[] = [];
+  for (const [s0, e0] of a) {
+    if (e0 <= s0) {
+      if (!cut.some(([s, e]) => s0 > s && s0 < e)) out.push([s0, e0]);
+      continue;
+    }
+    let s = s0;
+    for (const [cs, ce] of cut) {
+      if (ce <= s || cs >= e0) continue;
+      if (cs > s) out.push([s, cs]);
+      s = Math.max(s, ce);
+      if (s >= e0) break;
+    }
+    if (s < e0) out.push([s, e0]);
+  }
+  return out;
+}

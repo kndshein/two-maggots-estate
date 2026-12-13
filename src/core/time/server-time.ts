@@ -6,7 +6,7 @@
 // what Papa confirms is what gets taken off.
 
 import type { DayTime } from '../../shared/models';
-import { byDay, JOIN_MS, totalMs, type Span } from './spans';
+import { byDay, intersect, JOIN_MS, subtract, totalMs, union, type Span } from './spans';
 
 export interface BackgroundRun {
   /** Claude Code's task id. */
@@ -58,53 +58,6 @@ export interface Removal {
   runIds: string[];
   /** Papa wrote in the agent's chat during it, so some of it may have been them. */
   personActive: boolean;
-}
-
-/** Overlapping or touching spans as one; empty ones dropped. */
-export function union(spans: readonly Span[]): Span[] {
-  const sorted = spans.filter(([s, e]) => e > s).sort((a, b) => a[0] - b[0]);
-  const out: Array<[number, number]> = [];
-  for (const [s, e] of sorted) {
-    const last = out.at(-1);
-    if (last && s <= last[1]) last[1] = Math.max(last[1], e);
-    else out.push([s, e]);
-  }
-  return out;
-}
-
-export function intersect(a: readonly Span[], b: readonly Span[]): Span[] {
-  const x = union(a);
-  const y = union(b);
-  const out: Span[] = [];
-  for (let i = 0, j = 0, p = x[0], q = y[0]; p && q; p = x[i], q = y[j]) {
-    const s = Math.max(p[0], q[0]);
-    const e = Math.min(p[1], q[1]);
-    if (e > s) out.push([s, e]);
-    if (p[1] < q[1]) i++;
-    else j++;
-  }
-  return out;
-}
-
-/** `a` with `b` taken out. Zero-length spans in `a` (moments) stay unless strictly inside `b`. */
-export function subtract(a: readonly Span[], b: readonly Span[]): Span[] {
-  const cut = union(b);
-  const out: Span[] = [];
-  for (const [s0, e0] of a) {
-    if (e0 <= s0) {
-      if (!cut.some(([s, e]) => s0 > s && s0 < e)) out.push([s0, e0]);
-      continue;
-    }
-    let s = s0;
-    for (const [cs, ce] of cut) {
-      if (ce <= s || cs >= e0) continue;
-      if (cs > s) out.push([s, cs]);
-      s = Math.max(s, ce);
-      if (s >= e0) break;
-    }
-    if (s < e0) out.push([s, e0]);
-  }
-  return out;
 }
 
 /** The issue the worker was on at `at`: its latest delegation started at or before, as the time keeper took it. */
@@ -229,6 +182,8 @@ export interface StoredGroup {
   issueId: string;
   entryId: string | null;
   rows: Array<{ id: number; span: Span }>;
+  /** Time away the person counted: never trimmed, and counted as it is (see spans.ts). */
+  away: Span[];
   adjustMs: number;
   /** The days the entry logged; null while open. */
   logged: DayTime[] | null;
@@ -259,13 +214,19 @@ export function fixGroups(
     const cut = union(removals.filter((r) => r.issueId === group.issueId).map((r) => r.span));
     const spans = group.rows.map((r) => r.span);
     const trimmed = group.rows.map((r) => ({ id: r.id, spans: subtract([r.span], cut) }));
-    const removedMs = totalMs(spans) - totalMs(trimmed.flatMap((r) => r.spans));
+    const removedMs =
+      totalMs(spans, group.away) -
+      totalMs(
+        trimmed.flatMap((r) => r.spans),
+        group.away,
+      );
     if (removedMs <= 0) continue;
-    const before = byDay(spans, group.adjustMs, now);
+    const before = byDay(spans, group.adjustMs, now, group.away);
     const after = byDay(
       trimmed.flatMap((r) => r.spans),
       group.adjustMs,
       now,
+      group.away,
     );
     let logged: DayTime[] | null = null;
     if (group.logged) {
