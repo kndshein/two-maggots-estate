@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { ADJUST_STEPS, type IssueTime } from '../shared/models';
-import { attempt } from './store/app';
+import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
 
 export function issueMs(t: IssueTime, now: number): number {
@@ -50,18 +50,18 @@ export function TimeControls({ time, now }: { time: IssueTime; now: number }) {
   const adjust = (minutes: number) =>
     run(() => estate.invoke('time.adjust', { issueId: time.issue.id, minutes }));
   const done = () => run(() => estate.invoke('time.done', { issueId: time.issue.id }));
+  const timing = useAppState((s) => s.uat?.issue.id === time.issue.id);
+  const uatMs = time.uatMs + (timing ? Math.max(0, now - time.asOf) : 0);
+  const notes = [
+    uatMs >= 60_000 && `${formatMs(uatMs)} UAT`,
+    time.adjustMs !== 0 && `${time.adjustMs > 0 ? '+' : '−'}${formatMs(Math.abs(time.adjustMs))} by hand`,
+  ].filter(Boolean);
 
   return (
     <>
       <p className="time-total">
         {formatMs(issueMs(time, now))}
-        {time.adjustMs !== 0 && (
-          <span className="muted">
-            {' '}
-            (incl. {time.adjustMs > 0 ? '+' : '−'}
-            {formatMs(Math.abs(time.adjustMs))} by hand)
-          </span>
-        )}
+        {notes.length > 0 && <span className="muted"> (incl. {notes.join(', ')})</span>}
       </p>
       <p className="muted">
         For manual changes only: add time the app couldn&apos;t see (a call, work outside the app), or take

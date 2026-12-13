@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRepos, migrate, openDatabase, runOnce, type Repos } from '../../src/core/db';
+import { FIX_NAME } from '../../src/core/time/server-fix';
 
 // Tests stay in memory unless the file itself is what they test: on Windows CI,
 // creating, syncing and deleting SQLite files is slow and sometimes stalls for
@@ -92,7 +93,28 @@ describe('database', () => {
       { name: '019_released_tasks.sql' },
       { name: '020_resume_paused.sql' },
       { name: '021_helpers_and_approvals.sql' },
+      { name: '022_time_sources.sql' },
     ]);
+  });
+
+  it("upgrades a database ME-153's fix was run on before its migration: the fix's mark stays, and so does its time", () => {
+    // 0.21.0 had migrations up to 020; the fix script doesn't run migrations.
+    const old = oldDatabase('021', (db) => {
+      db.exec(`INSERT INTO issues (id, title, url) VALUES ('ME-1', 'One', 'u');
+        INSERT INTO issue_time (issue_id, kind, start_at, end_at) VALUES ('ME-1', 'activity', 1000, 61000);`);
+      runOnce(db, FIX_NAME, () => {});
+    });
+
+    migrate(old);
+    migrate(old);
+    const names = old.prepare('SELECT name FROM schema_migrations ORDER BY name').pluck().all();
+    const fresh = repos.db.prepare('SELECT name FROM schema_migrations ORDER BY name').pluck().all();
+    expect(names).toEqual([...fresh, FIX_NAME]);
+    expect(runOnce(old, FIX_NAME, () => expect.unreachable())).toBe(false);
+    const upgraded = createRepos(old);
+    expect(upgraded.issueTime.open('ME-1').spans).toEqual([[1000, 61000]]);
+    expect(old.prepare('SELECT source FROM issue_time').pluck().all()).toEqual([null]);
+    old.close();
   });
 
   it('counts nothing new when plans start to count: only what was in flight before stays', () => {
@@ -241,6 +263,52 @@ describe('database', () => {
       'plan',
       'acceptEdits',
     ]);
+  });
+
+  it("keeps time rows from before sources were tagged, untagged, and doesn't join new activity onto them", () => {
+    const old = oldDatabase('020', (db) =>
+      db.exec(`INSERT INTO issues (id, title, url) VALUES ('GRN-1', 'Header', 'u');
+        INSERT INTO issue_time (issue_id, kind, start_at, end_at) VALUES ('GRN-1', 'activity', 1000, 5000);
+        INSERT INTO issue_time (issue_id, kind, start_at, end_at, adjust_ms) VALUES ('GRN-1', 'manual', 6000, 6000, 60000);`),
+    );
+    migrate(old);
+    const upgraded = createRepos(old);
+    upgraded.issueTime.addActivity('GRN-1', 5000, 9000, 'agent');
+    upgraded.issueTime.addActivity('GRN-1', 9000, 12000, 'agent');
+    expect(old.prepare('SELECT kind, source, start_at, end_at FROM issue_time ORDER BY id').all()).toEqual([
+      { kind: 'activity', source: null, start_at: 1000, end_at: 5000 },
+      { kind: 'manual', source: null, start_at: 6000, end_at: 6000 },
+      { kind: 'activity', source: 'agent', start_at: 5000, end_at: 12000 },
+    ]);
+    expect(upgraded.issueTime.open('GRN-1')).toEqual({
+      spans: [
+        [1000, 5000],
+        [5000, 12000],
+      ],
+      uatSpans: [],
+      adjustMs: 60000,
+    });
+    expect(() =>
+      old
+        .prepare(
+          "INSERT INTO issue_time (issue_id, kind, start_at, end_at, source) VALUES ('GRN-1', 'activity', 1, 1, 'bot')",
+        )
+        .run(),
+    ).toThrow(/CHECK/);
+    expect(upgraded.issueTime.uatTimer()).toBeNull();
+    old.close();
+  });
+
+  it('keeps one UAT timer at most', () => {
+    repos.issueTime.upsertIssue({ id: 'GRN-1', title: 'Header', url: 'u' });
+    repos.issueTime.startUat('GRN-1', 1000);
+    expect(() =>
+      repos.db
+        .prepare("INSERT INTO uat_timer (id, issue_id, started_at, last_seen_at) VALUES (2, 'GRN-1', 1, 1)")
+        .run(),
+    ).toThrow(/CHECK/);
+    repos.issueTime.startUat('GRN-1', 2000); // Again: replaces it.
+    expect(repos.issueTime.uatTimer()).toEqual({ issueId: 'GRN-1', startedAt: 2000, lastSeenAt: 2000 });
   });
 
   it('keeps agents and their chats when room_id becomes optional', () => {

@@ -164,6 +164,11 @@ function handlers(app: App): Handlers {
     'time.done': async (input: { issueId: string }) => {
       await app.time.done(input.issueId, 'person');
     },
+    'time.uat': () => app.time.uat(),
+    'time.uatStart': (input: { issueId: string } | { needsYouId: string }) =>
+      'issueId' in input ? app.time.startUatOn(input.issueId) : app.time.startUatFor(input.needsYouId),
+    'time.uatStop': () => app.time.stopUat(),
+    'time.issues': () => repos.issueTime.recentIssues(),
     'settings.list': () => app.settings.all(),
     'settings.set': (input: { key: string; value: unknown }) => app.settings.set(input.key, input.value),
     'system.pickFolder': async (input: { title?: string }) => {

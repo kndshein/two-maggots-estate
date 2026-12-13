@@ -2,6 +2,7 @@
 
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
+import { JOIN_MS } from '../time/spans';
 import type { LinearSource } from '../../shared/linear';
 import {
   DEFAULT_PERMISSION_MODE,
@@ -32,7 +33,9 @@ import {
   type RoomKind,
   type RepoWorktree,
   type TokenReport,
+  type TimeSource,
   type TokenTotals,
+  type UatTimer,
   TOKEN_USE_KEEP_DAYS,
 } from '../../shared/models';
 
@@ -944,9 +947,6 @@ export class NeedsYouRepo {
   }
 }
 
-/** Activity this close after the last bit is stored as one span: fewer rows, the same time. */
-const JOIN_MS = 60_000;
-
 interface IssueRow {
   id: string;
   title: string;
@@ -1005,20 +1005,23 @@ export class IssueTimeRepo {
     this.db.prepare('UPDATE issues SET waiting_since = ? WHERE id = ?').run(since, id);
   }
 
-  addActivity(issueId: string, start: number, end: number): void {
+  /** Activity from `source`; joined onto that source's latest row when close enough. */
+  addActivity(issueId: string, start: number, end: number, source: TimeSource): void {
     const last = this.db
       .prepare(
-        "SELECT id, start_at, end_at FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND entry_id IS NULL ORDER BY id DESC LIMIT 1",
+        "SELECT id, start_at, end_at FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND source = ? AND entry_id IS NULL ORDER BY id DESC LIMIT 1",
       )
-      .get(issueId) as { id: number; start_at: number; end_at: number } | undefined;
+      .get(issueId, source) as { id: number; start_at: number; end_at: number } | undefined;
     if (last && start >= last.start_at && start - last.end_at <= JOIN_MS) {
       if (end > last.end_at)
         this.db.prepare('UPDATE issue_time SET end_at = ? WHERE id = ?').run(end, last.id);
       return;
     }
     this.db
-      .prepare("INSERT INTO issue_time (issue_id, kind, start_at, end_at) VALUES (?, 'activity', ?, ?)")
-      .run(issueId, start, Math.max(start, end));
+      .prepare(
+        "INSERT INTO issue_time (issue_id, kind, start_at, end_at, source) VALUES (?, 'activity', ?, ?, ?)",
+      )
+      .run(issueId, start, Math.max(start, end), source);
   }
 
   addManual(issueId: string, at: number, ms: number): void {
@@ -1029,17 +1032,82 @@ export class IssueTimeRepo {
       .run(issueId, at, at, Math.round(ms));
   }
 
-  /** The issue's time not yet logged: activity spans and the net manual adjustment. */
-  open(issueId: string): { spans: Array<[number, number]>; adjustMs: number } {
+  /** The issue's time not yet logged: activity spans (and the UAT timer's alone) and the net manual adjustment. */
+  open(issueId: string): {
+    spans: Array<[number, number]>;
+    uatSpans: Array<[number, number]>;
+    adjustMs: number;
+  } {
     const rows = this.db
       .prepare(
-        'SELECT kind, start_at, end_at, adjust_ms FROM issue_time WHERE issue_id = ? AND entry_id IS NULL',
+        'SELECT kind, source, start_at, end_at, adjust_ms FROM issue_time WHERE issue_id = ? AND entry_id IS NULL',
       )
-      .all(issueId) as Array<{ kind: string; start_at: number; end_at: number; adjust_ms: number }>;
+      .all(issueId) as Array<{
+      kind: string;
+      source: TimeSource | null;
+      start_at: number;
+      end_at: number;
+      adjust_ms: number;
+    }>;
+    const activity = rows.filter((r) => r.kind === 'activity');
     return {
-      spans: rows.filter((r) => r.kind === 'activity').map((r) => [r.start_at, r.end_at]),
+      spans: activity.map((r) => [r.start_at, r.end_at]),
+      uatSpans: activity.filter((r) => r.source === 'uat').map((r) => [r.start_at, r.end_at]),
       adjustMs: rows.reduce((t, r) => t + (r.kind === 'manual' ? r.adjust_ms : 0), 0),
     };
+  }
+
+  /** Issues the app knows, latest worked on first (rowid: newest known first, among ones with no time). */
+  recentIssues(limit = 50): IssueRef[] {
+    return (
+      this.db
+        .prepare(
+          'SELECT i.* FROM issues i LEFT JOIN issue_time t ON t.issue_id = i.id GROUP BY i.id ORDER BY MAX(t.end_at) DESC NULLS LAST, i.rowid DESC LIMIT ?',
+        )
+        .all(limit) as IssueRow[]
+    ).map((r) => ({ id: r.id, title: r.title, url: r.url }));
+  }
+
+  /** The UAT timer running, if any. */
+  uatTimer(): UatTimer | null {
+    const r = this.db.prepare('SELECT * FROM uat_timer WHERE id = 1').get() as
+      { issue_id: string; started_at: number; last_seen_at: number } | undefined;
+    return r ? { issueId: r.issue_id, startedAt: r.started_at, lastSeenAt: r.last_seen_at } : null;
+  }
+
+  /**
+   * The UAT timer was running at `at`: its time so far is saved and its last
+   * moment known real moves up, together, so a crash counts up to there.
+   */
+  uatSeen(at: number): void {
+    this.db.transaction(() => {
+      const t = this.uatTimer();
+      if (!t || at <= t.lastSeenAt) return;
+      this.addActivity(t.issueId, t.lastSeenAt, at, 'uat');
+      this.db.prepare('UPDATE uat_timer SET last_seen_at = ? WHERE id = 1').run(at);
+    })();
+  }
+
+  startUat(issueId: string, at: number): void {
+    this.db.transaction(() => {
+      this.db.prepare('DELETE FROM uat_timer').run();
+      this.db
+        .prepare('INSERT INTO uat_timer (id, issue_id, started_at, last_seen_at) VALUES (1, ?, ?, ?)')
+        .run(issueId, at, at);
+      // Opens a done issue again (rework), and shows it ticking.
+      this.addActivity(issueId, at, at, 'uat');
+    })();
+  }
+
+  /** Stops the timer; its time up to `at` counts. */
+  stopUat(at: number): UatTimer | null {
+    return this.db.transaction(() => {
+      const t = this.uatTimer();
+      if (!t) return null;
+      this.uatSeen(at);
+      this.db.prepare('DELETE FROM uat_timer').run();
+      return t;
+    })();
   }
 
   /** The issue is done: its open time becomes an entry. */

@@ -23,6 +23,7 @@ import {
   type QueuedMessage,
   type TimeHistory,
   type TokenReport,
+  type UatRun,
   type Room,
   type RoomLoad,
   type RoomMessage,
@@ -176,6 +177,16 @@ export const schemas = {
     minutes: z.number().refine((m) => ADJUST_STEPS.includes(Math.abs(m)), 'Adjust by 5, 10 or 15 minutes.'),
   }),
   'time.done': z.object({ issueId: id }),
+  /** The UAT timer running, if any. */
+  'time.uat': z.object({}),
+  /**
+   * Starts the UAT timer: on an issue the app keeps time for, or on what a
+   * Needs-you card is about (its decision's issue, else its agent's latest task's).
+   */
+  'time.uatStart': z.union([z.object({ issueId: id }), z.object({ needsYouId: id })]),
+  'time.uatStop': z.object({}),
+  /** Issues a UAT timer can be started on, latest first. */
+  'time.issues': z.object({}),
   'settings.list': z.object({}),
   /** Only the person's settings: the value is checked against the setting's own type in main. */
   'settings.set': z.object({ key: z.enum(SETTING_KEYS), value: z.unknown() }),
@@ -273,6 +284,11 @@ export interface Outputs {
   'tokens.report': TokenReport;
   'time.adjust': void;
   'time.done': void;
+  'time.uat': UatRun | null;
+  /** The issue it started on, or null if the card is about none (pick one instead). */
+  'time.uatStart': IssueRef | null;
+  'time.uatStop': void;
+  'time.issues': IssueRef[];
   'settings.list': Settings;
   'settings.set': void;
   'system.pickFolder': string | null;
@@ -309,8 +325,8 @@ export type AppEvent =
   | { type: 'linear-changed'; linear: LinearSignIn }
   /** A setting changed (`key`); `settings` has them all. */
   | { type: 'settings-changed'; key: SettingKey; settings: Settings }
-  /** Time kept per open issue changed. */
-  | { type: 'time-changed'; issues: IssueTime[] }
+  /** Time kept per open issue, or the UAT timer, changed. */
+  | { type: 'time-changed'; issues: IssueTime[]; uat: UatRun | null }
   /** Which agents have their terminal open. */
   | { type: 'terminals-changed'; terminals: OpenTerminal[] }
   /** The dev servers the app runs changed. */

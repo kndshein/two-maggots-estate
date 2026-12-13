@@ -2,12 +2,14 @@ import { create } from 'zustand';
 import type { EngineLogin, OpenTerminal, UpdateStatus } from '../../shared/ipc';
 import type { LinearSignIn } from '../../shared/linear';
 import type { DevServerInfo } from '../../shared/dev-servers';
-import type { IssueTime, LongRunningWork } from '../../shared/models';
+import type { IssueTime, LongRunningWork, UatRun } from '../../shared/models';
 
 interface AppState {
   logins: EngineLogin[];
   /** Time kept per issue not yet logged. */
   issueTimes: IssueTime[];
+  /** The UAT timer running, if any. */
+  uat: UatRun | null;
   /** Agents whose session is open in a terminal. */
   terminals: OpenTerminal[];
   /** Dev servers the app runs for agents. */
@@ -24,6 +26,7 @@ interface AppState {
   error: string | null;
   setLogins(logins: EngineLogin[]): void;
   setIssueTimes(issueTimes: IssueTime[]): void;
+  setUat(uat: UatRun | null): void;
   setTerminals(terminals: OpenTerminal[]): void;
   setDevServers(devServers: DevServerInfo[]): void;
   setLongRunning(longRunning: LongRunningWork[]): void;
@@ -36,6 +39,7 @@ interface AppState {
 export const useAppState = create<AppState>((set) => ({
   logins: [],
   issueTimes: [],
+  uat: null,
   terminals: [],
   devServers: [],
   longRunning: [],
@@ -45,6 +49,7 @@ export const useAppState = create<AppState>((set) => ({
   error: null,
   setLogins: (logins) => set({ logins }),
   setIssueTimes: (issueTimes) => set({ issueTimes }),
+  setUat: (uat) => set({ uat }),
   setTerminals: (terminals) => set({ terminals }),
   setDevServers: (devServers) => set({ devServers }),
   setLongRunning: (longRunning) => set({ longRunning }),

@@ -19,6 +19,7 @@ function machine(initial: ProcessInfo[], stubborn: number[] = []) {
   const scanner: ProcessScanner = {
     list: async () => table.map((p) => ({ ...p })),
     portOwners: async () => [],
+    listening: async () => [],
   };
   return {
     scanner,

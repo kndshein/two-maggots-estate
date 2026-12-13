@@ -48,6 +48,9 @@ function usageEvent(info: unknown): AgentEvent[] {
   return limits.length ? [{ kind: 'usage', usage: { limits } }] : [];
 }
 
+/** Background commands kept whose task hasn't been listed yet. */
+const MAX_COMMANDS = 50;
+
 /**
  * Turns SDK messages into AgentEvents. Stateful: it tracks the current status
  * (so status events are only emitted on change) and whether an interrupt is
@@ -88,6 +91,14 @@ export class ClaudeEventMapper {
    * the list alone can't say that notification is for background work.
    */
   private unreported = new Set<string>();
+  /**
+   * Shell commands the main session started in the background, by tool call,
+   * and the tool call each background task came from: what a task runs, to
+   * tell a server from work it waits on. Kept small: entries go once their
+   * task leaves the list, and only the newest are kept of calls never listed.
+   */
+  private commands = new Map<string, string>();
+  private taskCalls = new Map<string, string>();
   /**
    * The session was resumed: Claude Code's first result then carries the totals
    * of the turns before (when the transcript saved them), so its per-model
@@ -132,8 +143,24 @@ export class ClaudeEventMapper {
           // Ambient tasks (watchers the CLI starts itself) aren't work the agent waits on.
           this.background = msg.tasks
             .filter((t) => !t.ambient)
-            .map((t) => ({ id: t.task_id, description: t.description }));
+            .map((t) => {
+              const call = this.taskCalls.get(t.task_id);
+              const command = call === undefined ? undefined : this.commands.get(call);
+              return { id: t.task_id, description: t.description, ...(command ? { command } : {}) };
+            });
+          const live = new Set(msg.tasks.map((t) => t.task_id));
+          for (const id of this.taskCalls.keys()) if (!live.has(id)) this.forgetTask(id);
           for (const t of this.background) this.unreported.add(t.id);
+          return [{ kind: 'background', tasks: [...this.background] }];
+        }
+        if (msg.subtype === 'task_started') {
+          const command = msg.tool_use_id === undefined ? undefined : this.commands.get(msg.tool_use_id);
+          if (command === undefined || msg.tool_use_id === undefined) return [];
+          this.taskCalls.set(msg.task_id, msg.tool_use_id);
+          // A task that starts in the background is usually listed before this comes.
+          const listed = this.background.find((t) => t.id === msg.task_id);
+          if (!listed || listed.command) return [];
+          this.background = this.background.map((t) => (t === listed ? { ...t, command } : t));
           return [{ kind: 'background', tasks: [...this.background] }];
         }
         if (msg.subtype === 'task_notification') {
@@ -288,6 +315,7 @@ export class ClaudeEventMapper {
       } else if (block.type === 'tool_use') {
         out.push(...this.setStatus(statusForTool(block.name)));
         out.push({ kind: 'tool_start', toolUseId: block.id, tool: block.name, input: block.input });
+        this.noteCommand(block.id, block.name, block.input);
       }
     }
     if (msg.error) {
@@ -295,6 +323,25 @@ export class ClaudeEventMapper {
       out.push({ kind: 'error', message: assistantErrorText(msg.error) });
     }
     return out;
+  }
+
+  /** A shell command run in the background: kept until its task shows up (or newer ones push it out). */
+  private noteCommand(toolUseId: string, tool: string, input: unknown): void {
+    if (tool !== 'Bash' && tool !== 'PowerShell') return;
+    const i = input as { command?: unknown; run_in_background?: unknown } | null;
+    if (!i || i.run_in_background !== true || typeof i.command !== 'string') return;
+    this.commands.set(toolUseId, i.command);
+    // Calls whose task never came (refused, say): the oldest go.
+    for (const old of this.commands.keys()) {
+      if (this.commands.size <= MAX_COMMANDS) break;
+      if (![...this.taskCalls.values()].includes(old)) this.commands.delete(old);
+    }
+  }
+
+  private forgetTask(taskId: string): void {
+    const call = this.taskCalls.get(taskId);
+    this.taskCalls.delete(taskId);
+    if (call !== undefined) this.commands.delete(call);
   }
 
   private mapUser(msg: Extract<SDKMessage, { type: 'user' }>): AgentEvent[] {

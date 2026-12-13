@@ -252,6 +252,68 @@ describe('ClaudeEventMapper', () => {
     expect(later.find((e) => e.kind === 'turn_end')).not.toHaveProperty('background');
   });
 
+  it('tells what each background shell command runs, whichever of its task and its start comes first', () => {
+    const mapper = new ClaudeEventMapper();
+    const call = (id: string, name: string, input: Record<string, unknown>) =>
+      mapper.map(
+        m({ type: 'assistant', ...base, message: { content: [{ type: 'tool_use', id, name, input }] } }),
+      );
+    const started = (taskId: string, toolUseId: string) =>
+      mapper.map(
+        m({
+          type: 'system',
+          subtype: 'task_started',
+          ...base,
+          task_id: taskId,
+          tool_use_id: toolUseId,
+          description: '',
+        }),
+      );
+    const tasks = (ids: string[]) =>
+      mapper.map(
+        m({
+          type: 'system',
+          subtype: 'background_tasks_changed',
+          ...base,
+          tasks: ids.map((id) => ({ task_id: id, task_type: 'local_bash', description: id })),
+        }),
+      );
+    call('c1', 'Bash', { command: 'npm run dev', run_in_background: true });
+    call('c2', 'PowerShell', { command: 'npm run build', run_in_background: true });
+    // Not in the background: never a task of its own.
+    call('c3', 'Bash', { command: 'ls' });
+    // Listed first, as usual: its start fills in the command.
+    tasks(['t1']);
+    expect(started('t1', 'c1')).toEqual([
+      { kind: 'background', tasks: [{ id: 't1', description: 't1', command: 'npm run dev' }] },
+    ]);
+    // Started first: listed with it.
+    expect(started('t2', 'c2')).toEqual([]);
+    expect(tasks(['t1', 't2'])).toEqual([
+      {
+        kind: 'background',
+        tasks: [
+          { id: 't1', description: 't1', command: 'npm run dev' },
+          { id: 't2', description: 't2', command: 'npm run build' },
+        ],
+      },
+    ]);
+    // A subagent's start, or a foreground call's: no command, no event.
+    expect(started('t3', 'c3')).toEqual([]);
+    expect(started('t4', 'unknown')).toEqual([]);
+    // Gone from the list: forgotten, so it isn't listed with it again.
+    tasks(['t2']);
+    expect(tasks(['t1', 't2'])).toEqual([
+      {
+        kind: 'background',
+        tasks: [
+          { id: 't1', description: 't1' },
+          { id: 't2', description: 't2', command: 'npm run build' },
+        ],
+      },
+    ]);
+  });
+
   it('keeps the background list after an interrupt, which doesn’t stop that work', () => {
     const mapper = new ClaudeEventMapper();
     mapper.map(

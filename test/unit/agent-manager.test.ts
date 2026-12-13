@@ -12,7 +12,7 @@ import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { AppEvent } from '../../src/shared/ipc';
 import { roleForBody } from '../../src/shared/models';
 import type { EffortLevel } from '../../src/shared/settings';
-import { FAKE_PROMPTS, FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FAKE_REVIEWER, FAKE_SERVER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
@@ -1099,5 +1099,79 @@ describe('AgentManager', () => {
     await expect(manager.enterTerminal(agent.id)).rejects.toThrow(/stop failed/);
     await expect(manager.send(agent.id, PROMPTS.hello)).resolves.toBeUndefined();
     session.stop = realStop;
+  });
+
+  describe('servers it leaves running in the background', () => {
+    /** Starts the work, then finds which of it listens on a port, as the checks after it starts do. */
+    const startWork = async (prompt: string, servers: string[]) => {
+      const agent = await manager.create({ roomId, name: 'Pip' });
+      await manager.send(agent.id, prompt);
+      await until(() => manager.get(agent.id)?.status === 'waiting_background');
+      const session = engine.sessions.at(-1)!;
+      for (const id of servers) session.servers.add(id);
+      await manager.checkServing(agent.id);
+      return { agent, session };
+    };
+
+    it('aren’t waited on: a server alone leaves it idle, so it can be archived', async () => {
+      const { agent } = await startWork(FAKE_PROMPTS.server, [FAKE_SERVER.id]);
+      expect(manager.get(agent.id)?.status).toBe('idle');
+      expect(manager.isWaiting(agent.id)).toBe(false);
+      expect(manager.isServer(agent.id, FAKE_SERVER.id)).toBe(true);
+      // Still listed: it runs, and can be stopped.
+      expect(manager.backgroundTasks(agent.id)).toEqual([FAKE_SERVER]);
+      expect(manager.awaitedBackground(agent.id)).toEqual([]);
+      await expect(manager.archive(agent.id)).resolves.toBeUndefined();
+    });
+
+    it('other work beside a server is still waited on', async () => {
+      const { agent, session } = await startWork(FAKE_PROMPTS.serverAndReviewer, [FAKE_SERVER.id]);
+      expect(manager.get(agent.id)?.status).toBe('waiting_background');
+      expect(manager.awaitedBackground(agent.id)).toEqual([FAKE_REVIEWER]);
+      await expect(manager.archive(agent.id)).rejects.toThrow(/\(Review the change\)/);
+      session.finishBackground({ wake: false });
+      await until(() => manager.get(agent.id)?.status === 'idle');
+      expect(manager.endedBackground(agent.id)).toEqual(['No problems found']);
+    });
+
+    it('a server stopping isn’t work that ended, nor awaited while it leaves the list', async () => {
+      const { agent } = await startWork(FAKE_PROMPTS.server, [FAKE_SERVER.id]);
+      const statuses: string[] = [];
+      hub.subscribe((e) => {
+        if (e.type === 'agent-event' && e.agentId === agent.id && e.event.kind === 'status')
+          statuses.push(e.event.status);
+      });
+      await manager.stopBackground(agent.id);
+      expect(statuses).not.toContain('waiting_background');
+      await until(() => manager.backgroundTasks(agent.id).length === 0);
+      expect(manager.endedBackground(agent.id)).toEqual([]);
+      expect(manager.isServer(agent.id, FAKE_SERVER.id)).toBe(false);
+    });
+
+    it('a failed scan finds nothing, and the work is still waited on', async () => {
+      const agent = await manager.create({ roomId, name: 'Pip' });
+      await manager.send(agent.id, FAKE_PROMPTS.server);
+      await until(() => manager.get(agent.id)?.status === 'waiting_background');
+      const session = engine.sessions.at(-1)!;
+      session.servers.add(FAKE_SERVER.id);
+      session.servingFails = true;
+      await expect(manager.checkServing(agent.id)).resolves.toBeUndefined();
+      expect(manager.get(agent.id)?.status).toBe('waiting_background');
+      // The next check sees it.
+      session.servingFails = false;
+      await manager.checkServing(agent.id);
+      expect(manager.get(agent.id)?.status).toBe('idle');
+    });
+
+    it('checks new commands as they start, without being asked', async () => {
+      const agent = await manager.create({ roomId, name: 'Pip' });
+      await manager.send(agent.id, PROMPTS.hello);
+      await until(() => transcript(agent.id).some((m) => m.type === 'turn_end'));
+      engine.sessions.at(-1)!.servers.add(FAKE_SERVER.id);
+      await manager.send(agent.id, FAKE_PROMPTS.server);
+      // The first check runs as the command is listed.
+      await until(() => manager.isServer(agent.id, FAKE_SERVER.id));
+      await until(() => manager.get(agent.id)?.status === 'idle');
+    });
   });
 });

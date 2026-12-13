@@ -1,4 +1,4 @@
-import { app, BrowserWindow, shell } from 'electron';
+import { app, BrowserWindow, powerMonitor, shell } from 'electron';
 import path from 'node:path';
 import started from 'electron-squirrel-startup';
 import { spawnPty } from './pty';
@@ -105,6 +105,8 @@ function run(): void {
       },
     });
     registerIpc(core);
+    // Sleep isn't testing: a UAT timer stops (the save ticks stopping would catch it later too).
+    powerMonitor.on('suspend', () => core?.time.suspend());
     core.hub.subscribe((event) => {
       for (const win of BrowserWindow.getAllWindows()) {
         win.webContents.send(EVENT_CHANNEL, event);

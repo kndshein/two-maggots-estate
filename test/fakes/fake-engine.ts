@@ -13,6 +13,7 @@ import type {
   PermissionMode,
   StartOptions,
 } from '../../src/core/engines/types';
+import type { BackgroundTask } from '../../src/shared/agent-events';
 import { isToolPrompt, PROMPTS } from './scripts';
 import { toolCall } from './tool-call';
 
@@ -46,6 +47,10 @@ export const FAKE_PROMPTS = {
   background: 'FAKE: start a background reviewer',
   /** Starts a reviewer in the background that ends just before the turn does. */
   backgroundEndsFirst: 'FAKE: start a quick background reviewer',
+  /** Starts a dev server in the background (FAKE_SERVER) and ends its turn. */
+  server: 'FAKE: start a dev server',
+  /** Starts a dev server and the reviewer in the background, and ends its turn waiting for the reviewer. */
+  serverAndReviewer: 'FAKE: start a dev server and a background reviewer',
   /** Starts a reviewer in the background, then its turn fails. */
   backgroundThenError: 'FAKE: start a background reviewer, then fail',
   /** Asks the person two questions (AskUserQuestion), then says what it was told. */
@@ -72,6 +77,9 @@ export const FAKE_QUESTIONS = [
 
 /** The background task FAKE_PROMPTS.background starts. */
 export const FAKE_REVIEWER = { id: 'task-reviewer', description: 'Review the change' };
+
+/** The background command FAKE_PROMPTS.server starts. */
+export const FAKE_SERVER = { id: 'task-server', description: 'Dev server', command: 'npm run dev' };
 
 export class FakeEngine implements EngineInfo {
   readonly id = 'claude' as const;
@@ -136,7 +144,11 @@ export class FakeSession implements AgentSession {
   private stopping = false;
   private ended = false;
   /** What it runs in the background now. */
-  private background: Array<{ id: string; description: string }> = [];
+  private background: BackgroundTask[] = [];
+  /** Its background tasks listening on a port, as serving() finds them. */
+  readonly servers = new Set<string>();
+  /** serving() fails, as a process scan can. */
+  servingFails = false;
   /** Model and effort changes made mid-session, in order. */
   readonly configured: Array<{ model?: string; effort?: string }> = [];
 
@@ -323,6 +335,14 @@ export class FakeSession implements AgentSession {
       this.emit({ kind: 'assistant_text', text: 'The quick review is done.' });
       return this.endTurn('success');
     }
+    if (text.startsWith(FAKE_PROMPTS.serverAndReviewer) || text.startsWith(FAKE_PROMPTS.server)) {
+      this.background = text.startsWith(FAKE_PROMPTS.serverAndReviewer)
+        ? [FAKE_SERVER, FAKE_REVIEWER]
+        : [FAKE_SERVER];
+      this.emit({ kind: 'background', tasks: [...this.background] });
+      this.emit({ kind: 'assistant_text', text: 'The dev server is up.' });
+      return this.endTurn('success');
+    }
     if (text.startsWith(FAKE_PROMPTS.backgroundThenError)) {
       this.background = [FAKE_REVIEWER];
       this.emit({ kind: 'background', tasks: [...this.background] });
@@ -414,17 +434,18 @@ export class FakeSession implements AgentSession {
    * The background reviewer ends. With `wake`, the session starts a turn of its
    * own about it, as Claude does; without, it stays quiet.
    */
-  finishBackground(opts: { wake: boolean; reply?: string }): void {
-    const [task] = this.background;
+  finishBackground(opts: { wake: boolean; reply?: string; taskId?: string }): void {
+    const task =
+      this.background.find((t) => t.id === (opts.taskId ?? FAKE_REVIEWER.id)) ?? this.background[0];
     if (!task) return;
-    this.background = [];
+    this.background = this.background.filter((t) => t !== task);
     this.emit({
       kind: 'background_done',
       taskId: task.id,
       status: 'completed',
       summary: 'No problems found',
     });
-    this.emit({ kind: 'background', tasks: [] });
+    this.emit({ kind: 'background', tasks: [...this.background] });
     if (opts.wake) this.pickUp(opts.reply ?? 'The reviewer found nothing. PR #12 is open.');
   }
 
@@ -436,6 +457,11 @@ export class FakeSession implements AgentSession {
       this.emit({ kind: 'assistant_text', text: reply });
       this.endTurn('success');
     });
+  }
+
+  serving(): Promise<Set<string>> {
+    if (this.servingFails) return Promise.reject(new Error('The process scan failed'));
+    return Promise.resolve(new Set(this.servers));
   }
 
   /** Background tasks it was asked to stop. */

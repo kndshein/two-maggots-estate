@@ -37,6 +37,7 @@ function setup(initial: ProcessInfo[], opts: { stubborn?: number[] } = {}) {
         return hold ? new Promise((r) => scans.push(() => r(now))) : Promise.resolve(now);
       },
       portOwners: () => Promise.resolve([]),
+      listening: () => Promise.resolve([]),
     },
     worktreesDir: WT,
     agents: () => [pip, old],

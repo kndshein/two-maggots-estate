@@ -35,6 +35,7 @@ export function handleEvent(e: AppEvent): void {
       break;
     case 'time-changed':
       useAppState.getState().setIssueTimes(e.issues);
+      useAppState.getState().setUat(e.uat);
       break;
     case 'terminals-changed':
       useAppState.getState().setTerminals(e.terminals);
@@ -85,22 +86,35 @@ export function handleEvent(e: AppEvent): void {
 export function connect(): () => void {
   const off = estate.onEvent(handleEvent);
   void attempt(async () => {
-    const [rooms, load, agents, logins, terminals, devServers, longRunning, needsYou, issueTimes, update] =
-      await Promise.all([
-        estate.invoke('rooms.list', {}),
-        estate.invoke('rooms.load', {}),
-        estate.invoke('agents.list', {}),
-        estate.invoke('engines.loginStatus', {}),
-        estate.invoke('terminal.list', {}),
-        estate.invoke('devServers.list', {}),
-        estate.invoke('agents.longRunning', {}),
-        estate.invoke('needsYou.list', {}),
-        estate.invoke('time.list', {}),
-        estate.invoke('updates.status', {}),
-      ]);
+    const [
+      rooms,
+      load,
+      agents,
+      logins,
+      terminals,
+      devServers,
+      longRunning,
+      needsYou,
+      issueTimes,
+      uat,
+      update,
+    ] = await Promise.all([
+      estate.invoke('rooms.list', {}),
+      estate.invoke('rooms.load', {}),
+      estate.invoke('agents.list', {}),
+      estate.invoke('engines.loginStatus', {}),
+      estate.invoke('terminal.list', {}),
+      estate.invoke('devServers.list', {}),
+      estate.invoke('agents.longRunning', {}),
+      estate.invoke('needsYou.list', {}),
+      estate.invoke('time.list', {}),
+      estate.invoke('time.uat', {}),
+      estate.invoke('updates.status', {}),
+    ]);
     // A change may have come in first: keep the newer.
     if (!useAppState.getState().update) useAppState.getState().setUpdate(update);
     useAppState.getState().setIssueTimes(issueTimes);
+    useAppState.getState().setUat(uat);
     useNeedsYou.getState().setItems(needsYou);
     useAppState.getState().setTerminals(terminals);
     useAppState.getState().setDevServers(devServers);

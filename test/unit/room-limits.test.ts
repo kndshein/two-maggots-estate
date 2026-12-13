@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APP_SENDER } from '../../src/core/agents/agent-manager';
 import { createApp, type App } from '../../src/main/app';
 import type { Agent, IssueRef } from '../../src/shared/models';
-import { FAKE_PROMPTS, FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FAKE_SERVER, FakeEngine } from '../fakes/fake-engine';
 import { noProcesses } from '../fakes/fake-processes';
 import { PROMPTS } from '../fakes/scripts';
 import { toolCall } from '../fakes/tool-call';
@@ -35,6 +35,7 @@ const queuedId = (out: string) => /Queued id: (\S+)/.exec(out)?.[1] as string;
 describe('issues in flight per room', () => {
   let dir: string;
   let app: App;
+  let engine: FakeEngine;
   let garden: string;
   let shed: string;
   let pip: Agent;
@@ -42,9 +43,10 @@ describe('issues in flight per room', () => {
   let nameModel: ReturnType<typeof fakeNameModel>;
 
   const start = async () => {
+    engine = new FakeEngine();
     app = createApp({
       dataDir: join(dir, 'data'),
-      engines: { claude: new FakeEngine() },
+      engines: { claude: engine },
       processes: noProcesses,
       askModel: nameModel.ask,
     });
@@ -149,7 +151,7 @@ describe('issues in flight per room', () => {
       task: 't',
       issue: issue(4),
     });
-    expect(app.repos.issueTime.open('ME-4')).toEqual({ spans: [], adjustMs: 0 });
+    expect(app.repos.issueTime.open('ME-4')).toEqual({ spans: [], uatSpans: [], adjustMs: 0 });
     expect(inFlight()).toEqual(['ME-4']);
     expect(await app.time.done('ME-4', 'majordomo')).toMatch(/No time was kept/);
     expect(inFlight()).toEqual([]);
@@ -881,6 +883,27 @@ describe('issues in flight per room', () => {
       await until(() =>
         toMajordomo().some((t) => t.startsWith(`Archived ${helper.name}, the helper brought in for ME-9`)),
       );
+      await app.lead.cancel(delegationId(one));
+      await app.lead.cancel(delegationId(two));
+    });
+
+    it('archives a helper once what it runs turns out to be a server, its issue done already', async () => {
+      app.settings.set('rooms.issueLimit', 2);
+      const one = await work(pip, 1, PROMPTS.long);
+      const two = await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
+      await finished(await toRoom(9));
+      const helper = workers().find((a) => a.helperFor === 'ME-9')!;
+      // The person asks it for a dev server, so no task is open for it.
+      await app.agents.send(helper.id, FAKE_PROMPTS.server);
+      await until(() => app.agents.get(helper.id)?.status === 'waiting_background');
+      await app.time.done('ME-9', 'majordomo');
+      await settled();
+      expect(app.agents.get(helper.id)).toBeDefined();
+
+      // Only the helper runs it, so only its scan finds it.
+      for (const s of engine.sessions) s.servers.add(FAKE_SERVER.id);
+      await app.agents.checkServing(helper.id);
+      await until(() => !app.agents.get(helper.id));
       await app.lead.cancel(delegationId(one));
       await app.lead.cancel(delegationId(two));
     });

@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { freshSession } from './chat/agent-actions';
 import { matches } from './palette-match';
 import { useAgents } from './store/agents';
-import { useAppState } from './store/app';
+import { attempt, useAppState } from './store/app';
+import { estate } from './estate';
+import type { IssueRef } from '../shared/models';
 import { useRooms } from './store/rooms';
 import { useView } from './store/view';
 import { canCheck, checkForUpdate, restartToUpdate } from './update-actions';
@@ -13,7 +15,10 @@ interface Command {
   run(): void;
 }
 
-/** Ctrl+K: jump to an agent or a panel, add a room or an agent, start the Majordomo fresh, or update the app. */
+/**
+ * Ctrl+K: jump to an agent or a panel, add a room or an agent, start the
+ * Majordomo fresh, time UAT on an issue, or update the app.
+ */
 export function CommandPalette() {
   const open = useView((s) => s.palette);
   const setPalette = useView((s) => s.setPalette);
@@ -38,8 +43,13 @@ function Palette({ onClose }: { onClose: () => void }) {
   const rooms = useRooms((s) => s.rooms);
   const updateReady = useAppState((s) => s.update?.state === 'ready');
   const updateCheckable = useAppState((s) => canCheck(s.update));
+  const uat = useAppState((s) => s.uat);
   const { show, showRoom, add } = useView.getState();
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(() => useView.getState().paletteQuery);
+  const [issues, setIssues] = useState<IssueRef[]>([]);
+  useEffect(() => {
+    void attempt(() => estate.invoke('time.issues', {})).then((list) => list && setIssues(list));
+  }, []);
   const [at, setAt] = useState(0);
   const list = useRef<HTMLUListElement>(null);
 
@@ -80,6 +90,23 @@ function Palette({ onClose }: { onClose: () => void }) {
       ...(updateReady
         ? [{ label: 'Restart to update', hint: 'Action', run: () => void restartToUpdate() }]
         : []),
+      // Before Stop: a card that opens this on "Time UAT" means to time an issue, so Enter shouldn't stop the timer.
+      ...issues
+        .filter((i) => i.id !== uat?.issue.id)
+        .map((i) => ({
+          label: `Time UAT on ${i.id} ${i.title}`,
+          hint: 'Action',
+          run: () => void attempt(() => estate.invoke('time.uatStart', { issueId: i.id })),
+        })),
+      ...(uat
+        ? [
+            {
+              label: `Stop UAT timer on ${uat.issue.id}`,
+              hint: 'Action',
+              run: () => void attempt(() => estate.invoke('time.uatStop', {})),
+            },
+          ]
+        : []),
       ...rooms.map((r) => ({ label: r.name, hint: 'Room page', run: () => showRoom(r.id) })),
       { label: 'Add a room', hint: 'Action', run: () => add({ kind: 'room' }) },
       ...rooms.map((r) => ({
@@ -91,7 +118,7 @@ function Palette({ onClose }: { onClose: () => void }) {
         },
       })),
     ];
-  }, [agents, rooms, updateReady, updateCheckable, select, show, showRoom, add]);
+  }, [agents, rooms, updateReady, updateCheckable, uat, issues, select, show, showRoom, add]);
 
   const shown = commands.filter((c) => matches(`${c.label} ${c.hint ?? ''}`, query));
   const current = Math.min(at, Math.max(0, shown.length - 1));

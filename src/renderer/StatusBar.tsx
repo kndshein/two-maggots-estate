@@ -6,6 +6,8 @@ import { useRestartToUpdate } from './update-actions';
 import { current, loginLabel, loginTooltip, nextReset, resetClock } from './usage-format';
 import { ENGINE_LABEL } from './status';
 import { ENGINE_ICON, Icon } from './icons';
+import { formatMs } from './issue-time';
+import { UAT_MAX_MS } from '../shared/models';
 
 export function StatusBar() {
   const logins = useAppState((s) => s.logins);
@@ -58,6 +60,7 @@ export function StatusBar() {
       >
         <Icon name="refresh" />
       </button>
+      <UatEntry />
       {updateReady && (
         <button
           className="update-ready"
@@ -108,6 +111,43 @@ function Login({ l, now }: { l: EngineLogin; now: number }) {
       {limit && <UsageRing left={limit.leftPercent} />}
       {limit?.resetsAt && <span className="usage-reset">{resetClock(limit.resetsAt)}</span>}
     </>
+  );
+}
+
+/** The UAT timer running: its issue, how long so far, and Stop. */
+function UatEntry() {
+  const uat = useAppState((s) => s.uat);
+  const [now, setNow] = useState(() => Date.now());
+  const [stopping, setStopping] = useState(false);
+  useEffect(() => {
+    if (!uat) return;
+    const tick = () => setNow(Date.now());
+    // Right away too: the clock may have last ticked long before this timer started.
+    const first = setTimeout(tick, 0);
+    const timer = setInterval(tick, 30_000);
+    return () => {
+      clearTimeout(first);
+      clearInterval(timer);
+    };
+  }, [uat]);
+  if (!uat) return null;
+  const stop = async () => {
+    setStopping(true);
+    await attempt(() => estate.invoke('time.uatStop', {}));
+    setStopping(false);
+  };
+  const ms = Math.min(Math.max(0, now - uat.startedAt), UAT_MAX_MS);
+  return (
+    <span
+      className="uat-timer"
+      title={`Timing UAT on ${uat.issue.id} ${uat.issue.title}. It stops itself after ${UAT_MAX_MS / 3_600_000} h.`}
+    >
+      <span className="uat-dot" aria-hidden />
+      UAT {uat.issue.id} {formatMs(ms)}
+      <button className="link" disabled={stopping} onClick={() => void stop()}>
+        Stop
+      </button>
+    </span>
   );
 }
 

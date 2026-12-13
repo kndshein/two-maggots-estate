@@ -9,6 +9,9 @@ import { midnight } from '../../shared/days';
 
 export const IDLE_MS = 10 * 60_000;
 
+/** Activity this close after the last bit is stored as one span: fewer rows, the same time. */
+export const JOIN_MS = 60_000;
+
 export type Span = readonly [start: number, end: number];
 
 /** The stretches of work: spans joined across overlaps and gaps of at most IDLE_MS. */

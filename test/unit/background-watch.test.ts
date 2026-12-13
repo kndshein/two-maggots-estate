@@ -15,7 +15,7 @@ function fakeAgents() {
   const listeners: Array<(id: string) => void> = [];
   const agents = {
     get: (id: string) => (roles.has(id) ? { id, role: roles.get(id) } : undefined),
-    backgroundTasks: (id: string) => (tasks.get(id) ?? []).map((description) => ({ description })),
+    awaitedBackground: (id: string) => (tasks.get(id) ?? []).map((description) => ({ description })),
     isClosing: () => false,
     onBackgroundChange: (l: (id: string) => void) => listeners.push(l),
     // A turn's end leaves the work as it was: these tests change it through background events.

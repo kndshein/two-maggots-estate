@@ -3156,8 +3156,31 @@ code.branch {
   margin-left: auto;
   font-variant-numeric: tabular-nums;
 }
-.statusbar .update-ready + .status-clock {
+.statusbar .update-ready + .status-clock,
+.statusbar .uat-timer + .status-clock {
   margin-left: 10px;
+}
+/* The right-hand group starts at the UAT timer when it shows. */
+.statusbar .uat-timer {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--paper);
+  font-variant-numeric: tabular-nums;
+}
+.statusbar .uat-timer + .update-ready {
+  margin-left: 0;
+}
+.statusbar .uat-timer .link {
+  font: inherit;
+  color: var(--honey);
+}
+.uat-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--honey);
 }
 
 /* ---------- Explorer and the code editor on each room card ---------- */
