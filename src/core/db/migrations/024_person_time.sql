@@ -4,7 +4,8 @@
 
 -- Counts as exactly its span, joining nothing across a gap (see spans.ts):
 -- the person's minutes before and after belong to whatever they were on then.
--- The person's rows from before this joined across gaps, and still do.
+-- Set on the person's rows and the UAT timer's. Those from before this joined
+-- across gaps, and still do.
 ALTER TABLE issue_time ADD COLUMN exact INTEGER NOT NULL DEFAULT 0 CHECK (exact IN (0, 1));
 
 -- A day's Business Operations time handed to the majordomo to log.
@@ -29,6 +30,8 @@ CREATE TABLE person_time (
   client TEXT,
   -- The person's message (or the question they answered) the time went to.
   message_id TEXT,
-  entry_id TEXT REFERENCES business_entries(id) -- null until handed over
+  entry_id TEXT REFERENCES business_entries(id), -- null until handed over
+  -- For an unplaced message: the handover that asked the majordomo about it.
+  asked_in TEXT REFERENCES business_entries(id)
 );
 CREATE INDEX person_time_open ON person_time(entry_id, place);

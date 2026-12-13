@@ -17,7 +17,8 @@
 // - The person's UAT timer counts while it runs (one at a time, on one issue),
 //   for testing done outside the app. It has no idle cutoff, but stops itself
 //   after UAT_MAX_MS, and on sleep, a hang or a crash counts only up to the last
-//   moment the app knew it was running (uatEnd).
+//   moment the app knew it was running (uatEnd). Like the rest of the person's
+//   time, it counts as exactly what it ran.
 // - Gaps of over ten minutes don't count (see spans.ts). When the person comes
 //   back to the app after such a gap, the app asks whether to count their time
 //   away (at most AWAY_MAX_MS of it, from when they left), and on which issues.
@@ -264,17 +265,15 @@ export class TimeKeeper {
     const now = this.now();
     return this.deps.repos.issueTime.openIssues().map((issue) => {
       const open = this.deps.repos.issueTime.open(issue.id);
-      const agents = this.agentSpans(issue.id, now);
-      const uat = this.liveUat(issue.id, now);
-      const live = [...agents, ...uat];
+      const { agents, uat } = this.live(issue.id, now);
       return {
         issue: refOf(issue),
-        trackedMs: totalMs([...open.spans, ...live], open.exactSpans),
-        uatMs: totalMs([...open.uatSpans, ...uat]),
+        trackedMs: totalMs([...open.spans, ...agents], [...open.exactSpans, ...uat]),
+        uatMs: totalMs([], [...open.uatSpans, ...uat]),
         awayMs: totalMs([], open.awaySpans),
         adjustMs: open.adjustMs,
         asOf: now,
-        growing: live.length > 0,
+        growing: agents.length + uat.length > 0,
         working: agents.length > 0,
         waiting: issue.waitingSince !== null,
       };
@@ -292,12 +291,8 @@ export class TimeKeeper {
     let hours = 0;
     for (const issue of issueTime.openIssues()) {
       const open = issueTime.open(issue.id);
-      const days = byDay(
-        [...open.spans, ...this.liveSpans(issue.id, now)],
-        open.adjustMs,
-        now,
-        open.exactSpans,
-      );
+      const { agents, uat } = this.live(issue.id, now);
+      const days = byDay([...open.spans, ...agents], open.adjustMs, now, [...open.exactSpans, ...uat]);
       hours += days.find((d) => d.date === date)?.hours ?? 0;
     }
     const entries = issueTime.entries().flatMap((e) => {
@@ -322,10 +317,21 @@ export class TimeKeeper {
 
   /** The person's time that's on no issue, for the Time tab. */
   own(): OwnTime {
-    const { messages, personTime } = this.deps.repos;
+    const { personTime } = this.deps.repos;
     return {
       business: personTime.business().map(({ client, spans }) => ({ client, ms: lengthMs(spans) })),
-      unplaced: personTime.unplaced().map(({ messageId, spans }) => {
+      unplaced: this.unplaced(),
+      heldMs: lengthMs(personTime.held()),
+    };
+  }
+
+  /** Messages still unplaced: all, or those the majordomo was asked about in that handover (null: not yet). */
+  private unplaced(askedIn?: string | null): OwnTime['unplaced'] {
+    const { messages, personTime } = this.deps.repos;
+    return personTime
+      .unplaced()
+      .filter((u) => askedIn === undefined || u.askedIn === askedIn)
+      .map(({ messageId, spans }) => {
         const m = messages.get(messageId);
         return {
           messageId,
@@ -333,9 +339,7 @@ export class TimeKeeper {
           at: m ? writtenAt(m) : (spans.at(-1)?.[1] ?? 0),
           ms: lengthMs(spans),
         };
-      }),
-      heldMs: lengthMs(personTime.held()),
-    };
+      });
   }
 
   /** The person says what an unplaced message's time was for. */
@@ -448,8 +452,11 @@ export class TimeKeeper {
     const item = this.deps.repos.needsYou.get(needsYouId);
     if (item?.kind !== 'question') return;
     if (item.issues?.length) {
+      for (const i of item.issues) this.deps.repos.issueTime.upsertIssue(i);
+      // Before they stop waiting: a done one that waited on this answer is open only by that.
+      this.respondTo(item.issues.map((i) => i.id));
       for (const i of item.issues) this.noLongerWaits(i);
-      return this.respondTo(item.issues.map((i) => i.id));
+      return this.publish();
     }
     this.active();
     this.person.toMajordomo(item.messageId ?? null, this.now(), [...this.leadTurn]);
@@ -566,9 +573,9 @@ export class TimeKeeper {
     const { issueTime } = this.deps.repos;
     const issue = issueTime.issue(issueId);
     if (!issue) return null;
-    const live = this.liveSpans(issueId, now);
+    const { agents, uat } = this.live(issueId, now);
     const all = issueTime.allActivity(issueId);
-    const counts = stretches([...all.spans, ...live], all.exactSpans);
+    const counts = stretches([...all.spans, ...agents], [...all.exactSpans, ...uat]);
     const can = subtract(free, counts);
     const maxMs = lengthMs(can);
     const open = issueTime.open(issueId);
@@ -662,7 +669,7 @@ export class TimeKeeper {
     if (work?.on.has(issueId)) return;
     if (lead && work) this.startOn(lead.id, issueId, now);
     // Between replies, or held by a server: it still opens the issue.
-    else this.deps.repos.issueTime.addActivity(issueId, now, now, 'agent');
+    else this.deps.repos.issueTime.addAgentTime(issueId, now, now);
   }
 
   /** The majordomo was told about the issue (plans in, a task done): it waits on the person. */
@@ -679,7 +686,8 @@ export class TimeKeeper {
     if (!issueTime.issue(issueId)) throw new Error(`No issue ${issueId}.`);
     const now = this.now();
     const open = issueTime.open(issueId);
-    const total = totalMs([...open.spans, ...this.liveSpans(issueId, now)], open.exactSpans) + open.adjustMs;
+    const { agents, uat } = this.live(issueId, now);
+    const total = totalMs([...open.spans, ...agents], [...open.exactSpans, ...uat]) + open.adjustMs;
     // Taking off more than there is would hide time added later.
     const ms = Math.max(minutes * 60_000, -total);
     if (ms === 0) return;
@@ -703,7 +711,11 @@ export class TimeKeeper {
     }
     // Once logged, time spent waiting on a server can't come off any more: last chance to find one.
     this.save();
+    const before = repos.issueTime.lastCompletedAt(issueId);
     await Promise.all(repos.issueTime.waitedOn(issueId).map((id) => agents.checkServing(id)));
+    const logged = `${issueId} has no time open (it was already logged when it was done, or none was kept), so there's nothing to log.`;
+    // Done by the other (the person's button, or the majordomo) while this looked: what's open since is rework.
+    if (repos.issueTime.lastCompletedAt(issueId) !== before) return logged;
     const now = this.now();
     this.person.closing(issueId, by === 'majordomo');
     // Its UAT timer's time goes in, and it stops: testing it is over.
@@ -729,7 +741,7 @@ export class TimeKeeper {
       !open.adjustMs &&
       !repos.delegations.issuesInFlight().some((f) => f.issue?.id === issueId)
     ) {
-      return `${issueId} has no time open (it was already logged when it was done, or none was kept), so there's nothing to log.`;
+      return logged;
     }
     const days = byDay(open.spans, open.adjustMs, now, open.exactSpans);
     const entry = repos.issueTime.complete(issueId, now, days);
@@ -765,7 +777,8 @@ export class TimeKeeper {
   /**
    * Once a day, as the person starts it: the Business Operations time from
    * before today goes to the majordomo to log, with the messages of theirs
-   * since the last time that are still unplaced, in case it can tell.
+   * from before today that are still unplaced, in case it can tell. It's asked
+   * about each once, however late its reply to it ended.
    */
   private handOver(now: number): void {
     const { personTime } = this.deps.repos;
@@ -783,20 +796,13 @@ export class TimeKeeper {
         spans.filter(([, e]) => e <= today),
       ).map((d) => ({ client, ...d })),
     );
-    if (!days.length && !this.unplacedBetween(last?.createdAt ?? null, now).length) return;
-    this.sendBusiness(lead.id, personTime.handOver(now, today, days));
-  }
-
-  /** Messages still unplaced, written from the day of `since` up to the day of `until`. */
-  private unplacedBetween(since: number | null, until: number): OwnTime['unplaced'] {
-    const from = since === null ? 0 : midnight(since);
-    return this.own().unplaced.filter((u) => u.at >= from && u.at < midnight(until));
+    const asks = this.unplaced(null).flatMap((u) => (u.at < today ? [u.messageId] : []));
+    if (days.length || asks.length) this.sendBusiness(lead.id, personTime.handOver(now, today, days, asks));
   }
 
   private sendBusiness(leadId: string, entry: BusinessEntry): void {
     const { personTime } = this.deps.repos;
-    const before = personTime.entries().find((e) => e.createdAt < entry.createdAt);
-    const text = businessText(entry, this.unplacedBetween(before?.createdAt ?? null, entry.createdAt));
+    const text = businessText(entry, this.unplaced(entry.id));
     if (text) this.send(leadId, entry.id, text, (at) => personTime.markSent(entry.id, at));
     // Its messages were all placed since.
     else personTime.markSent(entry.id, this.now());
@@ -832,7 +838,7 @@ export class TimeKeeper {
     const since = w?.on.get(issueId);
     // Saved this very moment: there's nothing to add.
     if (!w || since === undefined || since === now) return;
-    this.deps.repos.issueTime.addActivity(issueId, since, now, 'agent', w.waits ? agentId : null);
+    this.deps.repos.issueTime.addAgentTime(issueId, since, now, w.waits ? agentId : null);
   }
 
   /** The agent counts on the issue from now: it opens a done one again (rework), and shows it ticking. */
@@ -840,7 +846,7 @@ export class TimeKeeper {
     const w = this.working.get(agentId);
     if (!w) return;
     w.on.set(issueId, now);
-    this.deps.repos.issueTime.addActivity(issueId, now, now, 'agent', w.waits ? agentId : null);
+    this.deps.repos.issueTime.addAgentTime(issueId, now, now, w.waits ? agentId : null);
   }
 
   /** Whether the agent works, only waits, or neither, in that status. */
@@ -894,9 +900,9 @@ export class TimeKeeper {
     return d.issue.id;
   }
 
-  /** Work under way on the issue, up to now. */
-  private liveSpans(issueId: string, now: number): Span[] {
-    return [...this.agentSpans(issueId, now), ...this.liveUat(issueId, now)];
+  /** Work under way on the issue, up to now: agents' joins across gaps, the UAT timer's doesn't (see spans.ts). */
+  private live(issueId: string, now: number): { agents: Span[]; uat: Span[] } {
+    return { agents: this.agentSpans(issueId, now), uat: this.liveUat(issueId, now) };
   }
 
   /** What agents working on it now have done since their last save. */

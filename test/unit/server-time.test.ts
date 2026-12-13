@@ -360,7 +360,7 @@ describe('the fix on a database', () => {
     msg.run('m4', 'w1', 'user', JSON.stringify({ type: 'user', text: 'looks good' }), T + 70 * MIN);
     msg.run('m5', 'w1', 'system', JSON.stringify({ type: 'turn_end', result: 'success' }), T + 80 * MIN);
     repos.issueTime.upsertIssue({ id: 'GRN-1', title: 'Header', url: 'u' });
-    repos.issueTime.addActivity('GRN-1', T, T + 80 * MIN, 'agent');
+    repos.issueTime.addAgentTime('GRN-1', T, T + 80 * MIN);
     repos.issueTime.complete('GRN-1', T + 90 * MIN, [{ date: '2026-12-10', hours: 1.33 }]);
   }
 

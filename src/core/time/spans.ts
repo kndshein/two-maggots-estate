@@ -1,14 +1,15 @@
 // How activity becomes time worked (the person's rules). Activity is spans: an
-// agent working on the issue, or the UAT timer running on it. Time between two
-// bits of it counts only when the next one came within IDLE_MS; a longer gap
-// counts nothing, so time stops at the last activity. Overlapping work on one
-// issue counts once.
+// agent working on the issue, or the person on it. Time between two bits of it
+// counts only when the next one came within IDLE_MS; a longer gap counts
+// nothing, so time stops at the last activity. Overlapping work on one issue
+// counts once.
 //
 // The person's own time is the exception: it counts as exactly its spans, and
-// joins nothing across a gap, before or after. In the app (ME-186), the gap is
-// time they spent on something else, which counts there. Time away they counted
-// (ME-152) is what they said: otherwise "5m" counted after leaving would join
-// the issue's next activity up to ten minutes later and count more.
+// joins nothing across a gap, before or after. In the app or on the UAT timer
+// (ME-186), the gap is time they spent on something else, which counts there.
+// Time away they counted (ME-152) is what they said: otherwise "5m" counted
+// after leaving would join the issue's next activity up to ten minutes later
+// and count more.
 
 import type { DayTime } from '../../shared/models';
 import { midnight } from '../../shared/days';

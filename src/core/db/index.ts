@@ -2,7 +2,7 @@
 
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
-import { JOIN_MS, subtract } from '../time/spans';
+import { JOIN_MS, stretches, subtract, type Span } from '../time/spans';
 import { midnight } from '../../shared/days';
 import type { LinearSource } from '../../shared/linear';
 import {
@@ -986,16 +986,19 @@ type ActivityRow = { source: TimeSource | null; start_at: number; end_at: number
 
 /**
  * Activity rows as the time rules take them: `spans`, which join across short
- * gaps, and `exactSpans`, which join nothing (the person's own time in the app,
- * and time away they counted).
+ * gaps, and `exactSpans`, which join nothing (the person's own time: in the
+ * app, on the UAT timer, or away and counted). `uatSpans` and `awaySpans` are
+ * what those two come to on their own.
  */
 function bySource(rows: readonly ActivityRow[]) {
   const span = (r: ActivityRow): [number, number] => [r.start_at, r.end_at];
   const exact = (r: ActivityRow) => r.exact === 1 || r.source === 'away';
+  const uat = rows.filter((r) => r.source === 'uat');
   return {
     spans: rows.filter((r) => !exact(r)).map(span),
     exactSpans: rows.filter(exact).map(span),
-    uatSpans: rows.filter((r) => r.source === 'uat').map(span),
+    // Rows from before they were exact still join.
+    uatSpans: stretches(uat.filter((r) => !exact(r)).map(span), uat.filter(exact).map(span)),
     awaySpans: rows.filter((r) => r.source === 'away').map(span),
   };
 }
@@ -1053,42 +1056,30 @@ export class IssueTimeRepo {
   }
 
   /**
-   * Work from `source`; joined onto that source's latest row when close enough.
+   * An agent's work; joined onto the latest row of agents' when close enough.
    * `waitingAgent`: that agent only waited then, in rows of its own, which may
    * have to come off again (removeWaiting).
    */
-  addActivity(
-    issueId: string,
-    start: number,
-    end: number,
-    source: 'agent' | 'uat',
-    waitingAgent: string | null = null,
-  ): void {
+  addAgentTime(issueId: string, start: number, end: number, waitingAgent: string | null = null): void {
     const last = this.db
       .prepare(
-        "SELECT id, start_at, end_at FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND source = ? AND waiting_agent IS ? AND entry_id IS NULL ORDER BY id DESC LIMIT 1",
+        "SELECT id, start_at, end_at FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND source = 'agent' AND waiting_agent IS ? AND entry_id IS NULL ORDER BY id DESC LIMIT 1",
       )
-      .get(issueId, source, waitingAgent) as { id: number; start_at: number; end_at: number } | undefined;
+      .get(issueId, waitingAgent) as { id: number; start_at: number; end_at: number } | undefined;
     if (last && start >= last.start_at && start - last.end_at <= JOIN_MS) {
       if (end > last.end_at)
         this.db.prepare('UPDATE issue_time SET end_at = ? WHERE id = ?').run(end, last.id);
       return;
     }
-    this.insertActivity(issueId, start, Math.max(start, end), source, waitingAgent);
+    this.insertAgentTime(issueId, start, Math.max(start, end), waitingAgent);
   }
 
-  private insertActivity(
-    issueId: string,
-    start: number,
-    end: number,
-    source: 'agent' | 'uat',
-    waitingAgent: string | null,
-  ): void {
+  private insertAgentTime(issueId: string, start: number, end: number, waitingAgent: string | null): void {
     this.db
       .prepare(
-        "INSERT INTO issue_time (issue_id, kind, start_at, end_at, source, waiting_agent) VALUES (?, 'activity', ?, ?, ?, ?)",
+        "INSERT INTO issue_time (issue_id, kind, start_at, end_at, source, waiting_agent) VALUES (?, 'activity', ?, ?, 'agent', ?)",
       )
-      .run(issueId, start, end, source, waitingAgent);
+      .run(issueId, start, end, waitingAgent);
   }
 
   /** Takes `spans` off the agent's waiting time, on any issue: it waited on nothing but a server then. Logged time stays. */
@@ -1109,7 +1100,7 @@ export class IssueTimeRepo {
         const left = subtract([[r.start_at, r.end_at]], spans);
         if (left.length === 1 && left[0]![0] === r.start_at && left[0]![1] === r.end_at) continue;
         del.run(r.id);
-        for (const [s, e] of left) this.insertActivity(r.issue_id, s, e, 'agent', agentId);
+        for (const [s, e] of left) this.insertAgentTime(r.issue_id, s, e, agentId);
       }
     })();
   }
@@ -1126,23 +1117,27 @@ export class IssueTimeRepo {
   }
 
   /**
-   * The person's own time on the issue, exactly these spans: a span joins the
-   * one before only where they touch. An empty span (a moment) counts nothing,
-   * but shows they were on it then, and opens it.
+   * The person's own time on the issue, in the app or on the UAT timer, exactly
+   * these spans: a span joins the one before only where they touch. An empty
+   * span (a moment) counts nothing, but shows they were on it then, and opens it.
    */
-  addPersonTime(issueId: string, spans: ReadonlyArray<readonly [number, number]>): void {
+  addPersonTime(
+    issueId: string,
+    spans: ReadonlyArray<readonly [number, number]>,
+    source: 'person' | 'uat' = 'person',
+  ): void {
     const touching = this.db.prepare(
-      "SELECT id FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND source = 'person' AND exact = 1 AND entry_id IS NULL AND start_at <= ? AND end_at >= ? ORDER BY id DESC LIMIT 1",
+      "SELECT id FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND source = ? AND exact = 1 AND entry_id IS NULL AND start_at <= ? AND end_at >= ? ORDER BY id DESC LIMIT 1",
     );
     const extend = this.db.prepare('UPDATE issue_time SET end_at = MAX(end_at, ?) WHERE id = ?');
     const insert = this.db.prepare(
-      "INSERT INTO issue_time (issue_id, kind, start_at, end_at, source, exact) VALUES (?, 'activity', ?, ?, 'person', 1)",
+      "INSERT INTO issue_time (issue_id, kind, start_at, end_at, source, exact) VALUES (?, 'activity', ?, ?, ?, 1)",
     );
     this.db.transaction(() => {
       for (const [s, e] of spans) {
-        const last = touching.get(issueId, s, s) as { id: number } | undefined;
+        const last = touching.get(issueId, source, s, s) as { id: number } | undefined;
         if (last) extend.run(e, last.id);
-        else insert.run(issueId, s, e);
+        else insert.run(issueId, s, e, source);
       }
     })();
   }
@@ -1156,15 +1151,14 @@ export class IssueTimeRepo {
   }
 
   /**
-   * The issue's time not yet logged: activity spans that join across short gaps
-   * (the UAT timer's among them, and on their own too), those that join nothing
-   * (see spans.ts; time away counted is among them, and on its own too), and the
-   * net manual adjustment.
+   * The issue's time not yet logged: activity spans that join across short gaps,
+   * those that join nothing (see spans.ts), the UAT timer's and time away counted
+   * on their own too, and the net manual adjustment.
    */
   open(issueId: string): {
     spans: Array<[number, number]>;
     exactSpans: Array<[number, number]>;
-    uatSpans: Array<[number, number]>;
+    uatSpans: Span[];
     awaySpans: Array<[number, number]>;
     adjustMs: number;
   } {
@@ -1325,7 +1319,7 @@ export class IssueTimeRepo {
     this.db.transaction(() => {
       const t = this.uatTimer();
       if (!t || at <= t.lastSeenAt) return;
-      this.addActivity(t.issueId, t.lastSeenAt, at, 'uat');
+      this.addPersonTime(t.issueId, [[t.lastSeenAt, at]], 'uat');
       this.db.prepare('UPDATE uat_timer SET last_seen_at = ? WHERE id = 1').run(at);
     })();
   }
@@ -1337,7 +1331,7 @@ export class IssueTimeRepo {
         .prepare('INSERT INTO uat_timer (id, issue_id, started_at, last_seen_at) VALUES (1, ?, ?, ?)')
         .run(issueId, at, at);
       // Opens a done issue again (rework), and shows it ticking.
-      this.addActivity(issueId, at, at, 'uat');
+      this.addPersonTime(issueId, [[at, at]], 'uat');
     })();
   }
 
@@ -1535,12 +1529,17 @@ export class PersonTimeRepo {
     ).map((r) => [r.start_at, r.end_at]);
   }
 
-  /** Time per message nothing is known about, oldest first. */
-  unplaced(): Array<{ messageId: string; spans: Array<[number, number]> }> {
+  /** Time per message nothing is known about, oldest first. `askedIn`: the handover that asked about it, if any. */
+  unplaced(): Array<{ messageId: string; spans: Array<[number, number]>; askedIn: string | null }> {
     const rows = this.db
       .prepare("SELECT * FROM person_time WHERE place = 'unplaced' ORDER BY start_at")
-      .all() as Array<PersonTimeRow & { message_id: string }>;
-    return [...spansBy(rows, (r) => r.message_id)].map(([messageId, spans]) => ({ messageId, spans }));
+      .all() as Array<PersonTimeRow & { message_id: string; asked_in: string | null }>;
+    const asked = new Map(rows.map((r) => [r.message_id, r.asked_in]));
+    return [...spansBy(rows, (r) => r.message_id)].map(([messageId, spans]) => ({
+      messageId,
+      spans,
+      askedIn: asked.get(messageId) ?? null,
+    }));
   }
 
   /** Business Operations time not handed over yet, per client. */
@@ -1560,8 +1559,11 @@ export class PersonTimeRepo {
     ).map((r) => r.client);
   }
 
-  /** Hands over the Business Operations time from before `before`, as `days` (which the caller worked out from it). */
-  handOver(at: number, before: number, days: ClientDay[]): BusinessEntry {
+  /**
+   * Hands over the Business Operations time from before `before`, as `days`
+   * (which the caller worked out from it), and asks about these messages.
+   */
+  handOver(at: number, before: number, days: ClientDay[], asks: readonly string[] = []): BusinessEntry {
     const id = randomUUID();
     this.change(() => {
       this.db
@@ -1572,6 +1574,11 @@ export class PersonTimeRepo {
           "UPDATE person_time SET entry_id = ? WHERE place = 'business' AND entry_id IS NULL AND end_at <= ?",
         )
         .run(id, before);
+      this.db
+        .prepare(
+          "UPDATE person_time SET asked_in = ? WHERE place = 'unplaced' AND message_id IN (SELECT value FROM json_each(?))",
+        )
+        .run(id, JSON.stringify(asks));
     });
     return toBusinessEntry(
       this.db.prepare('SELECT * FROM business_entries WHERE id = ?').get(id) as BusinessEntryRow,

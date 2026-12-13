@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRepos, migrate, openDatabase, runOnce, type Repos } from '../../src/core/db';
 import { FIX_NAME } from '../../src/core/time/server-fix';
+import { totalMs } from '../../src/core/time/spans';
 
 // Tests stay in memory unless the file itself is what they test: on Windows CI,
 // creating, syncing and deleting SQLite files is slow and sometimes stalls for
@@ -276,8 +277,8 @@ describe('database', () => {
     );
     migrate(old);
     const upgraded = createRepos(old);
-    upgraded.issueTime.addActivity('GRN-1', 5000, 9000, 'agent');
-    upgraded.issueTime.addActivity('GRN-1', 9000, 12000, 'agent');
+    upgraded.issueTime.addAgentTime('GRN-1', 5000, 9000);
+    upgraded.issueTime.addAgentTime('GRN-1', 9000, 12000);
     expect(old.prepare('SELECT kind, source, start_at, end_at FROM issue_time ORDER BY id').all()).toEqual([
       { kind: 'activity', source: null, start_at: 1000, end_at: 5000 },
       { kind: 'manual', source: null, start_at: 6000, end_at: 6000 },
@@ -301,6 +302,32 @@ describe('database', () => {
         .run(),
     ).toThrow(/CHECK/);
     expect(upgraded.issueTime.uatTimer()).toBeNull();
+    old.close();
+  });
+
+  it('upgrades time from before the person’s was exact: it stays as it was, and still joins across gaps', () => {
+    const old = oldDatabase('024', (db) =>
+      db.exec(`INSERT INTO issues (id, title, url) VALUES ('GRN-1', 'Header', 'u');
+        INSERT INTO issue_time (issue_id, kind, start_at, end_at, source) VALUES
+          ('GRN-1', 'activity', 0, 60000, 'person'), ('GRN-1', 'activity', 120000, 180000, 'uat'),
+          ('GRN-1', 'activity', 240000, 300000, 'uat'), ('GRN-1', 'activity', 360000, 420000, 'agent');
+        INSERT INTO uat_timer (id, issue_id, started_at, last_seen_at) VALUES (1, 'GRN-1', 120000, 300000);`),
+    );
+    const rows = () => old.prepare('SELECT * FROM issue_time ORDER BY id').all() as Array<{ id: number }>;
+    const before = rows();
+    migrate(old);
+    expect(rows()).toEqual(before.map((r) => ({ ...r, exact: 0, waiting_agent: null })));
+    const { issueTime } = createRepos(old);
+    const open = issueTime.open('GRN-1');
+    expect(totalMs(open.spans, open.exactSpans)).toBe(420_000);
+    expect(open.uatSpans).toEqual([[120_000, 300_000]]);
+    // Time from here on joins nothing, the timer left running's too.
+    issueTime.stopUat(330_000);
+    expect(rows().slice(0, 4)).toMatchObject(before);
+    expect(issueTime.open('GRN-1')).toMatchObject({
+      exactSpans: [[300_000, 330_000]],
+      uatSpans: [[120_000, 330_000]],
+    });
     old.close();
   });
 

@@ -296,6 +296,16 @@ describe('time kept per issue', () => {
     expect(repos.db.prepare('SELECT COUNT(*) AS n FROM issue_entries').get()).toEqual({ n: 1 });
   });
 
+  it('done twice at once logs once, though it looks for servers in between', async () => {
+    task(pip, ISSUE);
+    status(pip, 'waiting_background');
+    tick(30 * MIN);
+    const said = await Promise.all([time.done(ISSUE.id, 'person'), time.done(ISSUE.id, 'majordomo')]);
+    expect(said[0]).toMatch(/0\.5 h/);
+    expect(said[1]).toMatch(/nothing to log/);
+    expect(repos.issueTime.entries()).toHaveLength(1);
+  });
+
   it('counts the person’s answer from Needs-you toward its decision’s issue, from when they wrote it', () => {
     const answer = (decisionId: string, queuedAt: number) => {
       const message = repos.messages.add(majordomo.id, {
@@ -685,16 +695,14 @@ describe('time kept per issue', () => {
           )
           .get(id) as { ms: number }
       ).ms / MIN;
-    /** Every minute of theirs, wherever it is. */
-    const everywhere = () =>
-      (
-        repos.db
-          .prepare(
-            `SELECT (SELECT COALESCE(SUM(end_at - start_at), 0) FROM person_time)
-               + (SELECT COALESCE(SUM(end_at - start_at), 0) FROM issue_time WHERE source IN ('person', 'uat')) AS ms`,
-          )
-          .get() as { ms: number }
-      ).ms / MIN;
+    /** Every minute of theirs, wherever it is, as it's billed (no agent works here): open, logged and on no issue. */
+    const everywhere = () => {
+      const { business, unplaced, heldMs } = time.own();
+      const off = [...business, ...unplaced].reduce((t, x) => t + x.ms, heldMs) / MIN;
+      const open = time.list().reduce((t, i) => t + (minutes(i.issue.id) ?? 0), 0);
+      const logged = time.history().entries.flatMap((e) => e.days);
+      return Math.round(off + open + logged.reduce((t, d) => t + d.hours * 60, 0));
+    };
 
     it("reading, then a message: all of it goes to the issue it's about, and to no other that waits", () => {
       time.waitsOnPerson(ISSUE);
@@ -886,6 +894,23 @@ describe('time kept per issue', () => {
       expect(held()).toBe(1);
     });
 
+    it('answering a question about a done issue that waits on it counts there, and it waits no more', async () => {
+      time.about(ISSUE);
+      use(2);
+      await time.done(ISSUE.id, 'person');
+      const before = person();
+      time.waitsOnPerson(ISSUE); // Say, it asked whether to deploy it too.
+      use(4);
+      const asked = repos.needsYou.add(majordomo.id, {
+        kind: 'question',
+        question: 'Deploy?',
+        issues: [ISSUE],
+      });
+      time.respondToQuestion(asked.id);
+      expect([person() - before, held()]).toEqual([4, 0]);
+      expect(time.list()).toMatchObject([{ issue: { id: ISSUE.id }, waiting: false }]);
+    });
+
     it('a question that names no issue: the majordomo says, or closes its decision with the answer', () => {
       const card = repos.messages.add(majordomo.id, {
         type: 'tool',
@@ -972,6 +997,22 @@ describe('time kept per issue', () => {
       time.stopUat();
       use(1);
       expect([person(), time.list()[0]?.uatMs, business(), held()]).toEqual([2, 15 * MIN, 0, 1]);
+    });
+
+    it('time between two UAT runs counts only where they spent it', () => {
+      task(pip, OTHER);
+      time.about(OTHER);
+      time.startUat(ISSUE);
+      use(5, null, 'settings');
+      time.stopUat();
+      use(7, pip);
+      time.startUat(ISSUE);
+      use(5, null, 'settings');
+      expect([minutes(), minutes(OTHER.id)]).toEqual([10, 7]); // The timer still running.
+      time.stopUat();
+      expect([minutes(), minutes(OTHER.id)]).toEqual([10, 7]);
+      expect(time.list().find((t) => t.issue.id === ISSUE.id)?.uatMs).toBe(10 * MIN);
+      expect(time.history().today.hours).toBe(0.29); // 17 minutes, each issue's rounded.
     });
 
     it('left unanswered, it goes to what they last responded to if still open, else their own', async () => {
@@ -1076,6 +1117,32 @@ describe('time kept per issue', () => {
         time.resendUnsent();
         await until(() => repos.personTime.entries()[0]?.sentAt !== null);
         expect(toMajordomo()[0]?.text).toMatch(/0\.5 h on 2026-12-02/);
+      });
+
+      it('asks about each unplaced message once, one whose reply ended after midnight the next day', async () => {
+        const asks = () => toMajordomo().map((b) => b.text.match(/message \S+ \(/g)?.length ?? 0);
+        now = new Date(2026, 11, 3, 23, 50).getTime();
+        use(5);
+        say('Hm?');
+        replied();
+        use(4);
+        const late = say('And this?'); // At 23:59, and its reply takes past midnight.
+        tick(6 * MIN);
+        time.personActive(); // The new day: only the first is unplaced yet.
+        replied();
+        await until(() => toMajordomo().length === 1);
+        expect(asks()).toEqual([1]);
+        await until(() => repos.personTime.entries()[0]?.sentAt !== null);
+        tick(24 * 60 * MIN);
+        time.personActive();
+        await until(() => toMajordomo().length === 2);
+        expect(asks()).toEqual([1, 1]);
+        expect(toMajordomo()[1]?.text).toContain(late);
+        await until(() => repos.personTime.entries()[0]?.sentAt !== null);
+        tick(24 * 60 * MIN);
+        repos.db.exec("DELETE FROM person_time WHERE place = 'business' OR place = 'held'");
+        time.personActive(); // Both still unplaced, and nothing else to hand over.
+        expect(repos.personTime.entries()).toHaveLength(2);
       });
 
       it('a stretch across midnight is split by day', async () => {
