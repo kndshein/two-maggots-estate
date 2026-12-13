@@ -14,7 +14,11 @@
 //   for testing done outside the app. It has no idle cutoff, but stops itself
 //   after UAT_MAX_MS, and on sleep or a crash counts only up to the last moment
 //   the app knew it was running.
-// - Gaps of over ten minutes without either don't count (see spans.ts).
+// - Gaps of over ten minutes without either don't count (see spans.ts). When
+//   the person comes back to the app after such a gap (up to AWAY_MAX_MS), the
+//   app asks whether to count their time away, and on which issues. What they
+//   count is activity like the rest (source 'away'), so it's split by day and
+//   logged the same way, and counted once even across issues.
 // - When the issue is done, its time goes to the majordomo to log, one Harvest
 //   entry per day. Work after that is rework: a new entry of its own.
 
@@ -23,15 +27,21 @@ import { APP_SENDER, type AgentManager } from '../agents/agent-manager';
 import type { EventHub } from '../events/event-hub';
 import type { AgentStatus } from '../../shared/agent-events';
 import {
+  AWAY_MAX_MS,
+  AWAY_STEPS,
   UAT_MAX_MS,
+  type AwayOffer,
   type IssueEntry,
   type IssueRef,
   type IssueTime,
+  type TimeAway,
   type TimeHistory,
   type UatRun,
   type UatTimer,
 } from '../../shared/models';
-import { byDay, dayOf, totalMs, type Span } from './spans';
+import type { AwayRecord } from '../db';
+import { IDLE_MS, JOIN_MS, byDay, dayOf, firstOf, lengthMs, stretches, totalMs, type Span } from './spans';
+import { subtract } from './server-time';
 
 /** Statuses in which an agent is working: not starting a session, nor waiting on a permission prompt. */
 const WORKING = new Set<AgentStatus>(['thinking', 'reading', 'editing', 'running_command']);
@@ -41,6 +51,9 @@ export type DoneBy = 'person' | 'majordomo';
 
 /** How often agents' work under way is saved, so a crash loses at most this much. */
 export const SAVE_EVERY_MS = 60_000;
+
+/** Less than this of a time away left to count isn't worth asking about. */
+const AWAY_MIN_MS = 60_000;
 
 export class TimeKeeper {
   private viewing: { agentId: string | null; focused: boolean } = { agentId: null, focused: false };
@@ -187,6 +200,8 @@ export class TimeKeeper {
         issue: { id: issue.id, title: issue.title, url: issue.url },
         trackedMs: totalMs([...open.spans, ...live]),
         uatMs: totalMs([...open.uatSpans, ...uat]),
+        // Its own rows only, not the gaps between them: each was counted as it is.
+        awayMs: totalMs(open.awaySpans, 0),
         adjustMs: open.adjustMs,
         asOf: now,
         growing: live.length > 0,
@@ -225,20 +240,142 @@ export class TimeKeeper {
   /** The person used the window (the window sends this at most every so often while they do). */
   personActive(): void {
     const { agentId, focused } = this.viewing;
-    if (!focused || !agentId) return;
-    const agent = this.deps.agents.get(agentId);
-    if (!agent) return;
+    if (!focused) return;
     const now = this.now();
-    // Only issues still open: looking back at a done issue's chat isn't rework.
-    const open = new Set(this.deps.repos.issueTime.openIssues().map((i) => i.id));
-    const issues = agent.role === 'lead' ? this.waitingIssues() : [this.issueOf(agentId)];
-    let any = false;
-    for (const id of issues) {
-      if (!id || !open.has(id)) continue;
-      this.deps.repos.issueTime.addActivity(id, now, now, 'person');
-      any = true;
+    let changed = this.present(now);
+    const agent = agentId ? this.deps.agents.get(agentId) : undefined;
+    if (agent) {
+      // Only issues still open: looking back at a done issue's chat isn't rework.
+      const open = new Set(this.deps.repos.issueTime.openIssues().map((i) => i.id));
+      const issues = agent.role === 'lead' ? this.waitingIssues() : [this.issueOf(agent.id)];
+      for (const id of issues) {
+        if (!id || !open.has(id)) continue;
+        this.deps.repos.issueTime.addActivity(id, now, now, 'person');
+        changed = true;
+      }
     }
-    if (any) this.publish();
+    if (changed) this.publish();
+  }
+
+  /**
+   * The person is using the app, in any view: back after over IDLE_MS (and at
+   * most AWAY_MAX_MS) away, that's a time away to ask about. Says whether it was.
+   */
+  private present(now: number): boolean {
+    const { issueTime } = this.deps.repos;
+    const last = issueTime.seen(now);
+    if (last === null || now - last <= IDLE_MS || now - last > AWAY_MAX_MS) return false;
+    // Away testing with the UAT timer, it's counted already.
+    if (lengthMs(subtract([[last, now]], issueTime.personTimeIn(last, now))) < AWAY_MIN_MS) return false;
+    issueTime.addAway(last, now);
+    return true;
+  }
+
+  /** Time away still asked about, oldest first, and what each issue can count of it. */
+  aways(): TimeAway[] {
+    const { issueTime } = this.deps.repos;
+    const now = this.now();
+    const open = issueTime.openIssues().map((i) => i.id);
+    return issueTime.openAways().flatMap((a) => {
+      const free = this.freeAway(a);
+      const leftMs = lengthMs(free);
+      if (leftMs < AWAY_MIN_MS) return [];
+      // The issues the person left from and came back to (JOIN_MS: the window reports use at most every 30 s).
+      const suggested = issueTime.issuesAround(a.startAt, a.endAt, JOIN_MS);
+      const ids = [...suggested, ...open.filter((id) => !suggested.includes(id))];
+      const offers = ids.flatMap((id) => {
+        const o = this.offer(id, a, free, suggested.includes(id), now);
+        return o ? [o.offer] : [];
+      });
+      return [{ id: a.id, startAt: a.startAt, endAt: a.endAt, leftMs, offers }];
+    });
+  }
+
+  /**
+   * Counts a time away on the issue: all it can (`minutes` unset), or that many
+   * minutes from when the person left. On a done issue, that's rework.
+   */
+  countAway(awayId: string, issueId: string, minutes?: number): void {
+    const { issueTime } = this.deps.repos;
+    const a = this.openAway(awayId);
+    const free = this.freeAway(a);
+    const o = this.offer(issueId, a, free, false, this.now());
+    if (!o || o.offer.maxMs < AWAY_MIN_MS)
+      throw new Error(`There's none of that time away left to count on ${issueId}.`);
+    if (minutes === undefined ? !o.offer.all : !o.offer.minutes.includes(minutes)) {
+      const what = minutes === undefined ? 'All of it' : `${minutes} minutes`;
+      throw new Error(`${what} can't be counted on ${issueId} from that time away.`);
+    }
+    issueTime.addAwayTime(issueId, minutes === undefined ? o.can : firstOf(o.can, minutes * 60_000));
+    if (lengthMs(this.freeAway(a)) < AWAY_MIN_MS) issueTime.answerAway(a.id, this.now());
+    this.publish();
+  }
+
+  /** Takes off what was counted on the issue from a time away still asked about (unless it's been logged). */
+  uncountAway(awayId: string, issueId: string): void {
+    const a = this.openAway(awayId);
+    this.deps.repos.issueTime.uncountAway(issueId, a.startAt, a.endAt);
+    this.publish();
+  }
+
+  /** "Not work": the rest of the time away isn't counted, and it's not asked about again. */
+  dismissAway(awayId: string): void {
+    this.deps.repos.issueTime.answerAway(this.openAway(awayId).id, this.now());
+    this.publish();
+  }
+
+  private openAway(awayId: string): AwayRecord {
+    const a = this.deps.repos.issueTime.away(awayId);
+    if (!a || a.answeredAt !== null) throw new Error('That time away has been answered already.');
+    return a;
+  }
+
+  /** The part of a time away the person hasn't spent yet: counted on an issue, or timing UAT. */
+  private freeAway(a: AwayRecord): Span[] {
+    return subtract([[a.startAt, a.endAt]], this.deps.repos.issueTime.personTimeIn(a.startAt, a.endAt));
+  }
+
+  /**
+   * What the issue can count of a time away (`free`, what's left of it): all
+   * but what the issue counts anyway (an agent on it, logged or not), and the
+   * parts that add exactly their minutes to its open time. Counting one can't
+   * join it onto other activity across a gap, which would add more.
+   */
+  private offer(
+    issueId: string,
+    a: AwayRecord,
+    free: readonly Span[],
+    suggested: boolean,
+    now: number,
+  ): { offer: AwayOffer; can: Span[] } | null {
+    const { issueTime } = this.deps.repos;
+    const issue = issueTime.issue(issueId);
+    if (!issue) return null;
+    const live = this.liveSpans(issueId, now);
+    const counts = stretches([...issueTime.allSpans(issueId), ...live]);
+    const can = subtract(free, counts);
+    const maxMs = lengthMs(can);
+    const open = issueTime.open(issueId);
+    const countedMs = lengthMs(open.awaySpans.filter(([s, e]) => s >= a.startAt && e <= a.endAt));
+    if (maxMs < AWAY_MIN_MS && !countedMs) return null;
+    const spans = [...open.spans, ...live];
+    const before = totalMs(spans);
+    const adds = (part: readonly Span[]) => totalMs([...spans, ...part]) - before;
+    const minutes = AWAY_STEPS.filter(
+      (m) => m * 60_000 < maxMs && adds(firstOf(can, m * 60_000)) === m * 60_000,
+    );
+    const all = maxMs >= AWAY_MIN_MS && adds(can) === maxMs;
+    return {
+      offer: {
+        issue: { id: issue.id, title: issue.title, url: issue.url },
+        suggested,
+        maxMs,
+        all,
+        minutes,
+        countedMs,
+      },
+      can,
+    };
   }
 
   /**
@@ -462,7 +599,7 @@ export class TimeKeeper {
   }
 
   private publish(): void {
-    this.deps.hub.publish({ type: 'time-changed', issues: this.list(), uat: this.uat() });
+    this.deps.hub.publish({ type: 'time-changed', issues: this.list(), uat: this.uat(), away: this.aways() });
   }
 
   private now(): number {

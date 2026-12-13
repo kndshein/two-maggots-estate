@@ -54,6 +54,7 @@ export function TimeControls({ time, now }: { time: IssueTime; now: number }) {
   const uatMs = time.uatMs + (timing ? Math.max(0, now - time.asOf) : 0);
   const notes = [
     uatMs >= 60_000 && `${formatMs(uatMs)} UAT`,
+    time.awayMs >= 60_000 && `${formatMs(time.awayMs)} away`,
     time.adjustMs !== 0 && `${time.adjustMs > 0 ? '+' : '−'}${formatMs(Math.abs(time.adjustMs))} by hand`,
   ].filter(Boolean);
 
@@ -64,8 +65,8 @@ export function TimeControls({ time, now }: { time: IssueTime; now: number }) {
         {notes.length > 0 && <span className="muted"> (incl. {notes.join(', ')})</span>}
       </p>
       <p className="muted">
-        For manual changes only: add time the app couldn&apos;t see (a call, work outside the app), or take
-        off time it shouldn&apos;t have counted.
+        The app asks about time you spend away from it. These are for anything else: add time it couldn&apos;t
+        see (a call before you opened it, say), or take off time it shouldn&apos;t have counted.
       </p>
       <div className="time-adjust">
         {[...ADJUST_STEPS].reverse().map((m) => (

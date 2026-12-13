@@ -752,11 +752,91 @@ code {
   border-radius: 4px;
 }
 
+/* Time away (ME-152): the bar above the status bar, and the Time page's list */
+
+.away-bar {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  background: var(--honey-tint);
+  border-top: 1px solid var(--honey-line);
+  font-size: var(--text-2);
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.away-bar .away-prompt {
+  flex: 1;
+  min-width: 0;
+}
+
+.away-more {
+  font-size: var(--text-2);
+  white-space: nowrap;
+}
+
+.away-list {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.away-list .away-prompt {
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--honey-line);
+  border-radius: var(--radius);
+  background: var(--honey-tint);
+}
+
+.away-prompt {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.away-prompt p {
+  margin: 0;
+}
+
+.away-offer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+}
+
+.away-offer a {
+  color: var(--sky);
+}
+
+.away-offer-btns,
+.away-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.away-offer-btns .btn {
+  font-variant-numeric: tabular-nums;
+}
+
+.away-offer-btns .muted {
+  color: var(--ink-soft);
+  margin-left: var(--space-2);
+}
+
+.away-pick {
+  font: inherit;
+  max-width: 320px;
+}
+
 /* Status bar */
 
 .statusbar {
   grid-column: 1 / -1;
-  grid-row: 2;
+  grid-row: 3;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -2691,7 +2771,8 @@ code.branch {
 
 .app {
   grid-template-columns: 260px 1fr;
-  grid-template-rows: 1fr auto;
+  /* The page, the time-away bar (when there's one), the status bar. */
+  grid-template-rows: 1fr auto auto;
   transition: grid-template-columns 0.2s ease;
 }
 /* While the column narrows or widens, each side keeps its own width and is clipped:

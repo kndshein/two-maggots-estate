@@ -8,7 +8,13 @@ import { EventHub } from '../../src/core/events/event-hub';
 import { SAVE_EVERY_MS, TimeKeeper } from '../../src/core/time/time-keeper';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { AgentStatus } from '../../src/shared/agent-events';
-import { UAT_MAX_MS, type Agent, type IssueRef, type MessageBody } from '../../src/shared/models';
+import {
+  AWAY_MAX_MS,
+  UAT_MAX_MS,
+  type Agent,
+  type IssueRef,
+  type MessageBody,
+} from '../../src/shared/models';
 import { FAKE_PROMPTS, FAKE_SERVER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
@@ -658,6 +664,169 @@ describe('time kept per issue', () => {
       time.stopUat();
       off();
       expect(seen).toEqual([{ issue: ISSUE, startedAt: now }, null]);
+    });
+  });
+
+  describe('time away', () => {
+    /** The person comes back after `ms` away, to whatever they were looking at. */
+    const back = (ms: number) => {
+      tick(ms);
+      time.personActive();
+    };
+    const only = () => {
+      const all = time.aways();
+      expect(all).toHaveLength(1);
+      return all[0]!;
+    };
+    const offer = (id = ISSUE.id) => only().offers.find((o) => o.issue.id === id);
+    /** On GRN-42 in Pip's chat: it's open, and the person is seen there now. */
+    const onIssue = () => {
+      task(pip, ISSUE);
+      time.about(ISSUE);
+      time.setViewing(pip.id, true);
+    };
+
+    it('asks after more than ten minutes away, up to two hours, and not otherwise', () => {
+      onIssue();
+      back(10 * MIN); // Exactly the idle cutoff: not away.
+      back(AWAY_MAX_MS + MIN); // Lunch: not asked about.
+      expect(time.aways()).toEqual([]);
+      back(25 * MIN);
+      expect(only()).toMatchObject({ startAt: now - 25 * MIN, endAt: now, leftMs: 25 * MIN });
+      // 15 isn't offered: the 10 minutes left before they came back would join it up, counting all 25.
+      expect(only().offers).toEqual([
+        { issue: ISSUE, suggested: true, maxMs: 25 * MIN, all: true, minutes: [5, 10], countedMs: 0 },
+      ]);
+    });
+
+    it('asks wherever the person comes back to, even with no chat open', () => {
+      time.setViewing(null, true);
+      back(15 * MIN);
+      expect(only()).toMatchObject({ leftMs: 15 * MIN, offers: [] });
+    });
+
+    it('counts all of it, or part of it from when the person left, and Undo takes it off', () => {
+      onIssue();
+      const before = minutes()!;
+      back(25 * MIN);
+      const away = only();
+      time.countAway(away.id, ISSUE.id, 10);
+      expect(minutes()).toBe(before + 10);
+      expect(repos.issueTime.open(ISSUE.id).awaySpans).toEqual([[away.startAt, away.startAt + 10 * MIN]]);
+      expect(time.list()[0]?.awayMs).toBe(10 * MIN);
+      // 5 more would leave a gap short enough to join up: only the rest is offered.
+      expect(offer()).toMatchObject({ maxMs: 15 * MIN, minutes: [], countedMs: 10 * MIN });
+      expect(only().leftMs).toBe(15 * MIN);
+      expect(() => time.countAway(away.id, ISSUE.id, 5)).toThrow(/can't be counted/);
+      time.uncountAway(away.id, ISSUE.id);
+      expect(minutes()).toBe(before);
+      expect(offer()).toMatchObject({ maxMs: 25 * MIN, countedMs: 0 });
+      time.countAway(away.id, ISSUE.id);
+      expect(minutes()).toBe(before + 25);
+      // All of it counted: answered.
+      expect(time.aways()).toEqual([]);
+      expect(() => time.countAway(away.id, ISSUE.id)).toThrow(/answered already/);
+    });
+
+    it("doesn't count the same minutes on two issues", () => {
+      task(pip, ISSUE);
+      time.waitsOnPerson(ISSUE);
+      time.waitsOnPerson(OTHER);
+      time.setViewing(majordomo.id, true); // Both wait on the person: both are suggested.
+      back(25 * MIN);
+      const away = only();
+      expect(away.offers.map((o) => [o.issue.id, o.suggested])).toEqual([
+        [ISSUE.id, true],
+        [OTHER.id, true],
+      ]);
+      time.countAway(away.id, ISSUE.id, 10);
+      expect(minutes(ISSUE.id)).toBe(10);
+      expect(only().leftMs).toBe(15 * MIN);
+      // GRN-7's last 15 minutes would join its activity when the person left (a 10-minute gap) and
+      // count 25: the minutes GRN-42 has. Nothing's offered that would.
+      expect(offer(OTHER.id)).toMatchObject({ maxMs: 15 * MIN, all: false, minutes: [] });
+      expect(() => time.countAway(away.id, OTHER.id)).toThrow("All of it can't be counted");
+      expect(minutes(OTHER.id)).toBe(0);
+    });
+
+    it("offers only what an issue didn't count anyway, and the other open issues too", () => {
+      onIssue();
+      time.waitsOnPerson(OTHER);
+      status(pip, 'thinking'); // Pip works on GRN-42 for the first 15 minutes away.
+      tick(15 * MIN);
+      status(pip, 'idle');
+      back(15 * MIN);
+      expect(only().offers).toEqual([
+        { issue: ISSUE, suggested: true, maxMs: 15 * MIN, all: true, minutes: [], countedMs: 0 },
+        { issue: OTHER, suggested: false, maxMs: 30 * MIN, all: true, minutes: [5, 10, 15], countedMs: 0 },
+      ]);
+    });
+
+    it('leaves out time spent testing with the UAT timer', () => {
+      onIssue();
+      time.startUat(ISSUE);
+      for (let t = 0; t < 20 * MIN; t += SAVE_EVERY_MS) {
+        tick(SAVE_EVERY_MS);
+        time.save();
+      }
+      back(0); // Back while it still runs: all of it was UAT.
+      expect(time.aways()).toEqual([]);
+      time.stopUat();
+      back(30 * MIN);
+      expect(only().leftMs).toBe(30 * MIN);
+      time.startUat(OTHER); // Testing GRN-43 from where it left off doesn't change what was away.
+      expect(only().leftMs).toBe(30 * MIN);
+    });
+
+    it('stops asking after "Not work", even after a restart; unanswered, it asks again', () => {
+      onIssue();
+      back(20 * MIN);
+      const first = only();
+      back(20 * MIN);
+      expect(time.aways().map((a) => a.id)[0]).toBe(first.id); // Oldest first.
+      time.close();
+      time = new TimeKeeper({ repos, agents, hub, now: () => now });
+      expect(time.aways()).toHaveLength(2);
+      time.dismissAway(first.id);
+      time.close();
+      time = new TimeKeeper({ repos, agents, hub, now: () => now });
+      expect(time.aways()).toHaveLength(1);
+      expect(time.aways()[0]?.id).not.toBe(first.id);
+    });
+
+    it('on an issue done just before leaving, counting it is rework, logged on its own', async () => {
+      onIssue();
+      await time.done(ISSUE.id, 'majordomo');
+      expect(time.list()).toEqual([]);
+      back(25 * MIN);
+      // Suggested from before it was done: what the person was on when they left.
+      expect(offer()).toMatchObject({ suggested: true, maxMs: 25 * MIN, all: true, minutes: [5, 10, 15] });
+      time.countAway(only().id, ISSUE.id, 15);
+      expect(minutes()).toBe(15);
+      await time.done(ISSUE.id, 'majordomo');
+      expect(repos.issueTime.entries()[0]?.days).toEqual([{ date: '2026-12-03', hours: 0.25 }]);
+    });
+
+    it('splits time away across midnight onto each day', async () => {
+      now = new Date(2026, 11, 3, 23, 50).getTime();
+      onIssue();
+      back(30 * MIN);
+      time.countAway(only().id, ISSUE.id);
+      await time.done(ISSUE.id, 'majordomo');
+      expect(repos.issueTime.entries()[0]?.days).toEqual([
+        { date: '2026-12-03', hours: 0.17 },
+        { date: '2026-12-04', hours: 0.33 },
+      ]);
+    });
+
+    it('tells the window', () => {
+      onIssue();
+      const seen: number[] = [];
+      const off = hub.subscribe((e) => e.type === 'time-changed' && seen.push(e.away.length));
+      back(20 * MIN);
+      time.dismissAway(time.aways()[0]!.id);
+      off();
+      expect(seen).toEqual([1, 0]);
     });
   });
 });

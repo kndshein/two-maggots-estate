@@ -15,6 +15,7 @@ import { SettingsView } from './settings/SettingsView';
 import { useNeedsYou } from './store/needs-you';
 import { useView } from './store/view';
 import { TimeView } from './TimeView';
+import { AwayBar } from './TimeAway';
 
 /** A red disc with the count, for the taskbar overlay. */
 function badgeImage(count: number): string | null {
@@ -188,6 +189,7 @@ export function App() {
       <main className="main">
         <Main />
       </main>
+      <AwayBar />
       <StatusBar />
       <Toast />
       <CommandPalette />

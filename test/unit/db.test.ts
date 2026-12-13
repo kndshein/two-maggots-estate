@@ -92,6 +92,7 @@ describe('database', () => {
       { name: '019_released_tasks.sql' },
       { name: '020_resume_paused.sql' },
       { name: '021_time_sources.sql' },
+      { name: '022_time_away.sql' },
     ]);
   });
 
@@ -264,6 +265,7 @@ describe('database', () => {
         [5000, 12000],
       ],
       uatSpans: [],
+      awaySpans: [],
       adjustMs: 60000,
     });
     expect(() =>
@@ -337,6 +339,16 @@ describe('database', () => {
     expect(upgraded.delegations.get('p')?.resumeAt).toBeLessThanOrEqual(Date.now());
     expect(upgraded.delegations.get('d')?.resumeAt).toBeNull();
     upgraded.db.close();
+  });
+
+  it('keeps when the person was last seen, never moving it back', () => {
+    expect(repos.issueTime.seen(1000)).toBeNull();
+    expect(repos.issueTime.seen(5000)).toBe(1000);
+    expect(repos.issueTime.seen(3000)).toBe(5000); // An older moment doesn't move it back.
+    expect(repos.issueTime.seen(6000)).toBe(5000);
+    expect(() => repos.db.prepare('INSERT INTO presence (id, last_seen_at) VALUES (2, 1)').run()).toThrow(
+      /CHECK/,
+    );
   });
 
   it('keeps when a paused task carries on, until it does or is cancelled', () => {

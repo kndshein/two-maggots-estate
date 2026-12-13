@@ -4,12 +4,14 @@ import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
 import { IssueLink, TimeControls, useTimeNow } from './issue-time';
 import { TokenUse } from './TokenUse';
+import { AwayPrompt } from './TimeAway';
 
 const hours = (h: number) => `${h.toFixed(2)} h`;
 
 /** The Time tab: today so far, issues with time still open, and what's been handed over to log. */
 export function TimeView() {
   const issues = useAppState((s) => s.issueTimes);
+  const away = useAppState((s) => s.away);
   const now = useTimeNow(issues);
   const [history, setHistory] = useState<TimeHistory | null>(null);
   // Open time changes as work goes on, and an issue done adds an entry: both show here.
@@ -31,6 +33,17 @@ export function TimeView() {
           </span>
         )}
       </header>
+
+      {away.length > 0 && (
+        <>
+          <h3>Time away</h3>
+          <div className="away-list">
+            {[...away].reverse().map((a) => (
+              <AwayPrompt key={a.id} away={a} />
+            ))}
+          </div>
+        </>
+      )}
 
       <h3>Open issues</h3>
       {issues.length === 0 ? (

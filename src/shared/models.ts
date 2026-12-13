@@ -233,12 +233,50 @@ export interface UatRun {
 /** A UAT timer stops itself after this long, in case it was forgotten. */
 export const UAT_MAX_MS = 2 * 60 * 60_000;
 
+/**
+ * Coming back after longer than this away isn't asked about (a lunch, a
+ * night): the same cap as the UAT timer's, as the person chose for both.
+ */
+export const AWAY_MAX_MS = UAT_MAX_MS;
+
+/** Parts of a time away that can be counted, in minutes; only those shorter than what's left are offered. */
+export const AWAY_STEPS = [5, 10, 15, 30, 60];
+
+/** What a time away can still count on one issue. */
+export interface AwayOffer {
+  issue: IssueRef;
+  /** The person was on it just before leaving or just after coming back. */
+  suggested: boolean;
+  /** All it can count: the time away not counted yet, less what the issue counted anyway. */
+  maxMs: number;
+  /** Counting all of it adds exactly maxMs; not when it'd join the issue's work across a short gap and count more. */
+  all: boolean;
+  /** Of AWAY_STEPS, the parts that add exactly that much to it (counted from when the person left). */
+  minutes: number[];
+  /** Already counted on it from this time away, and not logged yet: Undo takes it off. */
+  countedMs: number;
+}
+
+/** A time the person was away from the app, still asked about (ME-152). */
+export interface TimeAway {
+  id: string;
+  /** When they were last seen, and when they came back. */
+  startAt: number;
+  endAt: number;
+  /** Not counted on any issue yet. */
+  leftMs: number;
+  /** Suggested issues first, then the other open ones. */
+  offers: AwayOffer[];
+}
+
 export interface IssueTime {
   issue: IssueRef;
   /** Kept by the app from activity, as of `asOf`. */
   trackedMs: number;
   /** Of that, the UAT timer's (on its own: some may overlap other activity). */
   uatMs: number;
+  /** Of that, time away the person counted. */
+  awayMs: number;
   /** Added (or, below zero, taken off) by hand. */
   adjustMs: number;
   asOf: number;

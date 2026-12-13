@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { byDay, IDLE_MS, totalMs } from '../../src/core/time/spans';
+import { byDay, firstOf, IDLE_MS, totalMs } from '../../src/core/time/spans';
 
 const MIN = 60_000;
 const H = 60 * MIN;
@@ -42,6 +42,33 @@ describe('time from activity', () => {
 
   it('a lone moment of activity is no time at all', () => {
     expect(totalMs([[5, 5]])).toBe(0);
+  });
+});
+
+describe('the first part of spans', () => {
+  it('takes from the earliest span on, splitting the last one it needs', () => {
+    expect(
+      firstOf(
+        [
+          [0, 10],
+          [20, 30],
+        ],
+        15,
+      ),
+    ).toEqual([
+      [0, 10],
+      [20, 25],
+    ]);
+    expect(
+      firstOf(
+        [
+          [0, 10],
+          [20, 30],
+        ],
+        10,
+      ),
+    ).toEqual([[0, 10]]);
+    expect(firstOf([[0, 10]], 50)).toEqual([[0, 10]]);
   });
 });
 

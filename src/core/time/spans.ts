@@ -72,3 +72,19 @@ export function byDay(spans: readonly Span[], adjustMs: number, now: number, idl
     .map(([date, v]) => ({ date, hours: hours(v) }))
     .filter((d) => d.hours > 0);
 }
+
+/** The first `ms` of `spans` (in order, not overlapping). */
+export function firstOf(spans: readonly Span[], ms: number): Span[] {
+  const out: Span[] = [];
+  let left = ms;
+  for (const [s, e] of spans) {
+    if (left <= 0) break;
+    const to = Math.min(e, s + left);
+    out.push([s, to]);
+    left -= to - s;
+  }
+  return out;
+}
+
+/** The length of spans that don't overlap. */
+export const lengthMs = (spans: readonly Span[]): number => spans.reduce((t, [s, e]) => t + e - s, 0);

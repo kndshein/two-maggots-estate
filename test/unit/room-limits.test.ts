@@ -149,7 +149,7 @@ describe('issues in flight per room', () => {
       task: 't',
       issue: issue(4),
     });
-    expect(app.repos.issueTime.open('ME-4')).toEqual({ spans: [], uatSpans: [], adjustMs: 0 });
+    expect(app.repos.issueTime.open('ME-4')).toEqual({ spans: [], uatSpans: [], awaySpans: [], adjustMs: 0 });
     expect(inFlight()).toEqual(['ME-4']);
     expect(await app.time.done('ME-4', 'majordomo')).toMatch(/No time was kept/);
     expect(inFlight()).toEqual([]);

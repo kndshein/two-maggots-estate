@@ -169,6 +169,12 @@ function handlers(app: App): Handlers {
       'issueId' in input ? app.time.startUatOn(input.issueId) : app.time.startUatFor(input.needsYouId),
     'time.uatStop': () => app.time.stopUat(),
     'time.issues': () => repos.issueTime.recentIssues(),
+    'time.away': () => app.time.aways(),
+    'time.countAway': (input: { awayId: string; issueId: string; minutes?: number }) =>
+      app.time.countAway(input.awayId, input.issueId, input.minutes),
+    'time.uncountAway': (input: { awayId: string; issueId: string }) =>
+      app.time.uncountAway(input.awayId, input.issueId),
+    'time.dismissAway': (input: { awayId: string }) => app.time.dismissAway(input.awayId),
     'settings.list': () => app.settings.all(),
     'settings.set': (input: { key: string; value: unknown }) => app.settings.set(input.key, input.value),
     'system.pickFolder': async (input: { title?: string }) => {
