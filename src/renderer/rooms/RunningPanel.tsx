@@ -119,15 +119,23 @@ function WorkRow({ work }: { work: LongRunningWork }) {
   );
 }
 
+const NONE: never[] = [];
+
 export function RunningPanel() {
   const all = useAppState((s) => s.devServers);
   // Round two's room cards show each room's servers.
   const servers = lab('r2-sidebar') ? [] : all;
   const allWork = useAppState((s) => s.longRunning);
-  const agents = useAgents((s) => s.agents);
-  // Round four's room cards show their agents' background work too; only room-less agents' stays here.
-  const work = lab('r4-tasks')
-    ? allWork.filter((w) => !agents.find((a) => a.id === w.agentId)?.roomId)
+  // Round four's room cards show their workers' background work (RoomCard's agents: not the lead, in a
+  // listed room); the rest stays here. Only read with the flag on, so the real app doesn't re-render.
+  const onCards = lab('r4-tasks');
+  const agents = useAgents((s) => (onCards ? s.agents : NONE));
+  const rooms = useRooms((s) => (onCards ? s.rooms : NONE));
+  const work = onCards
+    ? allWork.filter((w) => {
+        const a = agents.find((x) => x.id === w.agentId);
+        return !(a && a.role !== 'lead' && rooms.some((r) => r.id === a.roomId));
+      })
     : allWork;
   if (servers.length === 0 && work.length === 0) return null;
   return (

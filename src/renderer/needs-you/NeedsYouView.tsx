@@ -37,7 +37,8 @@ export function QuestionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'qu
   );
 }
 
-/** Do-not-disturb is set in Settings: here it only says whether it's on, and links there. */
+/** Do-not-disturb is set in Settings: here it says whether it's on and links there (round four's
+    r4-toggle makes it a switch that sets it). */
 function DoNotDisturbStatus() {
   const dnd = useSettings((s) => s.settings?.['notify.dnd']);
   const show = useView((s) => s.show);
