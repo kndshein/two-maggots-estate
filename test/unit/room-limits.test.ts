@@ -5,11 +5,11 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APP_SENDER } from '../../src/core/agents/agent-manager';
 import { createApp, type App } from '../../src/main/app';
 import type { Agent, IssueRef } from '../../src/shared/models';
-import { FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FakeEngine } from '../fakes/fake-engine';
 import { noProcesses } from '../fakes/fake-processes';
 import { PROMPTS } from '../fakes/scripts';
 import { toolCall } from '../fakes/tool-call';
@@ -783,6 +783,185 @@ describe('issues in flight per room', () => {
       expect(startedFor(2)).toEqual([]);
       app.settings.set('rooms.autoStartQueued', true);
       await until(() => startedFor(2).length === 1);
+    });
+  });
+
+  describe('urgent work', () => {
+    /** Linear's priority per issue: ME-9 is Urgent; `null` for one Linear can't say about. */
+    let priorities: Record<string, number | null>;
+    beforeEach(() => {
+      priorities = { 'ME-9': 1 };
+      const of = (id: string) => (id in priorities ? (priorities[id] ?? null) : 3);
+      vi.spyOn(app.linear, 'priority').mockImplementation(async (id) => of(id));
+      vi.spyOn(app.linear, 'knownPriority').mockImplementation(of);
+    });
+    const toRoom = (n: number, task: string = PROMPTS.hello) =>
+      app.lead.delegate({ direct: true, room: garden, task, issue: issue(n) });
+    const workers = () => app.agents.list().filter((a) => a.role !== 'lead');
+
+    it('skips a full room and its queue, saying so, but waits on the engine’s cap', async () => {
+      app.settings.set('rooms.issueLimit', 1);
+      await finished(await work(pip, 1));
+      const q = queuedId(await work(moss, 2));
+      const out = await work(moss, 9);
+      expect(out).toMatch(
+        /Started over Garden's limit on issues in flight: ME-9 is Urgent in Linear\. Tell the person\./,
+      );
+      await finished(out);
+      expect(inFlight(garden)).toEqual(['ME-1', 'ME-9']);
+      expect(load(garden).queue.map((w) => w.id)).toEqual([q]);
+
+      app.settings.set('engines.claude.concurrency', 1);
+      const busy = await app.lead.delegate({ direct: true, room: shed, task: PROMPTS.long });
+      await expect(work(moss, 9)).rejects.toThrow(
+        /ME-9 is Urgent in Linear, which takes it over a room's limit but never an engine's cap, so it waits on that: .*1 Fake engine task is already out/,
+      );
+      await app.lead.cancel(delegationId(busy));
+    });
+
+    it('plans over a full room too', async () => {
+      app.settings.set('rooms.issueLimit', 1);
+      await finished(await work(pip, 1));
+      const out = await app.lead.plan({ room: garden, task: PROMPTS.hello, issue: issue(9) });
+      expect(out).toMatch(/Started over Garden's limit on issues in flight: ME-9/);
+      expect(inFlight(garden)).toEqual(['ME-1', 'ME-9']);
+    });
+
+    it('starts queued urgent work without force while the room is full', async () => {
+      app.settings.set('rooms.issueLimit', 1);
+      priorities['ME-9'] = 3;
+      await finished(await work(pip, 1));
+      const q = queuedId(await work(moss, 9));
+      // It became Urgent in Linear since it was queued.
+      priorities['ME-9'] = 1;
+      const out = await app.lead.startQueued(q, { by: 'majordomo' });
+      expect(out).toMatch(/Started over Garden's limit/);
+      await finished(out);
+      expect(inFlight(garden)).toEqual(['ME-1', 'ME-9']);
+    });
+
+    it('takes an issue Linear can’t say about as not urgent', async () => {
+      app.settings.set('rooms.issueLimit', 1);
+      priorities['ME-9'] = null;
+      await finished(await work(pip, 1));
+      expect(await work(moss, 9)).toMatch(/Queued id/);
+    });
+
+    it('brings in a helper when the crew is busy, for that issue only, and archives it once the issue is done', async () => {
+      app.settings.set('rooms.issueLimit', 2);
+      const one = await work(pip, 1, PROMPTS.long);
+      const two = await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
+      // Garden has room for ME-3, but its crew of 2 is busy, and none may be added.
+      await expect(toRoom(3)).rejects.toThrow(/none is free for this/);
+      const out = await toRoom(9);
+      expect(out).toMatch(/helper/i);
+      await finished(out);
+      const helper = workers().find((a) => a.helperFor === 'ME-9')!;
+      expect(helper).toBeDefined();
+      expect(
+        JSON.parse(await tool('list_rooms')).find((r: { name: string }) => r.name === 'Garden'),
+      ).toMatchObject({
+        helpers: { [helper.name]: 'ME-9' },
+      });
+      // Outside the crew: it doesn't fill it, and takes nothing else.
+      await expect(
+        app.lead.delegate({ direct: true, agent: helper.id, task: PROMPTS.hello, issue: issue(1) }),
+      ).rejects.toThrow(/is a helper brought in for ME-9: it takes plans and work on that issue only/);
+      await expect(app.lead.delegate({ phase: 'ask', agent: helper.id, task: 'Why?' })).rejects.toThrow(
+        /is a helper brought in for ME-9/,
+      );
+      // More on ME-9 goes to it, not a second helper.
+      const again = await toRoom(9);
+      await finished(again);
+      expect(app.lead.check(delegationId(again)).agent).toBe(helper.name);
+      expect(workers().filter((a) => a.helperFor)).toHaveLength(1);
+
+      await app.time.done('ME-9', 'majordomo');
+      await until(() => !app.agents.get(helper.id));
+      await until(() =>
+        toMajordomo().some((t) => t.startsWith(`Archived ${helper.name}, the helper brought in for ME-9`)),
+      );
+      await app.lead.cancel(delegationId(one));
+      await app.lead.cancel(delegationId(two));
+    });
+
+    it('keeps a helper while its issue is in flight, and one that can’t be archived, telling the majordomo once', async () => {
+      app.settings.set('rooms.issueLimit', 2);
+      const one = await work(pip, 1, PROMPTS.long);
+      const two = await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
+      await finished(await toRoom(9));
+      const helper = workers().find((a) => a.helperFor === 'ME-9')!;
+      app.lead.retireHelpers();
+      expect(app.agents.get(helper.id)).toBeDefined();
+      const archive = vi
+        .spyOn(app.agents, 'archive')
+        .mockRejectedValue(new Error('It has uncommitted changes.'));
+      await app.time.done('ME-9', 'majordomo');
+      const kept = () =>
+        toMajordomo().filter((t) => t.includes(`${helper.name}, the helper brought in for ME-9`));
+      await until(() => kept().length === 1);
+      expect(kept()[0]).toMatch(/wasn't archived .*It has uncommitted changes\. Ask the person/);
+      app.lead.retireHelpers();
+      app.lead.retireHelpers();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(archive).toHaveBeenCalledTimes(1);
+      expect(kept()).toHaveLength(1);
+      archive.mockRestore();
+      await app.lead.cancel(delegationId(one));
+      await app.lead.cancel(delegationId(two));
+    });
+
+    it('brings in one helper per issue: with it busy, more on the issue waits', async () => {
+      app.settings.set('rooms.issueLimit', 2);
+      const one = await work(pip, 1, PROMPTS.long);
+      const two = await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
+      const first = await toRoom(9, PROMPTS.long);
+      const helper = workers().find((a) => a.helperFor === 'ME-9')!;
+      await expect(toRoom(9)).rejects.toThrow(new RegExp(`none is free for this.*${helper.name} is working`));
+      expect(workers().filter((a) => a.helperFor)).toHaveLength(1);
+      for (const out of [one, two, first]) await app.lead.cancel(delegationId(out));
+    });
+
+    it('brings in no helper round a blocked crew agent: that is the person’s to look at', async () => {
+      app.settings.set('rooms.issueLimit', 2);
+      for (let i = 0; i < 3; i++)
+        await finished(await app.lead.delegate({ direct: true, agent: pip.id, task: FAKE_PROMPTS.fail }));
+      const two = await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
+      await expect(toRoom(9)).rejects.toThrow(/none is free for this.*has failed its last 3 tasks/);
+      expect(workers().filter((a) => a.helperFor)).toEqual([]);
+      await app.lead.cancel(delegationId(two));
+    });
+
+    it('doesn’t hand a helper being archived more work', async () => {
+      app.settings.set('rooms.issueLimit', 2);
+      const one = await work(pip, 1, PROMPTS.long);
+      const two = await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
+      await finished(await toRoom(9));
+      const helper = workers().find((a) => a.helperFor === 'ME-9')!;
+      let archived!: () => void;
+      const archive = vi
+        .spyOn(app.agents, 'archive')
+        .mockImplementation(() => new Promise<void>((r) => (archived = r)));
+      await app.time.done('ME-9', 'majordomo');
+      await until(() => archive.mock.calls.length === 1);
+      await expect(toRoom(9)).rejects.toThrow(new RegExp(`${helper.name} is being archived`));
+      archived();
+      archive.mockRestore();
+      await app.lead.cancel(delegationId(one));
+      await app.lead.cancel(delegationId(two));
+    });
+
+    it('says helpers are off when the setting is', async () => {
+      app.settings.set('rooms.issueLimit', 2);
+      app.settings.set('rooms.urgentHelpers', false);
+      const one = await work(pip, 1, PROMPTS.long);
+      const two = await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
+      await expect(toRoom(9)).rejects.toThrow(
+        /none is free for this.*ME-9 is Urgent in Linear, but bringing in a helper agent for urgent work is off in the person's Settings/,
+      );
+      expect(workers()).toHaveLength(2);
+      await app.lead.cancel(delegationId(one));
+      await app.lead.cancel(delegationId(two));
     });
   });
 });

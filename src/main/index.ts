@@ -96,6 +96,8 @@ function run(): void {
       dataDir: app.getPath('userData'),
       linearSecrets: linearSecrets(app.getPath('userData')),
       openBrowser: (url) => shell.openExternal(url),
+      // Only an unpackaged dev build may be pointed at a fake Linear: a packaged one always uses the real one.
+      linearUrl: app.isPackaged ? undefined : process.env.ESTATE_LINEAR_MCP_URL,
       spawnPty,
       notify: (notice) => showNotice(notice, (agentId) => core?.hub.publish({ type: 'open-agent', agentId })),
       terminalData: (id, data) => {

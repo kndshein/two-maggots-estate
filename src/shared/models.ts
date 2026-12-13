@@ -60,7 +60,17 @@ export interface Agent {
   permissionMode: PermissionMode;
   createdAt: number;
   archivedAt: number | null;
+  /**
+   * A helper's issue (ME-162): it was made beyond its room's crew for this
+   * issue, Urgent in Linear, while the crew was busy. It takes work on it only,
+   * and is archived once the issue is done or released. Null for the rest.
+   */
+  helperFor: string | null;
 }
+
+/** Later steps of an issue the person can approve ahead (ME-162). */
+export const APPROVAL_STEPS = ['merge', 'release'] as const;
+export type ApprovalStep = (typeof APPROVAL_STEPS)[number];
 
 export interface RepoWorktree {
   /** The repo, as the room's `repos` names it. */

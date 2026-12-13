@@ -21,6 +21,7 @@ describe('SettingsService', () => {
       'engines.antigravity.concurrency': DEFAULT_ENGINE_CAP,
       'rooms.autoStartQueued': false,
       'rooms.issueLimit': 2,
+      'rooms.urgentHelpers': true,
       'rooms.editor': 'code',
       'agents.permissionMode': 'auto',
       'majordomo.model': 'default',

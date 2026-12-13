@@ -34,6 +34,8 @@ export const LINEAR_MCP_URL = 'https://mcp.linear.app/mcp';
 const SCOPE = 'read';
 const SIGN_IN_TIMEOUT_MS = 5 * 60_000;
 const ISSUES_FRESH_MS = 60_000;
+/** How long a priority lookup waits on Linear before giving up (priority: last known, else null). */
+const PRIORITY_TIMEOUT_MS = 5_000;
 /** Pages of issues per project, at most: plenty for a quarter's work. */
 const MAX_PAGES = 8;
 
@@ -56,6 +58,8 @@ export interface LinearDeps {
   openBrowser(url: string): Promise<void>;
   /** The sign-in state changed. */
   changed(state: LinearSignIn): void;
+  /** Linear's MCP server. Default: LINEAR_MCP_URL; a dev build may point at a fake one. */
+  serverUrl?: string;
 }
 
 type ToolArgs = Record<string, unknown>;
@@ -75,9 +79,14 @@ export class LinearService {
    */
   private queue: Promise<unknown> = Promise.resolve();
   private issues = new Map<string, { at: number; issues: LinearIssue[] }>();
+  /** Issues' priorities as Linear last told them (a room's issues, or get_issue), and when. */
+  private priorities = new Map<string, { at: number; priority: number }>();
   private sources: LinearSourceOption[] | null = null;
 
+  private readonly serverUrl: string;
+
   constructor(private readonly deps: LinearDeps) {
+    this.serverUrl = deps.serverUrl ?? LINEAR_MCP_URL;
     this.saved = parseSaved(deps.secrets.read());
     this.state = this.saved.tokens ? { state: 'signed-in' } : { state: 'signed-out' };
   }
@@ -106,6 +115,7 @@ export class LinearService {
     this.saved = {};
     this.persist();
     this.issues.clear();
+    this.priorities.clear();
     this.sources = null;
     this.setState({ state: 'signed-out' });
   }
@@ -140,6 +150,7 @@ export class LinearService {
       if (!hit || refresh || Date.now() - hit.at > ISSUES_FRESH_MS) {
         hit = { at: Date.now(), issues: await this.fetchIssues(source) };
         this.issues.set(key, hit);
+        for (const i of hit.issues) this.priorities.set(i.id, { at: hit.at, priority: i.priority });
       }
       // A refresh also picks up a renamed or new source.
       if (refresh) this.sources = null;
@@ -153,6 +164,39 @@ export class LinearService {
       if (this.state.state !== 'signed-in') return { state: 'signed-out' };
       return { state: 'error', error: message(err) };
     }
+  }
+
+  /**
+   * An issue's priority as Linear has it (1 urgent … 4 low, 0 none): as told
+   * in the last minute (a room's issues, or an earlier lookup), else asked of
+   * Linear. When Linear can't say (signed out, failing or slow, no such
+   * issue): as last told (knownPriority), else null.
+   */
+  async priority(issueId: string): Promise<number | null> {
+    const known = this.priorities.get(issueId);
+    if (known && Date.now() - known.at <= ISSUES_FRESH_MS) return known.priority;
+    if (this.state.state !== 'signed-in') return known?.priority ?? null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const res = await Promise.race([
+        this.call('get_issue', { id: issueId, fields: ['id', 'priority'] }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Linear took too long.')), PRIORITY_TIMEOUT_MS);
+        }),
+      ]);
+      const { priority } = toIssue(res);
+      this.priorities.set(issueId, { at: Date.now(), priority });
+      return priority;
+    } catch {
+      return known?.priority ?? null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** An issue's priority as Linear last told it, without asking: for checks that can't wait. Null if never told. */
+  knownPriority(issueId: string): number | null {
+    return this.priorities.get(issueId)?.priority ?? null;
   }
 
   /**
@@ -279,7 +323,7 @@ export class LinearService {
     if (this.client) return Promise.resolve(this.client);
     this.connecting ??= (async () => {
       const client = new Client({ name: 'Two Maggots Estate', version: '1' });
-      const transport = new StreamableHTTPClientTransport(new URL(LINEAR_MCP_URL), {
+      const transport = new StreamableHTTPClientTransport(new URL(this.serverUrl), {
         authProvider: new Provider(this, this.saved.redirectUrl, null),
       });
       await client.connect(transport);
@@ -344,12 +388,13 @@ export class LinearService {
       // A fresh sign-in: old tokens aren't offered (they're why it's signing in again).
       this.saved = { client: this.saved.client, redirectUrl: this.saved.redirectUrl };
       const provider = new Provider(this, redirect, state, (url) => this.deps.openBrowser(url.href));
-      const first = await auth(provider, { serverUrl: LINEAR_MCP_URL, scope: SCOPE });
+      const first = await auth(provider, { serverUrl: this.serverUrl, scope: SCOPE });
       if (first === 'REDIRECT') {
-        await auth(provider, { serverUrl: LINEAR_MCP_URL, scope: SCOPE, authorizationCode: await code });
+        await auth(provider, { serverUrl: this.serverUrl, scope: SCOPE, authorizationCode: await code });
       }
       if (!this.saved.tokens) throw new Error('Linear didn’t hand over a sign-in.');
       this.issues.clear();
+      this.priorities.clear();
       this.sources = null;
       this.setState({ state: 'signed-in' });
     } catch (err) {

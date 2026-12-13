@@ -109,6 +109,11 @@ export const SETTINGS = {
     default: false,
     label: 'Start queued work automatically',
   }),
+  'rooms.urgentHelpers': define({
+    schema: z.boolean(),
+    default: true,
+    label: 'Bring in a helper agent for urgent work',
+  }),
   'rooms.editor': define<string>({
     schema: z
       .string()

@@ -15,6 +15,7 @@ import {
 import {
   roleForBody,
   type Agent,
+  type ApprovalStep,
   type ChatMessage,
   type DayTime,
   type Delegation,
@@ -133,6 +134,7 @@ interface AgentRow {
   permission_mode: PermissionMode;
   created_at: number;
   archived_at: number | null;
+  helper_for: string | null;
 }
 
 interface MessageRow {
@@ -159,6 +161,7 @@ function toAgent(r: AgentRow, repoWorktrees: RepoWorktree[]): Agent {
     permissionMode: r.permission_mode,
     createdAt: r.created_at,
     archivedAt: r.archived_at,
+    helperFor: r.helper_for,
   };
 }
 
@@ -258,6 +261,12 @@ export class RoomRepo {
     this.db.transaction(() => {
       this.db.prepare('DELETE FROM work_queue WHERE room_id = ?').run(id);
       this.db
+        .prepare(
+          `DELETE FROM issue_approvals WHERE decision_id IN
+           (SELECT id FROM needs_you WHERE json_extract(payload_json, '$.room.id') = ?)`,
+        )
+        .run(id);
+      this.db
         .prepare('DELETE FROM messages WHERE agent_id IN (SELECT id FROM agents WHERE room_id = ?)')
         .run(id);
       this.db.prepare('DELETE FROM agents WHERE room_id = ?').run(id);
@@ -318,11 +327,12 @@ export class AgentRepo {
     model?: string | null;
     role?: Agent['role'];
     permissionMode?: PermissionMode;
+    helperFor?: string;
   }): Agent {
     const id = randomUUID();
     this.db
       .prepare(
-        "INSERT INTO agents (id, room_id, name, engine, model, role, permission_mode, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'idle', ?)",
+        "INSERT INTO agents (id, room_id, name, engine, model, role, permission_mode, status, created_at, helper_for) VALUES (?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)",
       )
       .run(
         id,
@@ -333,6 +343,7 @@ export class AgentRepo {
         input.role ?? 'worker',
         input.permissionMode ?? DEFAULT_PERMISSION_MODE,
         Date.now(),
+        input.helperFor ?? null,
       );
     return this.get(id) as Agent;
   }
@@ -595,6 +606,21 @@ export class DelegationRepo {
   get(id: string): (Delegation & { goalId: string }) | undefined {
     const row = this.db.prepare('SELECT * FROM delegations WHERE id = ?').get(id) as
       DelegationRow | undefined;
+    return row && toDelegation(row);
+  }
+
+  /**
+   * The latest plan on the issue by an agent of the room, archived ones too: the
+   * plan the person chose from for work on it, whoever planned it.
+   */
+  latestPlan(issueId: string, roomId: string): (Delegation & { goalId: string }) | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT d.* FROM delegations d JOIN agents a ON a.id = d.worker_agent_id
+         WHERE d.phase = 'plan' AND json_extract(d.issue_json, '$.id') = ? AND a.room_id = ?
+         ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1`,
+      )
+      .get(issueId, roomId) as DelegationRow | undefined;
     return row && toDelegation(row);
   }
 
@@ -1401,8 +1427,56 @@ export class NamePoolRepo {
   }
 }
 
+/**
+ * A later step of an issue the person approved, from their words closing a
+ * decision: the issue and room are the decision's.
+ */
+export interface IssueApproval {
+  step: ApprovalStep;
+  decisionId: string;
+  messageId: string;
+  createdAt: number;
+}
+
+export class ApprovalRepo {
+  constructor(private readonly db: Db) {}
+
+  add(rows: Array<Omit<IssueApproval, 'createdAt'>>, at: number): void {
+    const insert = this.db.prepare(
+      'INSERT INTO issue_approvals (step, decision_id, message_id, created_at) VALUES (?, ?, ?, ?)',
+    );
+    this.db.transaction(() => {
+      for (const r of rows) insert.run(r.step, r.decisionId, r.messageId, at);
+    })();
+  }
+
+  /** The issue's approvals in the room (by their decisions'), made at or after `since`, oldest first. */
+  list(issueId: string, roomId: string, since: number): IssueApproval[] {
+    const rows = this.db
+      .prepare(
+        `SELECT a.* FROM issue_approvals a JOIN needs_you n ON n.id = a.decision_id
+         WHERE json_extract(n.payload_json, '$.issue.id') = ? AND json_extract(n.payload_json, '$.room.id') = ?
+           AND a.created_at >= ?
+         ORDER BY a.created_at, a.rowid`,
+      )
+      .all(issueId, roomId, since) as Array<{
+      step: ApprovalStep;
+      decision_id: string;
+      message_id: string;
+      created_at: number;
+    }>;
+    return rows.map((r) => ({
+      step: r.step,
+      decisionId: r.decision_id,
+      messageId: r.message_id,
+      createdAt: r.created_at,
+    }));
+  }
+}
+
 export interface Repos {
   db: Db;
+  approvals: ApprovalRepo;
   devServers: DevServerRepo;
   needsYou: NeedsYouRepo;
   delegations: DelegationRepo;
@@ -1419,6 +1493,7 @@ export interface Repos {
 export function createRepos(db: Db): Repos {
   return {
     db,
+    approvals: new ApprovalRepo(db),
     devServers: new DevServerRepo(db),
     delegations: new DelegationRepo(db),
     issueTime: new IssueTimeRepo(db),
