@@ -58,6 +58,8 @@ export interface LinearDeps {
   openBrowser(url: string): Promise<void>;
   /** The sign-in state changed. */
   changed(state: LinearSignIn): void;
+  /** Linear's MCP server. Default: LINEAR_MCP_URL; a dev build may point at a fake one. */
+  serverUrl?: string;
 }
 
 type ToolArgs = Record<string, unknown>;
@@ -81,7 +83,10 @@ export class LinearService {
   private priorities = new Map<string, { at: number; priority: number }>();
   private sources: LinearSourceOption[] | null = null;
 
+  private readonly serverUrl: string;
+
   constructor(private readonly deps: LinearDeps) {
+    this.serverUrl = deps.serverUrl ?? LINEAR_MCP_URL;
     this.saved = parseSaved(deps.secrets.read());
     this.state = this.saved.tokens ? { state: 'signed-in' } : { state: 'signed-out' };
   }
@@ -318,7 +323,7 @@ export class LinearService {
     if (this.client) return Promise.resolve(this.client);
     this.connecting ??= (async () => {
       const client = new Client({ name: 'Two Maggots Estate', version: '1' });
-      const transport = new StreamableHTTPClientTransport(new URL(LINEAR_MCP_URL), {
+      const transport = new StreamableHTTPClientTransport(new URL(this.serverUrl), {
         authProvider: new Provider(this, this.saved.redirectUrl, null),
       });
       await client.connect(transport);
@@ -383,9 +388,9 @@ export class LinearService {
       // A fresh sign-in: old tokens aren't offered (they're why it's signing in again).
       this.saved = { client: this.saved.client, redirectUrl: this.saved.redirectUrl };
       const provider = new Provider(this, redirect, state, (url) => this.deps.openBrowser(url.href));
-      const first = await auth(provider, { serverUrl: LINEAR_MCP_URL, scope: SCOPE });
+      const first = await auth(provider, { serverUrl: this.serverUrl, scope: SCOPE });
       if (first === 'REDIRECT') {
-        await auth(provider, { serverUrl: LINEAR_MCP_URL, scope: SCOPE, authorizationCode: await code });
+        await auth(provider, { serverUrl: this.serverUrl, scope: SCOPE, authorizationCode: await code });
       }
       if (!this.saved.tokens) throw new Error('Linear didn’t hand over a sign-in.');
       this.issues.clear();

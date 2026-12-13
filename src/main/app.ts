@@ -67,6 +67,8 @@ export function createApp(opts: {
   linearSecrets?: SecretStore;
   /** Opens a page in the person's browser (Linear's sign-in). */
   openBrowser?: (url: string) => Promise<void>;
+  /** Linear's MCP server, for a dev build checked against a fake Linear. Default: the real one. */
+  linearUrl?: string;
   /** Makes up standby names (NamePool). Default: a small Claude model, when Claude is the real engine. */
   askModel?: AskModel;
 }): App {
@@ -316,6 +318,7 @@ export function createApp(opts: {
       opts.openBrowser ??
       (() => Promise.reject(new Error('Signing in to Linear needs a browser, which isn’t available here.'))),
     changed: (state) => hub.publish({ type: 'linear-changed', linear: state }),
+    serverUrl: opts.linearUrl,
   });
 
   agents.onUsage((engine, usage) => loginBoard.reported(engine, usage));
