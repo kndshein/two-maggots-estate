@@ -20,6 +20,7 @@ import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { LatestFromMajordomo } from './RoomMessage';
 import { LabSidebarToggle } from '../lab/Sidebar';
+import { labNeedsYouOrder } from '../lab/needs-you';
 
 const PRIORITY = ['', 'Urgent', 'High', 'Medium', 'Low'];
 
@@ -436,7 +437,7 @@ export function RoomPage({ roomId }: { roomId: string }) {
           <>
             <h3>Waiting on you</h3>
             <ul className="ny-list rp-waiting">
-              {waiting.map((i) => (
+              {labNeedsYouOrder(waiting).map((i) => (
                 <NeedsYouCard key={i.id} item={i} />
               ))}
             </ul>

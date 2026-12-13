@@ -2,7 +2,7 @@
 // Permission prompts here work the same as in chat.
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { agentWorktrees, type NeedsYouItem } from '../../shared/models';
+import { agentWorktrees, type Agent, type NeedsYouItem } from '../../shared/models';
 import { inDoNotDisturb } from '../../shared/settings';
 import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
@@ -21,6 +21,7 @@ import { showInChat } from '../rooms/RoomMessage';
 import { lab, labAny, labNameClass } from '../lab/flags';
 import { LabSidebarToggle } from '../lab/Sidebar';
 import { whenShort } from '../lab/transcript';
+import { groupByRoom, labNeedsYouOrder } from '../lab/needs-you';
 import { crewAgents } from './crew';
 import { sendKey } from '../chat/composer-keys';
 
@@ -207,11 +208,15 @@ function DecisionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'decision'
   );
 }
 
+/** The room an item is about: a decision names its own (the majordomo has none); else its agent's. */
+const itemRoomId = (item: NeedsYouItem, agent: Agent | undefined): string | null | undefined =>
+  item.kind === 'decision' ? item.room?.id : agent?.roomId;
+
 /** One item, as the Needs-you panel and a room's page show it. */
 export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
   const agent = useAgents((s) => s.agents.find((a) => a.id === item.agentId));
-  // A decision names its own room (the majordomo has none), as it is now if it's still there.
-  const roomId = item.kind === 'decision' ? item.room?.id : agent?.roomId;
+  // As the room is now, if it's still there.
+  const roomId = itemRoomId(item, agent);
   const room = useRooms((s) => s.rooms.find((r) => r.id === roomId));
   const select = useAgents((s) => s.select);
   const name = agent?.name ?? 'An agent';
@@ -271,7 +276,7 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
 }
 
 export function NeedsYouView() {
-  const items = useNeedsYou((s) => s.items);
+  const items = labNeedsYouOrder(useNeedsYou((s) => s.items));
   return (
     <section className="needs-you">
       <header className="chat-header">
@@ -289,6 +294,8 @@ export function NeedsYouView() {
           <p>Nothing needs you right now.</p>
           <p className="hint">You'll get a notification when something does.</p>
         </div>
+      ) : lab('r3-ny-group') ? (
+        <LabRoomGroups items={items} />
       ) : (
         <ul className="ny-list">
           {items.map((i) => (
@@ -297,5 +304,36 @@ export function NeedsYouView() {
         </ul>
       )}
     </section>
+  );
+}
+
+/** ME-93 lab, round three: a box per room, its items as rows inside it. */
+function LabRoomGroups({ items }: { items: NeedsYouItem[] }) {
+  const agents = useAgents((s) => s.agents);
+  const rooms = useRooms((s) => s.rooms);
+  const groups = groupByRoom(items, (i) =>
+    itemRoomId(
+      i,
+      agents.find((a) => a.id === i.agentId),
+    ),
+  );
+  // A removed room goes by the name its decision kept.
+  const groupName = (roomId: string | null, first: NeedsYouItem | undefined) =>
+    rooms.find((r) => r.id === roomId)?.name ??
+    (first?.kind === 'decision' ? first.room?.name : undefined) ??
+    'Not about a room';
+  return (
+    <ul className="ny-list lab-ny-groups">
+      {groups.map((g) => (
+        <li key={g.roomId ?? ''} className="lab-ny-group">
+          <h3>{groupName(g.roomId, g.items[0])}</h3>
+          <ul>
+            {g.items.map((i) => (
+              <NeedsYouCard key={i.id} item={i} />
+            ))}
+          </ul>
+        </li>
+      ))}
+    </ul>
   );
 }

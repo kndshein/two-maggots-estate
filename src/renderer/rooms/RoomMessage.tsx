@@ -11,6 +11,8 @@ import { useShallow } from 'zustand/react/shallow';
 import { useNeedsYou, useWaitsIn } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { useView } from '../store/view';
+import { lab } from '../lab/flags';
+import { labRuntime } from '../lab/runtime';
 
 const WAITING_TITLE = 'Something in this room waits on you';
 
@@ -134,6 +136,9 @@ export function RoomChips({
         const room = rooms.find((r) => r.id === id);
         if (!room) return null;
         const waiting = asks.includes(id);
+        // ME-93 lab, round three: the room's Linear project or initiative beside its name.
+        // The app would need the core to hand the name over; only the room page fetches it now.
+        const linear = lab('r3-tab') && room.linear ? labRuntime.fake?.linearName(room.linear) : undefined;
         const what = [
           latest.includes(id) ? `The latest about ${room.name}` : `About ${room.name}`,
           ...(waiting ? ['waits on your decision here'] : []),
@@ -146,6 +151,7 @@ export function RoomChips({
             onClick={() => showRoom(id)}
           >
             {room.name}
+            {linear && <span className="lab-tab-linear">{linear}</span>}
           </button>
         );
       })}
