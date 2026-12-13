@@ -21,7 +21,7 @@ import { showInChat } from '../rooms/RoomMessage';
 import { lab, labAny, labNameClass } from '../lab/flags';
 import { LabSidebarToggle } from '../lab/Sidebar';
 import { whenShort } from '../lab/transcript';
-import { groupByRoom, labNeedsYouOrder } from '../lab/needs-you';
+import { groupByRoom, labGroupRoom, labNeedsYouOrder } from '../lab/needs-you';
 import { crewAgents } from './crew';
 import { sendKey } from '../chat/composer-keys';
 
@@ -312,15 +312,19 @@ function LabRoomGroups({ items }: { items: NeedsYouItem[] }) {
   const agents = useAgents((s) => s.agents);
   const rooms = useRooms((s) => s.rooms);
   const groups = groupByRoom(items, (i) =>
-    itemRoomId(
+    labGroupRoom(
       i,
       agents.find((a) => a.id === i.agentId),
     ),
   );
-  // A removed room goes by the name its decision kept.
+  // A removed room goes by the name its item kept.
   const groupName = (roomId: string | null, first: NeedsYouItem | undefined) =>
     rooms.find((r) => r.id === roomId)?.name ??
-    (first?.kind === 'decision' ? first.room?.name : undefined) ??
+    (first?.kind === 'decision' || first?.kind === 'crew'
+      ? first.room?.name
+      : first?.kind === 'question'
+        ? first.rooms?.[0]?.name
+        : undefined) ??
     'Not about a room';
   return (
     <ul className="ny-list lab-ny-groups">
