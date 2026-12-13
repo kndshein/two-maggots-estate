@@ -1,10 +1,11 @@
-// ME-93 lab, round six (r6-icons): the icons that were text characters, drawn. A
-// character sits on the text's baseline in its font's own size and weight (⋯ low, ⚙
-// large, – below the middle), so no two lined up; these share one box and stroke.
-// Kept as markup strings so the frame's window buttons, built outside React, use them too.
-// The menu button and the room cards' icons were already drawn (RoomCards.tsx).
+// Icons drawn as SVG rather than text characters: a character sits on the text's
+// baseline in its font's own size and weight (⋯ low, ⚙ large, – below the middle), so
+// no two lined up; these share one box and stroke.
 
-import { lab } from './flags';
+import type { EngineId } from '../shared/agent-events';
+import claudeIcon from './icons/claude-color.svg';
+import antigravityIcon from './icons/antigravity-color.svg';
+import codexIcon from './icons/codex-color.svg';
 
 const PATHS = {
   more: '<circle cx="3.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r="1.1" fill="currentColor" stroke="none"/>',
@@ -16,21 +17,21 @@ const PATHS = {
   maximize: '<rect x="4" y="4" width="8" height="8" rx="0.5"/>',
   down: '<path d="M4.5 6.25 8 9.75l3.5-3.5"/>',
   right: '<path d="M6.25 4.5 9.75 8l-3.5 3.5"/>',
+  menu: '<path d="M2.5 4h11M2.5 8h11M2.5 12h11"/>',
+  clock: '<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2 1.3"/>',
+  logs: '<path d="M3 4h10M3 8h10M3 12h6"/>',
+  stop: '<rect x="4" y="4" width="8" height="8" rx="1"/>',
+  folder: '<path d="M2 4.5V12a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1H8L6.5 3.5H3A1 1 0 0 0 2 4.5z"/>',
+  code: '<path d="M6 4.5 2.5 8 6 11.5M10 4.5 13.5 8 10 11.5"/>',
 } as const;
 export type IconName = keyof typeof PATHS;
-const CLASS = 'lab-glyph';
-const VIEW_BOX = '0 0 16 16';
 
-/** The icon as an `<svg>` string, for markup built outside React. */
-export const iconSvg = (name: IconName): string =>
-  `<svg class="${CLASS}" viewBox="${VIEW_BOX}" aria-hidden="true">${PATHS[name]}</svg>`;
-
-/** The icon. Its size is the `.lab-glyph` rule's; colour follows the text. */
+/** The icon. Its size is the `.glyph` rule's; colour follows the text. */
 export function Icon({ name }: { name: IconName }) {
   return (
     <svg
-      className={CLASS}
-      viewBox={VIEW_BOX}
+      className="glyph"
+      viewBox="0 0 16 16"
       aria-hidden
       // Constant markup from PATHS, never from data.
       dangerouslySetInnerHTML={{ __html: PATHS[name] }}
@@ -38,5 +39,9 @@ export function Icon({ name }: { name: IconName }) {
   );
 }
 
-/** Round six (r6-icons): the icon, else the character it replaces. */
-export const glyph = (name: IconName, text: string) => (lab('r6-icons') ? <Icon name={name} /> : text);
+/** Each engine's own mark (see icons/SOURCE.txt). */
+export const ENGINE_ICON: Record<EngineId, string> = {
+  claude: claudeIcon,
+  codex: codexIcon,
+  antigravity: antigravityIcon,
+};

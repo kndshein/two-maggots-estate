@@ -1,10 +1,9 @@
 import { useEffect, useState } from 'react';
-import { midnight } from '../shared/days';
+import { onMidnight } from '../shared/days';
 import { TOKEN_USE_KEEP_DAYS, type TokenReport, type TokenTotals } from '../shared/models';
 import { attempt } from './store/app';
 import { estate } from './estate';
 import { ENGINE_LABEL } from './status';
-import { lab } from './lab/flags';
 
 const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
 
@@ -80,22 +79,11 @@ export function TokenUse() {
     const off = estate.onEvent((e) => {
       if (e.type === 'agent-event' && e.event.kind === 'tokens') load();
     });
-    let timer: ReturnType<typeof setTimeout>;
-    const atMidnight = () => {
-      const now = Date.now();
-      timer = setTimeout(
-        () => {
-          load();
-          atMidnight();
-        },
-        midnight(now, 1) - now,
-      );
-    };
-    atMidnight();
+    const stop = onMidnight(load);
     return () => {
       current = false;
       off();
-      clearTimeout(timer);
+      stop();
     };
   }, []);
 
@@ -108,20 +96,12 @@ export function TokenUse() {
           <Period title="Last 7 days" report={report} when="week" />
         </>
       )}
-      <p className="muted" hidden={lab('time-text')}>
+      <p className="muted">
         As each engine reports them, per turn; input doesn&rsquo;t include what was read from or written to
         the cache. Claude&rsquo;s include its subagents and compaction, except on the first turn after a
         session resumes (after a restart, say), which counts the main agent only. Antigravity doesn&rsquo;t
         say when it compacts. Kept for {TOKEN_USE_KEEP_DAYS} days.
       </p>
-      {lab('time-text') && (
-        <p
-          className="muted"
-          title="Input doesn’t count cache reads and writes. Claude’s include subagents and compaction, except the first turn after a resume. Antigravity doesn’t say when it compacts."
-        >
-          Per turn, as each engine reports them. Kept {TOKEN_USE_KEEP_DAYS} days.
-        </p>
-      )}
     </>
   );
 }

@@ -5,19 +5,16 @@ import { RoomPage } from './rooms/RoomPage';
 import { Sidebar } from './rooms/Sidebar';
 import { StatusBar } from './StatusBar';
 import { useAgents } from './store/agents';
-import { useAppState } from './store/app';
+import { attempt, useAppState } from './store/app';
 import { connect } from './store/bridge';
 import { useRooms } from './store/rooms';
 import { estate } from './estate';
 import { NeedsYouView } from './needs-you/NeedsYouView';
-import { glyph } from './lab/icons';
+import { Icon } from './icons';
 import { SettingsView } from './settings/SettingsView';
 import { useNeedsYou } from './store/needs-you';
 import { useView } from './store/view';
 import { TimeView } from './TimeView';
-import { lab, labAny, useLabView } from './lab/flags';
-import { LabStrip } from './lab/Sidebar';
-import { LabAcronymStrip, LabRoomSidebar } from './lab/RoomCards';
 
 /** A red disc with the count, for the taskbar overlay. */
 function badgeImage(count: number): string | null {
@@ -89,13 +86,22 @@ function useNeedsYouSync() {
   }, [count]);
 }
 
-/** Ctrl+, opens Settings, as in most apps. */
-function useSettingsShortcut() {
+/** Ctrl+, opens Settings, as in most apps; Ctrl+B collapses or opens the sidebar, as in editors. */
+function useShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key === ',') {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+      const view = useView.getState();
+      if (e.key === ',') {
         e.preventDefault();
-        useView.getState().show('settings');
+        view.show('settings');
+      } else if (
+        e.key.toLowerCase() === 'b' &&
+        !(e.target instanceof Element && e.target.closest('.xterm'))
+      ) {
+        // Not in a terminal, where Ctrl+B is the shell's.
+        e.preventDefault();
+        view.setCollapsed(!view.collapsed);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -116,7 +122,7 @@ function Toast() {
     <div className="toast" role="alert">
       <span>{error}</span>
       <button className="icon" aria-label="Dismiss" onClick={() => showError(null)}>
-        {glyph('close', '×')}
+        <Icon name="close" />
       </button>
     </div>
   );
@@ -145,33 +151,47 @@ function Main() {
   );
 }
 
+/**
+ * Minimise, maximise and close, over the top right: the window has no title
+ * bar, and these are smaller than Windows' own.
+ */
+function WindowButtons() {
+  const button = (name: 'minimize' | 'maximize' | 'close', label: string) => (
+    <button
+      className={name === 'close' ? 'window-close' : undefined}
+      title={label}
+      aria-label={label}
+      onClick={() => void attempt(() => estate.invoke(`window.${name}`, {}))}
+    >
+      <Icon name={name} />
+    </button>
+  );
+  return (
+    <div className="window-btns">
+      {button('minimize', 'Minimise')}
+      {button('maximize', 'Maximise')}
+      {button('close', 'Close')}
+    </div>
+  );
+}
+
 export function App() {
   useEffect(() => connect(), []);
   useNeedsYouSync();
   useActivity();
-  useSettingsShortcut();
-  // ME-93 comparison lab: with a sidebar option on, the sidebar can collapse (the lab frame's Ctrl+B, or a toggle).
-  const collapsed = useLabView((s) => s.collapsed) && labAny('sidebar-b', 'sidebar-m', 'r2-sidebar');
+  useShortcuts();
+  const collapsed = useView((s) => s.collapsed);
 
   return (
-    <div className={collapsed ? 'app lab-collapsed' : 'app'}>
-      {lab('r2-sidebar') ? (
-        collapsed ? (
-          <LabAcronymStrip />
-        ) : (
-          <LabRoomSidebar />
-        )
-      ) : !collapsed ? (
-        <Sidebar />
-      ) : lab('sidebar-b') ? (
-        <LabStrip />
-      ) : null}
+    <div className={collapsed ? 'app collapsed' : 'app'}>
+      <Sidebar />
       <main className="main">
         <Main />
       </main>
       <StatusBar />
       <Toast />
       <CommandPalette />
+      <WindowButtons />
     </div>
   );
 }

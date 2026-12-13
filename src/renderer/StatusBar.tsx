@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
+import type { EngineLogin } from '../shared/ipc';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
 import { useRestartToUpdate } from './update-actions';
-import { loginEntry, loginLabel, loginTooltip, nextReset } from './usage-format';
-import { lab } from './lab/flags';
-import { LabClock, LabLogin } from './lab/StatusBits';
-import { glyph } from './lab/icons';
+import { current, loginLabel, loginTooltip, nextReset, resetClock } from './usage-format';
+import { ENGINE_LABEL } from './status';
+import { ENGINE_ICON, Icon } from './icons';
 
 export function StatusBar() {
   const logins = useAppState((s) => s.logins);
@@ -44,14 +44,7 @@ export function StatusBar() {
           role="img"
           aria-label={loginLabel(l, now)}
         >
-          {lab('r4-footer') ? (
-            <LabLogin l={l} now={now} />
-          ) : (
-            <>
-              <span className="dot" aria-hidden />
-              {loginEntry(l, now)}
-            </>
-          )}
+          <Login l={l} now={now} />
         </span>
       ))}
       {/* aria-disabled, not disabled: a disabled button drops keyboard focus, and its new label wouldn't be read. */}
@@ -63,7 +56,7 @@ export function StatusBar() {
         aria-disabled={checking}
         onClick={() => void refresh()}
       >
-        {glyph('refresh', '⟳')}
+        <Icon name="refresh" />
       </button>
       {updateReady && (
         <button
@@ -75,7 +68,66 @@ export function StatusBar() {
           {restarting ? 'Restarting…' : '↑ Restart to update'}
         </button>
       )}
-      {lab('r4-footer') && <LabClock />}
+      <Clock />
     </footer>
+  );
+}
+
+/** What's left of the limit, as a ring that drains and turns from green through yellow to red. */
+function UsageRing({ left }: { left: number }) {
+  const r = 7;
+  const run = 2 * Math.PI * r;
+  return (
+    <span className="usage-ring" style={{ '--ring-left': `${left}%` } as CSSProperties}>
+      <svg viewBox="0 0 18 18" aria-hidden>
+        <circle cx="9" cy="9" r={r} className="usage-ring-track" />
+        <circle
+          cx="9"
+          cy="9"
+          r={r}
+          className="usage-ring-left"
+          strokeDasharray={`${(run * Math.min(100, Math.max(0, left))) / 100} ${run}`}
+          // Round caps would draw a dot for an empty ring.
+          strokeLinecap={left > 0 ? 'round' : 'butt'}
+          transform="rotate(-90 9 9)"
+        />
+      </svg>
+      <span className={left >= 100 ? 'usage-ring-n usage-ring-full' : 'usage-ring-n'}>{left}</span>
+    </span>
+  );
+}
+
+/** One engine's entry: its mark, then the ring and the reset time once a 5-hour limit is known. */
+function Login({ l, now }: { l: EngineLogin; now: number }) {
+  const limit = l.ok ? current(l, '5-hour', now) : undefined;
+  return (
+    <>
+      <span className="engine-mark" style={{ maskImage: `url("${ENGINE_ICON[l.engine]}")` }} aria-hidden />
+      {ENGINE_LABEL[l.engine]}
+      {!l.ok && ': error'}
+      {limit && <UsageRing left={limit.leftPercent} />}
+      {limit?.resetsAt && <span className="usage-reset">{resetClock(limit.resetsAt)}</span>}
+    </>
+  );
+}
+
+/** The system clock, at the bar's right end. */
+function Clock() {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    // On the minute, so it turns over with Windows' own clock.
+    let t = setTimeout(
+      function tick() {
+        setNow(Date.now());
+        t = setTimeout(tick, 60_000 - (Date.now() % 60_000));
+      },
+      60_000 - (Date.now() % 60_000),
+    );
+    return () => clearTimeout(t);
+  }, []);
+  return (
+    <time className="status-clock" dateTime={new Date(now).toISOString()}>
+      {resetClock(now)}
+    </time>
   );
 }

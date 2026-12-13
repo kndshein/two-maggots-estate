@@ -37,20 +37,6 @@ export function resetClock(at: number, locale?: string): string {
   return kept.map((x) => (x.type === 'dayPeriod' ? x.value.toLocaleLowerCase(locale) : x.value)).join('');
 }
 
-/**
- * The engine's entry in the bar: "Claude 40% ↻3:40pm", the 5-hour limit (the
- * tooltip and the label name it); just "Claude" with no current 5-hour limit
- * (none reported yet, or its window has reset); "Claude: error".
- */
-export function loginEntry(l: EngineLogin, now: number, locale?: string): string {
-  const name = ENGINE_LABEL[l.engine];
-  if (!l.ok) return `${name}: error`;
-  const limit = current(l, '5-hour', now);
-  if (!limit) return name;
-  const reset = limit.resetsAt ? ` ↻${resetClock(limit.resetsAt, locale)}` : '';
-  return `${name} ${limit.leftPercent}%${reset}`;
-}
-
 /** The entry spelled out for screen readers, which don't read the tooltip reliably. */
 export function loginLabel(l: EngineLogin, now: number, locale?: string): string {
   const name = ENGINE_LABEL[l.engine];
