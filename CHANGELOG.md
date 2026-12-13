@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.21.0 — Paused work carries on by itself when the usage limit resets
+
+- **Paused tasks carry on by themselves.** A task paused at the usage limit carries on when the limit resets: the same agent, on the same branch, from where it stopped. The time is the latest reset among the limits the status bar shows as used up, or the one in the engine's message ("Resets in …"). With neither, it tries again every 30 minutes. If a limit still shows as used up at that time, the task waits for its reset. A task paused before a quit carries on after the next start, once the engines' sign-ins are checked. Tasks paused in 0.20.0 carry on at the next start.
+- **When it waits.** A task waits while its agent is busy, open in the terminal or being handed work, while its engine isn't signed in, or while the engine's cap on tasks out is full. The task paused longest goes first, and a paused task's issue keeps counting toward its room's limit.
+- **Pause and carry on when you ask.** The Majordomo's new `pause_task` and `resume_task` tools pause a running task until the limit resets, or carry a paused one on now. An agent's ⋯ menu shows when its paused task carries on, with a **Carry on now** item.
+- **The agent is kept for its task.** An agent with a paused task gets no other work until the task carries on or is cancelled. Cancelling a paused task frees the agent. Archiving the agent ends the task, and the Majordomo is told.
+- **The Majordomo hears once.** The pause report says when the task carries on. When paused work carries on, the Majordomo gets one message for the batch, and the agent gets its task again. `list_agents` and the briefing show paused tasks.
+
 ## 0.20.0 — Cancels and usage limits no longer block agents, and you can let go of a blocked agent's failed tasks
 
 - **Usage limits aren't failures.** When an engine stops a turn at its usage limit (Claude's rate limit, or Antigravity's quota), the chat shows the engine's message (or "Stopped at the usage limit.") and the task ends as **paused**, not failed. The task's issue stays in flight.
