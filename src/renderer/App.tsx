@@ -5,11 +5,12 @@ import { RoomPage } from './rooms/RoomPage';
 import { Sidebar } from './rooms/Sidebar';
 import { StatusBar } from './StatusBar';
 import { useAgents } from './store/agents';
-import { useAppState } from './store/app';
+import { attempt, useAppState } from './store/app';
 import { connect } from './store/bridge';
 import { useRooms } from './store/rooms';
 import { estate } from './estate';
 import { NeedsYouView } from './needs-you/NeedsYouView';
+import { Icon } from './icons';
 import { SettingsView } from './settings/SettingsView';
 import { useNeedsYou } from './store/needs-you';
 import { useView } from './store/view';
@@ -85,13 +86,22 @@ function useNeedsYouSync() {
   }, [count]);
 }
 
-/** Ctrl+, opens Settings, as in most apps. */
-function useSettingsShortcut() {
+/** Ctrl+, opens Settings, as in most apps; Ctrl+B collapses or opens the sidebar, as in editors. */
+function useShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key === ',') {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+      const view = useView.getState();
+      if (e.key === ',') {
         e.preventDefault();
-        useView.getState().show('settings');
+        view.show('settings');
+      } else if (
+        e.key.toLowerCase() === 'b' &&
+        !(e.target instanceof Element && e.target.closest('.xterm'))
+      ) {
+        // Not in a terminal, where Ctrl+B is the shell's.
+        e.preventDefault();
+        view.setCollapsed(!view.collapsed);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -112,7 +122,7 @@ function Toast() {
     <div className="toast" role="alert">
       <span>{error}</span>
       <button className="icon" aria-label="Dismiss" onClick={() => showError(null)}>
-        ×
+        <Icon name="close" />
       </button>
     </div>
   );
@@ -141,14 +151,39 @@ function Main() {
   );
 }
 
+/**
+ * Minimise, maximise and close, over the top right: the window has no title
+ * bar, and these are smaller than Windows' own.
+ */
+function WindowButtons() {
+  const button = (name: 'minimize' | 'maximize' | 'close', label: string) => (
+    <button
+      className={name === 'close' ? 'window-close' : undefined}
+      title={label}
+      aria-label={label}
+      onClick={() => void attempt(() => estate.invoke(`window.${name}`, {}))}
+    >
+      <Icon name={name} />
+    </button>
+  );
+  return (
+    <div className="window-btns">
+      {button('minimize', 'Minimise')}
+      {button('maximize', 'Maximise')}
+      {button('close', 'Close')}
+    </div>
+  );
+}
+
 export function App() {
   useEffect(() => connect(), []);
   useNeedsYouSync();
   useActivity();
-  useSettingsShortcut();
+  useShortcuts();
+  const collapsed = useView((s) => s.collapsed);
 
   return (
-    <div className="app">
+    <div className={collapsed ? 'app collapsed' : 'app'}>
       <Sidebar />
       <main className="main">
         <Main />
@@ -156,6 +191,7 @@ export function App() {
       <StatusBar />
       <Toast />
       <CommandPalette />
+      <WindowButtons />
     </div>
   );
 }

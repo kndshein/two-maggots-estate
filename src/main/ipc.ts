@@ -10,7 +10,11 @@ import type { LinearSource } from '../shared/linear';
 import { midnight } from '../shared/days';
 import { setBadge } from './notifier';
 import { checkForUpdate, restartToUpdate, updateStatus } from './updates';
+import { editorsFound, openInEditor, openInExplorer } from './open-room';
 import type { App } from './app';
+
+// The app has one window.
+const appWindow = () => BrowserWindow.getAllWindows()[0];
 
 type Handlers = { [C in Channel]: (input: never) => Outputs[C] | Promise<Outputs[C]> };
 
@@ -50,6 +54,12 @@ function handlers(app: App): Handlers {
     'rooms.remove': async (input: { id: string }) => {
       await agents.removeRoom(input.id);
       publishRooms();
+    },
+    'rooms.open': (input: { id: string; where: 'explorer' | 'editor' }) => {
+      const room = roomOf(input.id);
+      return input.where === 'explorer'
+        ? openInExplorer(room.path)
+        : openInEditor(app.settings.get('rooms.editor'), room.path);
     },
     'rooms.load': () => app.lead.roomLoad(),
     'rooms.messages': () => app.roomMessages.list(),
@@ -177,6 +187,14 @@ function handlers(app: App): Handlers {
     'updates.status': () => updateStatus(),
     'updates.check': () => checkForUpdate(),
     'updates.restart': () => restartToUpdate(),
+    'system.editors': () => editorsFound(),
+    'window.minimize': () => appWindow()?.minimize(),
+    'window.maximize': () => {
+      const win = appWindow();
+      if (win?.isMaximized()) win.unmaximize();
+      else win?.maximize();
+    },
+    'window.close': () => appWindow()?.close(),
   };
   return h satisfies Handlers;
 }

@@ -21,10 +21,12 @@ describe('SettingsService', () => {
       'engines.antigravity.concurrency': DEFAULT_ENGINE_CAP,
       'rooms.autoStartQueued': false,
       'rooms.issueLimit': 2,
+      'rooms.editor': 'code',
       'agents.permissionMode': 'auto',
       'majordomo.model': 'default',
       'majordomo.effort': 'default',
       'notify.dnd': DEFAULT_DND,
+      'appearance.dark': false,
     });
   });
 
@@ -51,6 +53,8 @@ describe('SettingsService', () => {
     expect(settings.engineCap('codex')).toBe(DEFAULT_ENGINE_CAP);
     settings.set('majordomo.model', 'sonnet');
     settings.set('majordomo.effort', 'xhigh');
+    settings.set('rooms.editor', 'C:\\Program Files\\Zed\\zed.exe');
+    expect(settings.get('rooms.editor')).toBe('C:\\Program Files\\Zed\\zed.exe');
     expect(settings.all()).toMatchObject({ 'majordomo.model': 'sonnet', 'majordomo.effort': 'xhigh' });
   });
 
@@ -67,6 +71,9 @@ describe('SettingsService', () => {
     );
     expect(() => settings.set('majordomo.model', 'claude-opus-5-5')).toThrow(/^Majordomo model: /);
     expect(() => settings.set('majordomo.effort', 'ultra')).toThrow(/^Majordomo effort: /);
+    for (const bad of ['', 'code & calc', 'code | more', '"C:\\Program Files\\code.exe"', 'code; calc']) {
+      expect(() => settings.set('rooms.editor', bad)).toThrow(/^Code editor: /);
+    }
     expect(() => settings.set('engines.claude.usage', {})).toThrow(/no setting called/);
     expect(repos.settings.get('engines.claude.concurrency')).toBeUndefined();
     expect(events).toEqual([]);

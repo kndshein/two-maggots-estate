@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { MessageBody } from '../../shared/models';
 import { highlightLine, languageOf, tooLong } from './highlight';
 import { editDiff, formatDuration, toolFile, toolTarget } from './tool-format';
+import { Icon } from '../icons';
 
 type ToolBody = Extract<MessageBody, { type: 'tool' }>;
 
@@ -40,7 +41,9 @@ export function ToolCard({ body, msgId }: { body: ToolBody; msgId?: string }) {
   return (
     <div className={`tool-card tool-${state}`} data-msg={msgId}>
       <button className="tool-line" onClick={() => setOpen(!open)} aria-expanded={open}>
-        <span className="tool-caret">{open ? '▾' : '▸'}</span>
+        <span className="tool-caret">
+          <Icon name={open ? 'down' : 'right'} />
+        </span>
         <span className="tool-name">{body.tool}</span>
         <span className="tool-target">{toolTarget(body.tool, body.input)}</span>
         <span className="tool-meta">

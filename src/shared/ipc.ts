@@ -13,8 +13,8 @@ import {
 import {
   ADJUST_STEPS,
   type Agent,
+  type AskedDecision,
   type ChatMessage,
-  type Decision,
   type IssueRef,
   type IssueTime,
   type LongRunningWork,
@@ -89,6 +89,8 @@ export const schemas = {
    */
   'issues.release': z.union([z.object({ issueId: id }), z.object({ delegationId: id })]),
   'rooms.remove': z.object({ id }),
+  /** The room's folder in File Explorer, or in the code editor Settings names. */
+  'rooms.open': z.object({ id, where: z.enum(['explorer', 'editor']) }),
   'agents.list': z.object({}),
   'agents.create': z.object({
     roomId: id,
@@ -180,6 +182,12 @@ export const schemas = {
   /** Checks GitHub for a newer release now, and downloads it if there is one. */
   'updates.check': z.object({}),
   'updates.restart': z.object({}),
+  /** Which of the editors Settings offers are on PATH. */
+  'system.editors': z.object({}),
+  'window.minimize': z.object({}),
+  /** Maximises the window, or restores it if it's maximised. */
+  'window.maximize': z.object({}),
+  'window.close': z.object({}),
 } as const;
 
 export type Channel = keyof typeof schemas;
@@ -203,6 +211,7 @@ export interface Outputs {
   'rooms.create': Room;
   'rooms.update': Room;
   'rooms.remove': void;
+  'rooms.open': void;
   'rooms.load': RoomLoad[];
   'rooms.messages': RoomMessage[];
   'linear.status': LinearSignIn;
@@ -238,7 +247,7 @@ export interface Outputs {
   'devServers.open': void;
   'devServers.setup': DevSetupInfo;
   'needsYou.list': NeedsYouItem[];
-  'needsYou.decisions': Record<string, Pick<Decision, 'question' | 'room'>>;
+  'needsYou.decisions': Record<string, AskedDecision>;
   'needsYou.dismiss': void;
   'needsYou.answer': void;
   'needsYou.reply': void;
@@ -265,6 +274,10 @@ export interface Outputs {
   'updates.status': UpdateStatus;
   'updates.check': void;
   'updates.restart': void;
+  'system.editors': string[];
+  'window.minimize': void;
+  'window.maximize': void;
+  'window.close': void;
 }
 
 /** Events main pushes to the renderer on the `estate:event` channel. */

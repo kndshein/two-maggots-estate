@@ -96,7 +96,11 @@ export function AddRoomDialog({ onClose }: { onClose: () => void }) {
             {repos.map((r) => (
               <div className="field-row repo-row" key={r}>
                 <code>{r}</code>
-                <button className="link" onClick={() => setRepos(repos.filter((x) => x !== r))}>
+                <button
+                  className="link"
+                  data-intent="danger"
+                  onClick={() => setRepos(repos.filter((x) => x !== r))}
+                >
                   Remove
                 </button>
               </div>

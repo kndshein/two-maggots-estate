@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineLogin } from '../../src/shared/ipc';
-import { loginEntry, loginLabel, loginTooltip, nextReset, resetClock } from '../../src/renderer/usage-format';
+import { loginLabel, loginTooltip, nextReset, resetClock } from '../../src/renderer/usage-format';
 
 // Local times, so the tests read the same in any time zone.
 const at = (h: number, m = 0) => new Date(2026, 11, 8, h, m).getTime();
@@ -46,40 +46,19 @@ describe('the reset clock', () => {
 });
 
 describe("an engine's entry in the status bar", () => {
-  it('shows the short name, the 5-hour limit left and when it resets', () => {
-    expect(loginEntry(login(), NOW, 'en-US')).toBe('Claude 40% ↻3:40pm');
-    expect(loginEntry(login(), NOW, 'en-GB')).toBe('Claude 40% ↻15:40');
-    expect(loginEntry(login({ engine: 'antigravity', displayName: 'Antigravity' }), NOW, 'en-US')).toBe(
-      'Antigravity 40% ↻3:40pm',
-    );
-  });
-
   it('reads the same whatever order the engine lists its limits in', () => {
     const reversed = login({ limits: [...login().limits!].reverse() });
-    expect(loginEntry(reversed, NOW, 'en-US')).toBe('Claude 40% ↻3:40pm');
+    expect(loginLabel(reversed, NOW, 'en-US')).toBe(loginLabel(login(), NOW, 'en-US'));
     expect(loginTooltip(reversed, NOW)).toBe(loginTooltip(login(), NOW));
   });
 
-  it('leaves out the reset when it isn’t known', () => {
-    const l = login({ limits: [{ window: '5-hour', leftPercent: 40 }] });
-    expect(loginEntry(l, NOW, 'en-US')).toBe('Claude 40%');
-  });
-
-  it('shows just the name with no 5-hour limit yet, or once it has reset', () => {
-    expect(loginEntry(login({ limits: undefined }), NOW)).toBe('Claude');
-    expect(loginEntry(login({ limits: [login().limits![0]!] }), NOW)).toBe('Claude');
-    expect(loginEntry(login(), at(15, 40), 'en-US')).toBe('Claude');
-  });
-
-  it('never shows the plan or the weekly limit', () => {
-    const entry = loginEntry(login(), NOW, 'en-US');
-    expect(entry).not.toContain('Max');
-    expect(entry).not.toContain('93');
+  it('names no limit with no 5-hour limit yet, or once it has reset', () => {
+    expect(loginLabel(login({ limits: undefined }), NOW)).toContain('no current 5-hour limit');
+    expect(loginLabel(login(), at(15, 40), 'en-US')).toContain('no current 5-hour limit');
   });
 
   it('says error when the login failed, whatever the reason', () => {
     const l = login({ ok: false, detail: 'Not logged in. Run `claude` in a terminal.' });
-    expect(loginEntry(l, NOW)).toBe('Claude: error');
     expect(loginLabel(l, NOW)).toBe('Claude: error. Not logged in. Run `claude` in a terminal.');
   });
 

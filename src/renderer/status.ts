@@ -14,6 +14,10 @@ export const PERMISSION_LABEL: Record<PermissionMode, string> = {
   plan: 'Plan only (no changes)',
 };
 
+/** A mode's name without its bracketed explanation, for the chat header's mode, which is only as wide as its name. */
+export const permissionShort = (mode: PermissionMode): string =>
+  PERMISSION_LABEL[mode].replace(/ \(.*\)$/, '');
+
 export const STATUS_LABEL: Record<AgentStatus, string> = {
   queued: 'Queued',
   starting: 'Starting',

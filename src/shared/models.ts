@@ -109,6 +109,9 @@ export interface QueuedMessage {
   queuedAt: number;
 }
 
+/** Who messages from the app itself are from (a body's `from`). */
+export const APP_SENDER = 'Two Maggots Estate';
+
 /** One entry in an agent's chat transcript. */
 export type MessageBody =
   /** `from`: who sent it when it wasn't the person (the majordomo, or a worker reporting back). */
@@ -347,6 +350,9 @@ export interface Decision {
   queuedId?: string;
 }
 
+/** A decision looked up by id, open or closed: what an answer to it reads as, and the message that asked it. */
+export type AskedDecision = Pick<Decision, 'question' | 'room' | 'messageId'>;
+
 /**
  * What Needs-you shows with a decision, looked up as it's listed (never
  * stored with it): the message that asks it, when the person last answered
@@ -365,6 +371,18 @@ export function waitsIn(item: NeedsYouItem): string[] {
   if (item.kind === 'decision') return item.room ? [item.room.id] : [];
   if (item.kind === 'question') return item.rooms?.map((r) => r.id) ?? [];
   return [];
+}
+
+/** Items that block an agent until the person acts: prompts and questions. */
+export function isBlocking(item: NeedsYouItem): boolean {
+  return item.kind === 'permission' || item.kind === 'question';
+}
+
+/** Whether one of the majordomo's items waits on the person as the majordomo's own: anything
+    blocking, or a decision not about a room that they haven't answered (one about a room shows
+    on that room instead; an answered one waits on the majordomo now). */
+export function waitsOnMajordomo(item: NeedsYouItem): boolean {
+  return isBlocking(item) || (item.kind === 'decision' && !item.room && !item.answeredAt);
 }
 
 /** Something waiting on the person. Open until resolved. */

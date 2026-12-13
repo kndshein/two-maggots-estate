@@ -60,6 +60,7 @@ import {
   type PermissionContext,
   type QueuedMessage,
   type Room,
+  APP_SENDER,
 } from '../../shared/models';
 
 /** Tells a workspace agent about its worktrees of the room's attached repos, and how to use them. */
@@ -116,8 +117,7 @@ const UNSAVED_TOOLS = new Set([`mcp__${APP_MCP_NAME}__tell_papa`]);
 /** How long an app tool waits for its own tool_start (toolStarted). */
 const TOOL_START_WAIT_MS = 2_000;
 
-/** Who messages from the app itself are from. */
-export const APP_SENDER = 'Two Maggots Estate';
+export { APP_SENDER };
 
 /** The person's words that never went to the agent, and why, with the decision they answered. */
 function unsentNote(text: string, answering: string | undefined, reason: string): MessageBody {

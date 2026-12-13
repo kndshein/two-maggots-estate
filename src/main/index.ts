@@ -28,14 +28,23 @@ const shouldRun = !started && app.requestSingleInstanceLock();
 if (shouldRun) run();
 else app.quit();
 
-function createWindow(): BrowserWindow {
+/** Flexoki's page colours (styles.css): what shows before the page paints, or while it resizes. */
+const pageColour = (dark: boolean) => (dark ? '#100f0f' : '#f2f0e5');
+
+/**
+ * `dark`: the person's theme, which the page takes from its URL before it first
+ * paints, so it doesn't flash the other one while settings load.
+ */
+function createWindow(dark: boolean): BrowserWindow {
   const win = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 900,
     minHeight: 560,
     title: 'Two Maggots Estate',
-    backgroundColor: '#2b1d14',
+    backgroundColor: pageColour(dark),
+    // No title bar or menu: the page's headers drag the window, and it draws its own buttons.
+    titleBarStyle: 'hidden',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -55,10 +64,13 @@ function createWindow(): BrowserWindow {
     if (url !== win.webContents.getURL()) e.preventDefault();
   });
 
+  const query: Record<string, string> = dark ? { dark: '1' } : {};
   if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
-    void win.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
+    const url = new URL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
+    for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
+    void win.loadURL(url.toString());
   } else {
-    void win.loadFile(path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`));
+    void win.loadFile(path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`), { query });
   }
   return win;
 }
@@ -92,7 +104,12 @@ function run(): void {
     });
     registerIpc(core);
     core.hub.subscribe((event) => {
-      for (const win of BrowserWindow.getAllWindows()) win.webContents.send(EVENT_CHANNEL, event);
+      for (const win of BrowserWindow.getAllWindows()) {
+        win.webContents.send(EVENT_CHANNEL, event);
+        // The theme changed in Settings: the window's own colour follows, as it shows while it resizes.
+        if (event.type === 'settings-changed' && event.key === 'appearance.dark')
+          win.setBackgroundColor(pageColour(event.settings['appearance.dark']));
+      }
     });
     // Once logins are known the majordomo can start: hand it what didn't reach it before the last quit.
     void core
@@ -104,10 +121,11 @@ function run(): void {
       })
       .catch((err) => console.error('[estate] could not resend to the majordomo', err));
 
-    createWindow();
+    const dark = () => core?.settings.get('appearance.dark') ?? false;
+    createWindow(dark());
     startUpdates((status) => core?.hub.publish({ type: 'update-status', status }));
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      if (BrowserWindow.getAllWindows().length === 0) createWindow(dark());
     });
   });
 

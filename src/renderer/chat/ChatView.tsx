@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { PermissionMode } from '../../shared/agent-events';
 import type { Agent, ChatMessage, Decision, IssueRef, QueuedMessage, Room } from '../../shared/models';
-import { formatMs, IssueLink, issueMs, useTimeNow } from '../issue-time';
+import { APP_SENDER } from '../../shared/models';
+import { useTimeNow } from '../issue-time';
 import { useAgents } from '../store/agents';
 import { QuestionCard } from '../needs-you/NeedsYouView';
 import { useNeedsYou } from '../store/needs-you';
@@ -16,15 +16,17 @@ import { PermissionPrompt } from './PermissionPrompt';
 import { TerminalView } from './TerminalView';
 import { ToolCard } from './ToolCard';
 import { Markdown } from './Markdown';
-import { archiveAgent, freshSession } from './agent-actions';
-import { switchDevServer } from '../rooms/RunningPanel';
 import { Report, summaryLine } from './report';
 import { senderLabel } from '../../shared/senders';
 import { noteText } from '../../shared/notes';
 import { useShallow } from 'zustand/react/shallow';
 import { sendKey } from './composer-keys';
 import { decisionDraftKey, useDrafts } from '../store/drafts';
-import { BUSY_STATUSES, ENGINE_LABEL, PERMISSION_LABEL, STATUS_LABEL } from '../status';
+import { BUSY_STATUSES } from '../status';
+import { Icon } from '../icons';
+import { ChatHeader } from './ChatHeader';
+import { nameClass } from './names';
+import { TranscriptRow, useTranscriptMeta } from './transcript';
 
 const NO_MESSAGES: ChatMessage[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
@@ -56,7 +58,9 @@ const Message = memo(function Message({
   asks?: Array<string | null>;
   answers?: string;
 }) {
-  const room = m.body.type === 'assistant' ? m.body.roomId : undefined;
+  // A string or undefined, so the message re-renders only when its report's room changes.
+  const fromRoom = useAgents((s) => reportRoom(m.body, s.agents));
+  const room = m.body.type === 'assistant' ? m.body.roomId : fromRoom;
   if (m.body.type === 'user' && !m.body.from && m.body.answering) {
     return (
       <div className="msg-answer">
@@ -66,13 +70,69 @@ const Message = memo(function Message({
     );
   }
   if (!about?.length && !asks?.length && !room) return <MessageBody m={m} jumpable />;
+  // A report on its room's tab has its sender's name beside the tab.
+  const nameBeside = Boolean(fromRoom);
   return (
     <div className="msg-about" data-msg={m.id}>
-      <RoomChips room={room} latest={about} asks={asks} />
-      <MessageBody m={m} />
+      <RoomChips
+        room={room}
+        latest={about}
+        asks={asks}
+        sender={nameBeside ? <Sender b={m.body} /> : undefined}
+      />
+      <MessageBody m={m} nameBeside={nameBeside} />
     </div>
   );
 });
+
+/** Who sent a report, as its name line reads, and the colour for them. */
+function useSender(b: ChatMessage['body']): { label: string; nameClass: string | undefined } {
+  // Only messages labelled with rooms follow them, so a room change doesn't re-render every message.
+  const rooms = useRooms((s) =>
+    b.type === 'user' && (b.fromAgentIds?.length || b.fromRoomIds?.length) ? s.rooms : NO_ROOMS,
+  );
+  // A string, so a message re-renders only when its own label changes, not on every agent's status.
+  const label = useAgents((s) => {
+    if (b.type !== 'user' || !b.from) return '';
+    // Its room is on its tab instead, so the name line leaves it out.
+    const tabbed = reportRoom(b, s.agents) !== undefined;
+    return senderLabel(
+      b.from,
+      b.fromAgentIds,
+      s.agents,
+      tabbed ? NO_ROOMS : rooms,
+      tabbed ? undefined : b.fromRoomIds,
+    );
+  });
+  // The app's own notices get no colour, even about a worker; the majordomo's
+  // messages carry no ids, so only its name tells them apart.
+  const nameRole = useAgents((s) => {
+    if (b.type !== 'user' || !b.from || b.from === APP_SENDER) return null;
+    if (b.fromAgentIds?.length) return 'worker';
+    return s.agents.some((a) => a.role === 'lead' && a.name === b.from) ? 'lead' : null;
+  });
+  return { label, nameClass: nameClass(nameRole) };
+}
+
+/** The sender's name beside its report's tab. */
+function Sender({ b }: { b: ChatMessage['body'] }) {
+  const { label, nameClass } = useSender(b);
+  return <span className={`tab-aside tab-name ${nameClass ?? ''}`}>{label}</span>;
+}
+
+/**
+ * The one room a report is from, which goes on its file tab as the majordomo's
+ * rooms do, rather than in its name line. None when it's from several rooms or none.
+ */
+function reportRoom(b: ChatMessage['body'], agents: Agent[]): string | undefined {
+  if (b.type !== 'user' || !b.from) return undefined;
+  // As senderLabel reads them: the agents' rooms when it names agents, else the rooms it names.
+  const ids = b.fromAgentIds?.length
+    ? b.fromAgentIds.map((id) => agents.find((a) => a.id === id)?.roomId ?? null)
+    : (b.fromRoomIds ?? []);
+  const one = new Set(ids);
+  return one.size === 1 ? ([...one][0] ?? undefined) : undefined;
+}
 
 /** A decision's question, with its room as named now (else as it was). */
 function decisionLine(d: Pick<Decision, 'question' | 'room'>, rooms: Room[]): string {
@@ -80,31 +140,36 @@ function decisionLine(d: Pick<Decision, 'question' | 'room'>, rooms: Room[]): st
   return `${d.question} · ${rooms.find((r) => r.id === d.room!.id)?.name ?? d.room.name}`;
 }
 
-/** `jumpable`: it holds the message's id, for the chat to scroll to it (focusMessage). */
-function MessageBody({ m, jumpable }: { m: ChatMessage; jumpable?: boolean }) {
+/**
+ * `jumpable`: it holds the message's id, for the chat to scroll to it (focusMessage).
+ * `nameBeside`: its sender's name is beside its tab, so not in it.
+ */
+function MessageBody({
+  m,
+  jumpable,
+  nameBeside,
+}: {
+  m: ChatMessage;
+  jumpable?: boolean;
+  nameBeside?: boolean;
+}) {
   const jump = jumpable ? m.id : undefined;
   const b = m.body;
   const select = useAgents((s) => s.select);
   const linked = useAgents((s) =>
     b.type === 'note' && b.agentId ? s.agents.find((a) => a.id === b.agentId) : undefined,
   );
-  // Only messages labelled with rooms follow them, so a room change doesn't re-render every message.
-  const rooms = useRooms((s) =>
-    b.type === 'user' && (b.fromAgentIds?.length || b.fromRoomIds?.length) ? s.rooms : NO_ROOMS,
-  );
-  // A string, so a message re-renders only when its own label changes, not on every agent's status.
-  const label = useAgents((s) =>
-    b.type === 'user' && b.from ? senderLabel(b.from, b.fromAgentIds, s.agents, rooms, b.fromRoomIds) : '',
-  );
+  const sender = useSender(b);
+  const from = nameBeside ? undefined : sender.label;
   switch (b.type) {
     case 'user':
       if (b.from)
         return jump ? (
           <div data-msg={jump}>
-            <Report from={label} text={b.text} />
+            <Report from={from} text={b.text} nameClass={sender.nameClass} />
           </div>
         ) : (
-          <Report from={label} text={b.text} />
+          <Report from={from} text={b.text} nameClass={sender.nameClass} />
         );
       return (
         <div className="msg msg-user">
@@ -203,8 +268,9 @@ export function ChatView({ agent }: { agent: Agent }) {
   }, [roomMessages]);
   const asking = useMemo(() => {
     const by = new Map<string, Array<string | null>>();
+    // An answered decision waits on the majordomo now, so its message no longer asks.
     for (const i of allWaiting)
-      if (i.kind === 'decision' && i.agentId === agent.id && i.messageId)
+      if (i.kind === 'decision' && i.agentId === agent.id && i.messageId && !i.answeredAt)
         by.set(i.messageId, [...(by.get(i.messageId) ?? []), i.room?.id ?? null]);
     return by;
   }, [allWaiting, agent.id]);
@@ -234,6 +300,12 @@ export function ChatView({ agent }: { agent: Agent }) {
   useEffect(() => {
     lookUp(answered.filter((id) => !openDecisions.has(id)));
   }, [answered, openDecisions, lookUp]);
+  // The messages that asked the decisions answered here, open or since closed.
+  const answeredMessages = useMemo(
+    () => new Set(answered.flatMap((id) => (openDecisions.get(id) ?? asked[id])?.messageId ?? [])),
+    [answered, openDecisions, asked],
+  );
+  const rows = useTranscriptMeta(messages, queued, asking, answeredMessages);
   const focus = useView((s) => (isLead ? s.focusMessage : null));
   const loaded = useChat((s) => Boolean(s.loaded[agent.id]));
   const scroller = useRef<HTMLDivElement>(null);
@@ -361,149 +433,18 @@ export function ChatView({ agent }: { agent: Agent }) {
 
   return (
     <section className="chat">
-      <header className="chat-header">
-        <div>
-          <h2>{agent.name}</h2>
-          <div className="chat-sub">
-            {isLead ? 'Hands your goals to the agents and reports back' : (room?.name ?? 'Unknown room')}
-            {agent.engine !== 'claude' && (
-              <>
-                {' · '}
-                <span className="engine-tag">{ENGINE_LABEL[agent.engine]}</span>
-              </>
-            )}
-            {agent.branch && (
-              <>
-                {' · '}
-                <code className="branch" title={agent.worktreePath ?? undefined}>
-                  {agent.branch}
-                </code>
-              </>
-            )}
-            {agent.repoWorktrees.length > 0 && (
-              <>
-                {' · '}
-                <span
-                  title={agent.repoWorktrees.map((w) => `${w.path}\n  a worktree of ${w.repo}`).join('\n')}
-                >
-                  {agent.repoWorktrees.length} repo{' '}
-                  {agent.repoWorktrees.length === 1 ? 'worktree' : 'worktrees'}
-                </span>
-              </>
-            )}
-            {' · '}
-            <span className={`status status-${agent.status}`}>
-              {terminal ? 'In the terminal' : STATUS_LABEL[agent.status]}
-            </span>
-          </div>
-        </div>
-        <div className="chat-actions">
-          <select
-            className="mode-select"
-            aria-label="Permissions"
-            title="How it asks before using tools"
-            value={agent.permissionMode}
-            onChange={(e) =>
-              void attempt(() =>
-                estate.invoke('agents.setPermissionMode', {
-                  id: agent.id,
-                  mode: e.target.value as PermissionMode,
-                }),
-              )
-            }
-          >
-            {(Object.keys(PERMISSION_LABEL) as PermissionMode[]).map((m) => (
-              <option key={m} value={m}>
-                {PERMISSION_LABEL[m]}
-              </option>
-            ))}
-          </select>
-          {busy && !terminal && (
-            <button
-              className="btn"
-              onClick={() => void attempt(() => estate.invoke('agents.interrupt', { id: agent.id }))}
-            >
-              Interrupt
-            </button>
-          )}
-          {isLead && (
-            <button
-              className="btn"
-              onClick={() => void freshSession(agent)}
-              disabled={busy || queued.length > 0}
-              title={
-                busy || queued.length > 0
-                  ? 'Wait for it to finish replying (and its queue to empty), or interrupt it'
-                  : 'Start it on a fresh session, with a summary of the work under way'
-              }
-            >
-              New session
-            </button>
-          )}
-          {!isLead && agent.worktreePath && !devServer && (
-            <button
-              className="btn"
-              onClick={() => void switchDevServer(agent.id)}
-              title={`Run the room's dev server from ${agent.name}'s worktree, on the room's port`}
-            >
-              Start dev server
-            </button>
-          )}
-          {!isLead && (
-            <button
-              className="btn"
-              onClick={() => void archiveAgent(agent)}
-              disabled={Boolean(terminal) || busy}
-              title={busy ? 'Wait for it to finish, or interrupt it, to archive it' : undefined}
-            >
-              Archive
-            </button>
-          )}
-        </div>
-      </header>
-
-      {issue && (
-        <div className="issue-bar">
-          <span className="issue-bar-label">On</span>
-          <IssueLink issue={issue} />
-          {issueTime && (
-            <span className="issue-bar-time" title="Time kept for this issue, not yet logged">
-              {issueTime.growing ? '● ' : ''}
-              {formatMs(issueMs(issueTime, Math.max(now, issueTime.asOf)))}
-            </span>
-          )}
-        </div>
-      )}
-
-      <nav className="tabs" role="tablist" hidden={isLead}>
-        <button
-          role="tab"
-          aria-selected={tab === 'chat'}
-          className={tab === 'chat' ? 'on' : ''}
-          onClick={() => setTab('chat')}
-        >
-          Chat
-        </button>
-        <button
-          role="tab"
-          aria-selected={tab === 'terminal'}
-          className={tab === 'terminal' ? 'on' : ''}
-          onClick={() => setTab('terminal')}
-        >
-          Terminal{terminal ? ' ●' : ''}
-        </button>
-        {terminal && (
-          <button
-            className="btn small tab-action"
-            onClick={() => {
-              void attempt(() => estate.invoke('terminal.close', { id: terminal.id }));
-              setTab('chat');
-            }}
-          >
-            Close terminal
-          </button>
-        )}
-      </nav>
+      <ChatHeader
+        agent={agent}
+        room={room}
+        issue={issue}
+        issueTime={issueTime}
+        now={now}
+        tab={tab}
+        setTab={setTab}
+        terminal={terminal}
+        queued={queued.length}
+        devServer={devServer}
+      />
 
       {tab === 'terminal' && <TerminalView agent={agent} />}
       {tab === 'chat' && terminal && (
@@ -542,16 +483,17 @@ export function ChatView({ agent }: { agent: Agent }) {
               )}
             </div>
           )}
-          {messages.map((m) => (
-            <Message
-              key={m.id}
-              m={m}
-              about={aboutRooms.get(m.id)}
-              asks={asking.get(m.id)}
-              answers={
-                m.body.type === 'user' && m.body.answering ? answering.get(m.body.answering) : undefined
-              }
-            />
+          {rows.map(({ message: m, meta }) => (
+            <TranscriptRow key={m.id} meta={meta}>
+              <Message
+                m={m}
+                about={aboutRooms.get(m.id)}
+                asks={asking.get(m.id)}
+                answers={
+                  m.body.type === 'user' && m.body.answering ? answering.get(m.body.answering) : undefined
+                }
+              />
+            </TranscriptRow>
           ))}
           {streaming && (
             <div className="msg msg-assistant msg-streaming">
@@ -626,7 +568,7 @@ ${d}`
                     })
                   }
                 >
-                  ×
+                  <Icon name="close" />
                 </button>
               )}
             </div>
@@ -640,11 +582,7 @@ ${d}`
           ref={input}
           value={draft}
           placeholder={
-            replying && isLead
-              ? 'It’s replying: Enter queues your message, Ctrl+Enter stops the reply and sends it now (Shift+Enter for a new line)'
-              : replying
-                ? 'Steer it while it works… (Enter to send, Shift+Enter for a new line)'
-                : `Message ${agent.name}… (Enter to send, Shift+Enter for a new line)`
+            replying && isLead ? 'Replying: Enter queues · Ctrl+Enter sends now' : `Message ${agent.name}…`
           }
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
@@ -659,7 +597,7 @@ ${d}`
               void send(how === 'now');
             }
           }}
-          rows={3}
+          rows={1}
         />
         <button className="btn primary" onClick={() => void send()} disabled={!draft.trim()}>
           Send

@@ -9,7 +9,7 @@ import { ENGINE_LABEL } from './status';
 const ORDER: UsageLimit['window'][] = ['weekly', '5-hour'];
 
 /** A limit from an earlier report whose window has since reset says nothing about now. */
-function current(l: EngineLogin, w: UsageLimit['window'], now: number): UsageLimit | undefined {
+export function current(l: EngineLogin, w: UsageLimit['window'], now: number): UsageLimit | undefined {
   const limit = l.limits?.find((x) => x.window === w);
   return limit && !(limit.resetsAt && limit.resetsAt <= now) ? limit : undefined;
 }
@@ -35,20 +35,6 @@ export function resetClock(at: number, locale?: string): string {
     return !(p > hour && i === p - 1 && x.type === 'literal' && !x.value.trim());
   });
   return kept.map((x) => (x.type === 'dayPeriod' ? x.value.toLocaleLowerCase(locale) : x.value)).join('');
-}
-
-/**
- * The engine's entry in the bar: "Claude 40% ↻3:40pm", the 5-hour limit (the
- * tooltip and the label name it); just "Claude" with no current 5-hour limit
- * (none reported yet, or its window has reset); "Claude: error".
- */
-export function loginEntry(l: EngineLogin, now: number, locale?: string): string {
-  const name = ENGINE_LABEL[l.engine];
-  if (!l.ok) return `${name}: error`;
-  const limit = current(l, '5-hour', now);
-  if (!limit) return name;
-  const reset = limit.resetsAt ? ` ↻${resetClock(limit.resetsAt, locale)}` : '';
-  return `${name} ${limit.leftPercent}%${reset}`;
 }
 
 /** The entry spelled out for screen readers, which don't read the tooltip reliably. */

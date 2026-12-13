@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { midnight } from '../shared/days';
+import { onMidnight } from '../shared/days';
 import { TOKEN_USE_KEEP_DAYS, type TokenReport, type TokenTotals } from '../shared/models';
 import { attempt } from './store/app';
 import { estate } from './estate';
@@ -79,22 +79,11 @@ export function TokenUse() {
     const off = estate.onEvent((e) => {
       if (e.type === 'agent-event' && e.event.kind === 'tokens') load();
     });
-    let timer: ReturnType<typeof setTimeout>;
-    const atMidnight = () => {
-      const now = Date.now();
-      timer = setTimeout(
-        () => {
-          load();
-          atMidnight();
-        },
-        midnight(now, 1) - now,
-      );
-    };
-    atMidnight();
+    const stop = onMidnight(load);
     return () => {
       current = false;
       off();
-      clearTimeout(timer);
+      stop();
     };
   }, []);
 

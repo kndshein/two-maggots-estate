@@ -1,9 +1,8 @@
-// The Needs-you panel: everything waiting on the person, oldest first.
+// The Needs-you panel: everything waiting on the person, in a box per room, oldest first.
 // Permission prompts here work the same as in chat.
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { agentWorktrees, type NeedsYouItem } from '../../shared/models';
-import { inDoNotDisturb } from '../../shared/settings';
+import { agentWorktrees, type Agent, type NeedsYouItem } from '../../shared/models';
 import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
 import { QuestionForm } from '../chat/QuestionForm';
@@ -11,13 +10,14 @@ import { archiveAgent } from '../chat/agent-actions';
 import { estate } from '../estate';
 import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
-import { useNeedsYou } from '../store/needs-you';
+import { awaitsMajordomo, useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { decisionDraftKey, useDrafts } from '../store/drafts';
 import { summaryLine } from '../chat/report';
-import { useSettings } from '../store/settings';
-import { useView } from '../store/view';
+import { saveSetting, useSettings } from '../store/settings';
 import { showInChat } from '../rooms/RoomMessage';
+import { NamePill } from '../rooms/AgentPill';
+import { groupByRoom, groupRoom, needsYouOrder } from './grouping';
 import { crewAgents } from './crew';
 import { sendKey } from '../chat/composer-keys';
 
@@ -33,24 +33,20 @@ export function QuestionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'qu
   );
 }
 
-/** Do-not-disturb is set in Settings: here it only says whether it's on, and links there. */
-function DoNotDisturbStatus() {
+/** Do-not-disturb as a switch, as every on/off in the app is; its hours are set in Settings. */
+function DoNotDisturbSwitch() {
   const dnd = useSettings((s) => s.settings?.['notify.dnd']);
-  const show = useView((s) => s.show);
-  // Checked again each minute, so "on now" follows the clock.
-  const [now, setNow] = useState(() => new Date());
-  useEffect(() => {
-    const t = setInterval(() => setNow(new Date()), 60_000);
-    return () => clearInterval(t);
-  }, []);
   if (!dnd) return null;
-  const text = dnd.enabled
-    ? `Do not disturb ${dnd.start}–${dnd.end}${inDoNotDisturb(dnd, now) ? ' (on now)' : ''}`
-    : 'Do not disturb: off';
   return (
-    <button className="link dnd-status" title="Change it in Settings" onClick={() => show('settings')}>
-      {text}
-    </button>
+    <label className="switch-row dnd-status" title={`${dnd.start}–${dnd.end}. Change the hours in Settings.`}>
+      <input
+        type="checkbox"
+        role="switch"
+        checked={dnd.enabled}
+        onChange={(e) => void saveSetting('notify.dnd', { ...dnd, enabled: e.target.checked })}
+      />
+      Do not disturb
+    </label>
   );
 }
 
@@ -95,7 +91,7 @@ function CrewCard({ item }: { item: Extract<NeedsYouItem, { kind: 'crew' }> }) {
             : 'Their worktrees are removed; their branches, commits and chats are kept.'}
       </p>
       <div className="ny-actions">
-        <button className="btn small" disabled={busy} onClick={() => void archiveAll()}>
+        <button className="btn small" data-intent="danger" disabled={busy} onClick={() => void archiveAll()}>
           Archive {one ? 'it' : 'them'}
         </button>
         <button
@@ -204,25 +200,29 @@ function DecisionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'decision'
   );
 }
 
+/** The room an item is about: a decision names its own (the majordomo has none); else its agent's. */
+const itemRoomId = (item: NeedsYouItem, agent: Agent | undefined): string | null | undefined =>
+  item.kind === 'decision' ? item.room?.id : agent?.roomId;
+
 /** One item, as the Needs-you panel and a room's page show it. */
 export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
   const agent = useAgents((s) => s.agents.find((a) => a.id === item.agentId));
-  // A decision names its own room (the majordomo has none), as it is now if it's still there.
-  const roomId = item.kind === 'decision' ? item.room?.id : agent?.roomId;
+  // As the room is now, if it's still there.
+  const roomId = itemRoomId(item, agent);
   const room = useRooms((s) => s.rooms.find((r) => r.id === roomId));
   const select = useAgents((s) => s.select);
   const name = agent?.name ?? 'An agent';
+  // Greyed once answered, while it waits on the majordomo to close it.
+  const answered = awaitsMajordomo(item);
   return (
-    <li className={`ny-item ny-${item.kind}`}>
+    <li className={`ny-item ny-${item.kind}${answered ? ' answered' : ''}`}>
       <div className="ny-head">
-        <strong>{name}</strong>
+        {agent ? <NamePill agent={agent} /> : <strong>{name}</strong>}
         {room && <span className="ny-room">{room.name}</span>}
         <span className="ny-kind">
           {item.kind === 'permission' && item.questions ? KIND_LABEL.question : KIND_LABEL[item.kind]}
         </span>
-        <span className="ny-time">
-          {new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-        </span>
+        <span className="ny-time">{clock(item.createdAt)}</span>
       </div>
       {item.kind === 'permission' && <PermissionPrompt p={item} />}
       {item.kind === 'question' && <QuestionCard item={item} />}
@@ -252,6 +252,7 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
         {(item.kind === 'done' || item.kind === 'error' || item.kind === 'decision') && (
           <button
             className="link"
+            data-intent="danger"
             onClick={() => void attempt(() => estate.invoke('needsYou.dismiss', { id: item.id }))}
           >
             Dismiss
@@ -263,7 +264,7 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
 }
 
 export function NeedsYouView() {
-  const items = useNeedsYou((s) => s.items);
+  const items = needsYouOrder(useNeedsYou((s) => s.items));
   return (
     <section className="needs-you">
       <header className="chat-header">
@@ -273,7 +274,7 @@ export function NeedsYouView() {
             Prompts, questions, decisions to make, errors, finished work and agents to spare, oldest first
           </div>
         </div>
-        <DoNotDisturbStatus />
+        <DoNotDisturbSwitch />
       </header>
       {items.length === 0 ? (
         <div className="empty">
@@ -281,12 +282,43 @@ export function NeedsYouView() {
           <p className="hint">You'll get a notification when something does.</p>
         </div>
       ) : (
-        <ul className="ny-list">
-          {items.map((i) => (
-            <NeedsYouCard key={i.id} item={i} />
-          ))}
-        </ul>
+        <RoomGroups items={items} />
       )}
     </section>
+  );
+}
+
+/** A box per room, its items as rows inside it. */
+function RoomGroups({ items }: { items: NeedsYouItem[] }) {
+  const agents = useAgents((s) => s.agents);
+  const rooms = useRooms((s) => s.rooms);
+  const groups = groupByRoom(items, (i) =>
+    groupRoom(
+      i,
+      agents.find((a) => a.id === i.agentId),
+    ),
+  );
+  // A removed room goes by the name its item kept.
+  const groupName = (roomId: string | null, first: NeedsYouItem | undefined) =>
+    rooms.find((r) => r.id === roomId)?.name ??
+    (first?.kind === 'decision' || first?.kind === 'crew'
+      ? first.room?.name
+      : first?.kind === 'question'
+        ? first.rooms?.[0]?.name
+        : undefined) ??
+    'Not about a room';
+  return (
+    <ul className="ny-list ny-groups">
+      {groups.map((g) => (
+        <li key={g.roomId ?? ''} className="ny-group">
+          <h3>{groupName(g.roomId, g.items[0])}</h3>
+          <ul>
+            {g.items.map((i) => (
+              <NeedsYouCard key={i.id} item={i} />
+            ))}
+          </ul>
+        </li>
+      ))}
+    </ul>
   );
 }

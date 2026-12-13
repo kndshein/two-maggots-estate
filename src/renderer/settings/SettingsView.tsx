@@ -25,13 +25,30 @@ import { useRooms } from '../store/rooms';
 import { saveSetting, useSettings } from '../store/settings';
 import { canCheck, checkForUpdate, useRestartToUpdate } from '../update-actions';
 import type { UpdateStatus } from '../../shared/ipc';
+import { EDITORS, editorName } from '../../shared/editors';
 
-// One section per area. Later ones (theme, Lobby retention) go in the same list.
-function Section({ title, intro, children }: { title: string; intro?: ReactNode; children: ReactNode }) {
+/** The first sentence, with the rest a click away, so a section opens on its point. */
+function SectionIntro({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  // The first sentence ends at a stop before a capital, so "e.g. this" doesn't cut it short.
+  const cut = text.search(/[.:;] (?=[A-Z])/);
+  if (cut < 0) return <p className="settings-intro">{text}</p>;
+  return (
+    <p className="settings-intro">
+      {open ? `${text} ` : `${text.slice(0, cut + 1)} `}
+      <button className="link more-link" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? 'Less' : 'More'}
+      </button>
+    </p>
+  );
+}
+
+// One section per area. Later ones (Lobby retention) go in the same list.
+function Section({ title, intro, children }: { title: string; intro?: string; children: ReactNode }) {
   return (
     <section className="settings-section">
       <h3>{title}</h3>
-      {intro && <p className="settings-intro">{intro}</p>}
+      {intro && <SectionIntro text={intro} />}
       {children}
     </section>
   );
@@ -193,7 +210,7 @@ function TextField({
   label,
   value,
   placeholder,
-  check,
+  schema,
   note,
   save,
   wide,
@@ -202,7 +219,8 @@ function TextField({
   label: string;
   value: string | null;
   placeholder: string;
-  check?: (v: string) => string | null;
+  /** What the text must pass to save; its first issue shows in place of the note. */
+  schema?: z.ZodType;
   note: string;
   save: (value: string | null) => Promise<boolean>;
   wide?: boolean;
@@ -212,7 +230,8 @@ function TextField({
 
   const commit = () => {
     const next = draft.trim() || null;
-    const problem = next === null ? null : (check?.(next) ?? null);
+    const parsed = next === null ? undefined : schema?.safeParse(next);
+    const problem = parsed && !parsed.success ? (parsed.error.issues[0]?.message ?? 'Not valid.') : null;
     setError(problem);
     if (problem || next === value) return;
     void save(next).then((saved) => saved || setDraft(value ?? ''));
@@ -286,10 +305,7 @@ function RoomDevServer({ room }: { room: Room }) {
         label="Node"
         value={node}
         placeholder={setup?.node ?? ''}
-        check={(v) => {
-          const r = nodePin.safeParse(v);
-          return r.success ? null : (r.error.issues[0]?.message ?? 'Not a Node version.');
-        }}
+        schema={nodePin}
         note={setup?.nodeWhy ?? ''}
         save={(v) => saveDev(room, { node: v })}
       />
@@ -316,7 +332,6 @@ function NewAgentMode({ value }: { value: PermissionMode }) {
       <label htmlFor="agents.permissionMode">{def.label}</label>
       <select
         id="agents.permissionMode"
-        className="mode-select"
         value={value}
         onChange={(e) => void saveSetting('agents.permissionMode', e.target.value as PermissionMode)}
       >
@@ -355,7 +370,6 @@ function MajordomoModelAndEffort({ settings }: { settings: Settings }) {
         <label htmlFor="majordomo.model">Model</label>
         <select
           id="majordomo.model"
-          className="mode-select"
           value={settings['majordomo.model']}
           onChange={(e) => void saveSetting('majordomo.model', e.target.value as MajordomoModel)}
         >
@@ -370,7 +384,6 @@ function MajordomoModelAndEffort({ settings }: { settings: Settings }) {
         <label htmlFor="majordomo.effort">Effort</label>
         <select
           id="majordomo.effort"
-          className="mode-select"
           value={settings['majordomo.effort']}
           onChange={(e) => void saveSetting('majordomo.effort', e.target.value as 'default' | EffortLevel)}
         >
@@ -396,6 +409,90 @@ function AutoStartQueued({ value }: { value: boolean }) {
       />
       <label htmlFor="rooms.autoStartQueued">{SETTINGS['rooms.autoStartQueued'].label}</label>
     </div>
+  );
+}
+
+function DarkTheme({ value }: { value: boolean }) {
+  return (
+    <div className="settings-row">
+      <input
+        id="appearance.dark"
+        type="checkbox"
+        checked={value}
+        onChange={(e) => void saveSetting('appearance.dark', e.target.checked)}
+      />
+      <label htmlFor="appearance.dark">{SETTINGS['appearance.dark'].label}</label>
+      <span className="settings-note">Flexoki’s dark colours; off is its light ones.</span>
+    </div>
+  );
+}
+
+const OTHER_EDITOR = '';
+
+/** One of the editors the app knows, or any command, with which of the known ones are installed. */
+function CodeEditor({ value }: { value: string }) {
+  const [found, setFound] = useState<string[] | null>(null);
+  const isKnown = (command: string) => EDITORS.some((e) => e.command === command);
+  const known = isKnown(value);
+  // Chosen "Another" before typing one: the box shows though the setting is still a known editor.
+  const [other, setOther] = useState(!known);
+  // A new value set elsewhere decides it again. Typing a known one in the box selects it (in save
+  // below, as typing the editor already set doesn't change the value).
+  const [shown, setShown] = useState(value);
+  if (value !== shown) {
+    setShown(value);
+    setOther(!known);
+  }
+  useEffect(() => {
+    void attempt(() => estate.invoke('system.editors', {})).then((f) => setFound(f ?? []));
+  }, []);
+
+  const foundNote =
+    found === null
+      ? 'Looking for editors on this computer…'
+      : found.length > 0
+        ? `Found on this computer: ${found.map(editorName).join(', ')}.`
+        : 'None of these found on this computer.';
+  return (
+    <>
+      <div className="settings-row">
+        <label htmlFor="rooms.editor">{SETTINGS['rooms.editor'].label}</label>
+        <select
+          id="rooms.editor"
+          value={other ? OTHER_EDITOR : value}
+          onChange={(e) => {
+            const next = e.target.value;
+            setOther(next === OTHER_EDITOR);
+            if (next !== OTHER_EDITOR) void saveSetting('rooms.editor', next);
+          }}
+        >
+          {EDITORS.map((e) => (
+            <option key={e.command} value={e.command}>
+              {e.name}
+            </option>
+          ))}
+          <option value={OTHER_EDITOR}>Another (a command)</option>
+        </select>
+        <span className="settings-note">{foundNote}</span>
+      </div>
+      {other && (
+        <TextField
+          key={value}
+          id="rooms.editor.command"
+          label="Command"
+          value={known ? null : value}
+          placeholder="e.g. subl, or the editor’s full path"
+          schema={SETTINGS['rooms.editor'].schema}
+          note="Run with the room’s folder after it."
+          save={(v) => {
+            if (v === null) return Promise.resolve(false);
+            if (isKnown(v)) setOther(false);
+            return saveSetting('rooms.editor', v);
+          }}
+          wide
+        />
+      )}
+    </>
   );
 }
 
@@ -500,6 +597,15 @@ function Updates() {
 function Sections({ settings }: { settings: Settings }) {
   return (
     <>
+      <Section title="Appearance">
+        <DarkTheme value={settings['appearance.dark']} />
+      </Section>
+      <Section
+        title="Opening rooms"
+        intro="The editor a room card’s code button opens the room’s folder in. Explorer’s button always opens File Explorer."
+      >
+        <CodeEditor value={settings['rooms.editor']} />
+      </Section>
       <Section
         title="Engines"
         intro="How many turns each engine runs at once, and how many tasks the Majordomo can have out on it. More wait in a queue. Raising a cap starts queued turns straight away; lowering it doesn't stop work under way."

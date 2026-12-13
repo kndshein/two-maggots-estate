@@ -13,6 +13,8 @@ interface ViewState {
   /** The add-room dialog, or the add-agent form for a room. */
   adding: { kind: 'room' } | { kind: 'agent'; roomId: string } | null;
   palette: boolean;
+  /** The sidebar collapsed to its strip (Ctrl+B). */
+  collapsed: boolean;
   /** A message the chat scrolls to as it shows (from a room's page), then clears. */
   focusMessage: string | null;
   setFocusMessage(id: string | null): void;
@@ -20,6 +22,7 @@ interface ViewState {
   showRoom(roomId: string): void;
   add(adding: ViewState['adding']): void;
   setPalette(open: boolean): void;
+  setCollapsed(collapsed: boolean): void;
 }
 
 export const useView = create<ViewState>((set) => ({
@@ -27,10 +30,12 @@ export const useView = create<ViewState>((set) => ({
   roomId: null,
   adding: null,
   palette: false,
+  collapsed: false,
   focusMessage: null,
   setFocusMessage: (focusMessage) => set({ focusMessage }),
   show: (panel) => set({ panel, roomId: null }),
   showRoom: (roomId) => set({ panel: 'room', roomId }),
   add: (adding) => set({ adding }),
   setPalette: (palette) => set({ palette }),
+  setCollapsed: (collapsed) => set({ collapsed }),
 }));

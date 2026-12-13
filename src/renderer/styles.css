@@ -1,23 +1,62 @@
 :root {
-  --wood-dark: #2b1d14;
-  --wood: #3a2719;
-  --wood-light: #523826;
-  --plank: #6b4a30;
-  --paper: #f6ecd6;
-  --paper-dim: #ead9b8;
-  --ink: #3b2a1e;
-  --ink-soft: #7a634f;
-  --cream: #fff8e8;
-  --leaf: #6f9a4a;
-  --leaf-dark: #4f7333;
-  --berry: #b9493c;
-  --honey: #e0a73a;
-  --honey-tint: #fbe7bf;
-  --sky: #5b8db3;
-  --radius: 8px;
-  --font: 'Segoe UI', system-ui, -apple-system, sans-serif;
-  --mono: 'Cascadia Code', Consolas, ui-monospace, monospace;
   color-scheme: light;
+
+  /* Values from kepano/flexoki. The sidebar takes the dark scale (black, 950, 900, 800),
+     the pages the light one (paper, 50, 150, 600). Accents are the 600s, as Flexoki uses
+     on light backgrounds; the waiting yellow is the 400 so it reads as a fill. */
+  --wood-dark: #100f0f;
+  --wood: #1c1b1a;
+  --wood-light: #282726;
+  --plank: #403e3c;
+  --paper: #f2f0e5;
+  --paper-dim: #dad8ce;
+  --cream: #fffcf0;
+  --ink: #100f0f;
+  --ink-soft: #6f6e69;
+  --honey: #d0a215;
+  --honey-tint: #faeec6;
+  --honey-line: var(--honey);
+  --leaf: #66800b;
+  --leaf-dark: #536907;
+  --berry: #af3029;
+  --sky: #205ea6;
+  --lead: #5e409d;
+  --hover: #343331;
+
+  /* Colours by intent and the code background, set here so the dark theme can swap them.
+     Flexoki's red and green 50s on light pages. */
+  --go: #66800b;
+  --go-bg: #edeecf;
+  --danger: #af3029;
+  --danger-bg: #ffe1d5;
+  --neutral-bg: #e6e4d9;
+  --code-ink: #100f0f;
+  --code-bg: #e6e4d9;
+
+  --font: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --mono: 'Monaspace Argon', 'Cascadia Code', Consolas, ui-monospace, monospace;
+
+  /* A numbered spacing scale and four text sizes. */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+  --text-1: 12px;
+  --text-2: 13px;
+  --text-3: 14px;
+  --text-4: 16px;
+
+  --radius: 8px;
+  /* The bars' height, and the three control heights. */
+  --bar: 48px;
+  --control-sm: 24px;
+  --control-md: 28px;
+  --control-lg: 32px;
+  /* The file tab's height: 3px + a 16px line + 3px. */
+  --tab-h: 22px;
 }
 
 * {
@@ -36,6 +75,9 @@ body {
   font-size: 14px;
   color: var(--ink);
   background: var(--wood-dark);
+  /* ---------- The window's title bar ---------- */
+  display: flex;
+  flex-direction: column;
 }
 
 button {
@@ -75,8 +117,6 @@ code {
 
 .app {
   display: grid;
-  grid-template-columns: 280px 1fr;
-  grid-template-rows: 1fr auto;
   height: 100%;
   overflow: hidden;
 }
@@ -98,7 +138,6 @@ code {
   background: var(--cream);
   color: var(--ink);
   border-radius: 6px;
-  padding: 6px 12px;
 }
 
 .btn:hover:not(:disabled) {
@@ -116,7 +155,6 @@ code {
 }
 
 .btn.small {
-  padding: 3px 9px;
   font-size: 13px;
 }
 
@@ -157,7 +195,6 @@ code {
   grid-row: 1;
   background: var(--wood);
   color: var(--paper);
-  padding: 14px 12px;
   min-height: 0;
   overflow-y: auto;
   border-right: 3px solid var(--wood-dark);
@@ -166,12 +203,9 @@ code {
 .sidebar-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  margin-bottom: 14px;
 }
 
 .sidebar-head h1 {
-  font-size: 17px;
   margin: 0;
   letter-spacing: 0.3px;
 }
@@ -185,68 +219,10 @@ code {
   line-height: 1.5;
 }
 
-.room-list,
-.agent-list {
+.room-list {
   list-style: none;
   margin: 0;
   padding: 0;
-}
-
-.room {
-  background: var(--wood-light);
-  border-radius: var(--radius);
-  padding: 8px;
-  margin-bottom: 10px;
-}
-
-.room-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-
-.room-sign {
-  background: var(--plank);
-  border: 1px solid #845d3e;
-  border-radius: 4px;
-  padding: 2px 8px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 160px;
-}
-
-.room-kind {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  color: var(--paper-dim);
-  /* Takes what's left: it gives way before the room's name and count. */
-  flex: 1 1 0;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Issues in flight / the room's limit, and the work queued for space. */
-.room-load {
-  flex: none;
-  border: 1px solid rgb(255 255 255 / 0.18);
-  border-radius: 10px;
-  padding: 0 7px;
-  font-size: 11px;
-  color: var(--paper-dim);
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-.room-load.full {
-  color: var(--paper);
-}
-.room-load.over {
-  border-color: var(--berry);
 }
 
 .agent {
@@ -257,7 +233,6 @@ code {
   background: none;
   border: none;
   color: var(--paper);
-  padding: 6px 8px;
   border-radius: 6px;
   text-align: left;
 }
@@ -278,14 +253,7 @@ code {
 }
 
 .agent-status {
-  font-size: 12px;
   color: var(--paper-dim);
-}
-
-.add-agent {
-  color: var(--paper-dim);
-  margin: 4px 8px 2px;
-  font-size: 13px;
 }
 
 .new-agent {
@@ -316,7 +284,6 @@ code {
 }
 
 .engine-tag {
-  font-size: 11px;
   padding: 1px 6px;
   border-radius: 8px;
   background: rgb(120 170 220 / 0.25);
@@ -331,7 +298,6 @@ code {
 }
 
 .running-title {
-  font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.5px;
   color: var(--paper-dim);
@@ -402,19 +368,6 @@ code {
   color: var(--paper);
 }
 
-.running-row-logs {
-  margin: 6px 0 0;
-  max-height: 180px;
-  overflow: auto;
-  padding: 6px 8px;
-  font-size: 11px;
-  line-height: 1.4;
-  background: rgb(0 0 0 / 0.25);
-  border-radius: 4px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
 /* Status colours */
 
 .dot {
@@ -483,7 +436,6 @@ code {
   flex: 1;
   display: flex;
   flex-direction: column;
-  min-width: 0;
   /* Lets the transcript shrink, so the queue and the message box can't push the chat past the window. */
   min-height: 0;
   overflow: hidden;
@@ -493,18 +445,15 @@ code {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 20px;
   border-bottom: 1px solid var(--paper-dim);
   background: var(--cream);
 }
 
 .chat-header h2 {
   margin: 0;
-  font-size: 16px;
 }
 
 .chat-sub {
-  font-size: 13px;
   color: var(--ink-soft);
   margin-top: 2px;
 }
@@ -523,10 +472,8 @@ code {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 18px 20px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
 }
 
 /* Messages keep their height: the transcript scrolls instead of squashing them. */
@@ -565,7 +512,6 @@ code {
 .msg-assistant {
   background: var(--cream);
   border: 1px solid var(--paper-dim);
-  padding: 10px 14px;
   border-radius: 12px 12px 12px 2px;
 }
 
@@ -573,8 +519,6 @@ code {
 .msg-report {
   align-self: flex-start;
   background: var(--cream);
-  border: 1px solid var(--paper-dim);
-  border-left: 3px solid var(--honey);
   padding: 8px 12px;
   border-radius: var(--radius);
 }
@@ -748,8 +692,6 @@ code {
 /* Permission prompt */
 
 .permission {
-  border: 2px solid var(--honey);
-  background: #fff3d6;
   border-radius: var(--radius);
   padding: 10px 12px;
   max-width: min(760px, 100%);
@@ -772,9 +714,6 @@ code {
   max-height: 240px;
   overflow: auto;
   white-space: pre-wrap;
-  background: var(--cream);
-  padding: 6px 8px;
-  border-radius: 4px;
 }
 
 .permission-actions {
@@ -789,28 +728,17 @@ code {
   color: #fff;
 }
 
-.btn.deny {
-  border-color: var(--berry);
-  color: var(--berry);
-}
-
 /* Composer */
 
 .composer {
   position: relative;
   display: flex;
-  gap: 10px;
-  align-items: flex-end;
-  padding: 12px 20px 16px;
   border-top: 1px solid var(--paper-dim);
   background: var(--cream);
 }
 
 .composer textarea {
   flex: 1;
-  resize: vertical;
-  min-height: 60px;
-  max-height: 300px;
 }
 
 .esc-hint {
@@ -885,9 +813,6 @@ code {
 }
 
 .login-bad {
-  color: #fff;
-  background: var(--berry);
-  padding: 2px 8px;
   border-radius: 4px;
 }
 
@@ -898,7 +823,6 @@ code {
 /* Time per issue */
 
 .time-total {
-  font-size: 18px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1052,10 +976,6 @@ code {
   border-bottom-color: var(--honey);
 }
 
-.tabs .tab-action {
-  margin-left: auto;
-}
-
 .terminal {
   flex: 1;
   min-height: 0;
@@ -1071,16 +991,6 @@ code {
   background: var(--paper-dim);
   color: var(--ink);
   font-size: 13px;
-}
-
-.mode-select {
-  font: inherit;
-  font-size: 13px;
-  padding: 4px 6px;
-  border: 1px solid var(--plank);
-  border-radius: 6px;
-  background: var(--cream);
-  color: var(--ink);
 }
 
 .chat-actions {
@@ -1112,46 +1022,8 @@ code.branch {
   min-width: 0;
 }
 
-/* Majordomo */
-.majordomo-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 10px;
-}
-.agent.majordomo {
-  flex: 1;
-  min-width: 0;
-  background: var(--wood-light);
-  border: 1px solid var(--plank);
-  font-weight: 600;
-}
 .msg-note .link {
   font-size: inherit;
-}
-.agent.majordomo:hover {
-  background: var(--plank);
-}
-.agent.majordomo.selected {
-  background: var(--plank);
-  border-color: var(--honey);
-}
-
-/* Jumps to what waits on the person's decision, in the majordomo's chat (RoomWaiting). */
-.waiting-btn {
-  flex-shrink: 0;
-  font: inherit;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--ink);
-  background: var(--honey-tint);
-  border: 1px solid var(--honey);
-  border-radius: 10px;
-  padding: 0 8px;
-  cursor: pointer;
-}
-.waiting-btn:hover {
-  background: var(--honey);
 }
 
 /* Needs you */
@@ -1198,7 +1070,6 @@ code.branch {
   border: 1px solid #e3d3b3;
   border-left: 4px solid var(--honey);
   border-radius: var(--radius);
-  padding: 12px 14px;
 }
 .ny-item.ny-error {
   border-left-color: var(--berry);
@@ -1303,20 +1174,11 @@ code.branch {
   gap: 2px;
   text-align: left;
   max-width: 100%;
-  padding: 6px 10px;
   border: 1px solid var(--honey);
   border-radius: 6px;
-  background: #fff;
   color: var(--ink);
   font: inherit;
   cursor: pointer;
-}
-.question-option:hover:not(:disabled):not(.on) {
-  background: #fff3d6;
-}
-.question-option.on {
-  background: var(--honey);
-  border-color: #b98320;
 }
 .question-label {
   font-weight: 600;
@@ -1451,11 +1313,6 @@ code.branch {
 /* The majordomo's queue */
 
 .queue {
-  margin: 0 18px;
-  padding: 8px 12px;
-  border: 1px dashed var(--plank);
-  border-radius: var(--radius);
-  background: var(--cream);
   display: grid;
   /* Not wider than the box, so a one-line preview is cut short instead of widening it. */
   grid-template-columns: minmax(0, 1fr);
@@ -1501,7 +1358,6 @@ code.branch {
 .sidebar-head-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
   flex-shrink: 0;
 }
 .sidebar-head-actions .btn {
@@ -1519,16 +1375,11 @@ code.branch {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 20px 28px;
   color: var(--ink);
 }
 .settings-head {
   display: flex;
-  align-items: baseline;
   gap: 18px;
-}
-.settings-section {
-  max-width: 640px;
 }
 .settings-section h3 {
   margin: 22px 0 6px;
@@ -1538,7 +1389,6 @@ code.branch {
   color: var(--ink-soft);
 }
 .settings-intro {
-  margin: 0 0 10px;
   color: var(--ink-soft);
   font-size: 13px;
   line-height: 1.5;
@@ -1606,13 +1456,11 @@ code.branch {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 20px 28px;
   color: var(--ink);
 }
 
 .time-view-head {
   display: flex;
-  align-items: baseline;
   gap: 18px;
 }
 
@@ -1626,7 +1474,6 @@ code.branch {
 
 .time-view .muted {
   color: var(--ink-soft);
-  font-size: 13px;
 }
 
 .time-cards {
@@ -1719,15 +1566,10 @@ code.branch {
 }
 
 .palette input {
-  width: 100%;
-  box-sizing: border-box;
   border: none;
-  border-bottom: 1px solid var(--paper-dim);
   padding: 12px 14px;
   font: inherit;
-  font-size: 15px;
   background: transparent;
-  outline: none;
 }
 
 .palette ul {
@@ -1801,7 +1643,6 @@ code.branch {
   display: flex;
   gap: 8px;
   align-items: baseline;
-  padding: 6px 18px;
   font-size: 13px;
   border-bottom: 1px solid var(--paper-dim);
   background: var(--cream);
@@ -1809,10 +1650,6 @@ code.branch {
 
 .issue-bar a {
   color: var(--sky);
-}
-
-.issue-bar-label {
-  color: var(--ink-soft);
 }
 
 .issue-bar-time {
@@ -1863,25 +1700,14 @@ code.branch {
 .permission-note,
 .permission .muted {
   color: var(--ink-soft);
-  font-size: 12px;
 }
 
 .permission-note {
   margin: 4px 0 0;
+  font-size: 12px;
 }
 
 /* A room's page (ME-101) */
-.room-sign {
-  color: var(--paper);
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-}
-.room-sign:hover,
-.room-sign.selected {
-  background: #7d5839;
-  border-color: var(--paper-dim);
-}
 .room-page {
   flex: 1;
   display: flex;
@@ -1893,7 +1719,6 @@ code.branch {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px 24px 28px;
   color: var(--ink);
 }
 .rp-body h3 {
@@ -1905,7 +1730,6 @@ code.branch {
 }
 .rp-body .muted {
   color: var(--ink-soft);
-  font-size: 13px;
 }
 .rp-body a {
   color: var(--sky);
@@ -1960,7 +1784,6 @@ code.branch {
   overflow-wrap: anywhere;
 }
 .rp-meta {
-  font-size: 13px;
   color: var(--ink-soft);
 }
 .rp-prs {
@@ -1986,7 +1809,6 @@ code.branch {
 .msg-about {
   display: flex;
   flex-direction: column;
-  gap: 4px;
   max-width: min(760px, 100%);
   border-radius: 12px;
   transition: box-shadow 0.4s;
@@ -2019,12 +1841,10 @@ code.branch {
 }
 .room-chip {
   font: inherit;
-  font-size: 11px;
   font-weight: 600;
   color: var(--ink-soft);
   background: var(--cream);
   border: 1px solid var(--paper-dim);
-  border-radius: 10px;
   padding: 0 8px;
   cursor: pointer;
 }
@@ -2054,4 +1874,1978 @@ code.branch {
   border-radius: 10px;
   padding: 1px 8px;
   font-size: 12px;
+}
+
+/* ========== The compact layout (ME-93) ==========
+
+   These rules refine the ones above, and come after them so they win where the
+   specificity is equal. */
+
+/* ---------- Text sizes and spacing ---------- */
+
+.engine-tag,
+.running-title,
+.room-chip,
+.agent-status {
+  font-size: var(--text-1);
+}
+.chat-sub,
+.rp-meta,
+.muted {
+  font-size: var(--text-2);
+}
+.palette input {
+  outline: none;
+  border-bottom: 1px solid var(--paper-dim);
+  box-sizing: border-box;
+  width: 100%;
+  font-size: var(--text-3);
+}
+.sidebar-head h1,
+.time-total,
+.chat-header h2 {
+  font-size: var(--text-4);
+}
+.sidebar {
+  padding: var(--space-3) var(--space-2);
+}
+.sidebar-head {
+  margin-bottom: var(--space-3);
+}
+.agent {
+  padding: var(--space-1) var(--space-2);
+}
+.chat-header {
+  padding: var(--space-2) var(--space-4);
+}
+.transcript {
+  padding: var(--space-3) var(--space-4);
+  gap: var(--space-2);
+}
+.msg-assistant {
+  padding: var(--space-2) var(--space-3);
+}
+.composer {
+  padding: var(--space-2) var(--space-4) var(--space-3);
+  gap: var(--space-2);
+}
+.ny-list:not(.rp-waiting) {
+  padding: var(--space-3) var(--space-4);
+}
+.ny-item {
+  padding: var(--space-2) var(--space-3);
+}
+.rp-body,
+.time-view,
+.settings-view {
+  padding: var(--space-3) var(--space-4) var(--space-5);
+}
+
+/* ---------- Sidebar ---------- */
+
+/* ---------- The collapsed sidebar: a strip ---------- */
+.strip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 0 10px;
+  background: var(--wood);
+  border-right: 3px solid var(--wood-dark);
+  overflow-y: auto;
+}
+.strip-btn {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  background: none;
+  border: none;
+  border-radius: 6px;
+  color: var(--paper);
+  font-weight: 600;
+  cursor: pointer;
+}
+.strip-btn:hover,
+.strip-btn.on {
+  background: var(--wood-light);
+}
+.strip-lead .dot,
+.strip-btn .ny-count {
+  position: absolute;
+  right: 2px;
+  top: 2px;
+}
+.strip-rooms {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--wood-light);
+}
+.strip-end {
+  margin-top: auto;
+}
+
+/* ---------- Transcript rows ---------- */
+
+/* Stretched like the transcript's other children, so each message keeps its own width
+   and alignment (each sets its own align-self). */
+.msg-row {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.replied .msg-assistant,
+.replied .msg-report {
+  color: var(--ink-soft);
+  background: transparent;
+}
+.ny-item.answered {
+  opacity: 0.6;
+  border-left-color: var(--paper-dim);
+}
+
+/* ---------- Page headers ---------- */
+
+.agent-header {
+  gap: 12px;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.header-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  white-space: nowrap;
+}
+.header-details {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+.header-details > * {
+  flex: none;
+}
+/* The long branch name gives way first, so the issue stays readable. */
+.header-details .branch {
+  flex: 0 4 auto;
+  min-width: 4em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.agent-header .chat-actions {
+  flex: none;
+  align-items: center;
+}
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--paper-dim);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.seg button {
+  background: none;
+  border: none;
+  padding: 3px 10px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+.seg button.on {
+  background: var(--paper);
+  color: var(--ink);
+  font-weight: 600;
+}
+.seg .seg-close {
+  border-left: 1px solid var(--paper-dim);
+}
+.menu {
+  position: relative;
+}
+.menu-list {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 50;
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  background: var(--cream);
+  border: 1px solid var(--paper-dim);
+  border-radius: var(--radius);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.18);
+}
+.menu-list button {
+  text-align: left;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  padding: 6px 10px;
+  font: inherit;
+  color: var(--ink);
+  cursor: pointer;
+}
+.menu-list button:hover {
+  background: var(--paper);
+}
+.menu-list .menu-danger {
+  color: var(--berry);
+}
+.menu-info {
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--ink-soft);
+  border-top: 1px solid var(--paper-dim);
+  border-bottom: 1px solid var(--paper-dim);
+  margin: 2px 0;
+}
+
+/* The other pages: one row, the subtitle beside the title. */
+.chat-header {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.chat-header > div:has(> h2) {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.chat-header .chat-sub {
+  margin-top: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.time-view,
+.settings-view {
+  padding-top: 0;
+}
+.time-view-head h2,
+.settings-head h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.time-view-head,
+.settings-head {
+  border-bottom: 1px solid var(--paper-dim);
+  background: var(--cream);
+  padding: 8px 20px;
+  margin: 0 -28px 12px;
+  z-index: 2;
+  top: 0;
+  position: sticky;
+  margin-left: -16px;
+  margin-right: -16px;
+}
+
+/* ---------- Message box and replies ---------- */
+
+.composer {
+  align-items: flex-end;
+}
+.composer textarea {
+  field-sizing: content;
+  min-height: auto;
+  max-height: calc(8lh + 14px);
+  resize: none;
+}
+
+/* ---------- Room page and Needs you ---------- */
+
+/* No box inside the card's box, on Needs you or the room page's Waiting. */
+.ny-item .ny-message,
+.ny-item .permission,
+.ny-item .question,
+.rp-waiting .ny-item :is(.ny-message, .permission, .question) {
+  border: none;
+  background: none;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+/* ---------- Monaspace Argon for everything in mono ---------- */
+
+/* Bundled (OFL, fonts/monaspace-argon/OFL.txt), not from a CDN. */
+@font-face {
+  font-family: 'Monaspace Argon';
+  src: url('./fonts/monaspace-argon/MonaspaceArgon-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Monaspace Argon';
+  src: url('./fonts/monaspace-argon/MonaspaceArgon-Italic.woff2') format('woff2');
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Monaspace Argon';
+  src: url('./fonts/monaspace-argon/MonaspaceArgon-SemiBold.woff2') format('woff2');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Monaspace Argon';
+  src: url('./fonts/monaspace-argon/MonaspaceArgon-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+.app.collapsed {
+  grid-template-columns: 52px 1fr;
+}
+.room-nav .sidebar-head {
+  justify-content: flex-start;
+}
+.room-nav .sidebar-head h1 {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.burger {
+  flex: none;
+  width: 30px;
+  display: grid;
+  place-items: center;
+  background: none;
+  border: none;
+  border-radius: 6px;
+  color: var(--paper);
+  cursor: pointer;
+}
+.burger svg {
+  width: 16px;
+  height: 16px;
+}
+.burger:hover {
+  background: var(--wood-light);
+}
+.burger svg,
+.icon-btn svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+}
+
+.room-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 8px 8px 10px;
+  margin-bottom: 8px;
+  background: var(--wood-light);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.room-card:hover {
+  background: #5c4030;
+}
+.room-card.selected {
+  box-shadow: inset 0 0 0 1px var(--paper-dim);
+}
+/* The room waits on a decision: the whole card goes honey. */
+.room-card.waits {
+  background: var(--honey);
+  color: var(--ink);
+}
+.room-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.room-card-title {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.room-card .menu-list {
+  min-width: 160px;
+  cursor: default;
+}
+
+/* Agents, inline, as pills. */
+.pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 9px 2px 5px;
+  border-radius: 999px;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  overflow: hidden;
+}
+.pill img {
+  border-radius: 50%;
+}
+.pill-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.room-card-add {
+  color: inherit;
+  opacity: 0.75;
+  font-size: 12px;
+}
+
+/* The room's dev servers: the port, then logs and stop. */
+.server-line {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 12px;
+}
+.server-port {
+  padding: 0 4px 0 0;
+  background: none;
+  border: none;
+  color: inherit;
+  font-family: var(--mono);
+  font-size: 12px;
+  cursor: pointer;
+}
+.server-port:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.server-port:disabled {
+  cursor: default;
+}
+.server-port::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--leaf);
+  vertical-align: 1px;
+}
+.server-starting .server-port::before {
+  background: var(--sky);
+}
+.server-crashed .server-port::before {
+  background: var(--berry);
+}
+.server-state {
+  opacity: 0.7;
+  margin-right: auto;
+}
+.server-line > .server-port + .icon-btn {
+  margin-left: auto;
+}
+.icon-btn {
+  width: 22px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  color: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+}
+.icon-btn:hover,
+.icon-btn[aria-expanded='true'] {
+  opacity: 1;
+  background: rgb(255 255 255 / 0.12);
+}
+.icon-btn svg {
+  width: 13px;
+  height: 13px;
+}
+.server-logs {
+  margin: 4px 0 0;
+  max-height: 140px;
+  overflow: auto;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--wood-dark);
+  color: var(--paper-dim);
+  font: 11px/1.4 var(--mono);
+  white-space: pre-wrap;
+  cursor: text;
+}
+
+.load-count {
+  font-size: 12px;
+  opacity: 0.75;
+  font-variant-numeric: tabular-nums;
+}
+.waits .icon-btn:hover {
+  background: rgb(59 42 30 / 0.12);
+}
+.room-card form {
+  cursor: default;
+}
+
+/* Collapsed: a tile per room, its acronym. */
+.strip .strip-rooms {
+  align-items: center;
+  gap: 4px;
+}
+.room-acronym {
+  position: relative;
+  display: grid;
+  padding: 0;
+  background: var(--wood-light);
+  border: none;
+  border-radius: 6px;
+  color: var(--paper);
+  font: 600 12px var(--font);
+  cursor: pointer;
+}
+.room-acronym:hover {
+  background: #5c4030;
+}
+.room-acronym.on {
+  box-shadow: inset 0 0 0 1px var(--paper-dim);
+}
+.room-acronym.waits {
+  background: var(--honey);
+}
+
+/* ---------- A time beside every message ---------- */
+
+.msg-side {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: 0;
+  max-width: min(820px, 100%);
+}
+.msg-side > :first-child {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.msg-row.from-user > .msg-side {
+  align-self: flex-end;
+  flex-direction: row-reverse;
+}
+.msg-row.from-agent > .msg-side {
+  align-self: flex-start;
+}
+/* An answer's "Answering: …" line sits above it without widening it, so the time stays by the bubble. */
+.msg-side > .msg-answer {
+  position: relative;
+  padding-top: 20px;
+}
+.msg-side > .msg-answer > .msg-answer-to {
+  position: absolute;
+  top: 0;
+  right: 0;
+  max-width: 60vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.msg-side-time {
+  flex: none;
+  font-size: 11px;
+  color: var(--ink-soft);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+  /* Hidden, not removed, so the bubble doesn't shift when it shows. */
+  opacity: 0;
+}
+
+/* ---------- Chat: bubbles without borders; tool lines in mono, unboxed ---------- */
+
+.msg-assistant:not(.ny-message),
+.msg-report {
+  border: none;
+}
+.transcript .tool-card {
+  border: none;
+  background: none;
+}
+.transcript .tool-line {
+  padding: 2px 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+.transcript .tool-name {
+  color: var(--ink);
+}
+.transcript .tool-target,
+.transcript .tool-meta {
+  font-size: 12px;
+}
+
+/* ---------- Names: agents teal, the majordomo plum ---------- */
+
+/* Doubled class so these beat `.msg-report .from`'s own colour. */
+.name-lead.name-lead {
+  color: var(--lead);
+}
+/* The strip's majordomo tile. */
+.name-lead-bg {
+  background: var(--lead);
+}
+#root {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+}
+/* The window has no frame (titleBarStyle: 'hidden'): the app draws its own buttons at the top right,
+   in a bar as tall as the headers' above their 1px rule. */
+.window-btns {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  height: calc(var(--bar) - 1px);
+  padding-right: 8px;
+  app-region: no-drag;
+  user-select: none;
+  color: var(--ink);
+  font:
+    12px 'Segoe UI',
+    sans-serif;
+}
+.window-btns button {
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  cursor: default;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: var(--control-md);
+  font-size: 11px;
+}
+.window-btns button:hover {
+  background: rgb(0 0 0 / 0.06);
+}
+.window-btns .window-close:hover {
+  background: #c42b1c;
+  color: #fff;
+}
+/* The headers drag the window (they keep clear of its buttons below, in Every bar). */
+.chat-header,
+.time-view-head,
+.settings-head,
+.sidebar-head,
+.strip {
+  app-region: drag;
+}
+:is(.chat-header, .time-view-head, .settings-head, .sidebar-head, .strip)
+  :is(button, a, input, select, textarea, [role='tab'], .menu) {
+  app-region: no-drag;
+}
+
+/* ---------- Flexoki colours ---------- */
+/* Colours the rules above write out rather than take from a variable. */
+.rp-row {
+  border-color: var(--paper-dim);
+}
+.ny-item {
+  border-top-color: var(--paper-dim);
+  border-right-color: var(--paper-dim);
+  border-bottom-color: var(--paper-dim);
+}
+/* Apart from the hover's, so the rules that clear the prompt's box still win. */
+.permission {
+  background: var(--honey-tint);
+}
+.question-option:hover:not(:disabled):not(.on) {
+  background: var(--honey-tint);
+}
+.question-option {
+  background: var(--cream);
+}
+.question-option.on {
+  border-color: #ad8301;
+}
+.question-item + .question-item {
+  border-top-color: #eccb60;
+}
+.name-agent.name-agent {
+  color: #24837b;
+}
+:is(.room-card, .room-acronym):not(.waits):hover {
+  background: var(--hover);
+}
+
+/* ---------- Agent pills: white marks, solid colours, a ring while working ---------- */
+
+@property --spin {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+.pill {
+  border: 1.5px solid transparent;
+  background: rgb(255 255 255 / 0.08);
+  background-size: auto;
+}
+.pill:hover {
+  border-color: rgb(255 255 255 / 0.35);
+}
+.pill.selected {
+  border-color: transparent;
+  box-shadow: 0 0 0 1.5px var(--paper);
+}
+/* The coloured states set their own text colour, or on a waiting card the pill would
+   inherit dark text. */
+:is(.pill-waiting, .pill-error) {
+  color: #fffcf0;
+}
+/* The marks drawn in white, with no disc behind. */
+.pill img {
+  flex: none;
+  padding: 0;
+  background: none;
+  filter: brightness(0) invert(1);
+}
+/* Flexoki's 700s: white text reads on each (4.5:1 or better). */
+.pill-waiting {
+  background: #8e6b01;
+}
+.pill-error {
+  background: #942822;
+}
+@keyframes spin {
+  to {
+    --spin: 360deg;
+  }
+}
+/* With the ring still, a light green border under it keeps working apart from idle. */
+@media (prefers-reduced-motion: reduce) {
+  .pill-working {
+    border-color: #bec97e;
+  }
+}
+
+/* ---------- A room waiting on you: a dim, pastel yellow card ---------- */
+
+/* Yellow 200 mixed into the card, its name in yellow 100: still a dark card, so the
+   white marks and light text hold, and it no longer outshouts the rest. */
+:is(.room-card, .room-acronym).waits {
+  background: color-mix(in srgb, #eccb60 18%, var(--wood-light));
+  color: var(--paper);
+}
+:is(.room-card, .room-acronym).waits:hover {
+  background: color-mix(in srgb, #eccb60 26%, var(--wood-light));
+}
+.waits .room-card-title,
+.room-acronym.waits {
+  color: #f6e2a0;
+}
+
+/* ---------- The sidebar slides between full and its strip ---------- */
+
+.app {
+  grid-template-columns: 260px 1fr;
+  grid-template-rows: 1fr auto;
+  transition: grid-template-columns 0.2s ease;
+}
+/* While the column narrows or widens, each side keeps its own width and is clipped:
+   the full sidebar's contents don't reflow, and the strip's sit at the left. */
+:is(.room-nav, .strip) {
+  overflow-x: hidden;
+}
+.room-nav > * {
+  min-width: 233px;
+}
+.strip {
+  min-height: 0;
+  grid-row: 1;
+  grid-column: 1;
+  padding-right: calc(100% - 52px);
+}
+@media (prefers-reduced-motion: reduce) {
+  .app {
+    transition: none;
+  }
+}
+
+/* ---------- Three-letter acronyms ---------- */
+
+.room-acronym {
+  place-items: center;
+  height: 30px;
+  width: 40px;
+  font-size: 11px;
+  letter-spacing: 0.4px;
+}
+
+/* ---------- A message's time shows while it's hovered ---------- */
+.msg-row:is(:hover, :focus-within) .msg-side-time {
+  opacity: 1;
+}
+
+/* ---------- Needs you: a box per room, rows inside ---------- */
+
+.ny-groups {
+  gap: 12px;
+}
+.ny-group > h3 {
+  margin: 0;
+}
+.ny-group > ul {
+  margin: 0;
+}
+.ny-group .ny-item {
+  background: none;
+  border: none;
+  border-radius: 0;
+  padding: 10px 0 12px;
+}
+.ny-group .ny-item + .ny-item {
+  border-top: 1px solid var(--paper-dim);
+}
+/* The box names the room, so the rows don't. */
+.ny-group .ny-room {
+  display: none;
+}
+
+/* ---------- The room page: every section and row alike ---------- */
+.rp-body > h3:first-of-type {
+  margin-top: 16px;
+}
+.rp-waiting {
+  gap: 8px;
+}
+
+/* ---------- Worker chat: the ⋯ without a border ---------- */
+
+.chat-header .menu-btn {
+  border-color: transparent;
+  background: none;
+  font-size: 16px;
+  line-height: 1;
+}
+.chat-header .menu-btn:is(:hover, [aria-expanded='true']) {
+  background: rgb(0 0 0 / 0.06);
+}
+
+/* ---------- Chat bubbles: more room, the text centred by eye ---------- */
+
+/* Segoe UI sits low in its line: with even padding the lowercase reads about 1.5px
+   below centre. A pixel more under than over, and wider sides to match. */
+:is(.msg-user, .msg-assistant:not(.ny-message), .msg-report) {
+  padding: 9px 14px 11px;
+}
+
+/* ---------- A crown before the majordomo's name ---------- */
+
+.name-lead::before,
+.crown {
+  content: '';
+  display: inline-block;
+  width: 0.95em;
+  height: 0.95em;
+  margin-right: 0.3em;
+  vertical-align: -0.08em;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1.5 4.5 5 8l3-5.5L11 8l3.5-3.5-1.2 8.5H2.7z'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+/* In the name's colour, unless a status class colours it (the header's crown). */
+.name-lead::before,
+.crown:not([class*='status-']) {
+  background: currentColor;
+}
+
+/* ---------- The room on the majordomo's message, as a file tab ---------- */
+
+.msg-about {
+  gap: 0;
+}
+/* Its right edge slants, as a file tab's does; it sits on the bubble's top edge. */
+.msg-about .room-chip,
+.ny-group > h3,
+.rp-body > h3 {
+  border: none;
+  border-radius: 8px 0 0 0;
+  padding: 3px 22px 3px 12px;
+  background: var(--cream);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 16px;
+  clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 100%, 0 100%);
+}
+.msg-about .room-chip:hover {
+  text-decoration: underline;
+}
+/* A message that waits on you is tinted, its tabs too. */
+.msg-about:has(.waiting-mark) .room-chip {
+  background: var(--honey-tint);
+}
+.msg-about .room-chips + * .msg-assistant,
+.msg-about .room-chips + .msg-assistant {
+  border-top-left-radius: 0;
+}
+.tab-linear {
+  margin-left: 6px;
+  font-weight: 400;
+  color: var(--ink-soft);
+}
+
+/* ---------- A box that's done (answered, replied) is an outline, its tab too ---------- */
+
+.replied :is(.msg-assistant, .msg-report),
+.answered .ny-reply textarea {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--paper-dim);
+}
+.replied .msg-about .room-chip {
+  color: var(--ink-soft);
+}
+
+/* ---------- Background work on its room's card ---------- */
+
+.task-what {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.task .server-state {
+  margin-left: 0;
+}
+
+/* ---------- No yellow bar on agents' reports ---------- */
+
+/* The name line above it ("Juniper · Wobbly Teapot Studio") already says it's from someone else. */
+.msg-report {
+  box-shadow: none;
+  border-left: none;
+}
+
+/* ---------- Bubbles in a run from the same sender share their corners ---------- */
+
+/* Rows are siblings in the transcript: a bubble with another of its side just above or
+   below keeps a tight corner on that side, so the run reads as one block. */
+.msg-row.from-agent:has(+ .msg-row.from-agent) :is(.msg-assistant, .msg-report) {
+  border-bottom-left-radius: 4px;
+}
+.msg-row.from-agent + .msg-row.from-agent :is(.msg-assistant, .msg-report) {
+  border-top-left-radius: 4px;
+}
+.msg-row.from-user:has(+ .msg-row.from-user) .msg-user {
+  border-bottom-right-radius: 4px;
+}
+.msg-row.from-user + .msg-row.from-user .msg-user {
+  border-top-right-radius: 4px;
+}
+.msg-row.from-agent + .msg-row.from-agent {
+  margin-top: -4px;
+}
+
+/* ---------- The strip's Needs-you and Time tiles, and the majordomo's crown ---------- */
+
+.strip :is(.strip-ny, .strip-lead, .strip-time) {
+  width: 40px;
+  height: 30px;
+}
+.strip-ny .ny-count {
+  position: static;
+  min-width: 0;
+  padding: 0;
+  background: none;
+  color: var(--paper-dim);
+  font-size: 12px;
+}
+.strip-ny.has {
+  background: var(--berry);
+}
+.strip-ny.has .ny-count {
+  color: #fffcf0;
+}
+.strip-ny.has:hover {
+  background: color-mix(in srgb, var(--berry) 85%, #fff);
+}
+.strip-lead .crown {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  color: #fffcf0;
+}
+.strip-time svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+/* ---------- One shape rule: agents are pills, everything else a squircle ---------- */
+
+.lead-pill-row {
+  display: flex;
+  padding: 2px 0 8px;
+}
+.lead-pill-row .pill-idle {
+  color: var(--paper);
+}
+.lead-pill-row .crown {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+}
+:is(.ny-count, .room-chip, .rp-count, .rp-waits) {
+  border-radius: 6px;
+}
+
+/* ---------- The queue as the message box's top, full width ---------- */
+
+.queue {
+  margin: 0;
+  padding: 8px 18px;
+  border: none;
+  border-top: 1px solid var(--paper-dim);
+  border-radius: 0;
+  background: var(--cream);
+}
+.queue + .composer {
+  border-top: none;
+  padding-top: 4px;
+}
+
+/* ---------- Needs you's room box: no border, named by a file tab ---------- */
+
+.ny-group {
+  background: none;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+}
+.ny-group > h3 {
+  display: inline-block;
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 600;
+}
+.ny-group > ul {
+  list-style: none;
+  background: var(--cream);
+  border-radius: 0 12px 12px 12px;
+  padding: 0 14px;
+}
+
+/* ---------- Hover colours by intent ---------- */
+
+/* Red for what stops or removes, green for what goes ahead, grey for the rest. */
+:is([data-intent='danger'], .btn.deny, .menu-list .menu-danger):hover:not(:disabled) {
+  background: var(--danger-bg);
+  border-color: var(--danger);
+  color: var(--danger);
+  opacity: 1;
+}
+:is(.sidebar, .strip) [data-intent='danger']:hover:not(:disabled) {
+  background: rgb(209 77 65 / 0.28);
+  border-color: transparent;
+  color: #ff8a7a;
+}
+.btn.allow:hover:not(:disabled) {
+  background: var(--go-bg);
+  border-color: var(--go);
+  color: var(--go);
+}
+.btn:not(.primary, .allow, .deny, [data-intent]):hover:not(:disabled) {
+  background: var(--neutral-bg);
+}
+
+/* ---------- Every tool line dim but the one running ---------- */
+
+.transcript .tool-card:not(.tool-running) {
+  opacity: 0.55;
+}
+
+/* ---------- The majordomo's dot is its crown ---------- */
+
+.header-name .crown {
+  width: 15px;
+  height: 15px;
+  margin-right: 0;
+  background: var(--status, var(--ink-soft));
+}
+.header-name .crown + .name-lead::before {
+  display: none;
+}
+
+/* ---------- "Waiting on you" as a status mark ---------- */
+
+.waiting-mark {
+  align-self: center;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #8e6b01;
+}
+
+/* ---------- The room page's sections as Needs you's rooms, and a mark on what opens outside ---------- */
+
+/* Each heading is a tab on a borderless box, its rows split by hairlines, as on Needs you. */
+.rp-body > h3 {
+  display: table;
+  margin: 20px 0 0;
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 600;
+}
+.rp-body > h3 .rp-count {
+  font-weight: 400;
+  color: var(--ink-soft);
+}
+.rp-body > h3 + :is(ul, p) {
+  margin: 0;
+  background: var(--cream);
+  border-radius: 0 12px 12px 12px;
+}
+.rp-body > h3 + p {
+  padding: 10px 14px;
+}
+:is(.rp-list, .rp-waiting) {
+  gap: 0;
+  padding: 0 14px;
+  list-style: none;
+}
+:is(.rp-row, .rp-waiting .ny-item) {
+  background: none;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 10px 0 12px;
+}
+:is(.rp-row + .rp-row, .rp-waiting .ny-item + .ny-item) {
+  border-top: 1px solid var(--paper-dim);
+}
+:is(a[target='_blank'], .server-port:not(:disabled))::after {
+  content: '';
+  display: inline-block;
+  width: 0.75em;
+  height: 0.75em;
+  margin-left: 0.25em;
+  vertical-align: -0.02em;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round'%3E%3Cpath d='M5 2H2.5a.5.5 0 0 0-.5.5v7a.5.5 0 0 0 .5.5h7a.5.5 0 0 0 .5-.5V7M7 2h3v3M10 2 5.5 6.5'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  opacity: 0.75;
+}
+
+/* ---------- Sidebar head and the bottom bar ---------- */
+
+.sidebar-head h1 {
+  display: none;
+}
+.sidebar-head .btn.small {
+  background: none;
+  border: none;
+}
+.sidebar-head :is(.btn.small, .settings-btn):hover {
+  background: var(--wood-light);
+}
+.sidebar-head .settings-btn {
+  height: 30px;
+}
+.engine-mark {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  background: var(--leaf);
+  mask: center / contain no-repeat;
+}
+.login-bad {
+  padding: 0;
+  background: none;
+  color: #ff8a7a;
+}
+.login-bad .engine-mark {
+  background: #d14d41;
+}
+.login-ok .engine-mark {
+  background: #879a39;
+}
+.usage-ring {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  /* Green while there's plenty, through yellow, to red as it runs out. */
+  --ring: color-mix(in oklch, #879a39 var(--ring-left), #d14d41);
+}
+.usage-ring svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  fill: none;
+  stroke-width: 2;
+}
+.usage-ring-track {
+  stroke: rgb(255 255 255 / 0.14);
+}
+.usage-ring-left {
+  stroke: var(--ring);
+}
+.usage-ring-full {
+  font-size: 7px;
+  letter-spacing: -0.03em;
+}
+.usage-ring-n {
+  font-size: 8.5px;
+  font-weight: 700;
+  line-height: 1;
+}
+.usage-reset {
+  color: var(--paper-dim);
+  opacity: 0.8;
+}
+.status-clock {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.statusbar .update-ready + .status-clock {
+  margin-left: 10px;
+}
+
+/* ---------- Explorer and the code editor on each room card ---------- */
+
+.room-card-open {
+  display: flex;
+}
+
+/* ---------- The room card's one hover cue, its background ---------- */
+
+.room-card-title:hover {
+  text-decoration: none;
+}
+
+/* ---------- The sidebar's scrollbar, and its top staying put ---------- */
+
+:is(.sidebar, .room-list, .strip) {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(255 255 255 / 0.16) transparent;
+}
+:is(.transcript, .ny-list, .rp-body, .time-view, .settings-view) {
+  scrollbar-width: thin;
+  scrollbar-color: var(--paper-dim) transparent;
+}
+/* The top sits outside the scrolling list, so only the rooms scroll. */
+.room-nav {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: 0;
+}
+.room-nav .sidebar-top,
+.room-nav .sidebar-head {
+  flex: none;
+}
+.room-nav .room-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  margin: 0 -8px 0 0;
+  padding: 0 8px 14px 0;
+}
+
+/* ---------- On/off is a switch everywhere ---------- */
+
+input[type='checkbox'] {
+  position: relative;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: var(--paper-dim);
+}
+input[type='checkbox']:checked {
+  background: var(--leaf);
+}
+input[type='checkbox']:checked::after {
+  transform: translateX(12px);
+}
+.switch-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.switch-row.dnd-status {
+  font-size: 13px;
+}
+
+/* ---------- Settings in sections ---------- */
+
+.settings-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.settings-section {
+  max-width: 760px;
+  margin: 0;
+  padding: 14px 16px 16px;
+  background: var(--cream);
+  border-radius: 12px;
+}
+.settings-section h3 {
+  margin-top: 0;
+}
+.settings-intro {
+  margin: 2px 0 10px;
+}
+.more-link {
+  font-size: inherit;
+}
+
+/* ---------- Dropdowns in the theme's colours ---------- */
+
+select {
+  font: inherit;
+  color: var(--ink);
+  background: var(--cream);
+  border: 1px solid var(--paper-dim);
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+select option {
+  color: var(--ink);
+  background: var(--cream);
+}
+select:hover {
+  border-color: var(--ink-soft);
+}
+
+/* ---------- Flexoki's dark theme, from Settings ---------- */
+/* The sidebar keeps its colours (its --paper is its text); a hairline parts it from the
+   now-dark page. */
+html.dark :is(.sidebar, .strip, .statusbar) {
+  --paper: #f2f0e5;
+  --paper-dim: #dad8ce;
+}
+html.dark :is(.sidebar, .strip) {
+  border-right: 1px solid #282726;
+}
+html.dark .name-agent.name-agent {
+  color: #3aa99f;
+}
+html.dark .waiting-mark {
+  color: #d0a215;
+}
+/* Colours the rules above write out rather than take from a variable. Code blocks take
+   the code colours, or the page's black would hide them. */
+html.dark .ny-reply textarea {
+  background: var(--paper);
+}
+html.dark .md pre {
+  background: var(--code-bg);
+  color: var(--code-ink);
+}
+
+/* ---------- Code blocks on their own background ---------- */
+
+/* One look for every block of code: in replies, prompts and tool details. Without it a
+   prompt's command takes the borderless card's colour and has no box. */
+:is(.md pre, .permission pre, .tool-detail pre) {
+  background: var(--code-bg);
+  color: var(--code-ink);
+  padding: 8px 10px;
+  border-radius: 6px;
+}
+
+/* ---------- The majordomo beside the menu; + Room and Settings on the right ---------- */
+
+.sidebar-head {
+  justify-content: flex-start;
+  gap: 4px;
+}
+/* Its padding spaced it above the cards; in the row it would sit high. */
+.sidebar-head .lead-pill-row {
+  padding: 0;
+}
+
+/* ---------- Working is a ring running round the whole button or pill ---------- */
+
+/* One ring for both: a masked border drawn over the element, so its fill stays its own. */
+.working::before,
+.pill-working::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  padding: 1.5px;
+  border-radius: inherit;
+  background: conic-gradient(
+    from var(--spin),
+    rgb(255 255 255 / 0.18) 0 55%,
+    #f2f0e5 80%,
+    rgb(255 255 255 / 0.18)
+  );
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+  animation: spin 2.4s linear infinite;
+  pointer-events: none;
+}
+/* The pill's own border sits under the ring; its fill is the idle pill's. */
+.pill-working {
+  background: rgb(255 255 255 / 0.08);
+  overflow: visible;
+}
+.pill-working::before {
+  inset: -1.5px;
+}
+/* Centred by eye: Segoe UI sits low, its capitals half a pixel under the middle and its
+   lowercase two. Up a pixel splits the difference; the icon stays put. */
+.pill-name {
+  position: relative;
+  top: -1px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .working::before,
+  .pill-working::before {
+    animation: none;
+    background: rgb(242 240 229 / 0.6);
+  }
+}
+
+/* ---------- The collapsed Needs-you count in the middle of its button ---------- */
+
+/* .ny-count has `margin-left: auto` for the wide sidebar's row; in the tile's grid
+   that auto margin pushed it to the right. */
+.strip-btn .ny-count {
+  position: static;
+  margin: 0;
+}
+
+/* ---------- A report's room on its file tab ---------- */
+
+.msg-about .room-chips + .msg-report,
+.msg-about .room-chips + * .msg-report {
+  border-top-left-radius: 0;
+}
+/* In a run the shared 4px corner would outrank the tab's square one; the tab wins, for
+   the majordomo's tabbed messages too. */
+.msg-row.from-agent + .msg-row.from-agent .msg-about .room-chips + :is(.msg-report, .msg-assistant) {
+  border-top-left-radius: 0;
+}
+
+/* ---------- The greyed tab's slanted edge gets its line too ---------- */
+
+/* The inset shadow draws only the top and left; the slant is the clip-path's, so it's
+   drawn as a diagonal line just inside it. */
+.replied .msg-about .room-chip {
+  box-shadow: inset 1px 1px 0 var(--paper-dim);
+  background: linear-gradient(
+      to top right,
+      transparent calc(50% - 1.5px),
+      var(--paper-dim) calc(50% - 1.5px),
+      var(--paper-dim) 50%,
+      transparent 50%
+    )
+    right / 12px 100% no-repeat;
+}
+
+/* ---------- Every stop, close and remove reddens on hover ---------- */
+
+/* A link stays a link: red text, no box. Not in the dark sidebar, where the lighter
+   red reads. */
+.link[data-intent='danger']:hover:not(:disabled, :is(.sidebar, .strip) *) {
+  background: none;
+  color: var(--danger);
+}
+.seg button:hover:not(.on, [data-intent]) {
+  background: var(--neutral-bg);
+  color: var(--ink);
+}
+
+/* ---------- No rule after each turn ---------- */
+
+/* Its row too, or the empty row would leave a double gap where the rule was. */
+:is(.turn-rule, .msg-row:has(.turn-rule)) {
+  display: none;
+}
+
+/* ---------- No "running…" on the tool that's running ---------- */
+
+.tool-running .tool-meta {
+  display: none;
+}
+
+/* ---------- What waits on you is tinted all over ---------- */
+
+/* As a waiting room card is: the tint is the cue, the border is for those who can't tell the colour. */
+:is(.question, .permission),
+.msg-about:has(.waiting-mark) .msg-assistant {
+  background: var(--honey-tint);
+  /* --honey-line is --honey unless the dark theme darkens it. */
+  border: 1px solid var(--honey-line);
+  box-shadow: none;
+}
+
+/* ---------- The card's icons: one size, centred, the ⋯ among them ---------- */
+
+.room-card-head .icon-btn {
+  width: 22px;
+  height: 22px;
+}
+.room-card-head .icon-btn svg {
+  width: 14px;
+  height: 14px;
+}
+.room-card-open {
+  gap: 2px;
+}
+/* The ⋯ sits with the others, at their spacing rather than the head's. */
+.room-card-open + div {
+  margin-left: -6px;
+}
+
+/* ---------- The agent's header: its room as an acronym, Interrupt in the ⋯ ---------- */
+
+/* The branch takes the same grey box. */
+.header-acro,
+.header-details code.branch {
+  padding: 0 5px;
+  background: var(--neutral-bg);
+  color: var(--ink);
+  line-height: 18px;
+}
+.header-acro {
+  border-radius: 4px;
+  font-weight: 600;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* ---------- Switches: squircles, right of their label ---------- */
+
+input[type='checkbox'] {
+  transition: background 0.15s;
+  cursor: pointer;
+  height: 18px;
+  width: 30px;
+  flex: none;
+  appearance: none;
+  border-radius: 6px;
+}
+input[type='checkbox']::after {
+  transition: transform 0.15s;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  background: #fffcf0;
+  height: 14px;
+  width: 14px;
+  top: 2px;
+  left: 2px;
+  position: absolute;
+  content: '';
+  border-radius: 4px;
+}
+/* After its label, so a label that grows moves away from it, not it. */
+.switch-row > input {
+  order: 9;
+}
+/* In Settings the switch sits at the row's right edge. */
+.settings-row > input[type='checkbox'] {
+  order: 9;
+  margin-left: auto;
+}
+/* Its label is now the row's first thing seen, so it lines up with the other rows' labels. */
+.settings-row > input[type='checkbox']:first-child + label {
+  min-width: 110px;
+}
+
+/* Drawn icons (icons.tsx): one box, one stroke, the text's colour. */
+.glyph {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* ---------- A bubble that waits on you keeps its tint, without the border ---------- */
+
+/* The "Waiting on you" mark above it says so in words. Kept transparent, so the bubble
+   stays the size of its neighbours. Question and permission cards keep their border:
+   they're forms, not bubbles. */
+.msg-about:has(.waiting-mark) .msg-assistant {
+  border-color: transparent;
+}
+
+/* ---------- + Room and Settings as close as the other head buttons ---------- */
+
+/* Half of --space-3 each side of the edge where the buttons meet leaves 12px between
+   their contents, 14 ink to ink, as between the other head buttons. */
+.sidebar-head-actions {
+  margin-left: auto;
+  gap: 0;
+}
+.sidebar-head .btn.small {
+  color: var(--paper);
+  border-radius: 6px;
+  height: 30px;
+  padding: 0 calc(var(--space-3) / 2);
+}
+.sidebar-head .settings-btn {
+  border-radius: 6px;
+  width: auto;
+  padding: 0 calc(var(--space-3) / 2);
+}
+
+/* ---------- The bar shows the mode short, the list in full ---------- */
+
+.fit-select {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+.fit-select > select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.fit-select-face {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  box-sizing: border-box;
+  height: var(--control-md);
+  padding: 0 var(--space-1) 0 var(--space-2);
+  /* The plain select's border, as the buttons beside it have. */
+  border: 1px solid var(--plank);
+  border-radius: 6px;
+  background: var(--cream);
+  color: var(--ink);
+  font-size: var(--text-2, 13px);
+  white-space: nowrap;
+}
+.fit-select-face .glyph {
+  width: 14px;
+  height: 14px;
+  color: var(--ink-soft);
+}
+.fit-select:hover .fit-select-face {
+  border-color: var(--ink-soft);
+}
+.fit-select:has(select:focus-visible) .fit-select-face {
+  outline: 2px solid var(--honey-line);
+  outline-offset: 1px;
+}
+
+/* ---------- A report's sender beside its tab ---------- */
+
+.tab-name {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* ---------- What's beside a tab sits in the tab's row, close to it ---------- */
+
+/* The row is always the tab's height, so a mark sits the same with or without a tab
+   beside it. */
+.msg-about .room-chips {
+  gap: 2px;
+  min-height: var(--tab-h);
+  align-items: center;
+}
+/* The slant's middle is --space-2 away (the tabs' 2px gap and half the 12px slant).
+   Alone, it lines up with the bubble's edge. */
+.room-chips .waiting-mark {
+  padding: 0;
+}
+.room-chips .tab-aside + .tab-aside {
+  margin-left: var(--space-3);
+}
+
+/* ---------- Closing the terminal reddens the ×, not the divider ---------- */
+
+/* The danger hover recolours a button's border; the close has only a left one, the
+   divider, so that alone would go red. */
+.seg .seg-close[data-intent]:hover:not(:disabled) {
+  border-left-color: var(--paper-dim);
+}
+.seg .seg-close {
+  display: inline-grid;
+  place-items: center;
+  padding: 0 var(--space-1);
+}
+
+/* ---------- Icons: every one drawn, centred in its button ---------- */
+
+:is(button, .btn, .window-btns button):has(> .glyph) {
+  display: inline-grid;
+  place-items: center;
+}
+.window-btns .glyph {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.2;
+}
+.tool-caret .glyph {
+  width: 12px;
+  height: 12px;
+  vertical-align: -1px;
+}
+.settings-btn .glyph {
+  width: 17px;
+  height: 17px;
+  stroke-width: 1.3;
+}
+.strip-end .glyph {
+  width: 18px;
+  height: 18px;
+  stroke-width: 1.3;
+}
+.recheck .glyph {
+  width: 14px;
+  height: 14px;
+}
+.chat-header .menu-btn {
+  padding: 0;
+  width: var(--control-md);
+  height: var(--control-md);
+}
+
+/* ---------- A dimmer ring on what's working ---------- */
+
+/* One ring for pills and tiles: its bright arc at about half the light, and the rest
+   of the track fainter. */
+:is(.working, .pill-working)::before {
+  background: conic-gradient(
+    from var(--spin),
+    rgb(255 255 255 / 0.1) 0 55%,
+    rgb(242 240 229 / 0.5) 80%,
+    rgb(255 255 255 / 0.1)
+  );
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.working, .pill-working)::before {
+    background: rgb(242 240 229 / 0.3);
+  }
+}
+
+/* ---------- A title and its helper text on one baseline ---------- */
+
+/* Centring lines up boxes, but text of different sizes in centred boxes sits at
+   different heights. Text rows go on the baseline; boxed controls stay centred in the
+   bar. Flex puts a baseline row at the top of the bar, so the text's line box is a bar
+   control's height: the text then sits where a control's label would. */
+:is(.chat-header, .time-view-head, .settings-head, .header-details) {
+  align-items: baseline;
+  line-height: var(--control-md);
+}
+:is(.chat-header, .time-view-head, .settings-head) > :is(button, .btn, .chat-actions, .menu, select) {
+  align-self: center;
+  /* The bar's line box is for its text; inside a control it would pad inline buttons. */
+  line-height: normal;
+}
+/* The same for the boxed bits of text in a header, the branch's grey box for one. */
+:is(.chat-header, .time-view-head, .settings-head) code {
+  line-height: normal;
+}
+
+/* ---------- Three button heights, by what the button is for ---------- */
+
+/* Height is set and padding is only on the sides: 24 for small inline actions, 28 for
+   the bars, 32 for a form's actions. */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  box-sizing: border-box;
+  height: var(--control-lg);
+  padding: 0 var(--space-3);
+}
+.btn.small {
+  height: var(--control-sm);
+  padding: 0 var(--space-2);
+}
+/* A decision's actions are a form's: Answer and Skip, Allow and Deny, Archive it and Keep it. */
+:is(.question-actions, .ny-item) .btn.small {
+  height: var(--control-lg);
+  padding: 0 var(--space-3);
+  font-size: 14px;
+}
+.question-option {
+  justify-content: center;
+  box-sizing: border-box;
+  min-height: var(--control-lg);
+  padding: 5px var(--space-3);
+}
+:is(.chat-header, .time-view-head, .settings-head, .sidebar-head)
+  :is(.btn, .icon, select, .burger, .seg, .lead-pill-row) {
+  box-sizing: border-box;
+  height: var(--control-md);
+}
+/* The sidebar head's rule above is more specific than the bar heights'. */
+.sidebar-head :is(.btn.small, .settings-btn) {
+  height: var(--control-md);
+}
+.seg button {
+  padding-block: 0;
+}
+.settings-view :is(select, input:not([type='checkbox'])) {
+  box-sizing: border-box;
+  height: var(--control-lg);
+}
+
+/* ---------- Dark theme details ---------- */
+
+/* The pages take Flexoki's dark scale (black, 950, 850, 200) and its 400 accents, except green: its
+   600 and 700, since white text sits on it (buttons, your bubbles). */
+
+html.dark {
+  --code-ink: #cecdc3;
+  --code-bg: #282726;
+  --neutral-bg: #343331;
+  --go-bg: #262d10;
+  --go: #879a39;
+  --danger-bg: #3e1d1a;
+  --danger: #d14d41;
+  --hover: #343331;
+  --lead: #8b7ec8;
+  --sky: #4385be;
+  --honey-tint: #3a2f0e;
+  --honey: #d0a215;
+  --berry: #d14d41;
+  --leaf-dark: #536907;
+  --leaf: #66800b;
+  --cream: #1c1b1a;
+  --ink-soft: #878580;
+  --ink: #cecdc3;
+  --paper-dim: #343331;
+  --paper: #100f0f;
+  color-scheme: dark;
+  /* The 400 yellow is a fill; as a line round a dark card it would be the brightest
+     thing on screen. The 700 for lines, focus rings and the jump highlight. */
+  --honey-line: #8e6b01;
+}
+html.dark :is(.question, .permission, .question-option) {
+  border-color: var(--honey-line);
+}
+html.dark :is(input, textarea, button):focus-visible {
+  outline-color: var(--honey-line);
+}
+html.dark [data-msg].focused {
+  box-shadow: 0 0 0 3px var(--honey-line);
+}
+/* Grey, as a disabled control is, at full strength so its label reads; disabled green
+   read as the thing to press. */
+html.dark .btn.primary:disabled {
+  background: var(--neutral-bg);
+  border-color: transparent;
+  color: var(--ink-soft);
+  opacity: 1;
+}
+/* Green text takes the 400: the 700 meant for white-on-green fills is too dark to read
+   on black. */
+html.dark .time-live {
+  color: var(--go);
+}
+
+/* ---------- One bar height, everything in it on one line ---------- */
+/* A baseline row starts at the top: padded evenly to a content box one text line (a
+   control's height) tall, so the text sits mid-bar and the centring above puts any
+   control up to that height on the same middle. A fixed height, as smaller text shifted
+   down to the baseline makes the row a pixel or two taller than its line. */
+
+/* Every bar (the pages' headers, the window buttons' bar and the sidebar's head) is
+   --bar tall, its content centred above the 1px rule. The headers keep clear of the
+   window buttons on their right. */
+:is(.chat-header, .time-view-head, .settings-head) {
+  box-sizing: border-box;
+  height: var(--bar);
+  padding-block: calc((var(--bar) - 1px - var(--control-md)) / 2);
+  padding-left: var(--space-4);
+  padding-right: 92px;
+}
+.sidebar-head {
+  min-height: calc(var(--bar) - 1px);
+  margin-top: calc(-1 * var(--space-3));
+}
+
+/* ---------- Message rows, cards and the issue row ---------- */
+
+/* A message's time sits flush with its bubble's bottom edge. */
+.msg-side-time {
+  transition: opacity 0.12s;
+  padding-bottom: 0;
+}
+
+/* Needs you's and the room page's cards name the agent with a pill, as the sidebar
+   does, in ink rather than the agent's colour. */
+.pill.pill-plain {
+  align-self: center;
+  border-color: transparent;
+  background: var(--neutral-bg);
+  color: var(--ink);
+  cursor: default;
+}
+.pill-plain img {
+  filter: brightness(0);
+}
+html.dark .pill-plain img {
+  filter: brightness(0) invert(1);
+}
+
+/* The issue an agent is on, a row under its header, lined up with it. */
+.issue-bar {
+  padding: var(--space-1) var(--space-4);
 }

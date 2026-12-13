@@ -30,12 +30,17 @@ export function summaryLine(text: string, max = 200): string {
   return line.length > max ? `${line.slice(0, max).trimEnd()}…` : line;
 }
 
-export function Report({ from, text }: { from: string; text: string }) {
+/**
+ * `nameClass` colours the sender's name by role. `from` is left out where the sender is
+ * named beside the report's tab instead.
+ */
+export function Report({ from, text, nameClass }: { from?: string; text: string; nameClass?: string }) {
   const [open, setOpen] = useState(false);
+  const fromClass = nameClass ? `from ${nameClass}` : 'from';
   if (!isLong(text)) {
     return (
       <div className="msg msg-report">
-        <div className="from">{from}</div>
+        {from !== undefined && <div className={fromClass}>{from}</div>}
         <Markdown text={text} />
       </div>
     );
@@ -43,8 +48,10 @@ export function Report({ from, text }: { from: string; text: string }) {
   return (
     <details className="msg msg-report" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>
-        <span className="from">{from}</span>
+        {from !== undefined && <span className={fromClass}>{from}</span>}
         {!open && <span className="report-summary">{summaryLine(text)}</span>}
+        {/* With no name the opened summary row would hold only its arrow. */}
+        {open && from === undefined && <span className="report-summary">Hide</span>}
       </summary>
       {/* Rendered only when opened: a report of plans can be thousands of characters of Markdown. */}
       {open && <Markdown text={text} />}
