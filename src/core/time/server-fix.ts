@@ -230,6 +230,10 @@ export function plan(
   return { removals, fixes: fixGroups(storedGroups(db), removals, now) };
 }
 
+/** What comes off the issues' tracked time: the report's total and apply's. */
+export const offMs = (result: Plan): number => result.fixes.reduce((t, f) => t + f.removedMs, 0);
+export const issueCount = (result: Plan): number => new Set(result.fixes.map((f) => f.group.issueId)).size;
+
 const time = (at: number) => {
   const d = new Date(at);
   return `${dayOf(at)} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
@@ -248,12 +252,12 @@ export function renderReport(
   sent: Map<string, number | null>,
 ): string {
   const out: string[] = [];
-  const total = result.removals.reduce((t, r) => t + r.span[1] - r.span[0], 0);
+  const serverOnly = result.removals.reduce((t, r) => t + r.span[1] - r.span[0], 0);
   const flagged = result.removals.filter((r) => r.personActive);
   out.push(
     '# ME-153: time counted while only a server was running',
     '',
-    `From ${time(inputs.from)} to ${time(inputs.to)} (local time). Proposed to take off: **${mins(total)}** across ${new Set(result.fixes.map((f) => f.group.issueId)).size} issues, of which ${mins(flagged.reduce((t, r) => t + r.span[1] - r.span[0], 0))} is flagged: Papa wrote in that agent's chat during it, so some of it may have been them reviewing (the app counted their reading for the agent's issue, and those moments can't be told apart from the agent's wait).`,
+    `From ${time(inputs.from)} to ${time(inputs.to)} (local time). Proposed to take off: **${mins(offMs(result))}** across ${issueCount(result)} issues (section 3). The server-only stretches (section 2) add up to ${mins(serverOnly)}; the two differ because the app joins time across gaps of up to 10 minutes, so taking a stretch out can leave a gap that still counts. Flagged: ${mins(flagged.reduce((t, r) => t + r.span[1] - r.span[0], 0))} of the stretches, where Papa wrote in that agent's chat during it, so some of it may have been them reviewing (the app counted their reading for the agent's issue, and those moments can't be told apart from the agent's wait).`,
     '',
     '## 1. Background runs: which were servers?',
     '',
@@ -269,7 +273,7 @@ export function renderReport(
   }
   out.push(
     '',
-    '## 2. Stretches that would come off',
+    '## 2. Server-only stretches',
     '',
     'Stretches under half a minute are left out of this list but counted in the totals.',
     '',
