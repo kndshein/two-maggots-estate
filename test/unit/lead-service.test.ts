@@ -7,11 +7,12 @@ import { AGENT_NAMES } from '../../src/core/agents/names';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
 import type { DevServerService } from '../../src/core/dev/dev-servers';
-import { LeadService } from '../../src/core/lead/lead-service';
+import { LeadService, RESUME_RETRY_MS, resetsIn } from '../../src/core/lead/lead-service';
 import { DEFAULT_ENGINE_CAP } from '../../src/shared/settings';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { Agent, Decision, IssueRef, MessageBody, NeedsYouItem, Room } from '../../src/shared/models';
 import type { TimeKeeper } from '../../src/core/time/time-keeper';
+import type { UsageLimit } from '../../src/core/engines/types';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
 import { FAKE_PROMPTS, FAKE_QUESTIONS, FAKE_REVIEWER, FAKE_SERVER, FakeEngine } from '../fakes/fake-engine';
@@ -40,6 +41,8 @@ describe('LeadService (the majordomo’s tools)', () => {
   /** How often background work is checked on (a task waiting on it is reported at the first); tests shorten it. */
   let checkEveryMs: number;
   let wakeMs: number;
+  /** The engine's usage limits, as the status bar has them. */
+  let limits: UsageLimit[];
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'estate-lead-'));
@@ -62,10 +65,12 @@ describe('LeadService (the majordomo’s tools)', () => {
     });
     checkEveryMs = 60_000;
     wakeMs = 30;
+    limits = [];
     lead = new LeadService({
       agents,
       repos,
       rooms,
+      limits: () => limits,
       get checkEveryMs() {
         return checkEveryMs;
       },
@@ -107,6 +112,8 @@ describe('LeadService (the majordomo’s tools)', () => {
       'collect',
       'read_chat',
       'cancel',
+      'pause_task',
+      'resume_task',
       'add_to_task',
       'release_tasks',
       'stop_background',
@@ -1451,8 +1458,232 @@ describe('LeadService (the majordomo’s tools)', () => {
     expect(transcript(majordomo.id).find((b) => b.type === 'user' && b.from === 'Wren')).toMatchObject({
       text: expect.stringContaining("Wren was stopped by its engine's usage limit on"),
     });
-    for (let i = 0; i < 2; i++) await wrenDoes(FAKE_PROMPTS.limited);
+    // Its paused task keeps Wren for it: cancelled (which doesn't count either), Wren takes the next.
+    let paused = delegationId(out);
+    for (let i = 0; i < 2; i++) {
+      await lead.cancel(paused);
+      paused = await wrenDoes(FAKE_PROMPTS.limited);
+    }
     expect(blockedInWorkshop()).toEqual([]);
+  });
+
+  describe('carrying on paused tasks when the usage limit resets', () => {
+    const HOUR = 3_600_000;
+    const run = (name: string, args: Record<string, unknown>) =>
+      lead
+        .tools()
+        .find((t) => t.name === name)!
+        .run(args, toolCall());
+    const fromApp = () =>
+      transcript(majordomo.id).filter((b) => b.type === 'user' && b.from === 'Two Maggots Estate');
+    const carryOnSent = () =>
+      transcript(wrenId()).some(
+        (b) => b.type === 'user' && b.from === 'Majordomo' && b.text.startsWith('Your task was paused'),
+      );
+    /** A task of Wren's on ME-9 stopped by the usage limit. */
+    async function limitedTask(): Promise<string> {
+      const out = await lead.delegate({
+        direct: true,
+        room: 'Workshop',
+        name: 'Wren',
+        task: FAKE_PROMPTS.limited,
+        issue: { id: 'ME-9', title: 'Limited', url: 'https://linear.app/x/issue/ME-9' },
+      });
+      await until(() => lead.check(delegationId(out)).status === 'paused');
+      return delegationId(out);
+    }
+    /** Its time comes: due now. */
+    const due = (id: string) => repos.delegations.postpone(id, Date.now() - 1);
+
+    // As at startup, once the sign-ins are checked.
+    beforeEach(() => lead.start());
+
+    it('carries nothing on before startup has checked the sign-ins', async () => {
+      const fresh = new LeadService({ agents, repos, rooms: new RoomRegistry(repos.rooms) });
+      const id = await limitedTask();
+      due(id);
+      fresh.resumePaused();
+      expect(repos.delegations.get(id)?.status).toBe('paused');
+      loginOk = false;
+      lead.resumePaused();
+      expect(repos.delegations.get(id)?.status).toBe('paused');
+      loginOk = true;
+      lead.resumePaused();
+      expect(repos.delegations.get(id)?.status).toBe('running');
+      fresh.stop();
+    });
+
+    it('carries on when the last used-up limit resets, as the status bar has it', async () => {
+      const weekly = Date.now() + 40 * HOUR;
+      limits = [
+        { window: '5-hour', leftPercent: 0, resetsAt: Date.now() + 2 * HOUR },
+        { window: 'weekly', leftPercent: 0, resetsAt: weekly },
+      ];
+      const id = await limitedTask();
+      expect(repos.delegations.get(id)?.resumeAt).toBe(weekly);
+      await until(() => transcript(majordomo.id).some((b) => b.type === 'user' && b.from === 'Wren'));
+      expect(transcript(majordomo.id).find((b) => b.type === 'user' && b.from === 'Wren')).toMatchObject({
+        text: expect.stringContaining('It carries on by itself at about'),
+      });
+      expect(lead.roomLoad().find((l) => l.roomId === workshop.id)?.paused).toEqual({ [wrenId()]: weekly });
+      expect(lead.listAgents().find((a) => a.name === 'Wren')).toMatchObject({
+        pausedDelegationId: id,
+        resumesAt: new Date(weekly).toISOString(),
+      });
+    });
+
+    it("tries again in a while when no reset time is known, or when the engine's error says", async () => {
+      const before = Date.now();
+      const id = await limitedTask();
+      const at = repos.delegations.get(id)?.resumeAt as number;
+      expect(at).toBeGreaterThanOrEqual(before + RESUME_RETRY_MS);
+      expect(at).toBeLessThanOrEqual(Date.now() + RESUME_RETRY_MS);
+      expect(resetsIn('Quota exhausted. Resets in 41h36m.')).toBe((41 * 60 + 36) * 60_000);
+      expect(resetsIn('resets in 2d 3h')).toBe((2 * 24 + 3) * HOUR);
+      expect(resetsIn('resets in 15m')).toBe(15 * 60_000);
+      expect(resetsIn('Hit a usage limit on your Claude plan.')).toBeUndefined();
+    });
+
+    it('carries on with the same agent when due, and tells the majordomo once', async () => {
+      const id = await limitedTask();
+      due(id);
+      lead.resumePaused();
+      expect(repos.delegations.get(id)).toMatchObject({ status: 'running', resumeAt: null });
+      await until(carryOnSent);
+      const told = () =>
+        fromApp().filter((b) => b.type === 'user' && b.text.startsWith('Paused work carries on'));
+      await until(() => told().length > 0);
+      expect(told()).toHaveLength(1);
+      expect(told()[0]).toMatchObject({
+        text: expect.stringContaining(`- Wren: its task (delegation ${id}) on ME-9`),
+      });
+      expect(transcript(wrenId())).toContainEqual(
+        expect.objectContaining({
+          type: 'user',
+          text: expect.stringContaining(`The task, in case you need it again:\n\n${FAKE_PROMPTS.limited}`),
+        }),
+      );
+      await until(() => lead.check(id).status === 'done');
+      // Its report reaches the majordomo as any task's does.
+      await until(() =>
+        transcript(majordomo.id).some(
+          (b) =>
+            b.type === 'user' && b.from === 'Wren' && b.text.includes(`finished the task (delegation ${id})`),
+        ),
+      );
+      // It stayed in flight throughout.
+      expect(repos.delegations.issuesInFlight(workshop.id).map((f) => f.issue?.id)).toEqual(['ME-9']);
+    });
+
+    it('waits while a limit is still used up', async () => {
+      const id = await limitedTask();
+      const later = Date.now() + HOUR;
+      limits = [{ window: '5-hour', leftPercent: 0, resetsAt: later }];
+      due(id);
+      lead.resumePaused();
+      expect(repos.delegations.get(id)).toMatchObject({ status: 'paused', resumeAt: later });
+    });
+
+    it('waits while the person has the agent busy, and carries on when its turn ends', async () => {
+      const id = await limitedTask();
+      await agents.send(wrenId(), PROMPTS.long);
+      await until(() => agents.isBusy(wrenId()));
+      due(id);
+      lead.resumePaused();
+      expect(repos.delegations.get(id)?.status).toBe('paused');
+      await agents.interrupt(wrenId());
+      await until(() => repos.delegations.get(id)?.status !== 'paused');
+      await until(carryOnSent);
+    });
+
+    it("waits while its engine's cap of tasks out is full", async () => {
+      const id = await limitedTask();
+      const others = Array.from({ length: DEFAULT_ENGINE_CAP }, (_, i) =>
+        repos.delegations.create({
+          leadAgentId: majordomo.id,
+          workerAgentId: repos.agents.create({ roomId: workshop.id, name: `Busy ${i}`, engine: 'claude' }).id,
+          goalId: 'g',
+          task: 't',
+        }),
+      );
+      due(id);
+      lead.resumePaused();
+      expect(repos.delegations.get(id)?.status).toBe('paused');
+      expect(() => lead.resumeNow(id)).toThrow(
+        `Wren can't carry on now: Fake engine's ${DEFAULT_ENGINE_CAP} tasks out are taken.`,
+      );
+      repos.delegations.finish(others[0]!.id, 'done', null);
+      lead.resumePaused();
+      expect(repos.delegations.get(id)?.status).toBe('running');
+    });
+
+    it('keeps the agent for its paused task until it is cancelled', async () => {
+      const id = await limitedTask();
+      await expect(lead.delegate({ direct: true, agent: 'Wren', task: 'Something else' })).rejects.toThrow(
+        `kept for its paused task (delegation ${id})`,
+      );
+      await expect(run('cancel', { agent: 'Wren' })).resolves.toBe(
+        "Cancelled the paused task: it won't carry on.",
+      );
+      expect(repos.delegations.get(id)).toMatchObject({ status: 'cancelled', resumeAt: null });
+      expect(repos.delegations.paused()).toEqual([]);
+      await expect(lead.delegate({ direct: true, agent: 'Wren', task: 'Something else' })).resolves.toContain(
+        'Delegated',
+      );
+    });
+
+    it('ends a paused task whose agent was archived', async () => {
+      const id = await limitedTask();
+      await agents.archive(wrenId());
+      lead.resumePaused();
+      expect(repos.delegations.get(id)).toMatchObject({ status: 'cancelled', resumeAt: null });
+      await until(() =>
+        fromApp().some(
+          (b) =>
+            b.type === 'user' &&
+            b.text.startsWith(`Wren's paused task (delegation ${id}) on ME-9 won't carry on`),
+        ),
+      );
+    });
+
+    it('tells the majordomo when the person has a paused task carry on from its menu', async () => {
+      const id = await limitedTask();
+      expect(lead.resumeTaskOf(wrenId())).toContain(`Wren carries on with its task (delegation ${id})`);
+      await until(() =>
+        fromApp().some(
+          (b) =>
+            b.type === 'user' &&
+            b.text.startsWith('The person had paused work carry on now') &&
+            b.text.includes(`delegation ${id}`),
+        ),
+      );
+      await until(() => lead.check(id).status === 'done');
+    });
+
+    it('pauses a running task with pause_task until the 5-hour reset, and carries it on now with resume_task', async () => {
+      const out = await lead.delegate({ direct: true, room: 'Workshop', name: 'Wren', task: PROMPTS.long });
+      const id = delegationId(out);
+      await until(() => agents.isBusy(wrenId()));
+      await expect(run('pause_task', { agent: 'Wren' })).rejects.toThrow(
+        /hasn't reported when its usage limit resets/,
+      );
+      const reset = Date.now() + 2 * HOUR;
+      limits = [{ window: '5-hour', leftPercent: 40, resetsAt: reset }];
+      await expect(run('pause_task', { agent: 'Wren' })).resolves.toContain(
+        `Paused Wren's task (delegation ${id}). It carries on at about`,
+      );
+      expect(repos.delegations.get(id)).toMatchObject({ status: 'paused', resumeAt: reset });
+      await until(() => !agents.isBusy(wrenId()));
+      expect(repos.delegations.get(id)?.status).toBe('paused');
+
+      await expect(run('resume_task', { agent: 'Wren' })).resolves.toContain(
+        `Wren carries on with its task (delegation ${id})`,
+      );
+      expect(repos.delegations.get(id)?.status).toBe('running');
+      await until(carryOnSent);
+      await until(() => lead.check(id).status === 'done');
+      expect(() => lead.resumeTaskOf(wrenId())).toThrow('Wren has no paused task.');
+    });
   });
 
   it("adds to an agent's running task with add_to_task, and refuses once it ended", async () => {

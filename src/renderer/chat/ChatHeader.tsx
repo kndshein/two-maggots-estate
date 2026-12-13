@@ -20,6 +20,7 @@ import { BUSY_STATUSES, ENGINE_LABEL, PERMISSION_LABEL, permissionShort, STATUS_
 import { estate } from '../estate';
 import { attempt } from '../store/app';
 import { useRooms } from '../store/rooms';
+import { laterClock } from '../usage-format';
 import { archiveAgent, freshSession } from './agent-actions';
 import { nameClass } from './names';
 
@@ -89,6 +90,7 @@ export function ChatHeader(p: ChatHeaderProps) {
   const isLead = agent.role === 'lead';
   const busy = BUSY_STATUSES.includes(agent.status);
   const blocked = useRooms((s) => (agent.roomId ? s.load[agent.roomId]?.blocked.includes(agent.id) : false));
+  const resumesAt = useRooms((s) => (agent.roomId ? s.load[agent.roomId]?.paused[agent.id] : undefined));
   const status = terminal ? 'In the terminal' : STATUS_LABEL[agent.status];
   const closeTerminal = () => {
     if (terminal) void attempt(() => estate.invoke('terminal.close', { id: terminal.id }));
@@ -197,6 +199,25 @@ export function ChatHeader(p: ChatHeaderProps) {
                       )}
                     >
                       Let go of failed tasks
+                    </button>
+                  </>
+                )}
+                {resumesAt !== undefined && (
+                  <>
+                    <div className="menu-info">
+                      Its task is paused until the usage limit resets. It carries on by itself at about{' '}
+                      {laterClock(resumesAt, now)}.
+                    </div>
+                    <button
+                      role="menuitem"
+                      disabled={busy}
+                      title={busy ? 'Wait for it to finish replying' : undefined}
+                      onClick={() => (
+                        void attempt(() => estate.invoke('agents.resumeTask', { id: agent.id })),
+                        close()
+                      )}
+                    >
+                      Carry on now
                     </button>
                   </>
                 )}

@@ -46,7 +46,7 @@ import { decisionQuestion } from '../agents/chat-text';
 import { turnFailed } from '../../shared/agent-events';
 import type { Repos } from '../db';
 import type { DevServerService } from '../dev/dev-servers';
-import type { AppTool, EngineId, ToolCall } from '../engines/types';
+import type { AppTool, EngineId, ToolCall, UsageLimit } from '../engines/types';
 import { AVAILABLE_ENGINES } from '../../shared/agent-events';
 import { isAttached, type RoomRegistry } from '../rooms/room-registry';
 import { agentUncommitted, currentBranch, readableRepoWorktrees, uncommittedFiles } from '../rooms/worktrees';
@@ -108,6 +108,26 @@ const REPORTED_AS: Record<EndedStatus, string> = {
   paused: "was stopped by its engine's usage limit on",
   cancelled: 'was interrupted on',
 };
+
+/**
+ * A task paused at the usage limit with no reset time known (no limit at 0%
+ * reported, nor one in the error) tries again this much later: if the limit
+ * still holds, it pauses again.
+ */
+export const RESUME_RETRY_MS = 30 * 60_000;
+/** setTimeout's longest wait: a later resume is waited for in steps. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** How long the engine's error says until its limit resets ("Resets in 41h36m"), in ms. */
+export function resetsIn(text: string): number | undefined {
+  const m = /resets? in\s+(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?/i.exec(text);
+  if (!m || !(m[1] || m[2] || m[3])) return undefined;
+  return ((Number(m[1] ?? 0) * 24 + Number(m[2] ?? 0)) * 60 + Number(m[3] ?? 0)) * 60_000;
+}
+
+/** A time for the majordomo to pass on: the person's own clock, with the day. */
+const localTime = (at: number) =>
+  new Date(at).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' });
 
 /** Why a blocked agent (DelegationRepo.blocked) gets no task, after its name. */
 const BLOCKED_WHY = `has failed its last ${MAX_FAILURES_IN_A_ROW} tasks`;
@@ -184,6 +204,11 @@ const ASK_NOTE = `Answer only: ${READ_ONLY} Keep the answer short and point to f
 const WORK_NOTE =
   "(From the majordomo. When you're done, end with a short summary of what you did and anything left open. Work you start in the background (a command, a subagent) keeps your task open until it ends, but nothing watches an outside check like CI: don't end a reply waiting on one; wait for it in your turn, or watch it in the background.)";
 const NOTE: Record<Delegation['phase'], string> = { plan: PLAN_NOTE, ask: ASK_NOTE, work: WORK_NOTE };
+/** What a paused task's agent is told when it carries on (resumeDue). */
+const CARRY_ON =
+  'Your task was paused (the usage limit, or the person paused it) and can carry on now: pick it up from where you stopped. Any work you ran in the background was stopped at the pause; start it again if you still need it.';
+/** How a paused task's agent is freed for other work. */
+const FREE_PAUSED = 'cancel it to free the agent';
 /** What a hand-out of each phase is called. */
 const NOUN: Record<Delegation['phase'], string> = { plan: 'plan', ask: 'question', work: 'task' };
 const json = (v: unknown) => JSON.stringify(v, null, 2);
@@ -292,6 +317,20 @@ export class LeadService {
    * delegate meanwhile mustn't give the same agent another one.
    */
   private claimed = new Set<string>();
+  /** Wakes at the next paused task's resumeAt (scheduleResume). */
+  private resumeTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Set once the engines' sign-ins and limits are known (start): nothing carries on before. */
+  private started = false;
+  /** Set at quit (stop): from then nothing carries on, even before the agents start closing. */
+  private stopped = false;
+  /** In resumeDue: what it does (a send, changed()) can call it again. */
+  private resuming = false;
+  /**
+   * How often each paused task has carried on since it was last paused with a
+   * reset time known. One paused without tries again every RESUME_RETRY_MS and
+   * may stop again each time: the majordomo hears of the first try only.
+   */
+  private carriedOn = new Map<string, number>();
   /** Per room and engine, new agents being made for its crew: they count toward it already. */
   private making = new Map<string, number>();
   /**
@@ -380,6 +419,8 @@ export class LeadService {
       devServers?: DevServerService;
       /** Background work still running was checked on, or stopped after a check. */
       longRunningChanged?: () => void;
+      /** The engine's usage limits as last reported (the status bar's), for when a paused task carries on. */
+      limits?: (engine: EngineId) => UsageLimit[];
       /** Tests shorten these. */
       checkEveryMs?: number;
       wakeMs?: number;
@@ -393,6 +434,8 @@ export class LeadService {
     });
     deps.agents.onTurnEnd((agentId, result) => {
       this.turnEnded(agentId, result);
+      // Before queued work: a paused task waiting on its agent or its engine's cap goes first.
+      this.resumePaused();
       // A turn freeing can make space on its engine for a queue's head.
       this.changed();
     });
@@ -479,7 +522,7 @@ export class LeadService {
       {
         name: 'list_agents',
         description:
-          'Lists the agents (not you) with their room, engine, status, git branch, the start of the last task you gave them (task), its delegation id while it runs (runningDelegationId, for check and collect), what it runs in the background (background: while its status is waiting_background, it waits on that; stop_background stops it), any tool permission prompts waiting on an answer (permissionPrompts), and whether it gets no tasks because its last few failed (blocked; see release_tasks). Also lists the engines agents can run on and whether each is ready.',
+          'Lists the agents (not you) with their room, engine, status, git branch, the start of the last task you gave them (task), its delegation id while it runs (runningDelegationId, for check and collect), the delegation id of its paused task and when that carries on by itself (pausedDelegationId, resumesAt: see pause_task, resume_task), what it runs in the background (background: while its status is waiting_background, it waits on that; stop_background stops it), any tool permission prompts waiting on an answer (permissionPrompts), and whether it gets no tasks because its last few failed (blocked; see release_tasks). Also lists the engines agents can run on and whether each is ready.',
         input: {},
         run: async () => json({ agents: this.listAgents(), engines: this.deps.agents.engines() }),
       },
@@ -567,21 +610,34 @@ export class LeadService {
       {
         name: 'cancel',
         description:
-          "Interrupts the agent working on a delegation and marks it cancelled, stopping its background work too. Give delegationId, or agent for that agent's running task.",
+          "Interrupts the agent working on a delegation and marks it cancelled, stopping its background work too; a paused one just won't carry on. Give delegationId, or agent for that agent's running or paused task.",
         input: {
           delegationId: z.string().min(1).max(100).optional(),
           agent: z.string().max(200).optional().describe('Agent id or name.'),
         },
-        run: async (a, call) => {
-          if (a.delegationId) {
-            this.aboutDelegation(call, String(a.delegationId));
-            return this.cancel(String(a.delegationId));
-          }
-          if (!a.agent) throw new Error('Give delegationId, or agent.');
-          const worker = this.findWorker(String(a.agent));
-          call.about({ agentIds: [worker.id] });
-          return this.cancel(this.runningTaskOf(worker).id);
+        run: async (a, call) =>
+          this.cancel(this.delegationArg(a, call, (w) => this.pausedTaskOf(w.id) ?? this.runningTaskOf(w))),
+      },
+      {
+        name: 'pause_task',
+        description:
+          "Pauses an agent's running task until its engine's usage limit resets, when the person asks (to save the limit for something else, say). It's interrupted, stopping its background work, and carries on by itself then, with the same agent on the same branch; you get a message when it does. A task stopped by the usage limit is paused this way by itself. Give delegationId, or agent for that agent's running task.",
+        input: {
+          delegationId: z.string().min(1).max(100).optional(),
+          agent: z.string().max(200).optional().describe('Agent id or name.'),
         },
+        run: async (a, call) => this.pause(this.delegationArg(a, call, (w) => this.runningTaskOf(w))),
+      },
+      {
+        name: 'resume_task',
+        description:
+          "Has a paused task carry on now instead of when its usage limit resets, only when the person asks. Within its engine's cap. Give delegationId, or agent for that agent's paused task.",
+        input: {
+          delegationId: z.string().min(1).max(100).optional(),
+          agent: z.string().max(200).optional().describe('Agent id or name.'),
+        },
+        run: async (a, call) =>
+          this.resumeNow(this.delegationArg(a, call, (w) => this.requirePausedTaskOf(w))),
       },
       {
         name: 'add_to_task',
@@ -1045,6 +1101,22 @@ export class LeadService {
     call?.about({ roomIds: [q.roomId], ...(agent ? { agentIds: [agent] } : {}) });
   }
 
+  /** The delegation a tool acts on: its delegationId, or the agent's task that `ofAgent` picks. */
+  private delegationArg(
+    a: Record<string, unknown>,
+    call: ToolCall,
+    ofAgent: (worker: Agent) => Delegation,
+  ): string {
+    if (a.delegationId) {
+      this.aboutDelegation(call, String(a.delegationId));
+      return String(a.delegationId);
+    }
+    if (!a.agent) throw new Error('Give delegationId, or agent.');
+    const worker = this.findWorker(String(a.agent));
+    call.about({ agentIds: [worker.id] });
+    return ofAgent(worker).id;
+  }
+
   /** The agent's task under way, for cancelling it by the agent's name. */
   private runningTaskOf(worker: Agent): Delegation {
     const d = this.deps.repos.delegations.list({ workerAgentId: worker.id, status: 'running' })[0];
@@ -1116,6 +1188,7 @@ export class LeadService {
     const inFlight = this.deps.repos.delegations.issuesInFlight();
     const queue = this.deps.repos.workQueue.list();
     const blocked = this.workers().filter((a) => this.blocked(a.id));
+    const paused = this.deps.repos.delegations.paused();
     return this.deps.rooms.list().map((r) => {
       const here = inFlight.filter((f) => f.roomId === r.id);
       const full = this.full(r);
@@ -1126,6 +1199,13 @@ export class LeadService {
         inFlight: here,
         queue: queue.filter((q) => q.roomId === r.id),
         blocked: blocked.filter((a) => a.roomId === r.id).map((a) => a.id),
+        paused: Object.fromEntries(
+          paused.flatMap((d) =>
+            d.resumeAt !== null && this.deps.repos.agents.get(d.workerAgentId)?.roomId === r.id
+              ? [[d.workerAgentId, d.resumeAt]]
+              : [],
+          ),
+        ),
       };
     });
   }
@@ -1445,6 +1525,8 @@ export class LeadService {
         branch: a.branch,
         task: last ? gist(last.task) : null,
         runningDelegationId: last?.status === 'running' ? last.id : null,
+        pausedDelegationId: last?.status === 'paused' ? last.id : null,
+        resumesAt: last?.status === 'paused' ? iso(last.resumeAt) : null,
         blocked: this.blocked(a.id),
         background: this.deps.agents.backgroundTasks(a.id).map((t) => t.description),
         permissionPrompts: this.openPrompts(a.id),
@@ -1501,6 +1583,17 @@ export class LeadService {
           const waiting = this.holding.has(d.workerAgentId) ? ', waiting on its background work' : '';
           return `- delegation ${d.id}: ${name(d.workerAgentId)}, ${d.phase} on ${issue(d.issue)}${waiting}: ${gist(d.task)}`;
         }),
+      );
+    }
+
+    const paused = repos.delegations.paused();
+    if (paused.length) {
+      lines.push(
+        'Paused tasks (each carries on by itself when its usage limit resets):',
+        ...paused.map(
+          (d) =>
+            `- delegation ${d.id}: ${name(d.workerAgentId)}, ${d.phase} on ${issue(d.issue)}, carries on at about ${d.resumeAt ? localTime(d.resumeAt) : '?'}: ${gist(d.task)}`,
+        ),
       );
     }
 
@@ -1753,6 +1846,8 @@ export class LeadService {
           `${existing.name} ${BLOCKED_WHY}. Stop and ask the person how to go on. ${UNBLOCK_HOW}`,
         );
       }
+      const kept = this.keptForPaused(existing.id);
+      if (kept) throw new Error(`${existing.name} is ${kept}.`);
     }
 
     // Queued work counts toward its goal too, so queueing can't get round the caps.
@@ -2213,7 +2308,14 @@ export class LeadService {
     if (agents.isInTerminal(agent.id)) return 'open in the terminal';
     if (agents.isResetting(agent.id)) return 'starting a fresh session';
     if (queuedFor.has(agent.id)) return 'kept for its queued work';
-    return null;
+    return this.keptForPaused(agent.id);
+  }
+
+  /** Why the agent takes no other task: its paused task carries on with it. */
+  private keptForPaused(agentId: string): string | null {
+    const paused = this.pausedTaskOf(agentId);
+    if (!paused) return null;
+    return `kept for its paused task (delegation ${paused.id}), which carries on ${paused.resumeAt ? `at about ${localTime(paused.resumeAt)}` : 'later'}; ${FREE_PAUSED}`;
   }
 
   /** It planned or worked on something in flight in its room (by inFlightKey), other than `except`. */
@@ -2444,6 +2546,16 @@ export class LeadService {
 
   async cancel(delegationId: string): Promise<string> {
     const d = this.requireDelegation(delegationId);
+    if (d.status === 'paused') {
+      // Not running: nothing to interrupt. It just won't carry on.
+      this.deps.repos.delegations.endPaused(d.id, 'cancelled');
+      this.endedTask(d.workerAgentId, 'cancelled');
+      this.changed();
+      // A plan group may have been waiting on it.
+      this.report(d.id, { quiet: !d.planGroup });
+      this.scheduleResume();
+      return `Cancelled the paused ${NOUN[d.phase]}: it won't carry on.`;
+    }
     if (d.status !== 'running') return `That delegation already ended (${d.status}).`;
     this.letGo(d.workerAgentId);
     this.deps.repos.delegations.finish(d.id, 'cancelled', null);
@@ -2455,6 +2567,60 @@ export class LeadService {
     const worker = this.deps.agents.get(d.workerAgentId);
     if (worker) await this.deps.agents.interrupt(worker.id);
     return `Cancelled. ${worker?.name ?? 'The agent'} was interrupted.`;
+  }
+
+  /**
+   * The person pauses a task until its engine's usage limit resets (the
+   * 5-hour one, or the last used-up one): it's interrupted, stopping its
+   * background work, and carries on then as a task paused at the limit does.
+   */
+  async pause(delegationId: string): Promise<string> {
+    const { agents, repos } = this.deps;
+    const d = this.requireDelegation(delegationId);
+    if (d.status !== 'running') return `That delegation isn't running (${d.status}).`;
+    const worker = agents.get(d.workerAgentId);
+    if (!worker) throw new Error(`Delegation ${d.id}'s agent is gone.`);
+    const now = Date.now();
+    const at =
+      this.usedUpUntil(worker.engine, now) ??
+      this.liveLimits(worker.engine, now).find((l) => l.window === '5-hour')?.resetsAt;
+    if (!at) {
+      throw new Error(
+        `${this.engineName(worker.engine)} hasn't reported when its usage limit resets, so there's no time to carry on at. Tell the person; they can cancel it instead.`,
+      );
+    }
+    this.letGo(worker.id);
+    repos.delegations.finish(d.id, 'paused', agents.lastReply(worker.id) ?? null, at);
+    this.endedTask(worker.id, 'paused');
+    this.changed();
+    this.scheduleResume();
+    // Its turn's end finds no running task: nothing more is reported for it.
+    await agents.interrupt(worker.id);
+    return `Paused ${worker.name}'s ${NOUN[d.phase]} (delegation ${d.id}). It carries on at about ${localTime(at)}, when ${this.engineName(worker.engine)}'s usage limit resets; you'll get a message then.`;
+  }
+
+  /** The agent's paused task carries on now: the person's, from its menu. The majordomo hears, as it didn't ask. */
+  resumeTaskOf(agentId: string): string {
+    const worker = this.deps.agents.get(agentId);
+    if (!worker || worker.role === 'lead') throw new Error('No such agent.');
+    const d = this.requirePausedTaskOf(worker);
+    const out = this.resumeNow(d.id);
+    this.toldResumed([d], 'The person had paused work carry on now, before the usage limit reset');
+    return out;
+  }
+
+  /** A paused task carries on now, not when the limit resets. */
+  resumeNow(delegationId: string): string {
+    const d = this.requireDelegation(delegationId);
+    if (d.status !== 'paused') return `That delegation isn't paused (${d.status}).`;
+    const worker = this.deps.agents.get(d.workerAgentId);
+    if (!worker) throw new Error(`Delegation ${d.id}'s agent is gone.`);
+    const why = this.whyNotResume(worker);
+    if (why) throw new Error(`${worker.name} can't carry on now: ${why}. Try again once that ends.`);
+    if (!this.carryOn(d, worker)) throw new Error("That delegation isn't paused any more.");
+    this.changed();
+    this.scheduleResume();
+    return `${worker.name} carries on with its ${NOUN[d.phase]} (delegation ${d.id}). You'll get a message when it's done.`;
   }
 
   /**
@@ -2538,10 +2704,222 @@ export class LeadService {
     const held = this.holding.get(d.workerAgentId);
     if (!(held?.reported && held.delegationId === d.id)) this.letGo(d.workerAgentId);
     const reply = this.deps.agents.lastReply(d.workerAgentId);
-    this.deps.repos.delegations.finish(d.id, status, reply || after ? `${reply ?? ''}${after}` : null);
+    const limit = status === 'paused' ? this.afterLimit(d.workerAgentId) : null;
+    const resumeAt = limit?.at ?? null;
+    this.deps.repos.delegations.finish(
+      d.id,
+      status,
+      reply || after ? `${reply ?? ''}${after}` : null,
+      resumeAt,
+    );
     this.endedTask(d.workerAgentId, status);
-    this.report(d.id);
+    // Stopped again on a retry after carrying on before: the majordomo heard of the first pause.
+    const tries = limit?.retry ? (this.carriedOn.get(d.id) ?? 0) : 0;
+    if (!tries) this.carriedOn.delete(d.id);
+    this.report(d.id, { quiet: tries > 1 });
     this.deps.closed?.(d.workerAgentId);
+    if (resumeAt !== null) this.scheduleResume();
+  }
+
+  /**
+   * When an agent stopped by its engine's usage limit can carry on: once every
+   * limit used up has reset, else when its error says, else try again in a while.
+   */
+  private afterLimit(agentId: string): { at: number; retry: boolean } {
+    const { agents } = this.deps;
+    const now = Date.now();
+    const engine = agents.get(agentId)?.engine;
+    const usedUp = engine ? this.usedUpUntil(engine, now) : undefined;
+    if (usedUp) return { at: usedUp, retry: false };
+    const said = resetsIn(agents.turnError(agentId) ?? '');
+    return said ? { at: now + said, retry: false } : { at: now + RESUME_RETRY_MS, retry: true };
+  }
+
+  /** The engine's limits that haven't reset yet. */
+  private liveLimits(engine: EngineId, now: number): UsageLimit[] {
+    return (this.deps.limits?.(engine) ?? []).filter((l) => l.resetsAt && l.resetsAt > now);
+  }
+
+  /** When the last of the engine's used-up limits resets (the weekly one may outlast the 5-hour), if any is. */
+  private usedUpUntil(engine: EngineId, now: number): number | undefined {
+    const out = this.liveLimits(engine, now).filter((l) => l.leftPercent === 0);
+    return out.length ? Math.max(...out.map((l) => l.resetsAt as number)) : undefined;
+  }
+
+  /** The agent's paused task, if it has one. */
+  private pausedTaskOf(agentId: string): Delegation | undefined {
+    return this.deps.repos.delegations.list({ workerAgentId: agentId, status: 'paused' })[0];
+  }
+
+  private requirePausedTaskOf(worker: Agent): Delegation {
+    const d = this.pausedTaskOf(worker.id);
+    if (!d) throw new Error(`${worker.name} has no paused task.`);
+    return d;
+  }
+
+  /**
+   * Waits for the next paused task that isn't due yet; run again whenever one
+   * is paused or carries on. One that's due but can't carry on yet (its agent
+   * busy, its engine full) waits for resumePaused, not the timer.
+   */
+  private scheduleResume(): void {
+    if (this.resumeTimer) clearTimeout(this.resumeTimer);
+    this.resumeTimer = undefined;
+    if (this.stopped) return;
+    const now = Date.now();
+    const next = this.deps.repos.delegations
+      .paused()
+      .flatMap((d) => (d.resumeAt !== null && d.resumeAt > now ? [d.resumeAt] : []))
+      .reduce((a, b) => Math.min(a, b), Infinity);
+    if (next === Infinity) return;
+    this.resumeTimer = setTimeout(
+      () => {
+        this.resumeTimer = undefined;
+        this.resumeDue();
+      },
+      Math.min(next - now, MAX_TIMER_MS),
+    );
+  }
+
+  /**
+   * At startup, once the engines' sign-ins and limits are known: tasks paused
+   * before the quit carry on now, or when they're due. Before then a send
+   * would fail (no sign-in checked) and a used-up limit couldn't be seen.
+   */
+  start(): void {
+    this.started = true;
+    this.resumeDue();
+  }
+
+  /**
+   * Paused tasks due now carry on, if they can: run whenever what kept one
+   * waiting may have changed (a turn ended, a terminal closed, an agent was
+   * archived, the engine's sign-in or limits were reported).
+   */
+  resumePaused(): void {
+    this.resumeDue();
+  }
+
+  /** At quit: nothing carries on until the next start. */
+  stop(): void {
+    this.stopped = true;
+    if (this.resumeTimer) clearTimeout(this.resumeTimer);
+    this.resumeTimer = undefined;
+  }
+
+  /**
+   * Paused tasks whose time has come carry on, the longest paused first: each
+   * with the same agent (so its session, worktree and branch), within its
+   * engine's cap. One that can't yet (see whyNotResume) waits for the next
+   * resumePaused. A paused task's issue never stopped counting in its room, so
+   * carrying on can't go over the room's limit. The majordomo hears once per
+   * batch. A paused task whose agent was archived won't carry on: it ends.
+   */
+  private resumeDue(): void {
+    const { agents, repos } = this.deps;
+    if (!this.started || this.stopped || this.resuming || agents.isClosing()) return;
+    this.resuming = true;
+    try {
+      const now = Date.now();
+      const resumed: Delegation[] = [];
+      let changedAny = false;
+      for (const d of repos.delegations.paused()) {
+        const worker = agents.get(d.workerAgentId);
+        if (!worker) {
+          repos.delegations.endPaused(d.id, 'cancelled');
+          this.carriedOn.delete(d.id);
+          // A plan group may have been waiting on it: it reports as usual.
+          this.report(d.id, { quiet: !d.planGroup });
+          if (!d.planGroup) {
+            this.tellAbout(
+              null,
+              `${repos.agents.get(d.workerAgentId)?.name ?? 'An agent'}'s paused ${NOUN[d.phase]} (delegation ${d.id})${d.issue ? ` on ${d.issue.id}` : ''} won't carry on: the agent was archived. Tell the person if the work still needs doing.`,
+            );
+          }
+          changedAny = true;
+          continue;
+        }
+        if (d.resumeAt === null || d.resumeAt > now) continue;
+        // The status bar says a limit is still used up: wait for it rather than stop again at once.
+        const usedUp = this.usedUpUntil(worker.engine, now);
+        if (usedUp) {
+          repos.delegations.postpone(d.id, usedUp);
+          continue;
+        }
+        // One task per agent at a time: its send makes it busy only once it starts.
+        if (resumed.some((r) => r.workerAgentId === worker.id) || this.whyNotResume(worker)) continue;
+        if (this.carryOn(d, worker)) resumed.push(d);
+      }
+      // Once for the batch: what it runs (queued work starting, say) comes after every paused task.
+      if (resumed.length || changedAny) this.changed();
+      const first = resumed.filter((d) => this.carriedOn.get(d.id) === 1);
+      if (first.length) this.toldResumed(first, 'Paused work carries on now that the usage limit has reset');
+    } finally {
+      this.resuming = false;
+    }
+    this.scheduleResume();
+  }
+
+  /** What keeps the agent from carrying on its paused task now, if anything: its paused task itself doesn't. */
+  private whyNotResume(worker: Agent): string | null {
+    const { agents, repos } = this.deps;
+    if (agents.isBusy(worker.id)) return "it's working";
+    if (this.occupied(worker.id)) return "it's waiting on its background work";
+    if (this.claimed.has(worker.id)) return "it's being handed a task";
+    if (agents.isInTerminal(worker.id)) return "it's open in the terminal";
+    if (agents.isResetting(worker.id)) return "it's starting a fresh session";
+    const engine = agents.engines().find((e) => e.id === worker.engine);
+    if (!engine?.ready)
+      return `${engine?.name ?? worker.engine} isn't signed in (${engine?.detail ?? 'unknown'})`;
+    // A hand-out under way counts toward the cap only once its delegation is stored: wait for it.
+    const handingOut =
+      this.making.size > 0 ||
+      [...this.claimed].some(
+        (id) => !repos.delegations.list({ workerAgentId: id, status: 'running' }).length,
+      );
+    if (handingOut) return 'a task is being handed out';
+    const cap = agents.cap(worker.engine);
+    if (this.tasksOut(worker.engine) >= cap)
+      return `${this.engineName(worker.engine)}'s ${cap} tasks out are taken`;
+    return null;
+  }
+
+  /** Its paused task runs again, and the agent is told to carry on. Returns whether it did; the caller calls changed(). */
+  private carryOn(d: Delegation, worker: Agent): boolean {
+    const { agents, repos } = this.deps;
+    if (!repos.delegations.resume(d.id)) return false;
+    this.carriedOn.set(d.id, (this.carriedOn.get(d.id) ?? 0) + 1);
+    // What it says from here is the task's again.
+    this.ended.delete(worker.id);
+    agents
+      .send(
+        worker.id,
+        // The task again: its session may not have it (a fresh one after a reset, say).
+        `${CARRY_ON}${d.issue?.branch && worker.branch === d.issue.branch ? ` You're still on the branch "${worker.branch}".` : ''}\n\nThe task, in case you need it again:\n\n${d.task}\n\n${NOTE[d.phase]}`,
+        { from: MAJORDOMO_NAME },
+      )
+      .catch((err: Error) => {
+        // As a hand-out whose send fails (dispatch): it ends, and the majordomo hears why.
+        repos.delegations.finish(d.id, 'failed', err.message);
+        this.carriedOn.delete(d.id);
+        this.endedTask(worker.id, 'failed');
+        this.report(d.id);
+        this.changed();
+      });
+    return true;
+  }
+
+  /** One message for the tasks that carried on together; `why` starts it. */
+  private toldResumed(resumed: Delegation[], why: string): void {
+    const { agents } = this.deps;
+    const lines = resumed.map((d) => {
+      const name = agents.get(d.workerAgentId)?.name ?? 'An agent';
+      return `- ${name}: its ${NOUN[d.phase]} (delegation ${d.id})${d.issue ? ` on ${d.issue.id}` : ''}: ${gist(d.task)}`;
+    });
+    this.tellAbout(
+      null,
+      `${why}, each with the same agent on the same branch, from where it stopped:\n${lines.join('\n')}\nYou'll get a message when each is done, as usual. Nothing to tell the person unless they asked.`,
+    );
   }
 
   /**
@@ -2881,7 +3259,8 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
     if (d.planGroup) {
       if (this.openGroups.has(d.planGroup) || this.reportedGroups.has(d.planGroup)) return;
       ended = repos.delegations.group(d.planGroup);
-      if (ended.some((g) => g.status === 'running')) {
+      // A paused plan is still to come: it carries on when the limit resets.
+      if (ended.some((g) => g.status === 'running' || g.status === 'paused')) {
         const how = d.status === 'done' ? 'is in' : `ended (${d.status})`;
         agents.note(lead.id, `${from}'s plan ${how}; waiting for the others.`, d.workerAgentId);
         return;
@@ -2905,6 +3284,11 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
       if (!opts.quiet) {
         parts = [
           `${from} ${what(d.status)} the ${NOUN[d.phase]} (delegation ${d.id}).`,
+          ...(d.status === 'paused' && d.resumeAt
+            ? [
+                `It carries on by itself at about ${localTime(d.resumeAt)}, when the limit should reset, with the same agent on the same branch, from where it stopped. Until then the agent is kept for it; ${FREE_PAUSED}.`,
+              ]
+            : []),
           d.resultText ? reported(d.resultText, TASK_REPORT_MAX) : '(No reply.)',
           ...(worker?.branch ? [`Branch: ${worker.branch}`] : []),
           d.phase === 'plan' && d.status === 'done'

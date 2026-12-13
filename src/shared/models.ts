@@ -300,7 +300,8 @@ export interface Delegation {
   /**
    * 'failed': it ended with an error. 'cancelled': cancelled or interrupted
    * (by the majordomo, the person or the app closing). 'paused': stopped by its
-   * engine's usage limit, so not the agent's failing; its issue stays in flight.
+   * engine's usage limit, or paused by the person, so not the agent's failing;
+   * its issue stays in flight, and it carries on at resumeAt.
    */
   status: 'running' | 'done' | 'failed' | 'cancelled' | 'paused';
   /**
@@ -324,6 +325,8 @@ export interface Delegation {
   reportedAt: number | null;
   /** When it was let go (release_tasks, or the agent's menu): it no longer keeps its agent from new tasks. */
   releasedAt: number | null;
+  /** While it's paused: when it carries on by itself (its engine's usage limit resets then). */
+  resumeAt: number | null;
 }
 
 /** What a Needs-you item is about. */
@@ -520,4 +523,6 @@ export interface RoomLoad {
   queue: QueuedWork[];
   /** Its agents the majordomo can't hand tasks to, as their last few failed (DelegationRepo.blocked). */
   blocked: string[];
+  /** Its agents with a paused task, and when each carries on (Delegation.resumeAt). */
+  paused: Record<string, number>;
 }

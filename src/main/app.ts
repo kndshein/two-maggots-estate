@@ -204,6 +204,7 @@ export function createApp(opts: {
     devServers,
     autoStart: () => settings.get('rooms.autoStartQueued'),
     longRunningChanged: () => hub.publish({ type: 'long-running-changed', work: lead.longRunningWork() }),
+    limits: (engine) => loginBoard.get(engine)?.limits ?? [],
   });
   /**
    * Issues in flight, a queue, or space for one may have changed: the window
@@ -214,6 +215,8 @@ export function createApp(opts: {
     hub.publish({ type: 'room-load-changed', load: lead.roomLoad() });
     // Before asking about what's next: an ask that moved on (the room filled, say) closes first.
     needsYou.settleDecisions();
+    // Whatever kept a due paused task waiting (a terminal, an archive, a used-up limit) may have cleared.
+    lead.resumePaused();
     lead.announceFreeSlots();
   }
   hub.subscribe((e) => {
@@ -331,6 +334,9 @@ export function createApp(opts: {
     logins: () => loginBoard.list(),
     refreshLogins: () => loginBoard.refreshAll(),
     async close() {
+      // First, so a turn ending from here on carries no paused task on: they stay
+      // paused and carry on after the next start (resumePaused).
+      lead.stop();
       // With their real end time, so the time worked is logged on the next start.
       repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK);
       // Before the sessions stop: agents at work count up to now.

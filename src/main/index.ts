@@ -119,6 +119,8 @@ function run(): void {
       .catch((err) => console.error('[estate] login check failed', err))
       .then(() => {
         core?.lead.resendLostPlans();
+        // Once sign-ins and limits are known: a task paused before the quit carries on now, or when due.
+        core?.lead.start();
         core?.time.resendUnsent();
       })
       .catch((err) => console.error('[estate] could not resend to the majordomo', err));
