@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.20.0 — Cancels and usage limits no longer block agents, and you can let go of a blocked agent's failed tasks
+
+- **Usage limits aren't failures.** When an engine stops a turn at its usage limit (Claude's rate limit, or Antigravity's quota), the chat shows the engine's message (or "Stopped at the usage limit.") and the task ends as **paused**, not failed. The task's issue stays in flight.
+- **A fairer block.** The Majordomo stops giving an agent tasks only when its last 3 tasks all failed, with no successful turn of its own in between or since. Cancelled, paused and finished tasks break the run, so an agent with one failure and two cancels isn't blocked any more. `list_agents` shows which agents are blocked.
+- **Let go of failed tasks.** A blocked agent's ⋯ menu says why it's blocked and offers **Let go of failed tasks**. The agent can then take tasks again, and the Majordomo is told. The Majordomo can do the same with its new `release_tasks` tool, only when you ask. A successful turn of the agent's own (you writing to it, say) also clears the block. The tasks' results don't change.
+- **Add to a running task.** The Majordomo's new `add_to_task` tool adds a correction, or something you said since, to an agent's running task without stopping it.
+- **Tidier menu notes.** A note at the top of an agent's ⋯ menu no longer shows a doubled line above it.
+
 ## 0.19.0 — A compact layout in a frameless window, the room's repos for workspace agents, and clickable localhost links
 
 - **A compact layout with consistent spacing.** Every header (chat, room, Time, Settings) is the same height, with the same padding. Sections and rows share one spacing throughout.
