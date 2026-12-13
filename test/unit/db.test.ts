@@ -91,6 +91,7 @@ describe('database', () => {
       { name: '018_agent_repo_worktrees.sql' },
       { name: '019_released_tasks.sql' },
       { name: '020_resume_paused.sql' },
+      { name: '021_helpers_and_approvals.sql' },
     ]);
   });
 
@@ -276,6 +277,64 @@ describe('database', () => {
     repos.delegations.finish(d.id, 'failed', 'late');
     expect(repos.delegations.get(d.id)).toMatchObject({ status: 'done', resultText: 'Done.' });
     expect(repos.delegations.list({ workerAgentId: 'w', goalId: 'g' })).toHaveLength(1);
+  });
+
+  it('marks a helper at creation, and keeps approvals per issue and room from a time on', () => {
+    const room = repos.rooms.create({ name: 'R', kind: 'repo', path: '/r' });
+    expect(repos.agents.create({ roomId: room.id, name: 'A', engine: 'claude' }).helperFor).toBeNull();
+    const h = repos.agents.create({ roomId: room.id, name: 'H', engine: 'claude', helperFor: 'ME-9' });
+    expect(repos.agents.get(h.id)?.helperFor).toBe('ME-9');
+    const decision = (issueId: string) =>
+      repos.needsYou.add(h.id, {
+        kind: 'decision',
+        question: 'Merge?',
+        room: { id: room.id, name: 'R' },
+        issue: { id: issueId, title: 'T', url: 'u' },
+      }).id;
+    const d9 = decision('ME-9');
+    repos.approvals.add([{ step: 'merge', decisionId: d9, messageId: 'm' }], 10);
+    repos.approvals.add([{ step: 'release', decisionId: d9, messageId: 'm' }], 20);
+    repos.approvals.add([{ step: 'merge', decisionId: decision('ME-8'), messageId: 'm' }], 20);
+    expect(repos.approvals.list('ME-9', room.id, 0).map((x) => [x.step, x.createdAt])).toEqual([
+      ['merge', 10],
+      ['release', 20],
+    ]);
+    expect(repos.approvals.list('ME-9', room.id, 15).map((x) => x.step)).toEqual(['release']);
+    expect(() =>
+      repos.db
+        .prepare(
+          "INSERT INTO issue_approvals (step, decision_id, message_id, created_at) VALUES ('deploy', 'd', 'm', 1)",
+        )
+        .run(),
+    ).toThrow(/CHECK/);
+  });
+
+  it("finds an issue's latest plan in a room by any of its agents, archived ones too", () => {
+    const room = repos.rooms.create({ name: 'R', kind: 'repo', path: '/r' });
+    const shed = repos.rooms.create({ name: 'S', kind: 'repo', path: '/s' });
+    const a = repos.agents.create({ roomId: room.id, name: 'A', engine: 'claude' });
+    const b = repos.agents.create({ roomId: room.id, name: 'B', engine: 'claude' });
+    const c = repos.agents.create({ roomId: shed.id, name: 'C', engine: 'claude' });
+    const issue = { id: 'ME-1', title: 'One', url: 'https://linear.app/x/issue/ME-1' };
+    const plan = (worker: string, over: { issue?: typeof issue; phase?: 'plan' | 'work' } = {}) =>
+      repos.delegations.create({
+        leadAgentId: 'l',
+        workerAgentId: worker,
+        goalId: 'g',
+        task: 't',
+        phase: 'plan',
+        issue,
+        ...over,
+      });
+    expect(repos.delegations.latestPlan('ME-1', room.id)).toBeUndefined();
+    plan(a.id);
+    const second = plan(b.id);
+    plan(a.id, { phase: 'work' });
+    plan(a.id, { issue: { ...issue, id: 'ME-2' } });
+    plan(c.id);
+    expect(repos.delegations.latestPlan('ME-1', room.id)?.id).toBe(second.id);
+    repos.agents.archive(b.id);
+    expect(repos.delegations.latestPlan('ME-1', room.id)?.id).toBe(second.id);
   });
 
   it('has tasks paused before resume times were kept carry on at the next start', () => {
@@ -492,11 +551,19 @@ describe('database', () => {
     expect(list[1]?.body).toMatchObject({ ok: true });
   });
 
-  it('removes a room with its agents and transcripts', () => {
+  it('removes a room with its agents, transcripts and approvals', () => {
     const room = repos.rooms.create({ name: 'R', kind: 'repo', path: '/r' });
     const a = repos.agents.create({ roomId: room.id, name: 'A', engine: 'claude' });
     repos.messages.add(a.id, { type: 'user', text: 'hi' });
+    const d = repos.needsYou.add(a.id, {
+      kind: 'decision',
+      question: 'Merge?',
+      room: { id: room.id, name: 'R' },
+      issue: { id: 'ME-1', title: 'T', url: 'u' },
+    });
+    repos.approvals.add([{ step: 'merge', decisionId: d.id, messageId: 'm' }], 1);
     repos.rooms.remove(room.id);
+    expect(repos.db.prepare('SELECT COUNT(*) AS n FROM issue_approvals').get()).toEqual({ n: 0 });
     expect(repos.rooms.list()).toEqual([]);
     expect(repos.agents.list({ includeArchived: true })).toEqual([]);
     expect(repos.messages.list(a.id)).toEqual([]);
