@@ -8,6 +8,7 @@ import { estate } from '../estate';
 import { attempt, useAppState } from '../store/app';
 import { useAgents } from '../store/agents';
 import { useRooms } from '../store/rooms';
+import { lab } from '../lab/flags';
 
 /**
  * Starts the agent's server on its room's port, replacing whichever agent's
@@ -24,20 +25,33 @@ const STATUS: Record<DevServerInfo['status'], { label: string; colour: string }>
   crashed: { label: 'Stopped', colour: 'error' },
 };
 
-function ServerRow({ server }: { server: DevServerInfo }) {
+/** What a server row offers, shared by the Running panel and the lab's room cards. */
+export function useServerActions(server: DevServerInfo) {
   const roomPort = useRooms((s) => s.rooms.find((r) => r.id === server.roomId)?.dev.port ?? null);
-  const select = useAgents((s) => s.select);
   const [logs, setLogs] = useState<string | null>(null);
   const id = { agentId: server.agentId };
   const up = server.status !== 'crashed';
-  // A worker's own server beside the room's, or one that stopped: Switch puts it on the room's port.
-  const canSwitch = !up || roomPort !== server.port;
-
-  const toggleLogs = async () => {
-    if (logs !== null) return setLogs(null);
-    const text = await attempt(() => estate.invoke('devServers.logs', id));
-    if (text !== undefined) setLogs(text || 'No output yet.');
+  return {
+    up,
+    /** The log text while shown, null while hidden. */
+    logs,
+    toggleLogs: async () => {
+      if (logs !== null) return setLogs(null);
+      const text = await attempt(() => estate.invoke('devServers.logs', id));
+      if (text !== undefined) setLogs(text || 'No output yet.');
+    },
+    open: () => void attempt(() => estate.invoke('devServers.open', id)),
+    stop: () => void attempt(() => estate.invoke('devServers.stop', id)),
+    // A worker's own server beside the room's, or one that stopped: Switch puts it on the room's port.
+    canSwitch: !up || roomPort !== server.port,
+    switchIt: () => void switchDevServer(server.agentId),
+    switchTitle: `Run it on ${server.roomName}'s port${roomPort ? ` (${roomPort})` : ''}, stopping the server there`,
   };
+}
+
+function ServerRow({ server }: { server: DevServerInfo }) {
+  const select = useAgents((s) => s.select);
+  const { up, logs, toggleLogs, open, stop, canSwitch, switchIt, switchTitle } = useServerActions(server);
 
   return (
     <li className="running-row">
@@ -54,7 +68,7 @@ function ServerRow({ server }: { server: DevServerInfo }) {
       {server.error && <p className="running-row-note">{server.error}</p>}
       <div className="running-row-actions">
         {server.status === 'running' && (
-          <button className="link" onClick={() => void attempt(() => estate.invoke('devServers.open', id))}>
+          <button className="link" onClick={open}>
             Open
           </button>
         )}
@@ -62,15 +76,11 @@ function ServerRow({ server }: { server: DevServerInfo }) {
           Logs
         </button>
         {canSwitch && (
-          <button
-            className="link"
-            onClick={() => void switchDevServer(server.agentId)}
-            title={`Run it on ${server.roomName}'s port${roomPort ? ` (${roomPort})` : ''}, stopping the server there`}
-          >
+          <button className="link" onClick={switchIt} title={switchTitle}>
             {up ? 'Switch' : 'Restart'}
           </button>
         )}
-        <button className="link" onClick={() => void attempt(() => estate.invoke('devServers.stop', id))}>
+        <button className="link" onClick={stop}>
           {up ? 'Stop' : 'Clear'}
         </button>
       </div>
@@ -110,7 +120,9 @@ function WorkRow({ work }: { work: LongRunningWork }) {
 }
 
 export function RunningPanel() {
-  const servers = useAppState((s) => s.devServers);
+  const all = useAppState((s) => s.devServers);
+  // Round two's room cards show each room's servers.
+  const servers = lab('r2-sidebar') ? [] : all;
   const work = useAppState((s) => s.longRunning);
   if (servers.length === 0 && work.length === 0) return null;
   return (

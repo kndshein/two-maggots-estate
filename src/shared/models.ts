@@ -109,6 +109,9 @@ export interface QueuedMessage {
   queuedAt: number;
 }
 
+/** Who messages from the app itself are from (a body's `from`). */
+export const APP_SENDER = 'Two Maggots Estate';
+
 /** One entry in an agent's chat transcript. */
 export type MessageBody =
   /** `from`: who sent it when it wasn't the person (the majordomo, or a worker reporting back). */

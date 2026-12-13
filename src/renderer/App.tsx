@@ -14,6 +14,9 @@ import { SettingsView } from './settings/SettingsView';
 import { useNeedsYou } from './store/needs-you';
 import { useView } from './store/view';
 import { TimeView } from './TimeView';
+import { lab, labAny, useLabView } from './lab/flags';
+import { LabStrip } from './lab/Sidebar';
+import { LabAcronymStrip, LabRoomSidebar } from './lab/RoomCards';
 
 /** A red disc with the count, for the taskbar overlay. */
 function badgeImage(count: number): string | null {
@@ -146,10 +149,22 @@ export function App() {
   useNeedsYouSync();
   useActivity();
   useSettingsShortcut();
+  // ME-93 comparison lab: with a sidebar option on, the sidebar can collapse (the lab frame's Ctrl+B, or a toggle).
+  const collapsed = useLabView((s) => s.collapsed) && labAny('sidebar-b', 'sidebar-m', 'r2-sidebar');
 
   return (
-    <div className="app">
-      <Sidebar />
+    <div className={collapsed ? 'app lab-collapsed' : 'app'}>
+      {lab('r2-sidebar') ? (
+        collapsed ? (
+          <LabAcronymStrip />
+        ) : (
+          <LabRoomSidebar />
+        )
+      ) : !collapsed ? (
+        <Sidebar />
+      ) : lab('sidebar-b') ? (
+        <LabStrip />
+      ) : null}
       <main className="main">
         <Main />
       </main>

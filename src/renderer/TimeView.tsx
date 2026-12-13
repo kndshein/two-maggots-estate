@@ -4,6 +4,8 @@ import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
 import { IssueLink, TimeControls, useTimeNow } from './issue-time';
 import { TokenUse } from './TokenUse';
+import { lab } from './lab/flags';
+import { LabSidebarToggle } from './lab/Sidebar';
 
 const hours = (h: number) => `${h.toFixed(2)} h`;
 
@@ -24,6 +26,7 @@ export function TimeView() {
   return (
     <section className="time-view">
       <header className="time-view-head">
+        <LabSidebarToggle />
         <h2>Time</h2>
         {history && (
           <span className="time-today">
@@ -52,7 +55,11 @@ export function TimeView() {
 
       <h3>Logged</h3>
       {!history?.entries.length ? (
-        <p className="muted">Nothing yet. When an issue is done, its time shows here, one line per day.</p>
+        <p className="muted">
+          {lab('time-text')
+            ? 'Done issues show here, one line per day.'
+            : 'Nothing yet. When an issue is done, its time shows here, one line per day.'}
+        </p>
       ) : (
         <table className="time-table">
           <thead>
@@ -80,8 +87,9 @@ export function TimeView() {
         </table>
       )}
       <p className="muted">
-        This is what the app handed the majordomo to log. Harvest itself has the final say: check it there if
-        a line looks off.
+        {lab('time-text')
+          ? 'Handed to the majordomo to log. Harvest has the final say.'
+          : 'This is what the app handed the majordomo to log. Harvest itself has the final say: check it there if a line looks off.'}
       </p>
 
       <TokenUse />

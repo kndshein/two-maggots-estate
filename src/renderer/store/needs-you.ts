@@ -47,3 +47,17 @@ export function useWaitsIn(roomId: string): boolean {
 export function isBlocking(item: NeedsYouItem): boolean {
   return item.kind === 'permission' || item.kind === 'question';
 }
+
+/** Whether the agent waits on the person: a permission prompt of theirs, or an item that blocks it. */
+export function agentNeedsYou(
+  agentId: string,
+  permissions: Record<string, unknown[]>,
+  items: NeedsYouItem[],
+): boolean {
+  return (permissions[agentId]?.length ?? 0) > 0 || items.some((i) => i.agentId === agentId && isBlocking(i));
+}
+
+/** A decision the person has answered: it stays open until the majordomo acts on the answer. */
+export function awaitsMajordomo(item: NeedsYouItem): boolean {
+  return item.kind === 'decision' && Boolean(item.answeredAt);
+}

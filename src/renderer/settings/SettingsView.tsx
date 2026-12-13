@@ -25,6 +25,7 @@ import { useRooms } from '../store/rooms';
 import { saveSetting, useSettings } from '../store/settings';
 import { canCheck, checkForUpdate, useRestartToUpdate } from '../update-actions';
 import type { UpdateStatus } from '../../shared/ipc';
+import { LabSidebarToggle } from '../lab/Sidebar';
 
 // One section per area. Later ones (theme, Lobby retention) go in the same list.
 function Section({ title, intro, children }: { title: string; intro?: ReactNode; children: ReactNode }) {
@@ -548,6 +549,7 @@ export function SettingsView() {
   return (
     <section className="settings-view">
       <header className="settings-head">
+        <LabSidebarToggle />
         <h2>Settings</h2>
         <span className="settings-note">Changes save as you make them.</span>
       </header>

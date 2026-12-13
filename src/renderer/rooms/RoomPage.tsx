@@ -19,6 +19,7 @@ import { attempt, useAppState } from '../store/app';
 import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { LatestFromMajordomo } from './RoomMessage';
+import { LabSidebarToggle } from '../lab/Sidebar';
 
 const PRIORITY = ['', 'Urgent', 'High', 'Medium', 'Low'];
 
@@ -413,6 +414,7 @@ export function RoomPage({ roomId }: { roomId: string }) {
   return (
     <section className="room-page">
       <header className="chat-header">
+        <LabSidebarToggle />
         <div>
           <h2>{room.name}</h2>
           <div className="chat-sub" title={room.path}>

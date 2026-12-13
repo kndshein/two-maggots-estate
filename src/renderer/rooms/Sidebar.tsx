@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { EngineId } from '../../shared/agent-events';
 import type { Room } from '../../shared/models';
 import { useShallow } from 'zustand/react/shallow';
@@ -6,7 +6,7 @@ import { ENGINE_LABEL, STATUS_LABEL } from '../status';
 import { useAgents } from '../store/agents';
 import { attempt, useAppState } from '../store/app';
 import { useChat } from '../store/chat';
-import { isBlocking, useNeedsYou } from '../store/needs-you';
+import { agentNeedsYou, isBlocking, useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { estate } from '../estate';
 import { AddRoomDialog } from './AddRoomDialog';
@@ -14,8 +14,16 @@ import { RoomWaiting } from './RoomMessage';
 import { RoomCount } from './RoomWork';
 import { RunningPanel } from './RunningPanel';
 import { useView } from '../store/view';
+import { lab, labAny, useLabView } from '../lab/flags';
+import { LabFoldButton, LabFoldedSummary, SHORT_STATUS } from '../lab/Sidebar';
 
-function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
+/**
+ * The lab's shorter labels with Moss's sidebar (ME-93 comparison lab). Read at
+ * render, not at import: the lab frame sets its flags after modules load.
+ */
+const statusLabel = () => (lab('sidebar-m') ? SHORT_STATUS : STATUS_LABEL);
+
+export function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
   const [name, setName] = useState('');
   const [model, setModel] = useState('');
   const [engine, setEngine] = useState<EngineId>('claude');
@@ -87,6 +95,14 @@ function NewAgentForm({ room, onDone }: { room: Room; onDone: () => void }) {
   );
 }
 
+/** Asks, then removes the room and its agents (not their files). */
+export function removeRoom(room: Room, agentCount: number) {
+  const what = agentCount
+    ? `Remove "${room.name}" and its ${agentCount} agent(s), including their chat history? Files on disk are not touched.`
+    : `Remove "${room.name}"? Files on disk are not touched.`;
+  if (window.confirm(what)) void attempt(() => estate.invoke('rooms.remove', { id: room.id }));
+}
+
 function RoomItem({ room }: { room: Room }) {
   const agents = useAgents(
     useShallow((s) => s.agents.filter((a) => a.roomId === room.id && a.role !== 'lead')),
@@ -100,17 +116,15 @@ function RoomItem({ room }: { room: Room }) {
   const add = useView((s) => s.add);
   const showRoom = useView((s) => s.showRoom);
   const pageOpen = useView((s) => s.panel === 'room' && s.roomId === room.id);
+  const folds = labAny('sidebar-b', 'sidebar-m');
+  const folded = useLabView((s) => folds && Boolean(s.folded[room.id]));
 
-  const remove = () => {
-    const what = agents.length
-      ? `Remove "${room.name}" and its ${agents.length} agent(s), including their chat history? Files on disk are not touched.`
-      : `Remove "${room.name}"? Files on disk are not touched.`;
-    if (window.confirm(what)) void attempt(() => estate.invoke('rooms.remove', { id: room.id }));
-  };
+  const remove = () => removeRoom(room, agents.length);
 
   return (
     <li className="room">
       <div className="room-head">
+        {folds && <LabFoldButton roomId={room.id} name={room.name} />}
         <button
           className={`room-sign ${pageOpen ? 'selected' : ''}`}
           title={`${room.path}\nOpen this room’s page: its issues in flight, queued and up next`}
@@ -126,10 +140,10 @@ function RoomItem({ room }: { room: Room }) {
           ×
         </button>
       </div>
-      <ul className="agent-list">
+      {folded && <LabFoldedSummary roomId={room.id} />}
+      <ul className="agent-list" hidden={folded}>
         {agents.map((a) => {
-          const needsYou =
-            (permissions[a.id]?.length ?? 0) > 0 || waiting.some((i) => i.agentId === a.id && isBlocking(i));
+          const needsYou = agentNeedsYou(a.id, permissions, waiting);
           return (
             <li key={a.id}>
               <button
@@ -139,13 +153,13 @@ function RoomItem({ room }: { room: Room }) {
                 <span className={`dot status-${needsYou ? 'waiting_permission' : a.status}`} aria-hidden />
                 <span className="agent-name">{a.name}</span>
                 {a.engine !== 'claude' && <span className="engine-tag">{ENGINE_LABEL[a.engine]}</span>}
-                <span className="agent-status">{needsYou ? 'Needs you' : STATUS_LABEL[a.status]}</span>
+                <span className="agent-status">{needsYou ? 'Needs you' : statusLabel()[a.status]}</span>
               </button>
             </li>
           );
         })}
       </ul>
-      {adding ? (
+      {folded ? null : adding ? (
         <NewAgentForm room={room} onDone={() => add(null)} />
       ) : (
         <button className="link add-agent" onClick={() => add({ kind: 'agent', roomId: room.id })}>
@@ -156,7 +170,7 @@ function RoomItem({ room }: { room: Room }) {
   );
 }
 
-function MajordomoItem() {
+export function MajordomoItem() {
   const lead = useAgents((s) => s.agents.find((a) => a.role === 'lead'));
   const panelOpen = useView((s) => s.panel !== null);
   const selected = useAgents((s) => Boolean(lead && s.selectedId === lead.id)) && !panelOpen;
@@ -175,14 +189,14 @@ function MajordomoItem() {
       <button className={`agent majordomo ${selected ? 'selected' : ''}`} onClick={() => select(lead.id)}>
         <span className={`dot status-${needsYou ? 'waiting_permission' : lead.status}`} aria-hidden />
         <span className="agent-name">{lead.name}</span>
-        <span className="agent-status">{needsYou ? 'Needs you' : STATUS_LABEL[lead.status]}</span>
+        <span className="agent-status">{needsYou ? 'Needs you' : statusLabel()[lead.status]}</span>
       </button>
       <RoomWaiting roomId={null} />
     </div>
   );
 }
 
-function PanelButtons() {
+export function PanelButtons() {
   const count = useNeedsYou((s) => s.items.length);
   const panel = useView((s) => s.panel);
   const show = useView((s) => s.show);
@@ -202,46 +216,54 @@ function PanelButtons() {
   );
 }
 
-export function Sidebar() {
-  const rooms = useRooms((s) => s.rooms);
-  const dialog = useView((s) => s.adding?.kind === 'room');
+/** The sidebar's title and actions; `before` goes ahead of the title (the lab's hamburger). */
+export function SidebarHead({ before }: { before?: ReactNode }) {
   const add = useView((s) => s.add);
   const settingsOpen = useView((s) => s.panel === 'settings');
   const show = useView((s) => s.show);
+  return (
+    <div className="sidebar-head">
+      {before}
+      <h1>Two Maggots Estate</h1>
+      <div className="sidebar-head-actions">
+        <button className="btn small" onClick={() => add({ kind: 'room' })} title="Add a room (Ctrl+K)">
+          + Room
+        </button>
+        <button
+          className={`icon settings-btn ${settingsOpen ? 'on' : ''}`}
+          onClick={() => show('settings')}
+          title="Settings (Ctrl+,)"
+          aria-label="Settings"
+          aria-pressed={settingsOpen}
+        >
+          ⚙
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Each room as `item` draws it, or a hint while there are none. */
+export function RoomList({ item }: { item: (room: Room) => ReactNode }) {
+  const rooms = useRooms((s) => s.rooms);
+  return rooms.length === 0 ? (
+    <p className="hint sidebar-empty">Add a room to get started. A room is a repo or a workspace folder.</p>
+  ) : (
+    <ul className="room-list">{rooms.map(item)}</ul>
+  );
+}
+
+export function Sidebar() {
+  const dialog = useView((s) => s.adding?.kind === 'room');
+  const add = useView((s) => s.add);
 
   return (
     <nav className="sidebar" aria-label="Rooms">
-      <div className="sidebar-head">
-        <h1>Two Maggots Estate</h1>
-        <div className="sidebar-head-actions">
-          <button className="btn small" onClick={() => add({ kind: 'room' })} title="Add a room (Ctrl+K)">
-            + Room
-          </button>
-          <button
-            className={`icon settings-btn ${settingsOpen ? 'on' : ''}`}
-            onClick={() => show('settings')}
-            title="Settings (Ctrl+,)"
-            aria-label="Settings"
-            aria-pressed={settingsOpen}
-          >
-            ⚙
-          </button>
-        </div>
-      </div>
+      <SidebarHead />
       <MajordomoItem />
       <PanelButtons />
       <RunningPanel />
-      {rooms.length === 0 ? (
-        <p className="hint sidebar-empty">
-          Add a room to get started. A room is a repo or a workspace folder.
-        </p>
-      ) : (
-        <ul className="room-list">
-          {rooms.map((r) => (
-            <RoomItem key={r.id} room={r} />
-          ))}
-        </ul>
-      )}
+      <RoomList item={(r) => <RoomItem key={r.id} room={r} />} />
       {dialog && <AddRoomDialog onClose={() => add(null)} />}
     </nav>
   );

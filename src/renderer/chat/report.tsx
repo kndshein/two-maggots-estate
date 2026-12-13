@@ -30,12 +30,14 @@ export function summaryLine(text: string, max = 200): string {
   return line.length > max ? `${line.slice(0, max).trimEnd()}…` : line;
 }
 
-export function Report({ from, text }: { from: string; text: string }) {
+/** `nameClass`: the ME-93 lab's colour for who it's from. */
+export function Report({ from, text, nameClass }: { from: string; text: string; nameClass?: string }) {
   const [open, setOpen] = useState(false);
+  const fromClass = nameClass ? `from ${nameClass}` : 'from';
   if (!isLong(text)) {
     return (
       <div className="msg msg-report">
-        <div className="from">{from}</div>
+        <div className={fromClass}>{from}</div>
         <Markdown text={text} />
       </div>
     );
@@ -43,7 +45,7 @@ export function Report({ from, text }: { from: string; text: string }) {
   return (
     <details className="msg msg-report" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>
-        <span className="from">{from}</span>
+        <span className={fromClass}>{from}</span>
         {!open && <span className="report-summary">{summaryLine(text)}</span>}
       </summary>
       {/* Rendered only when opened: a report of plans can be thousands of characters of Markdown. */}

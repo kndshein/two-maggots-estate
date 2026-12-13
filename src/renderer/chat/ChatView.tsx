@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PermissionMode } from '../../shared/agent-events';
 import type { Agent, ChatMessage, Decision, IssueRef, QueuedMessage, Room } from '../../shared/models';
+import { APP_SENDER } from '../../shared/models';
 import { formatMs, IssueLink, issueMs, useTimeNow } from '../issue-time';
 import { useAgents } from '../store/agents';
 import { QuestionCard } from '../needs-you/NeedsYouView';
@@ -25,6 +26,10 @@ import { useShallow } from 'zustand/react/shallow';
 import { sendKey } from './composer-keys';
 import { decisionDraftKey, useDrafts } from '../store/drafts';
 import { BUSY_STATUSES, ENGINE_LABEL, PERMISSION_LABEL, STATUS_LABEL } from '../status';
+import { lab, labAny, labNameClass } from '../lab/flags';
+import { LabChatHeader } from '../lab/ChatHeader';
+import { LabSidebarToggle } from '../lab/Sidebar';
+import { LabRow, useLabTranscript } from '../lab/transcript';
 
 const NO_MESSAGES: ChatMessage[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
@@ -96,15 +101,23 @@ function MessageBody({ m, jumpable }: { m: ChatMessage; jumpable?: boolean }) {
   const label = useAgents((s) =>
     b.type === 'user' && b.from ? senderLabel(b.from, b.fromAgentIds, s.agents, rooms, b.fromRoomIds) : '',
   );
+  // The ME-93 lab's name colour. The app's own notices get none, even about a worker; the
+  // majordomo's messages carry no ids, so only its name tells them apart.
+  const nameRole = useAgents((s) => {
+    if (!lab('r2-names') || b.type !== 'user' || !b.from || b.from === APP_SENDER) return null;
+    if (b.fromAgentIds?.length) return 'worker';
+    return s.agents.some((a) => a.role === 'lead' && a.name === b.from) ? 'lead' : null;
+  });
+  const nameClass = labNameClass(nameRole);
   switch (b.type) {
     case 'user':
       if (b.from)
         return jump ? (
           <div data-msg={jump}>
-            <Report from={label} text={b.text} />
+            <Report from={label} text={b.text} nameClass={nameClass} />
           </div>
         ) : (
-          <Report from={label} text={b.text} />
+          <Report from={label} text={b.text} nameClass={nameClass} />
         );
       return (
         <div className="msg msg-user">
@@ -234,6 +247,7 @@ export function ChatView({ agent }: { agent: Agent }) {
   useEffect(() => {
     lookUp(answered.filter((id) => !openDecisions.has(id)));
   }, [answered, openDecisions, lookUp]);
+  const labMeta = useLabTranscript(agent, messages, queued, allWaiting, asking, answered);
   const focus = useView((s) => (isLead ? s.focusMessage : null));
   const loaded = useChat((s) => Boolean(s.loaded[agent.id]));
   const scroller = useRef<HTMLDivElement>(null);
@@ -361,149 +375,169 @@ export function ChatView({ agent }: { agent: Agent }) {
 
   return (
     <section className="chat">
-      <header className="chat-header">
-        <div>
-          <h2>{agent.name}</h2>
-          <div className="chat-sub">
-            {isLead ? 'Hands your goals to the agents and reports back' : (room?.name ?? 'Unknown room')}
-            {agent.engine !== 'claude' && (
-              <>
+      {labAny('header-menu', 'header-toggle') ? (
+        <LabChatHeader
+          agent={agent}
+          room={room}
+          issue={issue}
+          issueTime={issueTime}
+          now={now}
+          tab={tab}
+          setTab={setTab}
+          terminal={terminal}
+          queued={queued.length}
+          devServer={devServer}
+        />
+      ) : (
+        <>
+          <header className="chat-header">
+            <LabSidebarToggle />
+            <div>
+              <h2 className={labNameClass(agent.role)}>{agent.name}</h2>
+              <div className="chat-sub">
+                {isLead ? 'Hands your goals to the agents and reports back' : (room?.name ?? 'Unknown room')}
+                {agent.engine !== 'claude' && (
+                  <>
+                    {' · '}
+                    <span className="engine-tag">{ENGINE_LABEL[agent.engine]}</span>
+                  </>
+                )}
+                {agent.branch && (
+                  <>
+                    {' · '}
+                    <code className="branch" title={agent.worktreePath ?? undefined}>
+                      {agent.branch}
+                    </code>
+                  </>
+                )}
+                {agent.repoWorktrees.length > 0 && (
+                  <>
+                    {' · '}
+                    <span
+                      title={agent.repoWorktrees
+                        .map((w) => `${w.path}\n  a worktree of ${w.repo}`)
+                        .join('\n')}
+                    >
+                      {agent.repoWorktrees.length} repo{' '}
+                      {agent.repoWorktrees.length === 1 ? 'worktree' : 'worktrees'}
+                    </span>
+                  </>
+                )}
                 {' · '}
-                <span className="engine-tag">{ENGINE_LABEL[agent.engine]}</span>
-              </>
-            )}
-            {agent.branch && (
-              <>
-                {' · '}
-                <code className="branch" title={agent.worktreePath ?? undefined}>
-                  {agent.branch}
-                </code>
-              </>
-            )}
-            {agent.repoWorktrees.length > 0 && (
-              <>
-                {' · '}
-                <span
-                  title={agent.repoWorktrees.map((w) => `${w.path}\n  a worktree of ${w.repo}`).join('\n')}
-                >
-                  {agent.repoWorktrees.length} repo{' '}
-                  {agent.repoWorktrees.length === 1 ? 'worktree' : 'worktrees'}
+                <span className={`status status-${agent.status}`}>
+                  {terminal ? 'In the terminal' : STATUS_LABEL[agent.status]}
                 </span>
-              </>
+              </div>
+            </div>
+            <div className="chat-actions">
+              <select
+                className="mode-select"
+                aria-label="Permissions"
+                title="How it asks before using tools"
+                value={agent.permissionMode}
+                onChange={(e) =>
+                  void attempt(() =>
+                    estate.invoke('agents.setPermissionMode', {
+                      id: agent.id,
+                      mode: e.target.value as PermissionMode,
+                    }),
+                  )
+                }
+              >
+                {(Object.keys(PERMISSION_LABEL) as PermissionMode[]).map((m) => (
+                  <option key={m} value={m}>
+                    {PERMISSION_LABEL[m]}
+                  </option>
+                ))}
+              </select>
+              {busy && !terminal && (
+                <button
+                  className="btn"
+                  onClick={() => void attempt(() => estate.invoke('agents.interrupt', { id: agent.id }))}
+                >
+                  Interrupt
+                </button>
+              )}
+              {isLead && (
+                <button
+                  className="btn"
+                  onClick={() => void freshSession(agent)}
+                  disabled={busy || queued.length > 0}
+                  title={
+                    busy || queued.length > 0
+                      ? 'Wait for it to finish replying (and its queue to empty), or interrupt it'
+                      : 'Start it on a fresh session, with a summary of the work under way'
+                  }
+                >
+                  New session
+                </button>
+              )}
+              {!isLead && agent.worktreePath && !devServer && (
+                <button
+                  className="btn"
+                  onClick={() => void switchDevServer(agent.id)}
+                  title={`Run the room's dev server from ${agent.name}'s worktree, on the room's port`}
+                >
+                  Start dev server
+                </button>
+              )}
+              {!isLead && (
+                <button
+                  className="btn"
+                  onClick={() => void archiveAgent(agent)}
+                  disabled={Boolean(terminal) || busy}
+                  title={busy ? 'Wait for it to finish, or interrupt it, to archive it' : undefined}
+                >
+                  Archive
+                </button>
+              )}
+            </div>
+          </header>
+
+          {issue && (
+            <div className="issue-bar">
+              <span className="issue-bar-label">On</span>
+              <IssueLink issue={issue} />
+              {issueTime && (
+                <span className="issue-bar-time" title="Time kept for this issue, not yet logged">
+                  {issueTime.growing ? '● ' : ''}
+                  {formatMs(issueMs(issueTime, Math.max(now, issueTime.asOf)))}
+                </span>
+              )}
+            </div>
+          )}
+
+          <nav className="tabs" role="tablist" hidden={isLead}>
+            <button
+              role="tab"
+              aria-selected={tab === 'chat'}
+              className={tab === 'chat' ? 'on' : ''}
+              onClick={() => setTab('chat')}
+            >
+              Chat
+            </button>
+            <button
+              role="tab"
+              aria-selected={tab === 'terminal'}
+              className={tab === 'terminal' ? 'on' : ''}
+              onClick={() => setTab('terminal')}
+            >
+              Terminal{terminal ? ' ●' : ''}
+            </button>
+            {terminal && (
+              <button
+                className="btn small tab-action"
+                onClick={() => {
+                  void attempt(() => estate.invoke('terminal.close', { id: terminal.id }));
+                  setTab('chat');
+                }}
+              >
+                Close terminal
+              </button>
             )}
-            {' · '}
-            <span className={`status status-${agent.status}`}>
-              {terminal ? 'In the terminal' : STATUS_LABEL[agent.status]}
-            </span>
-          </div>
-        </div>
-        <div className="chat-actions">
-          <select
-            className="mode-select"
-            aria-label="Permissions"
-            title="How it asks before using tools"
-            value={agent.permissionMode}
-            onChange={(e) =>
-              void attempt(() =>
-                estate.invoke('agents.setPermissionMode', {
-                  id: agent.id,
-                  mode: e.target.value as PermissionMode,
-                }),
-              )
-            }
-          >
-            {(Object.keys(PERMISSION_LABEL) as PermissionMode[]).map((m) => (
-              <option key={m} value={m}>
-                {PERMISSION_LABEL[m]}
-              </option>
-            ))}
-          </select>
-          {busy && !terminal && (
-            <button
-              className="btn"
-              onClick={() => void attempt(() => estate.invoke('agents.interrupt', { id: agent.id }))}
-            >
-              Interrupt
-            </button>
-          )}
-          {isLead && (
-            <button
-              className="btn"
-              onClick={() => void freshSession(agent)}
-              disabled={busy || queued.length > 0}
-              title={
-                busy || queued.length > 0
-                  ? 'Wait for it to finish replying (and its queue to empty), or interrupt it'
-                  : 'Start it on a fresh session, with a summary of the work under way'
-              }
-            >
-              New session
-            </button>
-          )}
-          {!isLead && agent.worktreePath && !devServer && (
-            <button
-              className="btn"
-              onClick={() => void switchDevServer(agent.id)}
-              title={`Run the room's dev server from ${agent.name}'s worktree, on the room's port`}
-            >
-              Start dev server
-            </button>
-          )}
-          {!isLead && (
-            <button
-              className="btn"
-              onClick={() => void archiveAgent(agent)}
-              disabled={Boolean(terminal) || busy}
-              title={busy ? 'Wait for it to finish, or interrupt it, to archive it' : undefined}
-            >
-              Archive
-            </button>
-          )}
-        </div>
-      </header>
-
-      {issue && (
-        <div className="issue-bar">
-          <span className="issue-bar-label">On</span>
-          <IssueLink issue={issue} />
-          {issueTime && (
-            <span className="issue-bar-time" title="Time kept for this issue, not yet logged">
-              {issueTime.growing ? '● ' : ''}
-              {formatMs(issueMs(issueTime, Math.max(now, issueTime.asOf)))}
-            </span>
-          )}
-        </div>
+          </nav>
+        </>
       )}
-
-      <nav className="tabs" role="tablist" hidden={isLead}>
-        <button
-          role="tab"
-          aria-selected={tab === 'chat'}
-          className={tab === 'chat' ? 'on' : ''}
-          onClick={() => setTab('chat')}
-        >
-          Chat
-        </button>
-        <button
-          role="tab"
-          aria-selected={tab === 'terminal'}
-          className={tab === 'terminal' ? 'on' : ''}
-          onClick={() => setTab('terminal')}
-        >
-          Terminal{terminal ? ' ●' : ''}
-        </button>
-        {terminal && (
-          <button
-            className="btn small tab-action"
-            onClick={() => {
-              void attempt(() => estate.invoke('terminal.close', { id: terminal.id }));
-              setTab('chat');
-            }}
-          >
-            Close terminal
-          </button>
-        )}
-      </nav>
 
       {tab === 'terminal' && <TerminalView agent={agent} />}
       {tab === 'chat' && terminal && (
@@ -542,17 +576,27 @@ export function ChatView({ agent }: { agent: Agent }) {
               )}
             </div>
           )}
-          {messages.map((m) => (
-            <Message
-              key={m.id}
-              m={m}
-              about={aboutRooms.get(m.id)}
-              asks={asking.get(m.id)}
-              answers={
-                m.body.type === 'user' && m.body.answering ? answering.get(m.body.answering) : undefined
-              }
-            />
-          ))}
+          {messages.map((m) => {
+            const message = (
+              <Message
+                key={m.id}
+                m={m}
+                about={aboutRooms.get(m.id)}
+                asks={asking.get(m.id)}
+                answers={
+                  m.body.type === 'user' && m.body.answering ? answering.get(m.body.answering) : undefined
+                }
+              />
+            );
+            const meta = labMeta?.get(m.id);
+            return meta ? (
+              <LabRow key={m.id} meta={meta}>
+                {message}
+              </LabRow>
+            ) : (
+              message
+            );
+          })}
           {streaming && (
             <div className="msg msg-assistant msg-streaming">
               <Markdown text={streaming} />
@@ -640,11 +684,15 @@ ${d}`
           ref={input}
           value={draft}
           placeholder={
-            replying && isLead
-              ? 'It’s replying: Enter queues your message, Ctrl+Enter stops the reply and sends it now (Shift+Enter for a new line)'
-              : replying
-                ? 'Steer it while it works… (Enter to send, Shift+Enter for a new line)'
-                : `Message ${agent.name}… (Enter to send, Shift+Enter for a new line)`
+            lab('composer')
+              ? replying && isLead
+                ? 'Replying: Enter queues · Ctrl+Enter sends now'
+                : `Message ${agent.name}…`
+              : replying && isLead
+                ? 'It’s replying: Enter queues your message, Ctrl+Enter stops the reply and sends it now (Shift+Enter for a new line)'
+                : replying
+                  ? 'Steer it while it works… (Enter to send, Shift+Enter for a new line)'
+                  : `Message ${agent.name}… (Enter to send, Shift+Enter for a new line)`
           }
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
@@ -659,7 +707,7 @@ ${d}`
               void send(how === 'now');
             }
           }}
-          rows={3}
+          rows={lab('composer') ? 1 : 3}
         />
         <button className="btn primary" onClick={() => void send()} disabled={!draft.trim()}>
           Send

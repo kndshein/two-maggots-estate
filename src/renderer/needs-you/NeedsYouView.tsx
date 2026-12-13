@@ -11,13 +11,16 @@ import { archiveAgent } from '../chat/agent-actions';
 import { estate } from '../estate';
 import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
-import { useNeedsYou } from '../store/needs-you';
+import { awaitsMajordomo, useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { decisionDraftKey, useDrafts } from '../store/drafts';
 import { summaryLine } from '../chat/report';
 import { useSettings } from '../store/settings';
 import { useView } from '../store/view';
 import { showInChat } from '../rooms/RoomMessage';
+import { lab, labAny, labNameClass } from '../lab/flags';
+import { LabSidebarToggle } from '../lab/Sidebar';
+import { whenShort } from '../lab/transcript';
 import { crewAgents } from './crew';
 import { sendKey } from '../chat/composer-keys';
 
@@ -197,7 +200,7 @@ function DecisionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'decision'
         {unsent
           ? `Your last answer wasn't sent (${unsent.reason}).${draft.includes(unsent.text) ? " It's back in the box to send again." : ` It was: “${summaryLine(unsent.text)}”`}`
           : item.answeredAt
-            ? `You answered at ${clock(item.answeredAt)}. It stays here until the majordomo closes it.`
+            ? `You answered ${lab('time-b') ? whenShort(item.answeredAt) : `at ${clock(item.answeredAt)}`}. It stays here until the majordomo closes it.`
             : 'Or reply in the majordomo’s chat.'}
       </p>
     </div>
@@ -212,16 +215,21 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
   const room = useRooms((s) => s.rooms.find((r) => r.id === roomId));
   const select = useAgents((s) => s.select);
   const name = agent?.name ?? 'An agent';
+  // Round two greys it too: answered, and waiting on the majordomo to close it.
+  const answered = awaitsMajordomo(item) && labAny('grey-m', 'grey-mix', 'r2-grey');
   return (
-    <li className={`ny-item ny-${item.kind}`}>
+    <li className={`ny-item ny-${item.kind}${answered ? ' lab-answered' : ''}`}>
       <div className="ny-head">
-        <strong>{name}</strong>
+        <strong className={labNameClass(agent?.role ?? null)}>{name}</strong>
         {room && <span className="ny-room">{room.name}</span>}
         <span className="ny-kind">
           {item.kind === 'permission' && item.questions ? KIND_LABEL.question : KIND_LABEL[item.kind]}
         </span>
-        <span className="ny-time">
-          {new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+        <span
+          className="ny-time"
+          title={lab('time-b') ? new Date(item.createdAt).toLocaleString() : undefined}
+        >
+          {lab('time-b') ? whenShort(item.createdAt) : clock(item.createdAt)}
         </span>
       </div>
       {item.kind === 'permission' && <PermissionPrompt p={item} />}
@@ -267,6 +275,7 @@ export function NeedsYouView() {
   return (
     <section className="needs-you">
       <header className="chat-header">
+        <LabSidebarToggle />
         <div>
           <h2>Needs you</h2>
           <div className="chat-sub">
