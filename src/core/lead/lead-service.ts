@@ -3249,8 +3249,18 @@ export class LeadService {
    */
   private backgroundChanged(agentId: string): void {
     const held = this.holding.get(agentId);
-    if (!held) return;
     const { agents } = this.deps;
+    if (!held) {
+      // Found to be servers only: it's free with no turn ending to say so, for a queue or to
+      // retire a helper. Work that ended isn't that: it may start a turn about it.
+      if (
+        !agents.isBusy(agentId) &&
+        !agents.awaitedBackground(agentId).length &&
+        !agents.endedBackground(agentId).length
+      )
+        this.changed();
+      return;
+    }
     // Found to be servers: they won't end as work does, so nothing's owed about them, even once they stop.
     for (const id of held.awaited) if (agents.isServer(agentId, id)) held.awaited.delete(id);
     if (agents.isBusy(agentId) || agents.awaitedBackground(agentId).length) {
