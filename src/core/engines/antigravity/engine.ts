@@ -59,6 +59,8 @@ export const ANTIGRAVITY_FLAVOUR: Omit<AcpFlavour, 'handshakeTimeoutMs'> = {
     const name = (tierOf(result) as { name?: unknown } | undefined)?.name;
     return typeof name === 'string' && name ? { plan: name } : undefined;
   },
+  // agy's wording, like "Individual quota reached… Resets in 41h36m"; Google's API says RESOURCE_EXHAUSTED.
+  limited: (message) => /quota (reached|exceeded)|resource.?exhausted/i.test(message),
   signInHint: SIGN_IN,
 };
 

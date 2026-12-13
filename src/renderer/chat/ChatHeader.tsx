@@ -3,7 +3,13 @@
 // it's on, with the time kept for it, is a row of its own under it.
 
 import type { PermissionMode } from '../../shared/agent-events';
-import type { Agent, IssueRef, IssueTime, Room } from '../../shared/models';
+import {
+  MAX_FAILURES_IN_A_ROW,
+  type Agent,
+  type IssueRef,
+  type IssueTime,
+  type Room,
+} from '../../shared/models';
 import type { OpenTerminal } from '../../shared/ipc';
 import { formatMs, IssueLink, issueMs } from '../issue-time';
 import { Icon } from '../icons';
@@ -82,6 +88,7 @@ export function ChatHeader(p: ChatHeaderProps) {
   const { agent, room, issue, issueTime, now, tab, setTab, terminal } = p;
   const isLead = agent.role === 'lead';
   const busy = BUSY_STATUSES.includes(agent.status);
+  const blocked = useRooms((s) => (agent.roomId ? s.load[agent.roomId]?.blocked.includes(agent.id) : false));
   const status = terminal ? 'In the terminal' : STATUS_LABEL[agent.status];
   const closeTerminal = () => {
     if (terminal) void attempt(() => estate.invoke('terminal.close', { id: terminal.id }));
@@ -175,6 +182,23 @@ export function ChatHeader(p: ChatHeaderProps) {
                   <button role="menuitem" onClick={() => (void switchDevServer(agent.id), close())}>
                     Start dev server
                   </button>
+                )}
+                {blocked && (
+                  <>
+                    <div className="menu-info">
+                      Its last {MAX_FAILURES_IN_A_ROW} tasks failed, so the majordomo can't give it more until
+                      a turn of its own succeeds (write to it) or you let them go.
+                    </div>
+                    <button
+                      role="menuitem"
+                      onClick={() => (
+                        void attempt(() => estate.invoke('agents.releaseTasks', { id: agent.id })),
+                        close()
+                      )}
+                    >
+                      Let go of failed tasks
+                    </button>
+                  </>
                 )}
                 {agent.repoWorktrees.length > 0 && (
                   <div className="menu-info">

@@ -2112,6 +2112,11 @@ code.branch {
   border-bottom: 1px solid var(--paper-dim);
   margin: 2px 0;
 }
+.menu-info:first-child {
+  /* The menu's own edge sets it apart at the top. */
+  border-top: none;
+  margin-top: 0;
+}
 
 /* The other pages: one row, the subtitle beside the title. */
 .chat-header {

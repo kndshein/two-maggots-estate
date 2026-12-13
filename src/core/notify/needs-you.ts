@@ -30,6 +30,7 @@ import type {
   RoomTag,
 } from '../../shared/models';
 import { inDoNotDisturb } from '../../shared/settings';
+import { turnFailed } from '../../shared/agent-events';
 import { plainText } from './plain-text';
 
 /** What a question gets when its turn ends unanswered. */
@@ -376,7 +377,7 @@ export class NeedsYouService {
       case 'turn_end': {
         // A question can't outlive the turn that asked it.
         this.dropQuestions(agentId);
-        if (event.result === 'error')
+        if (turnFailed(event.result))
           this.turnProblem(agentId, event.text ?? 'The turn ended with an error.');
         // Interrupted or failed too: the plans or queued work it was to ask about still wait on the person.
         if (!this.endTurn(agentId) && event.result === 'success') this.finished(agentId);

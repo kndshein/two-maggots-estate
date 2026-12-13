@@ -2,7 +2,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import Database from 'better-sqlite3';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRepos, migrate, openDatabase, runOnce, type Repos } from '../../src/core/db';
 
 // Tests stay in memory unless the file itself is what they test: on Windows CI,
@@ -89,6 +89,7 @@ describe('database', () => {
       { name: '016_agent_ids.sql' },
       { name: '017_name_pool.sql' },
       { name: '018_agent_repo_worktrees.sql' },
+      { name: '019_released_tasks.sql' },
     ]);
   });
 
@@ -274,6 +275,93 @@ describe('database', () => {
     repos.delegations.finish(d.id, 'failed', 'late');
     expect(repos.delegations.get(d.id)).toMatchObject({ status: 'done', resultText: 'Done.' });
     expect(repos.delegations.list({ workerAgentId: 'w', goalId: 'g' })).toHaveLength(1);
+  });
+
+  describe('blocked agents (ME-125)', () => {
+    let now = 1_000;
+    /** A task of Pip's that ended with `status`, a millisecond after the last thing stored. */
+    const task = (status: 'done' | 'failed' | 'cancelled' | 'paused' | 'running') => {
+      vi.setSystemTime(++now);
+      const d = repos.delegations.create({
+        leadAgentId: 'l',
+        workerAgentId: pip,
+        goalId: 'g',
+        task: 'Do it',
+      });
+      if (status !== 'running') repos.delegations.finish(d.id, status, null);
+      return d;
+    };
+    const turn = (result: 'success' | 'error') => {
+      vi.setSystemTime(++now);
+      repos.messages.add(pip, { type: 'turn_end', result });
+    };
+    let pip: string;
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      pip = repos.agents.create({ roomId: null, name: 'Pip', engine: 'claude' }).id;
+    });
+    afterEach(() => vi.useRealTimers());
+
+    it('blocks an agent only when its last 3 tasks all failed', () => {
+      task('failed');
+      task('failed');
+      expect(repos.delegations.blocked(pip, 3)).toBe(false);
+      task('failed');
+      expect(repos.delegations.blocked(pip, 3)).toBe(true);
+      // A newer task that didn't fail breaks the run.
+      task('running');
+      expect(repos.delegations.blocked(pip, 3)).toBe(false);
+    });
+
+    it.each(['cancelled', 'paused', 'done'] as const)("doesn't count a %s task as a failure", (status) => {
+      task('failed');
+      task(status);
+      task('failed');
+      task('failed');
+      expect(repos.delegations.blocked(pip, 3)).toBe(false);
+    });
+
+    it("unblocks the agents that hit the old rule: a failure and two cancels (Juniper's and Bramble's)", () => {
+      task('failed');
+      task('cancelled');
+      task('cancelled');
+      expect(repos.delegations.blocked(pip, 3)).toBe(false);
+    });
+
+    it('unblocks an agent once a turn of its succeeds after its last failed task', () => {
+      turn('success'); // Before the run: doesn't count.
+      task('failed');
+      task('failed');
+      task('failed');
+      turn('error');
+      expect(repos.delegations.blocked(pip, 3)).toBe(true);
+      turn('success');
+      expect(repos.delegations.blocked(pip, 3)).toBe(false);
+    });
+
+    it('counts only failures after its last success: a success in between breaks the run', () => {
+      task('failed');
+      task('failed');
+      turn('success');
+      task('failed');
+      expect(repos.delegations.blocked(pip, 3)).toBe(false);
+    });
+
+    it('unblocks an agent whose failed tasks the person let go of, and counts only failures after', () => {
+      task('done');
+      for (let i = 0; i < 3; i++) task('failed');
+      expect(repos.delegations.releaseFailed(pip, now)).toBe(3);
+      expect(repos.delegations.blocked(pip, 3)).toBe(false);
+      expect(repos.delegations.list({ workerAgentId: pip })[0]?.releasedAt).toBe(now);
+      task('failed');
+      task('failed');
+      expect(repos.delegations.blocked(pip, 3)).toBe(false);
+      task('failed');
+      expect(repos.delegations.blocked(pip, 3)).toBe(true);
+      expect(repos.delegations.releaseFailed(pip, now)).toBe(3);
+      expect(repos.delegations.releaseFailed(pip, now)).toBe(0);
+    });
   });
 
   it('stores rooms with their repos', () => {

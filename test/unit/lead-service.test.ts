@@ -107,6 +107,8 @@ describe('LeadService (the majordomo’s tools)', () => {
       'collect',
       'read_chat',
       'cancel',
+      'add_to_task',
+      'release_tasks',
       'stop_background',
       'about_issue',
       'issue_done',
@@ -1319,20 +1321,121 @@ describe('LeadService (the majordomo’s tools)', () => {
     expect(transcript(majordomo.id).some((b) => b.type === 'user' && b.from === 'Wren')).toBe(false);
   });
 
-  it('stops re-delegating to an agent that keeps not finishing', async () => {
+  /** Hands Wren `task` (making it the first time) and waits for its turn to end. */
+  async function wrenDoes(task: string): Promise<string> {
+    const wren = agents.list().find((a) => a.name === 'Wren');
+    const out = await lead.delegate({
+      direct: true,
+      room: 'Workshop',
+      ...(wren ? { agent: 'Wren' } : { name: 'Wren' }),
+      task,
+    });
+    await until(() => lead.check(delegationId(out)).status !== 'running');
+    return delegationId(out);
+  }
+  const wrenId = () => agents.list().find((a) => a.name === 'Wren')!.id;
+  const blockedInWorkshop = () => lead.roomLoad().find((l) => l.roomId === workshop.id)!.blocked;
+
+  it('stops handing tasks to an agent whose last 3 failed, until the person lets them go', async () => {
+    for (let i = 0; i < 3; i++) await wrenDoes(FAKE_PROMPTS.fail);
+    await expect(lead.delegate({ direct: true, agent: 'Wren', task: 'Try again' })).rejects.toThrow(
+      /Wren has failed its last 3 tasks\. Stop and ask the person how to go on\. It gets tasks again/,
+    );
+    expect(blockedInWorkshop()).toEqual([wrenId()]);
+    expect(lead.listAgents().find((a) => a.name === 'Wren')).toMatchObject({ blocked: true });
+
+    expect(lead.releaseTasks(wrenId(), 'person')).toBe(
+      "Let go of Wren's 3 failed tasks: it can take tasks again.",
+    );
+    expect(transcript(majordomo.id)).toContainEqual(
+      expect.objectContaining({
+        type: 'note',
+        text: expect.stringContaining("The person let go of Wren's failed tasks"),
+      }),
+    );
+    expect(blockedInWorkshop()).toEqual([]);
+    await expect(lead.delegate({ direct: true, agent: 'Wren', task: 'Try again' })).resolves.toContain(
+      'Delegated',
+    );
+  });
+
+  it('lets the majordomo let go of failed tasks with release_tasks', async () => {
+    for (let i = 0; i < 3; i++) await wrenDoes(FAKE_PROMPTS.fail);
+    const out = await lead
+      .tools()
+      .find((t) => t.name === 'release_tasks')!
+      .run({ agent: 'Wren' }, toolCall());
+    expect(out).toBe("Let go of Wren's 3 failed tasks: it can take tasks again.");
+    expect(blockedInWorkshop()).toEqual([]);
+  });
+
+  it('unblocks an agent once the person writes to it and its turn succeeds', async () => {
+    for (let i = 0; i < 3; i++) await wrenDoes(FAKE_PROMPTS.fail);
+    expect(blockedInWorkshop()).toEqual([wrenId()]);
+    await agents.send(wrenId(), PROMPTS.hello);
+    await until(() => !agents.isBusy(wrenId()));
+    expect(blockedInWorkshop()).toEqual([]);
+  });
+
+  it("doesn't count cancelled tasks toward the block", async () => {
     for (let i = 0; i < 3; i++) {
+      const wren = agents.list().find((a) => a.name === 'Wren');
       const out = await lead.delegate({
         direct: true,
         room: 'Workshop',
-        agent: i ? 'Wren' : undefined,
-        name: 'Wren',
+        ...(wren ? { agent: 'Wren' } : { name: 'Wren' }),
         task: PROMPTS.long,
       });
       await lead.cancel(delegationId(out));
-      await until(() => !agents.isBusy(agents.list().find((a) => a.name === 'Wren')?.id ?? ''));
+      await until(() => !agents.isBusy(wrenId()));
     }
-    await expect(lead.delegate({ direct: true, agent: 'Wren', task: 'Try again' })).rejects.toThrow(
-      /ask the person/,
+    await expect(lead.delegate({ direct: true, agent: 'Wren', task: 'Try again' })).resolves.toContain(
+      'Delegated',
+    );
+  });
+
+  it('pauses a task stopped by the usage limit: it keeps its issue in flight and never blocks the agent', async () => {
+    const issue = { id: 'ME-9', title: 'Limited', url: 'https://linear.app/x/issue/ME-9' };
+    const out = await lead.delegate({
+      direct: true,
+      room: 'Workshop',
+      name: 'Wren',
+      task: FAKE_PROMPTS.limited,
+      issue,
+    });
+    await until(() => lead.check(delegationId(out)).status !== 'running');
+    expect(repos.delegations.get(delegationId(out))).toMatchObject({ status: 'paused' });
+    expect(repos.delegations.issuesInFlight(workshop.id).map((f) => f.issue?.id)).toEqual(['ME-9']);
+    await until(() => transcript(majordomo.id).some((b) => b.type === 'user' && b.from === 'Wren'));
+    expect(transcript(majordomo.id).find((b) => b.type === 'user' && b.from === 'Wren')).toMatchObject({
+      text: expect.stringContaining("Wren was stopped by its engine's usage limit on"),
+    });
+    for (let i = 0; i < 2; i++) await wrenDoes(FAKE_PROMPTS.limited);
+    expect(blockedInWorkshop()).toEqual([]);
+  });
+
+  it("adds to an agent's running task with add_to_task, and refuses once it ended", async () => {
+    const addToTask = (args: Record<string, unknown>) =>
+      lead
+        .tools()
+        .find((t) => t.name === 'add_to_task')!
+        .run(args, toolCall());
+    const out = await lead.delegate({ direct: true, room: 'Workshop', name: 'Wren', task: PROMPTS.long });
+    const id = delegationId(out);
+    await until(() => agents.isBusy(wrenId()));
+    await expect(addToTask({ agent: 'Wren', text: 'Stop at 200.' })).resolves.toBe(
+      `Added to Wren's task (delegation ${id}).`,
+    );
+    expect(transcript(wrenId())).toContainEqual(
+      expect.objectContaining({ type: 'user', text: 'Stop at 200.', from: 'Majordomo' }),
+    );
+    expect(repos.delegations.get(id)).toMatchObject({ status: 'running' });
+    await lead.cancel(id);
+    await expect(addToTask({ delegationId: id, text: 'And another thing' })).rejects.toThrow(
+      `Delegation ${id} isn't running (it's cancelled).`,
+    );
+    await expect(addToTask({ agent: 'Wren', text: 'And another thing' })).rejects.toThrow(
+      /has no task running/,
     );
   });
 

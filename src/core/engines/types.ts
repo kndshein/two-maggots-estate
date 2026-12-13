@@ -16,6 +16,7 @@ import type {
   PermissionRequest,
   TokenCounts,
   ToolAbout,
+  TurnResult,
   UsageLimit,
 } from '../../shared/agent-events';
 
@@ -33,6 +34,7 @@ export type {
   PermissionRequest,
   TokenCounts,
   ToolAbout,
+  TurnResult,
   UsageLimit,
 };
 

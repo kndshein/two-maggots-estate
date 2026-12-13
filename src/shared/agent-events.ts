@@ -6,6 +6,15 @@ import type { Question } from './questions';
 
 export type EngineId = 'claude' | 'codex' | 'antigravity';
 
+/**
+ * How a turn ended. 'limited': stopped by the account's usage limit, which
+ * isn't the agent's fault and passes once the limit resets.
+ */
+export type TurnResult = 'success' | 'error' | 'interrupted' | 'limited';
+
+/** A turn that ended with a problem (its own error or the usage limit), not a success or an interrupt. */
+export const turnFailed = (result: TurnResult): boolean => result === 'error' || result === 'limited';
+
 /** Engines the app can run today. */
 export const AVAILABLE_ENGINES = ['claude', 'antigravity'] as const;
 
@@ -70,7 +79,7 @@ export type AgentEvent =
   /** `background`: work the session started in the background that was still running when the turn ended. */
   | {
       kind: 'turn_end';
-      result: 'success' | 'error' | 'interrupted';
+      result: TurnResult;
       text?: string;
       background?: BackgroundTask[];
     }

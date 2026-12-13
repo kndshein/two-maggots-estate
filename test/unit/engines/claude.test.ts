@@ -199,6 +199,18 @@ describe('ClaudeEventMapper', () => {
     expect(next.find((e) => e.kind === 'turn_end')).toMatchObject({ result: 'error' });
   });
 
+  it('ends a turn that hit the usage limit as limited, and only that turn', () => {
+    const mapper = new ClaudeEventMapper();
+    mapper.setStatus('thinking');
+    mapper.map(m({ type: 'assistant', ...base, error: 'rate_limit', message: { content: [] } }));
+    const out = mapper.map(
+      m({ type: 'result', ...base, subtype: 'success', is_error: true, result: 'Limit reached' }),
+    );
+    expect(out).toContainEqual({ kind: 'turn_end', result: 'limited', text: 'Limit reached' });
+    const next = mapper.map(m({ type: 'result', ...base, subtype: 'error_max_turns', is_error: true }));
+    expect(next.find((e) => e.kind === 'turn_end')).toMatchObject({ result: 'error' });
+  });
+
   it('tracks background work: the whole list each time, without ambient tasks, on the turn that leaves it running', () => {
     const mapper = new ClaudeEventMapper();
     const tasks = (list: Array<Record<string, unknown>>) =>

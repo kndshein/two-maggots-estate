@@ -202,6 +202,8 @@ function MessageBody({
       if (b.result === 'interrupted') return <div className="msg-note">Interrupted</div>;
       if (b.result === 'error')
         return <div className="msg-note msg-error">{b.text ?? 'The turn ended with an error.'}</div>;
+      if (b.result === 'limited')
+        return <div className="msg-note msg-error">{b.text ?? 'Stopped at the usage limit.'}</div>;
       return <div className="turn-rule" aria-hidden />;
     case 'error':
       return <div className="msg-note msg-error">{b.message}</div>;

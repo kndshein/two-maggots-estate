@@ -7,8 +7,9 @@
 // answer a worker's tool prompt for the person, but never approve a plan (an
 // agent asking to leave plan mode, a planner's tools, or work after a plan the
 // person hasn't replied to) or a question's tools; at most 5 agents per goal, and as many tasks
-// out at once per engine as its cap (the person's setting); an agent that
-// fails 3 tasks in a row needs the person.
+// out at once per engine as its cap (the person's setting); an agent whose
+// last 3 tasks failed needs the person (DelegationRepo.blocked), until a turn
+// of its own succeeds or the person lets those tasks go.
 //
 // Rooms limit their issues in flight (DelegationRepo.issuesInFlight): a plan
 // or work on a new issue for a full room waits in the room's queue (work_queue)
@@ -42,6 +43,7 @@ import {
   type TurnResult,
 } from '../agents/agent-manager';
 import { decisionQuestion } from '../agents/chat-text';
+import { turnFailed } from '../../shared/agent-events';
 import type { Repos } from '../db';
 import type { DevServerService } from '../dev/dev-servers';
 import type { AppTool, EngineId, ToolCall } from '../engines/types';
@@ -51,6 +53,7 @@ import { agentUncommitted, currentBranch, readableRepoWorktrees, uncommittedFile
 import {
   inFlightKey,
   agentWorktrees,
+  MAX_FAILURES_IN_A_ROW,
   type Agent,
   type ChatMessage,
   type Decision,
@@ -73,7 +76,6 @@ import { DEFAULT_LIMIT, MAX_LIMIT, chatPage, readMessage, searchChats, type Chat
 import { BackgroundWatch, CHECK_EVERY_MS, type LongRunningWork } from '../agents/background-watch';
 
 export const MAX_AGENTS_PER_GOAL = 5;
-export const MAX_FAILURES_IN_A_ROW = 3;
 /** Tasks per goal before the majordomo has to check with the person: stops hand-off loops. */
 export const MAX_TASKS_PER_GOAL = 10;
 /** Once its background work has ended, how long an agent has to pick up again on its own. */
@@ -81,6 +83,37 @@ export const BACKGROUND_WAKE_MS = 5_000;
 
 /** How a task ended. */
 type EndedStatus = Exclude<Delegation['status'], 'running'>;
+
+/** The status a task ends with, by how its agent's turn ended. */
+const STATUS_OF: Record<TurnResult, EndedStatus> = {
+  success: 'done',
+  error: 'failed',
+  interrupted: 'cancelled',
+  // Not the agent's fault: its issue stays in flight, for when the limit resets.
+  limited: 'paused',
+};
+
+/** How its task ended, for a message about what came after (endedAs). */
+const ENDED_AS: Record<EndedStatus, string> = {
+  cancelled: 'was cancelled',
+  failed: 'failed',
+  paused: 'was paused at the usage limit',
+  done: 'was reported',
+};
+
+/** How a task ended, for its report to the majordomo: "<agent> … the task". */
+const REPORTED_AS: Record<EndedStatus, string> = {
+  done: 'finished',
+  failed: 'stopped with an error on',
+  paused: "was stopped by its engine's usage limit on",
+  cancelled: 'was interrupted on',
+};
+
+/** Why a blocked agent (DelegationRepo.blocked) gets no task, after its name. */
+const BLOCKED_WHY = `has failed its last ${MAX_FAILURES_IN_A_ROW} tasks`;
+/** How a blocked agent gets tasks again. */
+const UNBLOCK_HOW =
+  'It gets tasks again once a turn of its own succeeds (the person writing to it, say), or once the person lets those tasks go (release_tasks, or "Let go of failed tasks" in its menu).';
 
 /** The agent queued work is for, if one. */
 const agentOf = (q: QueuedWork): string | undefined => (q.args.tool === 'plan' ? undefined : q.args.agent);
@@ -296,7 +329,7 @@ export class LeadService {
     }
   >();
   /**
-   * Workers whose task ended (done, reported at a background check, failed or cancelled), with how,
+   * Workers whose task ended (done, reported at a background check, failed, paused at the usage limit or cancelled), with how,
    * and where the person's latest message to it stood then. Until the person writes to one or it's handed new work, what it
    * does next (a turn it starts by itself, an error) is still that task's, and
    * goes to the majordomo: see hears.
@@ -445,7 +478,7 @@ export class LeadService {
       {
         name: 'list_agents',
         description:
-          'Lists the agents (not you) with their room, engine, status, git branch, the start of the last task you gave them (task), its delegation id while it runs (runningDelegationId, for check and collect), what it runs in the background (background: while its status is waiting_background, it waits on that; stop_background stops it) and any tool permission prompts waiting on an answer (permissionPrompts). Also lists the engines agents can run on and whether each is ready.',
+          'Lists the agents (not you) with their room, engine, status, git branch, the start of the last task you gave them (task), its delegation id while it runs (runningDelegationId, for check and collect), what it runs in the background (background: while its status is waiting_background, it waits on that; stop_background stops it), any tool permission prompts waiting on an answer (permissionPrompts), and whether it gets no tasks because its last few failed (blocked; see release_tasks). Also lists the engines agents can run on and whether each is ready.',
         input: {},
         run: async () => json({ agents: this.listAgents(), engines: this.deps.agents.engines() }),
       },
@@ -547,6 +580,49 @@ export class LeadService {
           const worker = this.findWorker(String(a.agent));
           call.about({ agentIds: [worker.id] });
           return this.cancel(this.runningTaskOf(worker).id);
+        },
+      },
+      {
+        name: 'add_to_task',
+        description:
+          "Adds to the task an agent is working on (a correction or something the person said since), without stopping it: it reads the message as it works. Give delegationId, or agent for that agent's running task. Only while the task runs; for a task that ended, delegate again.",
+        input: {
+          delegationId: z.string().min(1).max(100).optional(),
+          agent: z.string().max(200).optional().describe('Agent id or name.'),
+          text: z.string().min(1).max(20_000).describe('What to add, as you would say it to the agent.'),
+        },
+        run: async (a, call) => {
+          let d: Delegation;
+          if (a.delegationId) {
+            this.aboutDelegation(call, String(a.delegationId));
+            const found = this.deps.repos.delegations.get(String(a.delegationId));
+            if (!found) throw new Error(`No delegation ${String(a.delegationId)}.`);
+            if (found.status !== 'running')
+              throw new Error(`Delegation ${found.id} isn't running (it's ${found.status}).`);
+            d = found;
+          } else {
+            if (!a.agent) throw new Error('Give delegationId, or agent.');
+            const worker = this.findWorker(String(a.agent));
+            call.about({ agentIds: [worker.id] });
+            d = this.runningTaskOf(worker);
+          }
+          const worker = this.deps.agents.get(d.workerAgentId);
+          if (!worker) throw new Error(`Delegation ${d.id}'s agent is gone.`);
+          await this.deps.agents.send(worker.id, String(a.text), { from: MAJORDOMO_NAME });
+          // The task can end while this is sent: then the agent reads it as a turn of its own.
+          if (this.deps.repos.delegations.get(d.id)?.status !== 'running')
+            return `${worker.name}'s task (delegation ${d.id}) ended as this was sent: it reads it as a new turn, not part of the task.`;
+          return `Added to ${worker.name}'s task (delegation ${d.id}).`;
+        },
+      },
+      {
+        name: 'release_tasks',
+        description: `Lets go of an agent's failed tasks, when the person says to: an agent that ${BLOCKED_WHY} gets no new ones (list_agents shows it as blocked). ${UNBLOCK_HOW} Only when the person asks; it doesn't change the tasks' results.`,
+        input: { agent: z.string().max(200).describe('Agent id or name.') },
+        run: async (a, call) => {
+          const worker = this.findWorker(String(a.agent));
+          call.about({ agentIds: [worker.id] });
+          return this.releaseTasks(worker.id, 'majordomo');
         },
       },
       {
@@ -1038,6 +1114,7 @@ export class LeadService {
   roomLoad(): RoomLoad[] {
     const inFlight = this.deps.repos.delegations.issuesInFlight();
     const queue = this.deps.repos.workQueue.list();
+    const blocked = this.workers().filter((a) => this.blocked(a.id));
     return this.deps.rooms.list().map((r) => {
       const here = inFlight.filter((f) => f.roomId === r.id);
       const full = this.full(r);
@@ -1047,6 +1124,7 @@ export class LeadService {
         full,
         inFlight: here,
         queue: queue.filter((q) => q.roomId === r.id),
+        blocked: blocked.filter((a) => a.roomId === r.id).map((a) => a.id),
       };
     });
   }
@@ -1272,6 +1350,25 @@ export class LeadService {
     return f.issue ? `${said} It counts again if it's handed out again.` : said;
   }
 
+  /** Lets go of the agent's failed tasks, so they no longer keep it from new ones (blocked). */
+  releaseTasks(agentId: string, by: 'person' | 'majordomo'): string {
+    const worker = this.deps.agents.get(agentId);
+    if (!worker || worker.role === 'lead') throw new Error('No such agent.');
+    const n = this.deps.repos.delegations.releaseFailed(agentId, Date.now());
+    const lead = this.deps.agents.lead();
+    if (n && by === 'person' && lead) {
+      this.deps.agents.note(
+        lead.id,
+        `The person let go of ${worker.name}'s failed tasks: it can take tasks again.`,
+        worker.id,
+      );
+    }
+    this.changed();
+    return n
+      ? `Let go of ${worker.name}'s ${n} failed task${n === 1 ? '' : 's'}: it can take tasks again.`
+      : `${worker.name} has no failed tasks to let go of.`;
+  }
+
   /** For the majordomo: an issue's id, or a plan with no issue by its latest delegation. */
   private flightName(f: InFlightIssue): string {
     return f.issue ? f.issue.id : `a plan with no issue (delegation ${f.delegationId})`;
@@ -1347,6 +1444,7 @@ export class LeadService {
         branch: a.branch,
         task: last ? gist(last.task) : null,
         runningDelegationId: last?.status === 'running' ? last.id : null,
+        blocked: this.blocked(a.id),
         background: this.deps.agents.backgroundTasks(a.id).map((t) => t.description),
         permissionPrompts: this.openPrompts(a.id),
         personWroteAt: iso(this.deps.agents.lastFromPerson(a.id)),
@@ -1643,9 +1741,9 @@ export class LeadService {
           `${existing.name} has ${this.queuedName(waiting, false, 'queued work on ')}: ask another agent, or drop that first (drop_queued).`,
         );
       }
-      if (this.struggling(existing.id)) {
+      if (this.blocked(existing.id)) {
         throw new Error(
-          `${existing.name} hasn't finished any of its last ${MAX_FAILURES_IN_A_ROW} tasks. Stop and ask the person how to go on.`,
+          `${existing.name} ${BLOCKED_WHY}. Stop and ask the person how to go on. ${UNBLOCK_HOW}`,
         );
       }
     }
@@ -2060,12 +2158,9 @@ export class LeadService {
     }
   }
 
-  /** It hasn't finished any of its last few tasks: the person should look before it gets more. */
-  private struggling(agentId: string): boolean {
-    const recent = this.deps.repos.delegations
-      .list({ workerAgentId: agentId })
-      .slice(0, MAX_FAILURES_IN_A_ROW);
-    return recent.length === MAX_FAILURES_IN_A_ROW && recent.every((d) => d.status !== 'done');
+  /** Its last few tasks failed: the person should look before it gets more. */
+  private blocked(agentId: string): boolean {
+    return this.deps.repos.delegations.blocked(agentId, MAX_FAILURES_IN_A_ROW);
   }
 
   /** How many agents of the engine the room keeps (crewSize); null: as many as it has. */
@@ -2146,7 +2241,7 @@ export class LeadService {
     ];
     const byRank = (x: number[], y: number[]) => x.reduce((c, v, i) => c || v - (y[i] ?? 0), 0);
     return this.crewOf(room, engine)
-      .filter((a) => !this.notFree(a, queuedFor) && !this.struggling(a.id))
+      .filter((a) => !this.notFree(a, queuedFor) && !this.blocked(a.id))
       .map((a) => ({ a, rank: rank(a) }))
       .sort((x, y) => byRank(x.rank, y.rank))
       .map((x) => x.a);
@@ -2221,12 +2316,12 @@ export class LeadService {
       if (passed) return `${passed}, so it can't switch to the issue's branch`;
       const busy = this.notFree(a, queuedFor);
       if (busy) return `is ${busy}`;
-      return this.struggling(a.id) ? `hasn't finished any of its last ${MAX_FAILURES_IN_A_ROW} tasks` : null;
+      return this.blocked(a.id) ? BLOCKED_WHY : null;
     };
     const busy = crew.map((a) => ({ a, why: why(a) }));
     if (busy.some((b) => b.why === null)) return null;
     const kind = this.engineName(engine);
-    return `${room.name} keeps ${need} ${kind} agent${need === 1 ? '' : 's'} (its crew), and none is free for this: ${busy.map((b) => `${b.a.name} ${b.why}`).join('; ')}. Try again once one is free, or ask the person whether to add another ${kind} agent to ${room.name}; if they say yes, pass name to make one.`;
+    return `${room.name} keeps ${need} ${kind} agent${need === 1 ? '' : 's'} (its crew), and none is free for this: ${busy.map((b) => `${b.a.name} ${b.why}`).join('; ')}. Try again once one is free, or ask the person whether to add another ${kind} agent to ${room.name}; if they say yes, pass name to make one.${busy.some((b) => b.why === BLOCKED_WHY) ? ` ${UNBLOCK_HOW}` : ''}`;
   }
 
   /**
@@ -2429,8 +2524,7 @@ export class LeadService {
       this.hold(d, worker);
       return;
     }
-    const status = result === 'success' ? 'done' : result === 'error' ? 'failed' : 'cancelled';
-    this.close(d, status);
+    this.close(d, STATUS_OF[result]);
   }
 
   private close(d: Delegation, status: EndedStatus, after = ''): void {
@@ -2549,7 +2643,7 @@ export class LeadService {
   private reportedTurnEnded(worker: Agent, result: TurnResult): void {
     const held = this.holding.get(worker.id);
     if (!held) return;
-    if (result === 'error' && !held.stopped) {
+    if (turnFailed(result) && !held.stopped) {
       this.letGo(worker.id);
       // As after any task that ended.
       this.followedUp(worker, result);
@@ -2685,7 +2779,7 @@ export class LeadService {
 
   /** How its task ended, for a message about what came after. */
   private endedAs(status: EndedStatus): string {
-    return status === 'cancelled' ? 'was cancelled' : status === 'failed' ? 'failed' : 'was reported';
+    return ENDED_AS[status];
   }
 
   /** A turn of an agent whose task ended (with no new one): the majordomo hears how it went. */
@@ -2705,7 +2799,7 @@ export class LeadService {
         ? `${worker.name} said more after its task ${this.endedAs(e.status)}:
 
 ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it said before')}`
-        : `${worker.name} hit an error after its task ${this.endedAs(e.status)}: ${agents.turnError(worker.id) ?? 'The turn ended with an error.'}`;
+        : `${worker.name} ${result === 'limited' ? 'hit the usage limit' : 'hit an error'} after its task ${this.endedAs(e.status)}: ${agents.turnError(worker.id) ?? 'The turn ended with an error.'}`;
     this.tellLead(worker, text);
   }
 
@@ -2764,8 +2858,7 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
     if (!lead) return;
     const worker = agents.get(d.workerAgentId);
     const from = worker?.name ?? 'An agent';
-    const what = (s: Delegation['status']) =>
-      s === 'done' ? 'finished' : s === 'failed' ? 'stopped with an error on' : 'was interrupted on';
+    const what = (s: Delegation['status']) => (s === 'running' ? REPORTED_AS.cancelled : REPORTED_AS[s]);
 
     let parts: string[] = [];
     let ended: Delegation[];

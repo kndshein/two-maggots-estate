@@ -14,6 +14,7 @@ import { DEFAULT_ENGINE_CAP, type EffortLevel } from '../../shared/settings';
 import { nameKey } from '../../shared/name-key';
 import { hasAnswers, withAnswers } from '../../shared/questions';
 import { toolFile } from '../../shared/tool-input';
+import { turnFailed } from '../../shared/agent-events';
 import { chatEntries, clip, decisionQuestion } from './chat-text';
 import { NamePool, type NamePoolDeps } from './name-pool';
 import { nameStyle } from './names';
@@ -50,6 +51,7 @@ import type {
   PermissionDecision,
   PermissionRequest,
   PermissionMode,
+  TurnResult,
 } from '../engines/types';
 import {
   roleForBody,
@@ -140,7 +142,7 @@ export interface HeldName {
   release(): void;
 }
 
-export type TurnResult = 'success' | 'error' | 'interrupted';
+export type { TurnResult };
 
 const MAJORDOMO_PROMPT = `You are the majordomo of Two Maggots Estate: you run a household of coding agents for the person you're talking to. Each agent works in a room (a git repo, where it gets its own worktree and branch, or a workspace folder). Agents run on Claude or Antigravity.
 
@@ -1872,12 +1874,12 @@ export class AgentManager {
         this.addMessage(agentId, {
           type: 'turn_end',
           result: event.result,
-          text: event.result === 'error' ? event.text : undefined,
+          text: turnFailed(event.result) ? event.text : undefined,
         });
         this.turnDone(agentId);
         this.emitTurnEnd(agentId, event.result);
         // A failed turn's background work has nobody to report to: it stops with it.
-        if (event.result === 'error' && this.backgroundTasks(agentId).length)
+        if (turnFailed(event.result) && this.backgroundTasks(agentId).length)
           void this.stopBackgroundAfterError(agentId, live);
         break;
       case 'error':
