@@ -101,7 +101,8 @@ interface LiveAgent {
 }
 
 /** When new background commands are checked for servers: they take a moment to start listening. */
-const SERVING_CHECKS_MS = [0, 15_000, 60_000];
+// The last for one slow to start (an install first, or a long first build).
+const SERVING_CHECKS_MS = [0, 15_000, 60_000, 5 * 60_000];
 
 export const MAJORDOMO_NAME = 'Majordomo';
 
@@ -1974,14 +1975,17 @@ export class AgentManager {
         this.scheduleServingChecks(agentId, bg.tasks, event.tasks);
         bg.tasks = event.tasks;
         this.background.set(agentId, bg);
+        const servers = this.serving.get(agentId);
+        if (servers) for (const id of servers) if (!event.tasks.some((t) => t.id === id)) servers.delete(id);
         this.syncWaiting(agentId);
         this.emitBackground(agentId);
         break;
       }
       case 'background_done': {
         const bg = this.background.get(agentId) ?? { tasks: [], ended: [] };
-        // A server stopping isn't work it waited on ending: nothing to pick up about.
-        if (!this.serving.get(agentId)?.delete(event.taskId)) bg.ended.push(event.summary);
+        // A server stopping isn't work it waited on ending: nothing to pick up about. It stays
+        // a server until it leaves the list (which comes after), so it's never awaited meanwhile.
+        if (!this.isServer(agentId, event.taskId)) bg.ended.push(event.summary);
         this.background.set(agentId, bg);
         this.emitBackground(agentId);
         this.hooks?.ended(agentId);

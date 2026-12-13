@@ -6,7 +6,7 @@
 // what Papa confirms is what gets taken off.
 
 import type { DayTime } from '../../shared/models';
-import { byDay, totalMs, type Span } from './spans';
+import { byDay, JOIN_MS, totalMs, type Span } from './spans';
 
 export interface BackgroundRun {
   /** Claude Code's task id. */
@@ -126,9 +126,6 @@ function byIssue(spans: readonly Span[], delegations: readonly WorkerIssue[]): A
   }
   return out;
 }
-
-/** The time keeper merges activity this close into one row (JOIN_MS in db/index.ts). */
-const JOIN_MS = 60_000;
 
 /**
  * How far the saved activity runs on unbroken from `at`. A worker's wait was

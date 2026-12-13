@@ -2,6 +2,7 @@
 
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
+import { JOIN_MS } from '../time/spans';
 import type { LinearSource } from '../../shared/linear';
 import {
   DEFAULT_PERMISSION_MODE,
@@ -873,9 +874,6 @@ export class NeedsYouRepo {
   }
 }
 
-/** Activity this close after the last bit is stored as one span: fewer rows, the same time. */
-const JOIN_MS = 60_000;
-
 interface IssueRow {
   id: string;
   title: string;
@@ -1028,7 +1026,7 @@ export class IssueTimeRepo {
     })();
   }
 
-  /** Stops the timer; its time up to `at` (no later than it was last known running, if given) counts. */
+  /** Stops the timer; its time up to `at` counts. */
   stopUat(at: number): UatTimer | null {
     return this.db.transaction(() => {
       const t = this.uatTimer();

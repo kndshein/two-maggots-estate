@@ -210,7 +210,6 @@ export interface LongRunningWork {
   tasks: string[];
 }
 
-/** An issue's time not yet logged, for the Time tab and the chat header. */
 /**
  * Where a bit of activity came from: an agent working, the person in the
  * app, the person's UAT timer, or time away the person chose to count.

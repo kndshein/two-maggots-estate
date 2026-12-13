@@ -181,11 +181,12 @@ export class TimeKeeper {
     return this.deps.repos.issueTime.openIssues().map((issue) => {
       const open = this.deps.repos.issueTime.open(issue.id);
       const agents = this.agentSpans(issue.id, now);
-      const live = [...agents, ...this.liveUat(issue.id, now)];
+      const uat = this.liveUat(issue.id, now);
+      const live = [...agents, ...uat];
       return {
         issue: { id: issue.id, title: issue.title, url: issue.url },
         trackedMs: totalMs([...open.spans, ...live]),
-        uatMs: totalMs([...open.uatSpans, ...this.liveUat(issue.id, now)]),
+        uatMs: totalMs([...open.uatSpans, ...uat]),
         adjustMs: open.adjustMs,
         asOf: now,
         growing: live.length > 0,

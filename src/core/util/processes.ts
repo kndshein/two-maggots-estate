@@ -1,6 +1,6 @@
 // Looks at other processes on this machine: when a port clashes, at the
 // cleanup moments, and a few times after an agent starts background work (to
-// tell a server from work it waits on); never on a timer.
+// tell a server from work it waits on); never on a repeating timer.
 
 import { execFile } from 'node:child_process';
 import { agentWorktrees, type Agent } from '../../shared/models';
@@ -163,17 +163,30 @@ export function servingTasks(
   listening: ReadonlySet<number>,
 ): Set<string> {
   const under = descendants(cliPid, list);
+  const wants = new Map(
+    tasks.flatMap((t) => {
+      const want = t.command && !TEST_RUNNER.test(t.command) ? bare(t.command) : '';
+      // Too short to tell apart from other command lines.
+      return want.length < 4 ? [] : [[t.id, want] as const];
+    }),
+  );
+  // Each process is the longest command it shows: `npm run dev:api`'s, not `npm run dev`'s too.
+  const owner = new Map<number, string>();
+  for (const p of under) {
+    const line = bare(p.commandLine);
+    let best: [string, number] | undefined;
+    for (const [id, want] of wants)
+      if (line.includes(want) && want.length > (best?.[1] ?? 0)) best = [id, want.length];
+    if (best) owner.set(p.pid, best[0]);
+  }
   const found = new Set<string>();
-  for (const t of tasks) {
-    const want = t.command && !TEST_RUNNER.test(t.command) ? bare(t.command) : '';
-    // Too short to tell apart from other command lines.
-    if (want.length < 4) continue;
-    const runs = under.filter((p) => bare(p.commandLine).includes(want));
+  for (const id of wants.keys()) {
+    const runs = under.filter((p) => owner.get(p.pid) === id);
     const pids = new Set(runs.map((p) => p.pid));
     // The topmost of them: what's under it is the command's too.
     const tops = runs.filter((p) => !pids.has(p.ppid));
     if (tops.some((p) => listening.has(p.pid) || descendants(p.pid, list).some((d) => listening.has(d.pid))))
-      found.add(t.id);
+      found.add(id);
   }
   return found;
 }

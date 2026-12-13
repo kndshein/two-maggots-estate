@@ -2593,6 +2593,8 @@ export class LeadService {
     const held = this.holding.get(agentId);
     if (!held) return;
     const { agents } = this.deps;
+    // Found to be servers: they won't end as work does, so nothing's owed about them, even once they stop.
+    for (const id of held.awaited) if (agents.isServer(agentId, id)) held.awaited.delete(id);
     if (agents.isBusy(agentId) || agents.awaitedBackground(agentId).length) {
       if (held.wake) clearTimeout(held.wake);
       held.wake = undefined;
@@ -2628,9 +2630,8 @@ export class LeadService {
       else this.letGo(agentId);
       return;
     }
-    // Found to be servers since: they didn't end, so there's nothing to pick up about.
-    const ended = [...held.awaited].some((id) => !agents.isServer(agentId, id));
-    if (ended && !held.nudged) {
+    // Servers aren't in it (see backgroundChanged): what's left is work that ended.
+    if (held.awaited.size && !held.nudged) {
       held.nudged = true;
       const summaries = agents.endedBackground(agentId);
       agents

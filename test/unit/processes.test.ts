@@ -323,6 +323,20 @@ describe('servingTasks', () => {
     expect(servingTasks(tasks, CLI, list, new Set([400, 600, 500]))).toEqual(new Set());
   });
 
+  it('gives each process to the longest command it shows, so a similar command isn’t taken for it', () => {
+    const both = [
+      p(CLI, 1, 'claude.exe'),
+      p(200, CLI, `bash -c -l "eval 'npm run dev' < /dev/null"`),
+      p(300, CLI, `bash -c -l "eval 'npm run dev:api' < /dev/null"`),
+    ];
+    const cmds = [
+      { id: 'dev', command: 'npm run dev' },
+      { id: 'api', command: 'npm run dev:api' },
+    ];
+    expect(servingTasks(cmds, CLI, both, new Set([300]))).toEqual(new Set(['api']));
+    expect(servingTasks(cmds, CLI, both, new Set([200]))).toEqual(new Set(['dev']));
+  });
+
   it('finds none when nothing listens', () => {
     expect(servingTasks(tasks, CLI, list, new Set())).toEqual(new Set());
   });

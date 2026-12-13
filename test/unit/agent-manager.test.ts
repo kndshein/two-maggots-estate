@@ -1134,9 +1134,15 @@ describe('AgentManager', () => {
       expect(manager.endedBackground(agent.id)).toEqual(['No problems found']);
     });
 
-    it('a server stopping isn’t work that ended', async () => {
+    it('a server stopping isn’t work that ended, nor awaited while it leaves the list', async () => {
       const { agent } = await startWork(FAKE_PROMPTS.server, [FAKE_SERVER.id]);
+      const statuses: string[] = [];
+      hub.subscribe((e) => {
+        if (e.type === 'agent-event' && e.agentId === agent.id && e.event.kind === 'status')
+          statuses.push(e.event.status);
+      });
       await manager.stopBackground(agent.id);
+      expect(statuses).not.toContain('waiting_background');
       await until(() => manager.backgroundTasks(agent.id).length === 0);
       expect(manager.endedBackground(agent.id)).toEqual([]);
       expect(manager.isServer(agent.id, FAKE_SERVER.id)).toBe(false);

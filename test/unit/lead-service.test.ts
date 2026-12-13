@@ -859,6 +859,18 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(lead.longRunningWork()).toEqual([]);
     });
 
+    it('a server that stops while its task is held is still no work that ended: no nudge', async () => {
+      const { id, pip, session } = await start({ name: 'Pip', task: FAKE_PROMPTS.server });
+      session.servers.add(FAKE_SERVER.id);
+      await agents.checkServing(pip.id);
+      // Before the wake: it stops (or crashes) right after it's found.
+      await agents.stopBackground(pip.id);
+      await until(() => repos.delegations.get(id)?.status === 'done');
+      await new Promise((r) => setTimeout(r, 80));
+      expect(nudges(pip)).toHaveLength(0);
+      expect(agents.endedBackground(pip.id)).toEqual([]);
+    });
+
     it('work beside a server holds the task until it ends, and only that work is passed on', async () => {
       const { id, pip, session } = await start({ name: 'Pip', task: FAKE_PROMPTS.serverAndReviewer });
       session.servers.add(FAKE_SERVER.id);
