@@ -522,6 +522,7 @@ interface DelegationRow {
   draft: string | null;
   reported_at: number | null;
   released_at: number | null;
+  resume_at: number | null;
 }
 
 function parseIssue(json: string | null): IssueRef | null {
@@ -550,6 +551,7 @@ function toDelegation(r: DelegationRow): Delegation & { goalId: string } {
     finishedAt: r.finished_at,
     reportedAt: r.reported_at,
     releasedAt: r.released_at,
+    resumeAt: r.resume_at,
   };
 }
 
@@ -753,12 +755,57 @@ export class DelegationRepo {
     this.db.prepare('UPDATE delegations SET draft = NULL WHERE draft = ?').run(draft);
   }
 
-  finish(id: string, status: Exclude<Delegation['status'], 'running'>, resultText: string | null): void {
+  /** Ends a running task; a paused one (status 'paused') carries on at `resumeAt`. */
+  finish(
+    id: string,
+    status: Exclude<Delegation['status'], 'running'>,
+    resultText: string | null,
+    resumeAt: number | null = null,
+  ): void {
     this.db
       .prepare(
-        "UPDATE delegations SET status = ?, result_text = ?, finished_at = ? WHERE id = ? AND status = 'running'",
+        "UPDATE delegations SET status = ?, result_text = ?, finished_at = ?, resume_at = ? WHERE id = ? AND status = 'running'",
       )
-      .run(status, resultText, Date.now(), id);
+      .run(status, resultText, Date.now(), status === 'paused' ? resumeAt : null, id);
+  }
+
+  /** Paused tasks, the longest paused first. */
+  paused(): Array<Delegation & { goalId: string }> {
+    return (
+      this.db
+        .prepare("SELECT * FROM delegations WHERE status = 'paused' ORDER BY finished_at, rowid")
+        .all() as DelegationRow[]
+    ).map(toDelegation);
+  }
+
+  /** A paused task carries on later than it was to. */
+  postpone(id: string, resumeAt: number): void {
+    this.db
+      .prepare("UPDATE delegations SET resume_at = ? WHERE id = ? AND status = 'paused'")
+      .run(resumeAt, id);
+  }
+
+  /**
+   * A paused task carries on: running again, with its report still to come.
+   * Returns whether it was paused (it may have been cancelled meanwhile).
+   */
+  resume(id: string): boolean {
+    return (
+      this.db
+        .prepare(
+          "UPDATE delegations SET status = 'running', finished_at = NULL, resume_at = NULL, reported_at = NULL WHERE id = ? AND status = 'paused'",
+        )
+        .run(id).changes > 0
+    );
+  }
+
+  /** Ends a paused task without it carrying on (cancelled, say). */
+  endPaused(id: string, status: Exclude<Delegation['status'], 'running' | 'paused'>): void {
+    this.db
+      .prepare(
+        "UPDATE delegations SET status = ?, finished_at = ?, resume_at = NULL WHERE id = ? AND status = 'paused'",
+      )
+      .run(status, Date.now(), id);
   }
 
   /** The final answer of a task reported before its agent finished (at a background check). */

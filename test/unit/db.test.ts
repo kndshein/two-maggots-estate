@@ -90,6 +90,7 @@ describe('database', () => {
       { name: '017_name_pool.sql' },
       { name: '018_agent_repo_worktrees.sql' },
       { name: '019_released_tasks.sql' },
+      { name: '020_resume_paused.sql' },
     ]);
   });
 
@@ -275,6 +276,46 @@ describe('database', () => {
     repos.delegations.finish(d.id, 'failed', 'late');
     expect(repos.delegations.get(d.id)).toMatchObject({ status: 'done', resultText: 'Done.' });
     expect(repos.delegations.list({ workerAgentId: 'w', goalId: 'g' })).toHaveLength(1);
+  });
+
+  it('has tasks paused before resume times were kept carry on at the next start', () => {
+    const old = oldDatabase('020', (db) => {
+      db.exec(`INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at) VALUES
+        ('p', 'lead', 'w', 'g', 'x', 'paused', 50), ('d', 'lead', 'w', 'g', 'x', 'done', 50);`);
+    });
+    const before = Date.now() - 1_000;
+    migrate(old);
+    const upgraded = createRepos(old);
+    expect(upgraded.delegations.get('p')?.resumeAt).toBeGreaterThanOrEqual(before);
+    expect(upgraded.delegations.get('p')?.resumeAt).toBeLessThanOrEqual(Date.now());
+    expect(upgraded.delegations.get('d')?.resumeAt).toBeNull();
+    upgraded.db.close();
+  });
+
+  it('keeps when a paused task carries on, until it does or is cancelled', () => {
+    const make = () =>
+      repos.delegations.create({ leadAgentId: 'l', workerAgentId: 'w', goalId: 'g', task: 'Do it' });
+    const done = make();
+    repos.delegations.finish(done.id, 'done', 'Done.', 5_000);
+    expect(repos.delegations.get(done.id)?.resumeAt).toBeNull();
+    const a = make();
+    const b = make();
+    repos.delegations.finish(a.id, 'paused', null, 5_000);
+    repos.delegations.finish(b.id, 'paused', null, 9_000);
+    expect(repos.delegations.paused().map((d) => [d.id, d.resumeAt])).toEqual([
+      [a.id, 5_000],
+      [b.id, 9_000],
+    ]);
+    repos.delegations.postpone(a.id, 7_000);
+    expect(repos.delegations.get(a.id)?.resumeAt).toBe(7_000);
+
+    expect(repos.delegations.resume(a.id)).toBe(true);
+    expect(repos.delegations.get(a.id)).toMatchObject({ status: 'running', resumeAt: null });
+    expect(repos.delegations.resume(a.id)).toBe(false);
+    repos.delegations.endPaused(b.id, 'cancelled');
+    expect(repos.delegations.get(b.id)).toMatchObject({ status: 'cancelled', resumeAt: null });
+    expect(repos.delegations.resume(b.id)).toBe(false);
+    expect(repos.delegations.paused()).toEqual([]);
   });
 
   describe('blocked agents (ME-125)', () => {

@@ -37,6 +37,13 @@ export function resetClock(at: number, locale?: string): string {
   return kept.map((x) => (x.type === 'dayPeriod' ? x.value.toLocaleLowerCase(locale) : x.value)).join('');
 }
 
+/** A time that may be days off (a weekly or quota reset): resetClock, with the day once it isn't today. */
+export function laterClock(at: number, now: number, locale?: string): string {
+  const day = new Date(at);
+  if (day.toDateString() === new Date(now).toDateString()) return resetClock(at, locale);
+  return `${day.toLocaleDateString(locale, { weekday: 'short' })} ${resetClock(at, locale)}`;
+}
+
 /** The entry spelled out for screen readers, which don't read the tooltip reliably. */
 export function loginLabel(l: EngineLogin, now: number, locale?: string): string {
   const name = ENGINE_LABEL[l.engine];
