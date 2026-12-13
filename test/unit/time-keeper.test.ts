@@ -737,10 +737,16 @@ describe('time kept per issue', () => {
         countEndAt: away.startAt + AWAY_MAX_MS,
         leftMs: AWAY_MAX_MS,
       });
-      expect(offer()).toMatchObject({ maxMs: AWAY_MAX_MS, minutes: [5, 10, 15, 30, 60] });
+      expect(offer()).toMatchObject({ maxMs: AWAY_MAX_MS, minutes: [5, 10, 15, 30, 60, 120, 180, 240] });
       time.countAway(away.id, ISSUE.id, 60);
       expect(repos.issueTime.open(ISSUE.id).awaySpans).toEqual([[away.startAt, away.startAt + 60 * MIN]]);
       expect(only().leftMs).toBe(AWAY_MAX_MS - 60 * MIN);
+      // Only steps shorter than what it can take: 4 h left, so no 4 h step.
+      expect(offer()).toMatchObject({ maxMs: 4 * 60 * MIN, minutes: [5, 10, 15, 30, 60, 120, 180] });
+      time.countAway(away.id, ISSUE.id, 120);
+      expect(offer()).toMatchObject({ maxMs: 2 * 60 * MIN, minutes: [5, 10, 15, 30, 60] });
+      time.uncountAway(away.id, ISSUE.id);
+      time.countAway(away.id, ISSUE.id, 60);
       time.countAway(away.id, ISSUE.id); // Count all: the rest of the cap, not the night.
       expect(repos.issueTime.open(ISSUE.id).awaySpans).toEqual([
         [away.startAt, away.startAt + 60 * MIN],
@@ -819,6 +825,12 @@ describe('time kept per issue', () => {
       expect(repos.issueTime.away(away.id)?.answeredAt).toBeNull();
       onIssue(); // An issue that can take it opens: asked about again.
       expect(only()).toMatchObject({ id: away.id, leftMs: 15 * MIN });
+    });
+
+    it('offers only steps that leave at least a minute, so none reads like "Count all"', () => {
+      onIssue();
+      back(15 * MIN + 30_000); // "Count 15m" all of it: no 15m step too.
+      expect(offer()).toMatchObject({ maxMs: 15 * MIN + 30_000, minutes: [5, 10] });
     });
 
     it('counts all of it, or part of it from when the person left, and Undo takes it off', () => {

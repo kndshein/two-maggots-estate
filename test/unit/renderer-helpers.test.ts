@@ -3,7 +3,8 @@ import { languageOf } from '../../src/renderer/chat/highlight';
 import { crewAgents } from '../../src/renderer/needs-you/crew';
 import { matches } from '../../src/renderer/palette-match';
 import { issueMs } from '../../src/renderer/issue-clock';
-import type { Agent, IssueTime, UatRun } from '../../src/shared/models';
+import { countAllPrimary, stepLabel } from '../../src/renderer/away-offer';
+import { AWAY_STEPS, type Agent, type IssueTime, type UatRun } from '../../src/shared/models';
 
 describe('command palette matching', () => {
   it('matches every typed word anywhere, in any order, ignoring case', () => {
@@ -98,5 +99,21 @@ describe("an issue's time between updates from main", () => {
 
   it("doesn't grow with another issue's UAT timer", () => {
     expect(issueMs(time({}), MIN, { ...uat, issue: { ...ISSUE, id: 'GRN-43' } })).toBe(10 * MIN);
+  });
+});
+
+describe("a time-away offer's buttons", () => {
+  const MIN = 60_000;
+
+  it('makes "Count all" the main button only up to an hour, so a misclick can\'t count hours', () => {
+    expect(countAllPrimary(25 * MIN)).toBe(true);
+    expect(countAllPrimary(60 * MIN)).toBe(true);
+    expect(countAllPrimary(60 * MIN + 30_000)).toBe(true); // Shows as "Count 1h 00m", like 60 min.
+    expect(countAllPrimary(61 * MIN)).toBe(false);
+    expect(countAllPrimary(5 * 60 * MIN)).toBe(false);
+  });
+
+  it('labels the steps in minutes under an hour, whole hours from there', () => {
+    expect(AWAY_STEPS.map(stepLabel)).toEqual(['5m', '10m', '15m', '30m', '1h', '2h', '3h', '4h']);
   });
 });

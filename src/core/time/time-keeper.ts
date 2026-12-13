@@ -415,7 +415,8 @@ export class TimeKeeper {
     const open = issueTime.open(issueId);
     const countedMs = lengthMs(open.awaySpans.filter(([s, e]) => s >= a.startAt && e <= a.endAt));
     if (maxMs < AWAY_MIN_MS && !countedMs) return null;
-    const minutes = AWAY_STEPS.filter((m) => m * 60_000 < maxMs);
+    // A step leaves at least AWAY_MIN_MS, else it's "Count all" again under another label.
+    const minutes = AWAY_STEPS.filter((m) => m * 60_000 + AWAY_MIN_MS <= maxMs);
     return {
       offer: {
         issue: { id: issue.id, title: issue.title, url: issue.url },

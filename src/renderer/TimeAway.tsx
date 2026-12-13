@@ -7,6 +7,7 @@ import { midnight } from '../shared/days';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
 import { IssueLink, formatMs } from './issue-time';
+import { countAllPrimary, stepLabel } from './away-offer';
 import { useView } from './store/view';
 import { resetClock } from './usage-format';
 
@@ -44,14 +45,18 @@ function OfferRow({
       <IssueLink issue={offer.issue} />
       <div className="away-offer-btns">
         {canCount && (
-          <button className="btn small primary" disabled={busy} onClick={() => count()}>
+          <button
+            className={countAllPrimary(offer.maxMs) ? 'btn small primary' : 'btn small'}
+            disabled={busy}
+            onClick={() => count()}
+          >
             Count {formatMs(offer.maxMs)}
           </button>
         )}
         {canCount &&
           offer.minutes.map((m) => (
             <button key={m} className="btn small" disabled={busy} onClick={() => count(m)}>
-              {m}m
+              {stepLabel(m)}
             </button>
           ))}
         {offer.countedMs > 0 && (

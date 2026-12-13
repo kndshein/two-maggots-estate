@@ -259,8 +259,11 @@ export const AWAY_MAX_MS = UAT_MAX_MS;
 /** Less than this of a time away left to count isn't worth asking about, nor offering on an issue. */
 export const AWAY_MIN_MS = 60_000;
 
-/** Parts of a time away that can be counted, in minutes; only those shorter than what's left are offered. */
-export const AWAY_STEPS = [5, 10, 15, 30, 60];
+/**
+ * Parts of a time away that can be counted, in minutes; an issue is offered those
+ * that leave at least AWAY_MIN_MS of what it can take. Past an hour, whole hours.
+ */
+export const AWAY_STEPS = [5, 10, 15, 30, 60, 120, 180, 240];
 
 /** What a time away can still count on one issue. */
 export interface AwayOffer {
@@ -269,7 +272,7 @@ export interface AwayOffer {
   suggested: boolean;
   /** All it can count: what of the time away can count and the person hasn't spent yet, less what the issue counted anyway. */
   maxMs: number;
-  /** Of AWAY_STEPS, those shorter than maxMs (counted from when the person left). */
+  /** Of AWAY_STEPS, those at least AWAY_MIN_MS shorter than maxMs (counted from when the person left). */
   minutes: number[];
   /** Already counted on it from this time away, and not logged yet: Undo takes it off. */
   countedMs: number;
