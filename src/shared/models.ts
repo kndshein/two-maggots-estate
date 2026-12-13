@@ -228,14 +228,31 @@ export interface UatTimer {
 export interface UatRun {
   issue: IssueRef;
   startedAt: number;
+  /** As of the window's latest update: past it by more than a little, the app stopped seeing it run (see uatEnd). */
+  lastSeenAt: number;
 }
 
 /** A UAT timer stops itself after this long, in case it was forgotten. */
-export const UAT_MAX_MS = 2 * 60 * 60_000;
+export const UAT_MAX_MS = 5 * 60 * 60_000;
+
+/** How often the app saves time under way (agents' work, the UAT timer), so a crash loses at most this much. */
+export const SAVE_EVERY_MS = 60_000;
 
 /**
- * Coming back after longer than this away isn't asked about (a lunch, a
- * night): the same cap as the UAT timer's, as the person chose for both.
+ * How far a UAT timer counts, asked at `now`: up to its cap, and no further
+ * than it was last seen running if the save ticks stopped (asleep, or the app
+ * hung), as nothing after that is known real. Earlier than `now` means it's over.
+ * The status bar's clock uses it too, so it shows only what counts.
+ */
+export function uatEnd(t: Pick<UatTimer, 'startedAt' | 'lastSeenAt'>, now: number): number {
+  if (now - t.lastSeenAt > 2 * SAVE_EVERY_MS) return t.lastSeenAt;
+  return Math.min(now, t.startedAt + UAT_MAX_MS);
+}
+
+/**
+ * At most this much of one time away counts, from when the person left: any
+ * longer, the rest was likely a lunch or a night. The same cap as the UAT
+ * timer's: the person chose 5 h for both.
  */
 export const AWAY_MAX_MS = UAT_MAX_MS;
 
@@ -250,7 +267,7 @@ export interface AwayOffer {
   issue: IssueRef;
   /** The person was on it just before leaving or just after coming back. */
   suggested: boolean;
-  /** All it can count: the time away not counted yet, less what the issue counted anyway. */
+  /** All it can count: what of the time away can count and the person hasn't spent yet, less what the issue counted anyway. */
   maxMs: number;
   /** Of AWAY_STEPS, those shorter than maxMs (counted from when the person left). */
   minutes: number[];
@@ -264,7 +281,9 @@ export interface TimeAway {
   /** When they were last seen, and when they came back. */
   startAt: number;
   endAt: number;
-  /** Not counted on any issue yet. */
+  /** What of it can count ends here: endAt, or AWAY_MAX_MS after startAt if they were away longer. */
+  countEndAt: number;
+  /** Still to count: the most any offer can take (maxMs), so it never says more than an issue can count. */
   leftMs: number;
   /** Suggested issues first, then the other open ones. */
   offers: AwayOffer[];

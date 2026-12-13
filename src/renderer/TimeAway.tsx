@@ -89,8 +89,14 @@ export function AwayPrompt({ away }: { away: TimeAway }) {
   }, []);
   const shown = away.offers.filter((o) => o.suggested || o.countedMs > 0 || picked.includes(o.issue.id));
   const others = away.offers.filter((o) => !shown.includes(o));
-  const counted = away.endAt - away.startAt - away.leftMs >= AWAY_MIN_MS;
+  // Away longer than AWAY_MAX_MS, only that much of it, from when they left, can count.
+  const capped = away.countEndAt < away.endAt;
+  const cap = formatMs(away.countEndAt - away.startAt);
+  const counted = away.countEndAt - away.startAt - away.leftMs >= AWAY_MIN_MS;
   const left = away.leftMs >= AWAY_MIN_MS;
+  const ask = capped
+    ? `Up to ${cap} of it can count, from when you left${counted ? `, and ${formatMs(away.leftMs)} of that isn't counted yet` : ''}. Count it on an issue?`
+    : `${counted ? `${formatMs(away.leftMs)} of it isn't counted yet. ` : ''}Count it on an issue? Part of it counts from when you left.`;
 
   return (
     <div className="away-prompt">
@@ -98,9 +104,7 @@ export function AwayPrompt({ away }: { away: TimeAway }) {
         <strong>
           You were away {formatMs(away.endAt - away.startAt)} ({awayWhen(away.startAt, away.endAt, now)}).
         </strong>{' '}
-        {!left
-          ? 'All of it is counted.'
-          : `${counted ? `${formatMs(away.leftMs)} of it isn't counted yet. ` : ''}Count it on an issue? Part of it counts from when you left.`}
+        {left ? ask : capped ? `All ${cap} of it that can count is counted.` : 'All of it is counted.'}
       </p>
       {shown.map((o) => (
         <OfferRow key={o.issue.id} away={away} offer={o} busy={busy} run={run} />

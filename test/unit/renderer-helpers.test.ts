@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { languageOf } from '../../src/renderer/chat/highlight';
 import { crewAgents } from '../../src/renderer/needs-you/crew';
 import { matches } from '../../src/renderer/palette-match';
-import type { Agent } from '../../src/shared/models';
+import { issueMs } from '../../src/renderer/issue-clock';
+import type { Agent, IssueTime, UatRun } from '../../src/shared/models';
 
 describe('command palette matching', () => {
   it('matches every typed word anywhere, in any order, ignoring case', () => {
@@ -58,5 +59,44 @@ describe("the Needs-you card's archive offer", () => {
       agent('wren', 'idle'),
     ];
     expect(crewAgents(item, agents).map((a) => a.id)).toEqual(['moss', 'pip']);
+  });
+});
+
+describe("an issue's time between updates from main", () => {
+  const MIN = 60_000;
+  const ISSUE = { id: 'GRN-42', title: 'Build header', url: 'https://linear.app/x/issue/GRN-42' };
+  const time = (over: Partial<IssueTime>): IssueTime => ({
+    issue: ISSUE,
+    trackedMs: 10 * MIN,
+    uatMs: 10 * MIN,
+    awayMs: 0,
+    adjustMs: 0,
+    asOf: 0,
+    growing: true,
+    working: false,
+    waiting: false,
+    ...over,
+  });
+  const uat: UatRun = { issue: ISSUE, startedAt: -10 * MIN, lastSeenAt: 0 };
+
+  it('grows with the UAT timer only as far as it counts: not on past a hang', () => {
+    expect(issueMs(time({}), MIN, uat)).toBe(11 * MIN);
+    // Main stopped seeing it run (hung): nothing past when it last did will be kept.
+    expect(issueMs(time({}), 10 * MIN, uat)).toBe(10 * MIN);
+  });
+
+  it('takes off what main counted past when it last saw the timer run, once it turns out hung', () => {
+    // Main sent this 50 s after its last save, holding the timer's run up to then.
+    const later = time({ trackedMs: 10 * MIN + 50_000, asOf: 50_000 });
+    expect(issueMs(later, MIN, uat)).toBe(11 * MIN);
+    expect(issueMs(later, 3 * MIN, uat)).toBe(10 * MIN);
+  });
+
+  it('grows with an agent at work up to now', () => {
+    expect(issueMs(time({ working: true }), 10 * MIN, uat)).toBe(20 * MIN);
+  });
+
+  it("doesn't grow with another issue's UAT timer", () => {
+    expect(issueMs(time({}), MIN, { ...uat, issue: { ...ISSUE, id: 'GRN-43' } })).toBe(10 * MIN);
   });
 });

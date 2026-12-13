@@ -1091,6 +1091,15 @@ export class IssueTimeRepo {
     ).map((r) => [r.start_at, r.end_at]);
   }
 
+  /** Whether any time away, logged or not, was counted on any issue between `start` and `end`. */
+  awayCountedIn(start: number, end: number): boolean {
+    return !!this.db
+      .prepare(
+        "SELECT 1 FROM issue_time WHERE kind = 'activity' AND source = 'away' AND start_at >= ? AND end_at <= ? LIMIT 1",
+      )
+      .get(start, end);
+  }
+
   /**
    * Issues the person was on within `withinMs` before `start` (when they left)
    * or after `end` (when they came back): in a chat on it, or timing UAT on it.

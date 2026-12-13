@@ -2,12 +2,9 @@
 
 import { useEffect, useState } from 'react';
 import { ADJUST_STEPS, type IssueTime } from '../shared/models';
+import { issueMs, uatGrowth } from './issue-clock';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
-
-export function issueMs(t: IssueTime, now: number): number {
-  return Math.max(0, t.trackedMs + t.adjustMs + (t.growing ? Math.max(0, now - t.asOf) : 0));
-}
 
 export function formatMs(ms: number): string {
   const minutes = Math.floor(ms / 60_000);
@@ -16,7 +13,7 @@ export function formatMs(ms: number): string {
   return h ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m`;
 }
 
-/** The clock for showing open time: only an agent at work makes it grow between updates from main. */
+/** The clock for showing open time: it ticks while something grows it between updates from main (an agent at work, the UAT timer). */
 export function useTimeNow(issues: IssueTime[]): number {
   const [now, setNow] = useState(() => Date.now());
   const growing = issues.some((t) => t.growing);
@@ -50,8 +47,8 @@ export function TimeControls({ time, now }: { time: IssueTime; now: number }) {
   const adjust = (minutes: number) =>
     run(() => estate.invoke('time.adjust', { issueId: time.issue.id, minutes }));
   const done = () => run(() => estate.invoke('time.done', { issueId: time.issue.id }));
-  const timing = useAppState((s) => s.uat?.issue.id === time.issue.id);
-  const uatMs = time.uatMs + (timing ? Math.max(0, now - time.asOf) : 0);
+  const uat = useAppState((s) => s.uat);
+  const uatMs = Math.max(0, time.uatMs + uatGrowth(time, uat, now));
   const notes = [
     uatMs >= 60_000 && `${formatMs(uatMs)} UAT`,
     time.awayMs >= 60_000 && `${formatMs(time.awayMs)} away`,
@@ -61,7 +58,7 @@ export function TimeControls({ time, now }: { time: IssueTime; now: number }) {
   return (
     <>
       <p className="time-total">
-        {formatMs(issueMs(time, now))}
+        {formatMs(issueMs(time, now, uat))}
         {notes.length > 0 && <span className="muted"> (incl. {notes.join(', ')})</span>}
       </p>
       <p className="muted">

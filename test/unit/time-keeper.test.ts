@@ -5,12 +5,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AgentManager } from '../../src/core/agents/agent-manager';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
-import { SAVE_EVERY_MS, TimeKeeper } from '../../src/core/time/time-keeper';
+import { TimeKeeper } from '../../src/core/time/time-keeper';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { AgentStatus } from '../../src/shared/agent-events';
 import {
   AWAY_MAX_MS,
+  SAVE_EVERY_MS,
   UAT_MAX_MS,
+  uatEnd,
   type Agent,
   type IssueRef,
   type MessageBody,
@@ -528,7 +530,7 @@ describe('time kept per issue', () => {
 
     it('counts while it runs, with nothing else going on, and stops when asked', () => {
       time.startUat(ISSUE);
-      expect(time.uat()).toEqual({ issue: ISSUE, startedAt: now });
+      expect(time.uat()).toEqual({ issue: ISSUE, startedAt: now, lastSeenAt: now });
       // Growing from the start, and just after each save.
       expect(time.list()[0]).toMatchObject({ growing: true, working: false });
       run(25 * MIN); // No idle cutoff: nobody touched the app for 25 minutes.
@@ -657,13 +659,29 @@ describe('time kept per issue', () => {
       expect(() => time.startUatOn('NOPE-1')).toThrow(/No issue/);
     });
 
-    it('tells the window what it is doing', () => {
+    it('tells the window what it is doing, and when it last saw it run, on every save', () => {
       const seen: unknown[] = [];
       const off = hub.subscribe((e) => e.type === 'time-changed' && seen.push(e.uat));
+      const start = now;
       time.startUat(ISSUE);
+      run(2 * MIN);
       time.stopUat();
       off();
-      expect(seen).toEqual([{ issue: ISSUE, startedAt: now }, null]);
+      expect(seen).toEqual([
+        { issue: ISSUE, startedAt: start, lastSeenAt: start },
+        { issue: ISSUE, startedAt: start, lastSeenAt: start + MIN },
+        { issue: ISSUE, startedAt: start, lastSeenAt: start + 2 * MIN },
+        null,
+      ]);
+    });
+
+    it('counts as the status bar clock shows it: no further than last seen, once the saves stop', () => {
+      const t = { startedAt: 0, lastSeenAt: 10 * MIN };
+      expect(uatEnd(t, 11 * MIN)).toBe(11 * MIN);
+      expect(uatEnd(t, 10 * MIN + 2 * SAVE_EVERY_MS)).toBe(10 * MIN + 2 * SAVE_EVERY_MS);
+      expect(uatEnd(t, 10 * MIN + 2 * SAVE_EVERY_MS + 1)).toBe(10 * MIN); // The app hung.
+      expect(uatEnd({ startedAt: 0, lastSeenAt: UAT_MAX_MS }, UAT_MAX_MS + MIN)).toBe(UAT_MAX_MS);
+      expect(UAT_MAX_MS).toBe(5 * 60 * MIN);
     });
   });
 
@@ -691,22 +709,116 @@ describe('time kept per issue', () => {
       look(pip.id);
     };
 
-    it('asks after more than ten minutes away, up to two hours, and not otherwise', () => {
+    it('asks after more than ten minutes away, and not otherwise', () => {
       onIssue();
       back(10 * MIN); // Exactly the idle cutoff: not away.
-      back(AWAY_MAX_MS + MIN); // Lunch: not asked about.
       expect(time.aways()).toEqual([]);
       back(25 * MIN);
-      expect(only()).toMatchObject({ startAt: now - 25 * MIN, endAt: now, leftMs: 25 * MIN });
+      expect(only()).toMatchObject({
+        startAt: now - 25 * MIN,
+        endAt: now,
+        countEndAt: now,
+        leftMs: 25 * MIN,
+      });
       expect(only().offers).toEqual([
         { issue: ISSUE, suggested: true, maxMs: 25 * MIN, minutes: [5, 10, 15], countedMs: 0 },
       ]);
     });
 
+    it('away longer than the cap, asks still, but counts at most the cap from when the person left', () => {
+      expect(AWAY_MAX_MS).toBe(5 * 60 * MIN);
+      onIssue();
+      const before = minutes()!;
+      back(AWAY_MAX_MS + 3 * 60 * MIN); // A night.
+      const away = only();
+      expect(away).toMatchObject({
+        startAt: now - AWAY_MAX_MS - 3 * 60 * MIN,
+        endAt: now,
+        countEndAt: away.startAt + AWAY_MAX_MS,
+        leftMs: AWAY_MAX_MS,
+      });
+      expect(offer()).toMatchObject({ maxMs: AWAY_MAX_MS, minutes: [5, 10, 15, 30, 60] });
+      time.countAway(away.id, ISSUE.id, 60);
+      expect(repos.issueTime.open(ISSUE.id).awaySpans).toEqual([[away.startAt, away.startAt + 60 * MIN]]);
+      expect(only().leftMs).toBe(AWAY_MAX_MS - 60 * MIN);
+      time.countAway(away.id, ISSUE.id); // Count all: the rest of the cap, not the night.
+      expect(repos.issueTime.open(ISSUE.id).awaySpans).toEqual([
+        [away.startAt, away.startAt + 60 * MIN],
+        [away.startAt + 60 * MIN, away.startAt + AWAY_MAX_MS],
+      ]);
+      expect(minutes()).toBe(before + AWAY_MAX_MS / MIN);
+      expect(only()).toMatchObject({ leftMs: 0, offers: [{ maxMs: 0, countedMs: AWAY_MAX_MS }] });
+      // Undo finds it all, as it's within the time away.
+      time.uncountAway(away.id, ISSUE.id);
+      expect(minutes()).toBe(before);
+    });
+
     it('asks wherever the person comes back to, even with no chat open', () => {
+      time.waitsOnPerson(OTHER);
       look(null);
       back(15 * MIN);
-      expect(only()).toMatchObject({ leftMs: 15 * MIN, offers: [] });
+      expect(only()).toMatchObject({
+        leftMs: 15 * MIN,
+        offers: [{ issue: OTHER, suggested: false, maxMs: 15 * MIN }],
+      });
+    });
+
+    it("doesn't ask when no issue can count any of it", () => {
+      look(null); // No issue at all.
+      back(15 * MIN);
+      expect(time.aways()).toEqual([]);
+      onIssue();
+      status(pip, 'thinking'); // Pip works on GRN-42, the only issue, all the time the person is away.
+      back(20 * MIN);
+      status(pip, 'idle');
+      expect(time.aways()).toEqual([]);
+    });
+
+    it("says what's left as the most an issue can take, not time an agent counted on it", () => {
+      onIssue();
+      status(pip, 'thinking'); // Pip works on GRN-42, the only issue, for the first 15 minutes away.
+      tick(15 * MIN);
+      status(pip, 'idle');
+      back(15 * MIN);
+      expect(only()).toMatchObject({ leftMs: 15 * MIN, offers: [{ issue: ISSUE, maxMs: 15 * MIN }] });
+      time.waitsOnPerson(OTHER); // GRN-43 can take all of it.
+      expect(only().leftMs).toBe(30 * MIN);
+    });
+
+    it('once all of it counted is logged, with none left, it closes: nothing to undo', async () => {
+      onIssue();
+      back(25 * MIN);
+      const away = only();
+      time.countAway(away.id, ISSUE.id);
+      await time.done(ISSUE.id, 'majordomo');
+      expect(time.aways()).toEqual([]);
+      expect(repos.issueTime.away(away.id)?.answeredAt).toBe(now);
+      // It stays closed: a new issue can't bring it back.
+      time.waitsOnPerson(OTHER);
+      expect(time.aways()).toEqual([]);
+    });
+
+    it('with part counted and logged, it stays asked about the rest', async () => {
+      onIssue();
+      back(25 * MIN);
+      const away = only();
+      time.countAway(away.id, ISSUE.id, 10);
+      await time.done(ISSUE.id, 'majordomo');
+      time.waitsOnPerson(OTHER);
+      expect(only()).toMatchObject({ id: away.id, leftMs: 15 * MIN });
+      expect(offer(OTHER.id)).toMatchObject({ maxMs: 15 * MIN, countedMs: 0 });
+    });
+
+    it('with none of it counted, it stays open, unshown, while no issue can take it', () => {
+      time.waitsOnPerson(OTHER);
+      look(null);
+      back(15 * MIN);
+      const away = only(); // Offered on GRN-43 only because it's open (waiting on the person).
+      repos.issueTime.setWaiting(OTHER.id, null); // It no longer is, before any answer.
+      expect(time.aways()).toEqual([]);
+      expect(repos.issueTime.away(away.id)?.answeredAt).toBeNull();
+      onIssue(); // An issue that can take it opens: asked about again.
+      expect(only()).toMatchObject({ id: away.id, leftMs: 15 * MIN });
     });
 
     it('counts all of it, or part of it from when the person left, and Undo takes it off', () => {
