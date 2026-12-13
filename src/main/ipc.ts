@@ -112,6 +112,7 @@ function handlers(app: App): Handlers {
     'agents.unqueue': (input: { id: string; queuedId: string }) => agents.unqueue(input.id, input.queuedId),
     'agents.interrupt': (input: { id: string }) => agents.interrupt(input.id),
     'agents.releaseTasks': (input: { id: string }) => app.lead.releaseTasks(input.id, 'person'),
+    'agents.resumeTask': (input: { id: string }) => app.lead.resumeTaskOf(input.id),
     'agents.stop': (input: { id: string }) => agents.stop(input.id),
     'agents.stopBackground': async (input: { id: string }) => {
       await agents.stopBackground(input.id);

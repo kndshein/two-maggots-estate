@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineLogin } from '../../src/shared/ipc';
-import { loginLabel, loginTooltip, nextReset, resetClock } from '../../src/renderer/usage-format';
+import { laterClock, loginLabel, loginTooltip, nextReset, resetClock } from '../../src/renderer/usage-format';
 
 // Local times, so the tests read the same in any time zone.
 const at = (h: number, m = 0) => new Date(2026, 11, 8, h, m).getTime();
@@ -27,6 +27,12 @@ describe('the reset clock', () => {
     expect(resetClock(at(15, 40), 'en-US')).toBe('3:40pm');
     expect(resetClock(at(9), 'en-US')).toBe('9am');
     expect(resetClock(at(0, 5), 'en-US')).toBe('12:05am');
+  });
+
+  it('adds the weekday to a time on another day (laterClock)', () => {
+    expect(laterClock(at(15, 40), NOW, 'en-US')).toBe('3:40pm');
+    // 8 December 2026 is a Tuesday.
+    expect(laterClock(new Date(2026, 11, 9, 9).getTime(), NOW, 'en-US')).toBe('Wed 9am');
   });
 
   it('keeps 24-hour time as the locale writes it', () => {

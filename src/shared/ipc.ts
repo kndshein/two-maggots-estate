@@ -108,6 +108,7 @@ export const schemas = {
   'agents.unqueue': z.object({ id, queuedId: id }),
   'agents.interrupt': z.object({ id }),
   'agents.releaseTasks': z.object({ id }),
+  'agents.resumeTask': z.object({ id }),
   'agents.stop': z.object({ id }),
   'agents.stopBackground': z.object({ id }),
   'agents.longRunning': z.object({}),
@@ -235,6 +236,7 @@ export interface Outputs {
   'agents.interrupt': void;
   /** What was let go, for the person. */
   'agents.releaseTasks': string;
+  'agents.resumeTask': string;
   'agents.stop': void;
   'agents.stopBackground': void;
   'agents.longRunning': LongRunningWork[];
