@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.22.0 — Urgent work starts at once, issue time leaves out dev servers, and a UAT timer and time away you can count
+
+- **Urgent issues skip the room limit.** A plan or work on an issue that's Urgent in Linear starts at once, even when its room is full, and the Majordomo tells you it went over the limit. It never goes over an engine's cap on tasks out: the reply says it's waiting on that. When Linear can't say (signed out, failing or slow), the app uses the last priority it saw, or treats the issue as not urgent.
+- **A helper for urgent work.** If the room's crew is all busy, the app makes one more agent for that urgent issue alone. Its chat header shows **Helper for** and the issue. It's archived once the issue is done or released and it's free. If it can't be archived (uncommitted changes, say), the Majordomo asks you what to do with it. No helper is made while a crew agent is blocked by failed tasks. **Settings → Rooms → Bring in a helper agent for urgent work** turns helpers off; it's on by default.
+- **Approve a merge or release ahead.** When your answer to a decision approves merging or releasing its issue ("merge it once CI is green"), the Majordomo records it and goes ahead when the time comes, without asking again. The approval lasts while the issue is in flight. `list_rooms` and the briefing show it.
+- **Any free Claude agent can do planned work.** Once you've replied to an issue's latest plan, the work can go to another Claude agent in the room when the planner is busy. The Majordomo sends it the chosen plan in full.
+- **Dev servers no longer count toward issue time.** A command a Claude agent runs in the background that listens on a port counts as a server, not as work the agent waits on. The agent goes idle, its issue's time stops growing, its task can finish, and it can be archived. The app checks for servers as the command starts, then 15 seconds, 1 minute and 5 minutes later. Test runs never count as servers, and other background work (a build, a CI watch) still counts. Time counted before this update doesn't change.
+- **A UAT timer.** **Time UAT** on a Needs you card times your testing on that card's issue. If the card has no issue, Ctrl+K opens to pick one, and you can start or stop the timer from Ctrl+K at any time. The status bar shows the timer with **Stop**, and the Time page shows its share of the issue's time.
+  - One timer runs at a time. It has no idle cutoff, and stops by itself after 5 hours, when the computer sleeps, when the app closes, or when the issue is done. After a crash, it counts up to the last minute saved.
+  - Time that overlaps an agent's work on the issue counts once. Starting the timer on a done issue opens it again, as rework.
+- **Count your time away.** When you come back to the app after more than 10 minutes, a bar above the status bar says how long you were away and asks whether to count it on an issue: the one you were on, or any other open one. The Time page lists every time away you haven't answered.
+  - Count all of it, or a part from 5 minutes to 4 hours, starting from when you left. At most 5 hours of one time away can count. Over an hour, the button that counts all of it is a plain one, so a stray click is less likely to count hours.
+  - It adds exactly what you choose. Time the issue already counted, and time you already counted on another issue or with the UAT timer, isn't offered again.
+  - **Undo** takes it off until you click **Done** or the time is logged. **Wasn't work** closes the question without counting anything.
+  - Time away from before this update isn't asked about.
+
 ## 0.21.0 — Paused work carries on by itself when the usage limit resets
 
 - **Paused tasks carry on by themselves.** A task paused at the usage limit carries on when the limit resets: the same agent, on the same branch, from where it stopped. The time is the latest reset among the limits the status bar shows as used up, or the one in the engine's message ("Resets in …"). With neither, it tries again every 30 minutes. If a limit still shows as used up at that time, the task waits for its reset. A task paused before a quit carries on after the next start, once the engines' sign-ins are checked. Tasks paused in 0.20.0 carry on at the next start.
