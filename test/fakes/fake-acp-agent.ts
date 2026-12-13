@@ -26,6 +26,8 @@ export interface FakeAcpOptions {
   onlyAllowAlways?: boolean;
   /** End the prompt with an error while its permission prompt is still open (as a timeout would). */
   failDuringPermission?: boolean;
+  /** Fail every prompt with this error message (as agy does at the account's quota). */
+  promptError?: string;
   /** Answers to permission prompts, in order. */
   answers?: unknown[];
   tickMs?: number;
@@ -216,6 +218,11 @@ export class FakeAcpConnection {
       this.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t } });
 
     await this.tick();
+    if (this.agent.options.promptError) {
+      this.running = null;
+      this.out({ jsonrpc: '2.0', id, error: { code: -32603, message: this.agent.options.promptError } });
+      return;
+    }
     if (isToolPrompt(text)) {
       const toolCallId = `call_${randomUUID()}`;
       const command = text.split(':').slice(1).join(':').trim();

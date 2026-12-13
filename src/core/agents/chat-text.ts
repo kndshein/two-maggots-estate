@@ -3,11 +3,19 @@
 // store the same message shapes, so nothing here depends on the engine.
 
 import type { Repos } from '../db';
+import type { TurnResult } from '../../shared/agent-events';
 import type { ChatMessage, MessageBody } from '../../shared/models';
 import { noteText } from '../../shared/notes';
 import { toolTarget } from '../../shared/tool-input';
 
 export const PERSON = 'The person';
+
+/** How a turn that didn't succeed ended, after "The turn". */
+const TURN_ENDED: Record<Exclude<TurnResult, 'success'>, string> = {
+  error: 'failed',
+  interrupted: 'was interrupted',
+  limited: 'stopped at the usage limit',
+};
 
 export interface ChatEntry {
   /** Its message's id (a folded run's first): what read_chat pages back from and reads whole. */
@@ -144,7 +152,7 @@ export function chatEntries(messages: ChatMessage[], opts: EntryOptions): ChatEn
         out.push({
           ...entry,
           kind: 'turn',
-          text: `The turn ${b.result === 'error' ? 'failed' : 'was interrupted'}${b.text ? `: ${b.text}` : '.'}`,
+          text: `The turn ${TURN_ENDED[b.result]}${b.text ? `: ${b.text}` : '.'}`,
         });
         break;
     }

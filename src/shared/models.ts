@@ -8,6 +8,7 @@ import type {
   ShownPermission,
   TokenCounts,
   ToolAbout,
+  TurnResult,
 } from './agent-events';
 
 export type RoomKind = 'repo' | 'workspace';
@@ -147,7 +148,7 @@ export type MessageBody =
       startedAt: number;
       endedAt?: number;
     } & ToolAbout)
-  | { type: 'turn_end'; result: 'success' | 'error' | 'interrupted'; text?: string }
+  | { type: 'turn_end'; result: TurnResult; text?: string }
   | { type: 'error'; message: string }
   /**
    * Something the app did, such as handing the agent a task. Links to `agentId`
@@ -261,13 +262,21 @@ export interface TokenReport {
   }>;
 }
 
+/** An agent whose last this many tasks failed gets no new ones until the person looks (DelegationRepo.blocked). */
+export const MAX_FAILURES_IN_A_ROW = 3;
+
 /** A task the majordomo handed to a worker. */
 export interface Delegation {
   id: string;
   leadAgentId: string;
   workerAgentId: string;
   task: string;
-  status: 'running' | 'done' | 'failed' | 'cancelled';
+  /**
+   * 'failed': it ended with an error. 'cancelled': cancelled or interrupted
+   * (by the majordomo, the person or the app closing). 'paused': stopped by its
+   * engine's usage limit, so not the agent's failing; its issue stays in flight.
+   */
+  status: 'running' | 'done' | 'failed' | 'cancelled' | 'paused';
   /**
    * 'ask': answer a question, changing nothing (any engine, never on an issue).
    * 'plan': work out how (any engine). 'work': do it (Claude only).
@@ -287,6 +296,8 @@ export interface Delegation {
   finishedAt: number | null;
   /** When its answer (for a plan group, the comparison) reached the majordomo. */
   reportedAt: number | null;
+  /** When it was let go (release_tasks, or the agent's menu): it no longer keeps its agent from new tasks. */
+  releasedAt: number | null;
 }
 
 /** What a Needs-you item is about. */
@@ -481,4 +492,6 @@ export interface RoomLoad {
   full: boolean;
   inFlight: InFlightIssue[];
   queue: QueuedWork[];
+  /** Its agents the majordomo can't hand tasks to, as their last few failed (DelegationRepo.blocked). */
+  blocked: string[];
 }

@@ -52,6 +52,10 @@ export const FAKE_PROMPTS = {
   question: 'FAKE: ask the person',
   /** Reports the tokens its turn used (with a subagent's model) and a compaction. */
   tokens: 'FAKE: use some tokens',
+  /** Its turn fails with an error. */
+  fail: 'FAKE: fail this turn',
+  /** Its turn stops at the account's usage limit. */
+  limited: 'FAKE: hit the usage limit',
   /** Calls one of its app tools: the prompt goes on with the tool's name, then its input as JSON. */
   appTool: 'FAKE: call app tool ',
 } as const;
@@ -208,6 +212,14 @@ export class FakeSession implements AgentSession {
     }
     this.setStatus('thinking');
 
+    if (text.startsWith(FAKE_PROMPTS.fail)) {
+      this.emit({ kind: 'turn_end', result: 'error', text: 'API Error: overloaded' });
+      return this.setStatus('idle');
+    }
+    if (text.startsWith(FAKE_PROMPTS.limited)) {
+      this.emit({ kind: 'turn_end', result: 'limited', text: 'Hit a usage limit on your Claude plan.' });
+      return this.setStatus('idle');
+    }
     if (text.startsWith(FAKE_PROMPTS.planApproval)) {
       const requestId = randomUUID();
       const request = { requestId, tool: 'ExitPlanMode', input: { plan: 'Do it' }, plan: true };

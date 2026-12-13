@@ -26,6 +26,8 @@ export interface AcpFlavour {
   refuse?(result: Record<string, unknown>): string | undefined;
   /** The account's plan (or limits) from a new or resumed session's result, if it says. */
   usage?(result: Record<string, unknown>): EngineUsage | undefined;
+  /** Whether a failed prompt's error says the account's usage limit stopped it (the turn ends 'limited'). */
+  limited?(message: string): boolean;
   /** Shown when the CLI says it isn't signed in. */
   signInHint: string;
   handshakeTimeoutMs: number;
@@ -455,7 +457,8 @@ export class AcpSession implements AgentSession {
     } else if (stopReason === 'cancelled' || seq <= this.cancelledThrough) {
       out.push({ kind: 'turn_end', result: 'interrupted' });
     } else if (this.turnError) {
-      out.push({ kind: 'turn_end', result: 'error', text: this.turnError });
+      const result = this.flavour.limited?.(this.turnError) ? 'limited' : 'error';
+      out.push({ kind: 'turn_end', result, text: this.turnError });
     } else if (stopReason === 'end_turn') {
       out.push({ kind: 'turn_end', result: 'success', text });
     } else {

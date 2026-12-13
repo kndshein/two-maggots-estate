@@ -107,6 +107,7 @@ export const schemas = {
   /** Takes one of the person's queued messages to the majordomo back; returns its text. */
   'agents.unqueue': z.object({ id, queuedId: id }),
   'agents.interrupt': z.object({ id }),
+  'agents.releaseTasks': z.object({ id }),
   'agents.stop': z.object({ id }),
   'agents.stopBackground': z.object({ id }),
   'agents.longRunning': z.object({}),
@@ -232,6 +233,8 @@ export interface Outputs {
   'agents.issue': IssueRef | null;
   'agents.unqueue': string;
   'agents.interrupt': void;
+  /** What was let go, for the person. */
+  'agents.releaseTasks': string;
   'agents.stop': void;
   'agents.stopBackground': void;
   'agents.longRunning': LongRunningWork[];

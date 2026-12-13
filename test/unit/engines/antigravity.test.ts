@@ -467,6 +467,19 @@ describe('Antigravity sessions (fake agy)', () => {
     expect(after.filter((e) => e.kind === 'status')).toEqual([{ kind: 'status', status: 'idle' }]);
   });
 
+  it("ends a turn stopped by the account's quota as limited, and other failures as errors", async () => {
+    const quota = 'Individual quota reached for Gemini 3 Pro. Resets in 41h36m.';
+    const log = await start({ promptError: quota });
+    await session!.send(PROMPTS.hello);
+    await until(() => turnEnds(log.events).length === 1);
+    expect(turnEnds(log.events)[0]).toMatchObject({ result: 'limited', text: quota });
+    await session!.stop();
+    const other = await start({ promptError: 'Internal error' });
+    await session!.send(PROMPTS.hello);
+    await until(() => turnEnds(other.events).length === 1);
+    expect(turnEnds(other.events)[0]).toMatchObject({ result: 'error', text: 'Internal error' });
+  });
+
   it('a message sent right after an interrupt is a turn of its own, not "interrupted"', async () => {
     const log = await start({ tickMs: 2 });
     await session!.send(PROMPTS.long);

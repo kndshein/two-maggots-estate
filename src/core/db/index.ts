@@ -521,6 +521,7 @@ interface DelegationRow {
   issue_json: string | null;
   draft: string | null;
   reported_at: number | null;
+  released_at: number | null;
 }
 
 function parseIssue(json: string | null): IssueRef | null {
@@ -548,6 +549,7 @@ function toDelegation(r: DelegationRow): Delegation & { goalId: string } {
     createdAt: r.created_at,
     finishedAt: r.finished_at,
     reportedAt: r.reported_at,
+    releasedAt: r.released_at,
   };
 }
 
@@ -700,6 +702,43 @@ export class DelegationRepo {
         },
       ];
     });
+  }
+
+  /**
+   * Whether the agent's last `inARow` tasks all failed (errors, not cancels,
+   * interrupts or usage-limit pauses) with no turn of its that succeeded in
+   * between or since: the person should look before it gets more. Tasks the
+   * person let go of (releaseFailed) don't count.
+   */
+  blocked(agentId: string, inARow: number): boolean {
+    const recent = this.db
+      .prepare(
+        `SELECT status, COALESCE(finished_at, created_at) AS at FROM delegations
+         WHERE worker_agent_id = ? AND released_at IS NULL
+         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      )
+      .all(agentId, inARow) as Array<{ status: Delegation['status']; at: number }>;
+    if (recent.length < inARow || recent.some((d) => d.status !== 'failed')) return false;
+    // Its turns are kept as messages: one that succeeded after the first of
+    // these ended (the person's, in its chat, say) breaks the run.
+    const since = Math.min(...recent.map((d) => d.at));
+    const ok = this.db
+      .prepare(
+        `SELECT 1 FROM messages WHERE agent_id = ? AND created_at >= ?
+           AND json_extract(body_json, '$.type') = 'turn_end' AND json_extract(body_json, '$.result') = 'success'
+         LIMIT 1`,
+      )
+      .get(agentId, since);
+    return !ok;
+  }
+
+  /** Lets go of the agent's failed tasks: they stop keeping it from new ones. Returns how many. */
+  releaseFailed(agentId: string, at: number): number {
+    return this.db
+      .prepare(
+        "UPDATE delegations SET released_at = ? WHERE worker_agent_id = ? AND status = 'failed' AND released_at IS NULL",
+      )
+      .run(at, agentId).changes;
   }
 
   /** A plan with no issue gets one: from its hand-out on, it counts as that issue. */

@@ -74,6 +74,8 @@ export class ClaudeEventMapper {
    * otherwise mark the next turn as stopped.
    */
   private interrupting = false;
+  /** The turn hit the plan's usage limit (an assistant message said so): it ends 'limited', not 'error'. */
+  private limited = false;
   /**
    * What the session runs in the background now, per the CLI's last list. The
    * CLI sends the whole list whenever it changes, and none at startup: a new
@@ -288,7 +290,10 @@ export class ClaudeEventMapper {
         out.push({ kind: 'tool_start', toolUseId: block.id, tool: block.name, input: block.input });
       }
     }
-    if (msg.error) out.push({ kind: 'error', message: assistantErrorText(msg.error) });
+    if (msg.error) {
+      if (msg.error === 'rate_limit') this.limited = true;
+      out.push({ kind: 'error', message: assistantErrorText(msg.error) });
+    }
     return out;
   }
 
@@ -318,6 +323,8 @@ export class ClaudeEventMapper {
     const reason = msg.terminal_reason;
     const interrupted = reason ? reason.startsWith('aborted') : this.interrupting;
     this.interrupting = false;
+    const limited = this.limited;
+    this.limited = false;
     const out: AgentEvent[] = [];
     if (msg.session_id && msg.session_id !== this.sessionId) {
       this.sessionId = msg.session_id;
@@ -336,7 +343,7 @@ export class ClaudeEventMapper {
       });
     } else {
       const text = msg.subtype === 'success' ? msg.result : resultErrorText(msg.subtype);
-      out.push({ kind: 'turn_end', result: 'error', text });
+      out.push({ kind: 'turn_end', result: limited ? 'limited' : 'error', text });
     }
     out.push(...this.setStatus('idle'));
     return out;
