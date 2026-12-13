@@ -1,7 +1,11 @@
 // Keeps the time per Linear issue, for Harvest (the person's rules):
 // - An agent counts while it works on the issue, and a worker while it waits
 //   on work it runs in the background, until that ends (not while it waits on
-//   a permission prompt, is queued or idle). The majordomo's replies count only
+//   a permission prompt, is queued or idle). Waiting on nothing but a server
+//   isn't work, in the background or holding a turn open: once one is found,
+//   what was counted since it started listening comes off, unless it's been
+//   logged (agents/waits.ts). Time before that, like its build, stays.
+//   The majordomo's replies count only
 //   for the issues they're about: its report on the issue, or a message it
 //   says is about it (about_issue, plan, delegate, issue_done).
 // - The person counts while active in the app, each minute in one place only
@@ -33,6 +37,7 @@ import {
   AWAY_STEPS,
   SAVE_EVERY_MS,
   uatEnd,
+  type Agent,
   type AwayOffer,
   type BusinessEntry,
   type ChatMessage,
@@ -79,8 +84,10 @@ export class TimeKeeper {
   private sending = new Set<string>();
   /** The day (its midnight) Business Operations time was last looked at to hand over. */
   private handedOver = 0;
-  /** Agents working right now: on which issues, each since when. */
-  private working = new Map<string, Map<string, number>>();
+  /** Agents counting right now: on which issues, each since when, and whether they only wait then. */
+  private working = new Map<string, { waits: boolean; on: Map<string, number> }>();
+  /** Each agent's last status. */
+  private statuses = new Map<string, AgentStatus>();
   /** The issues the majordomo's current reply is about, through any pauses for permission. */
   private leadTurn = new Set<string>();
   /** Issues it's been sent a report on: its next reply is about them. */
@@ -132,6 +139,16 @@ export class TimeKeeper {
       this.person.settle();
       this.publish();
     });
+    deps.agents.onWaitChange((agentId, serverTime) => {
+      if (serverTime.length) {
+        // Its time up to now has to be there to come off.
+        this.save();
+        deps.repos.issueTime.removeWaiting(agentId, serverTime);
+      }
+      const status = this.statuses.get(agentId);
+      if (status) this.status(agentId, status);
+      if (serverTime.length) this.publish();
+    });
     // A timer left from a crash: its time is saved up to when it was last seen running.
     const left = deps.repos.issueTime.uatTimer();
     if (left) deps.repos.issueTime.stopUat(left.lastSeenAt);
@@ -142,10 +159,10 @@ export class TimeKeeper {
   /** Saves agents' work so far; each picks up from now (the spans join up again). */
   save(): void {
     const now = this.now();
-    for (const w of this.working.values()) {
-      for (const [id, since] of w) {
-        this.deps.repos.issueTime.addActivity(id, since, now, 'agent');
-        w.set(id, now);
+    for (const [agentId, { on }] of this.working) {
+      for (const id of on.keys()) {
+        this.count(agentId, id, now);
+        on.set(id, now);
       }
     }
     this.saveUat(now);
@@ -642,9 +659,10 @@ export class TimeKeeper {
     this.leadTurn.add(issueId);
     const lead = this.deps.agents.lead();
     const work = lead && this.working.get(lead.id);
-    if (work?.has(issueId)) return;
-    work?.set(issueId, now);
-    this.deps.repos.issueTime.addActivity(issueId, now, now, 'agent');
+    if (work?.on.has(issueId)) return;
+    if (lead && work) this.startOn(lead.id, issueId, now);
+    // Between replies, or held by a server: it still opens the issue.
+    else this.deps.repos.issueTime.addActivity(issueId, now, now, 'agent');
   }
 
   /** The majordomo was told about the issue (plans in, a task done): it waits on the person. */
@@ -677,23 +695,25 @@ export class TimeKeeper {
     const { repos, agents } = this.deps;
     const issue = repos.issueTime.issue(issueId);
     if (!issue) throw new Error(`The app has no time for ${issueId}.`);
-    const now = this.now();
     // The person's: the Done button is their response to it, and what the majordomo is replying to
     // goes in with it, if that's about it.
     if (by === 'person') {
       this.active();
-      this.person.respond([issueId], now);
+      this.person.respond([issueId], this.now());
     }
+    // Once logged, time spent waiting on a server can't come off any more: last chance to find one.
+    this.save();
+    await Promise.all(repos.issueTime.waitedOn(issueId).map((id) => agents.checkServing(id)));
+    const now = this.now();
     this.person.closing(issueId, by === 'majordomo');
     // Its UAT timer's time goes in, and it stops: testing it is over.
     if (repos.issueTime.uatTimer()?.issueId === issueId) this.endUat(now);
     // Agents still on it: their time so far goes in.
     const still: string[] = [];
-    for (const [agentId, w] of this.working) {
-      const since = w.get(issueId);
-      if (since === undefined) continue;
-      repos.issueTime.addActivity(issueId, since, now, 'agent');
-      w.delete(issueId);
+    for (const [agentId, { on }] of this.working) {
+      if (!on.has(issueId)) continue;
+      this.count(agentId, issueId, now);
+      on.delete(issueId);
       if (agents.get(agentId)?.role !== 'lead') still.push(agentId);
     }
     // The majordomo logging it isn't working on it any more.
@@ -716,10 +736,7 @@ export class TimeKeeper {
     repos.issueTime.setWaiting(issueId, null);
     this.deps.onDone?.(refOf(issue));
     // A worker that keeps going is reworking it. (The majordomo, logging it, isn't.)
-    for (const agentId of still) {
-      this.working.get(agentId)?.set(issueId, now);
-      repos.issueTime.addActivity(issueId, now, now, 'agent');
-    }
+    for (const agentId of still) this.startOn(agentId, issueId, now);
     this.publish();
     const text = logText(issue, entry, by);
     if (by === 'majordomo') {
@@ -809,18 +826,47 @@ export class TimeKeeper {
       .finally(() => this.sending.delete(entryId));
   }
 
-  private status(agentId: string, status: AgentStatus): void {
-    const now = this.now();
-    const was = this.working.get(agentId);
-    const agent = this.deps.agents.get(agentId);
+  /** The agent's time on the issue since it was last saved counts. */
+  private count(agentId: string, issueId: string, now: number): void {
+    const w = this.working.get(agentId);
+    const since = w?.on.get(issueId);
+    // Saved this very moment: there's nothing to add.
+    if (!w || since === undefined || since === now) return;
+    this.deps.repos.issueTime.addActivity(issueId, since, now, 'agent', w.waits ? agentId : null);
+  }
+
+  /** The agent counts on the issue from now: it opens a done one again (rework), and shows it ticking. */
+  private startOn(agentId: string, issueId: string, now: number): void {
+    const w = this.working.get(agentId);
+    if (!w) return;
+    w.on.set(issueId, now);
+    this.deps.repos.issueTime.addActivity(issueId, now, now, 'agent', w.waits ? agentId : null);
+  }
+
+  /** Whether the agent works, only waits, or neither, in that status. */
+  private does(agent: Agent, status: AgentStatus): 'works' | 'waits' | null {
+    if (WORKING.has(status)) return this.deps.agents.turnDoes(agent.id);
     // Not the majordomo's: its time is per reply, for the issues that reply is about. Counted past the
     // reply's end, those would keep counting while it moved on to others.
-    const counts =
-      WORKING.has(status) ||
-      (status === 'waiting_background' && agent !== undefined && agent.role !== 'lead');
-    if (counts) {
-      if (was) return;
-      if (!agent) return;
+    return status === 'waiting_background' && agent.role !== 'lead' ? 'waits' : null;
+  }
+
+  private status(agentId: string, status: AgentStatus): void {
+    const now = this.now();
+    this.statuses.set(agentId, status);
+    const was = this.working.get(agentId);
+    const agent = this.deps.agents.get(agentId);
+    const does = agent ? this.does(agent, status) : null;
+    if (agent && does) {
+      const waits = does === 'waits';
+      if (was?.waits === waits) return;
+      if (was) {
+        // Still on the same issues, its time now of the other kind.
+        for (const id of was.on.keys()) this.count(agentId, id, now);
+        this.working.set(agentId, { waits, on: new Map() });
+        for (const id of was.on.keys()) this.startOn(agentId, id, now);
+        return;
+      }
       if (agent.role === 'lead' && !this.leadInTurn) {
         // A new reply: about the reports it's been sent since its last one.
         this.leadInTurn = true;
@@ -828,17 +874,16 @@ export class TimeKeeper {
         this.leadNext.clear();
       }
       const issues = agent.role === 'lead' ? [...this.leadTurn] : [this.issueOf(agentId)];
-      const on = new Map(issues.filter((i): i is string => Boolean(i)).map((i) => [i, now]));
-      this.working.set(agentId, on);
-      // Opens a done issue again (rework), and shows it ticking.
-      for (const id of on.keys()) this.deps.repos.issueTime.addActivity(id, now, now, 'agent');
+      const on = new Map<string, number>();
+      this.working.set(agentId, { waits, on });
+      for (const id of issues) if (id) this.startOn(agentId, id, now);
       if (on.size) this.publish();
       return;
     }
     if (!was) return;
+    for (const id of was.on.keys()) this.count(agentId, id, now);
     this.working.delete(agentId);
-    for (const [id, since] of was) this.deps.repos.issueTime.addActivity(id, since, now, 'agent');
-    if (was.size) this.publish();
+    if (was.on.size) this.publish();
   }
 
   /** The issue of the agent's latest task from the majordomo, if it named one. */
@@ -856,8 +901,8 @@ export class TimeKeeper {
 
   /** What agents working on it now have done since their last save. */
   private agentSpans(issueId: string, now: number): Span[] {
-    return [...this.working.values()].flatMap((w) => {
-      const since = w.get(issueId);
+    return [...this.working.values()].flatMap(({ on }) => {
+      const since = on.get(issueId);
       return since === undefined ? [] : [[since, now] as Span];
     });
   }

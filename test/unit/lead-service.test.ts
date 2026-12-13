@@ -863,7 +863,7 @@ describe('LeadService (the majordomo’s tools)', () => {
     it('a server isn’t waited on: once it’s found to be one, the task ends with the answer it gave, unnudged', async () => {
       const { id, pip, session } = await start({ name: 'Pip', task: FAKE_PROMPTS.server });
       expect(repos.delegations.get(id)?.status).toBe('running');
-      session.servers.add(FAKE_SERVER.id);
+      session.servers.set(FAKE_SERVER.id, 0);
       await agents.checkServing(pip.id);
       await until(() => repos.delegations.get(id)?.status === 'done');
       expect(repos.delegations.get(id)?.resultText).toContain('The dev server is up.');
@@ -876,7 +876,7 @@ describe('LeadService (the majordomo’s tools)', () => {
 
     it('a server that stops while its task is held is still no work that ended: no nudge', async () => {
       const { id, pip, session } = await start({ name: 'Pip', task: FAKE_PROMPTS.server });
-      session.servers.add(FAKE_SERVER.id);
+      session.servers.set(FAKE_SERVER.id, 0);
       await agents.checkServing(pip.id);
       // Before the wake: it stops (or crashes) right after it's found.
       await agents.stopBackground(pip.id);
@@ -888,7 +888,7 @@ describe('LeadService (the majordomo’s tools)', () => {
 
     it('work beside a server holds the task until it ends, and only that work is passed on', async () => {
       const { id, pip, session } = await start({ name: 'Pip', task: FAKE_PROMPTS.serverAndReviewer });
-      session.servers.add(FAKE_SERVER.id);
+      session.servers.set(FAKE_SERVER.id, 0);
       await agents.checkServing(pip.id);
       await new Promise((r) => setTimeout(r, 80));
       expect(repos.delegations.get(id)?.status).toBe('running');

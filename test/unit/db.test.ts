@@ -96,6 +96,7 @@ describe('database', () => {
       { name: '022_time_sources.sql' },
       { name: '023_time_away.sql' },
       { name: '024_person_time.sql' },
+      { name: '025_waiting_time.sql' },
     ]);
   });
 

@@ -92,6 +92,7 @@ describe('time kept per issue', () => {
       engines: { claude: engine },
       loginStatus: () => ({ ok: true, detail: 'ok' }),
       leadDir: join(dir, 'majordomo'),
+      now: () => now,
     });
     majordomo = agents.ensureLead();
     pip = await agents.create({ roomId: garden.id, name: 'Pip' });
@@ -374,17 +375,129 @@ describe('time kept per issue', () => {
     expect(time.list()[0]?.growing).toBe(false);
   });
 
-  it('stops counting a worker’s background work once it’s found to be a server, which runs until stopped', async () => {
-    task(pip, ISSUE);
-    await agents.send(pip.id, FAKE_PROMPTS.server);
-    await until(() => repos.agents.get(pip.id)?.status === 'waiting_background');
-    tick(MIN); // Before the check finds it: counted, as nothing tells it apart yet.
-    engine.sessions.at(-1)!.servers.add(FAKE_SERVER.id);
-    await agents.checkServing(pip.id);
-    expect(repos.agents.get(pip.id)?.status).toBe('idle');
-    tick(60 * MIN);
-    expect(minutes()).toBe(1);
-    expect(time.list()[0]?.growing).toBe(false);
+  describe('servers', () => {
+    const waitsOn = async (prompt: string) => {
+      task(pip, ISSUE);
+      await agents.send(pip.id, prompt);
+      await until(() => repos.agents.get(pip.id)?.status === 'waiting_background');
+      return engine.sessions.at(-1)!;
+    };
+    const HELD = { id: 'call-1', description: 'npm run dev', command: 'npm run dev' };
+
+    it('come off from when they started listening, so a slow build before that counts', async () => {
+      const session = await waitsOn(FAKE_PROMPTS.server);
+      const start = now;
+      tick(20 * MIN);
+      time.save(); // Counted so far, as nothing tells it apart yet.
+      session.servers.set(FAKE_SERVER.id, start + 12 * MIN);
+      tick(5 * MIN);
+      expect(minutes()).toBe(25);
+      await agents.checkServing(pip.id);
+      expect(repos.agents.get(pip.id)?.status).toBe('idle');
+      expect(minutes()).toBe(12);
+      tick(60 * MIN);
+      expect(minutes()).toBe(12);
+      expect(time.list()[0]?.growing).toBe(false);
+    });
+
+    it('come off from the last check that found none, where the machine can’t say since when', async () => {
+      const session = await waitsOn(FAKE_PROMPTS.server);
+      tick(30 * MIN);
+      await agents.checkServing(pip.id);
+      tick(5 * MIN);
+      session.servers.set(FAKE_SERVER.id, 0);
+      await agents.checkServing(pip.id);
+      expect(minutes()).toBe(30);
+    });
+
+    it('take nothing off while other work beside them was waited on', async () => {
+      const session = await waitsOn(FAKE_PROMPTS.serverAndReviewer);
+      const start = now;
+      tick(15 * MIN);
+      session.servers.set(FAKE_SERVER.id, start + MIN);
+      await agents.checkServing(pip.id);
+      expect(minutes()).toBe(15);
+      tick(15 * MIN);
+      expect(minutes()).toBe(30);
+      session.finishBackground({ wake: false });
+      await until(() => repos.agents.get(pip.id)?.status === 'idle');
+      tick(15 * MIN);
+      expect(minutes()).toBe(30);
+    });
+
+    it('take nothing off the agent’s own work, nor another agent’s', async () => {
+      const session = await waitsOn(FAKE_PROMPTS.server);
+      const start = now;
+      tick(15 * MIN);
+      status(pip, 'editing'); // A turn of its own, the server still running.
+      tick(15 * MIN);
+      status(pip, 'waiting_background');
+      tick(15 * MIN);
+      session.servers.set(FAKE_SERVER.id, start);
+      await agents.checkServing(pip.id);
+      expect(minutes()).toBe(15);
+    });
+
+    it('holding a turn open stop counting, and the turn counts again once it goes on', async () => {
+      task(pip, ISSUE);
+      await agents.send(pip.id, PROMPTS.long);
+      await until(() => repos.agents.get(pip.id)?.status === 'thinking');
+      const session = engine.sessions.at(-1)!;
+      session.holding([HELD]);
+      await until(() => agents.turnDoes(pip.id) === 'waits');
+      const start = now;
+      tick(40 * MIN);
+      expect(minutes()).toBe(40); // A long command is work.
+      session.servers.set(HELD.id, start + 3 * MIN);
+      await agents.checkServing(pip.id);
+      expect(agents.turnDoes(pip.id)).toBe(null);
+      expect(minutes()).toBe(3);
+      tick(40 * MIN);
+      expect(minutes()).toBe(3);
+      session.holding([]);
+      await until(() => agents.turnDoes(pip.id) === 'works');
+      tick(5 * MIN);
+      expect(minutes()).toBe(8);
+    });
+
+    it('that held a turn stay servers when moved to the background', async () => {
+      task(pip, ISSUE);
+      await agents.send(pip.id, PROMPTS.long);
+      await until(() => repos.agents.get(pip.id)?.status === 'thinking');
+      const session = engine.sessions.at(-1)!;
+      session.holding([HELD]);
+      await until(() => agents.turnDoes(pip.id) === 'waits');
+      session.servers.set(HELD.id, 0);
+      await agents.checkServing(pip.id);
+      session.runInBackground([{ ...HELD, id: 'task-1', heldAs: HELD.id }]);
+      session.holding([]);
+      await until(() => agents.backgroundTasks(pip.id).length === 1 && agents.turnDoes(pip.id) === 'works');
+      expect(agents.isServer(pip.id, 'task-1')).toBe(true);
+      expect(agents.awaitedBackground(pip.id)).toEqual([]);
+    });
+
+    it('are looked for as the issue is done, before its time is logged', async () => {
+      const session = await waitsOn(FAKE_PROMPTS.server);
+      const start = now;
+      tick(60 * MIN);
+      session.servers.set(FAKE_SERVER.id, start + 30 * MIN);
+      await time.done(ISSUE.id, 'majordomo');
+      expect(repos.issueTime.entries()[0]?.days).toMatchObject([{ hours: 0.5 }]);
+      tick(60 * MIN);
+      expect(time.list()).toEqual([]); // Nor does the server open it again.
+    });
+
+    it('found after the issue was done leave its logged time, and don’t keep it open', async () => {
+      const session = await waitsOn(FAKE_PROMPTS.server);
+      tick(60 * MIN);
+      await time.done(ISSUE.id, 'majordomo');
+      tick(20 * MIN);
+      expect(minutes()).toBe(20); // Rework, as far as anyone can tell.
+      session.servers.set(FAKE_SERVER.id, 0);
+      await agents.checkServing(pip.id);
+      expect(repos.issueTime.entries()[0]?.days).toMatchObject([{ hours: 1 }]);
+      expect(time.list()).toEqual([]);
+    });
   });
 
   it("never counts the majordomo's background work, so its next reply is only about its own issues", async () => {

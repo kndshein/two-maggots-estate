@@ -907,7 +907,7 @@ describe('issues in flight per room', () => {
       expect(app.agents.get(helper.id)).toBeDefined();
 
       // Only the helper runs it, so only its scan finds it.
-      for (const s of engine.sessions) s.servers.add(FAKE_SERVER.id);
+      for (const s of engine.sessions) s.servers.set(FAKE_SERVER.id, 0);
       await app.agents.checkServing(helper.id);
       await until(() => !app.agents.get(helper.id));
       await app.lead.cancel(delegationId(one));

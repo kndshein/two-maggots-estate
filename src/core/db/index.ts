@@ -2,7 +2,7 @@
 
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
-import { JOIN_MS } from '../time/spans';
+import { JOIN_MS, subtract } from '../time/spans';
 import { midnight } from '../../shared/days';
 import type { LinearSource } from '../../shared/linear';
 import {
@@ -1052,23 +1052,77 @@ export class IssueTimeRepo {
     this.db.prepare('UPDATE issues SET waiting_since = ? WHERE id = ?').run(since, id);
   }
 
-  /** Work from `source`; joined onto that source's latest row when close enough. */
-  addActivity(issueId: string, start: number, end: number, source: 'agent' | 'uat'): void {
+  /**
+   * Work from `source`; joined onto that source's latest row when close enough.
+   * `waitingAgent`: that agent only waited then, in rows of its own, which may
+   * have to come off again (removeWaiting).
+   */
+  addActivity(
+    issueId: string,
+    start: number,
+    end: number,
+    source: 'agent' | 'uat',
+    waitingAgent: string | null = null,
+  ): void {
     const last = this.db
       .prepare(
-        "SELECT id, start_at, end_at FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND source = ? AND entry_id IS NULL ORDER BY id DESC LIMIT 1",
+        "SELECT id, start_at, end_at FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND source = ? AND waiting_agent IS ? AND entry_id IS NULL ORDER BY id DESC LIMIT 1",
       )
-      .get(issueId, source) as { id: number; start_at: number; end_at: number } | undefined;
+      .get(issueId, source, waitingAgent) as { id: number; start_at: number; end_at: number } | undefined;
     if (last && start >= last.start_at && start - last.end_at <= JOIN_MS) {
       if (end > last.end_at)
         this.db.prepare('UPDATE issue_time SET end_at = ? WHERE id = ?').run(end, last.id);
       return;
     }
+    this.insertActivity(issueId, start, Math.max(start, end), source, waitingAgent);
+  }
+
+  private insertActivity(
+    issueId: string,
+    start: number,
+    end: number,
+    source: 'agent' | 'uat',
+    waitingAgent: string | null,
+  ): void {
     this.db
       .prepare(
-        "INSERT INTO issue_time (issue_id, kind, start_at, end_at, source) VALUES (?, 'activity', ?, ?, ?)",
+        "INSERT INTO issue_time (issue_id, kind, start_at, end_at, source, waiting_agent) VALUES (?, 'activity', ?, ?, ?, ?)",
       )
-      .run(issueId, start, Math.max(start, end), source);
+      .run(issueId, start, end, source, waitingAgent);
+  }
+
+  /** Takes `spans` off the agent's waiting time, on any issue: it waited on nothing but a server then. Logged time stays. */
+  removeWaiting(agentId: string, spans: ReadonlyArray<readonly [number, number]>): void {
+    const rows = this.db.prepare(
+      'SELECT id, issue_id, start_at, end_at FROM issue_time WHERE waiting_agent = ? AND entry_id IS NULL AND end_at >= ?',
+    );
+    const del = this.db.prepare('DELETE FROM issue_time WHERE id = ?');
+    this.db.transaction(() => {
+      if (!spans.length) return;
+      const from = Math.min(...spans.map(([s]) => s));
+      for (const r of rows.all(agentId, from) as Array<{
+        id: number;
+        issue_id: string;
+        start_at: number;
+        end_at: number;
+      }>) {
+        const left = subtract([[r.start_at, r.end_at]], spans);
+        if (left.length === 1 && left[0]![0] === r.start_at && left[0]![1] === r.end_at) continue;
+        del.run(r.id);
+        for (const [s, e] of left) this.insertActivity(r.issue_id, s, e, 'agent', agentId);
+      }
+    })();
+  }
+
+  /** Agents with waiting time on the issue not logged yet: servers may be among what they waited on. */
+  waitedOn(issueId: string): string[] {
+    return (
+      this.db
+        .prepare(
+          'SELECT DISTINCT waiting_agent AS id FROM issue_time WHERE issue_id = ? AND waiting_agent IS NOT NULL AND entry_id IS NULL',
+        )
+        .all(issueId) as Array<{ id: string }>
+    ).map((r) => r.id);
   }
 
   /**

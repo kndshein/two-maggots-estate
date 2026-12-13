@@ -1108,7 +1108,7 @@ describe('AgentManager', () => {
       await manager.send(agent.id, prompt);
       await until(() => manager.get(agent.id)?.status === 'waiting_background');
       const session = engine.sessions.at(-1)!;
-      for (const id of servers) session.servers.add(id);
+      for (const id of servers) session.servers.set(id, 0);
       await manager.checkServing(agent.id);
       return { agent, session };
     };
@@ -1153,7 +1153,7 @@ describe('AgentManager', () => {
       await manager.send(agent.id, FAKE_PROMPTS.server);
       await until(() => manager.get(agent.id)?.status === 'waiting_background');
       const session = engine.sessions.at(-1)!;
-      session.servers.add(FAKE_SERVER.id);
+      session.servers.set(FAKE_SERVER.id, 0);
       session.servingFails = true;
       await expect(manager.checkServing(agent.id)).resolves.toBeUndefined();
       expect(manager.get(agent.id)?.status).toBe('waiting_background');
@@ -1167,7 +1167,7 @@ describe('AgentManager', () => {
       const agent = await manager.create({ roomId, name: 'Pip' });
       await manager.send(agent.id, PROMPTS.hello);
       await until(() => transcript(agent.id).some((m) => m.type === 'turn_end'));
-      engine.sessions.at(-1)!.servers.add(FAKE_SERVER.id);
+      engine.sessions.at(-1)!.servers.set(FAKE_SERVER.id, 0);
       await manager.send(agent.id, FAKE_PROMPTS.server);
       // The first check runs as the command is listed.
       await until(() => manager.isServer(agent.id, FAKE_SERVER.id));

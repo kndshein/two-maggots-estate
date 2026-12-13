@@ -66,7 +66,7 @@ class Machine {
       Promise.resolve(
         this.others.some((p) => p.pid === this.listening.get(port)) ? [this.listening.get(port)!] : [],
       ),
-    listening: () => Promise.resolve([...this.listening.values()]),
+    listening: () => Promise.resolve([...this.listening.values()].map((pid) => ({ pid }))),
   };
 }
 

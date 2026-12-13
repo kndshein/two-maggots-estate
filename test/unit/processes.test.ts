@@ -5,6 +5,7 @@ import {
   orphansUnder,
   parsePs,
   parseWindowsProcesses,
+  parseListeners,
   servingTasks,
   sameProcess,
   sharedScanner,
@@ -306,6 +307,8 @@ describe('servingTasks', () => {
     p(500, 1, `bash -c "npm run dev"`),
     p(600, CLI, 'bash -c "ls"'),
   ];
+  /** These pids listen, since 1,000. */
+  const on = (...pids: number[]) => pids.map((pid) => ({ pid, since: 1_000 }));
   const tasks = [
     { id: 'dev', command: 'npm run dev' },
     { id: 'build', command: 'npm run build' },
@@ -315,12 +318,12 @@ describe('servingTasks', () => {
   ];
 
   it('finds the commands listening on a port, at any depth under the shell that runs them', () => {
-    expect(servingTasks(tasks, CLI, list, new Set([201]))).toEqual(new Set(['dev']));
-    expect(servingTasks(tasks, CLI, list, new Set([200]))).toEqual(new Set(['dev']));
+    expect(servingTasks(tasks, CLI, list, on(201))).toEqual(new Map([['dev', 1_000]]));
+    expect(servingTasks(tasks, CLI, list, on(200))).toEqual(new Map([['dev', 1_000]]));
   });
 
   it('never counts a test runner, a command too short to match, or one outside the session', () => {
-    expect(servingTasks(tasks, CLI, list, new Set([400, 600, 500]))).toEqual(new Set());
+    expect(servingTasks(tasks, CLI, list, on(400, 600, 500))).toEqual(new Map());
   });
 
   it('gives each process to the longest command it shows, so a similar command isn’t taken for it', () => {
@@ -333,11 +336,29 @@ describe('servingTasks', () => {
       { id: 'dev', command: 'npm run dev' },
       { id: 'api', command: 'npm run dev:api' },
     ];
-    expect(servingTasks(cmds, CLI, both, new Set([300]))).toEqual(new Set(['api']));
-    expect(servingTasks(cmds, CLI, both, new Set([200]))).toEqual(new Set(['dev']));
+    expect(servingTasks(cmds, CLI, both, on(300))).toEqual(new Map([['api', 1_000]]));
+    expect(servingTasks(cmds, CLI, both, on(200))).toEqual(new Map([['dev', 1_000]]));
+  });
+
+  it('says the earliest each can have started listening: when its process started, if the machine can’t tell', () => {
+    const started = list.map((x) => (x.pid === 201 ? { ...x, startedAt: 5_000 } : x));
+    const two = [
+      { pid: 200, since: 9_000 },
+      { pid: 201, since: 7_000 },
+    ];
+    expect(servingTasks(tasks, CLI, started, two)).toEqual(new Map([['dev', 7_000]]));
+    expect(servingTasks(tasks, CLI, started, [{ pid: 201 }])).toEqual(new Map([['dev', 5_000]]));
+    expect(servingTasks(tasks, CLI, list, [{ pid: 400 }, { pid: 300 }])).toEqual(new Map([['build', 1_300]]));
+  });
+
+  it('reads who listens, and since when where the machine tells', () => {
+    expect(parseListeners('4012 2026-12-13T10:00:05.0000000Z\r\n4012\r\n\r\nnonsense\r\n')).toEqual([
+      { pid: 4012, since: Date.UTC(2026, 11, 13, 10, 0, 5) },
+      { pid: 4012 },
+    ]);
   });
 
   it('finds none when nothing listens', () => {
-    expect(servingTasks(tasks, CLI, list, new Set())).toEqual(new Set());
+    expect(servingTasks(tasks, CLI, list, on())).toEqual(new Map());
   });
 });

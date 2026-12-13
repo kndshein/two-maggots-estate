@@ -145,8 +145,8 @@ export class FakeSession implements AgentSession {
   private ended = false;
   /** What it runs in the background now. */
   private background: BackgroundTask[] = [];
-  /** Its background tasks listening on a port, as serving() finds them. */
-  readonly servers = new Set<string>();
+  /** Its commands listening on a port, as serving() finds them, each since when (0: can't tell). */
+  readonly servers = new Map<string, number>();
   /** serving() fails, as a process scan can. */
   servingFails = false;
   /** Model and effort changes made mid-session, in order. */
@@ -459,9 +459,20 @@ export class FakeSession implements AgentSession {
     });
   }
 
-  serving(): Promise<Set<string>> {
+  serving(): Promise<Map<string, number>> {
     if (this.servingFails) return Promise.reject(new Error('The process scan failed'));
-    return Promise.resolve(new Set(this.servers));
+    return Promise.resolve(new Map(this.servers));
+  }
+
+  /** Its background work now, mid-turn. */
+  runInBackground(tasks: BackgroundTask[]): void {
+    this.background = [...tasks];
+    this.emit({ kind: 'background', tasks });
+  }
+
+  /** The commands holding its turn, as the Claude engine says them. */
+  holding(commands: BackgroundTask[]): void {
+    this.emit({ kind: 'holding', commands });
   }
 
   /** Background tasks it was asked to stop. */

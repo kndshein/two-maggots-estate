@@ -1,6 +1,7 @@
 // Looks at other processes on this machine: when a port clashes, at the
-// cleanup moments, and a few times after an agent starts background work (to
-// tell a server from work it waits on); never on a repeating timer.
+// cleanup moments, and while an agent waits on a command (to tell a server from
+// work it waits on: see agents/waits.ts). A scan is costly on Windows, so
+// nothing else does it on a repeating timer.
 
 import { execFile } from 'node:child_process';
 import { agentWorktrees, type Agent } from '../../shared/models';
@@ -16,12 +17,19 @@ export interface ProcessInfo {
 /** Ends a process tree; given the process as scanned, only if its pid still names it. */
 export type KillTree = (pid: number, expected?: ProcessInfo) => Promise<void>;
 
+/** A process listening on a TCP port. */
+export interface Listener {
+  pid: number;
+  /** Epoch ms when it started listening, rounded down to the second: Windows only. */
+  since?: number;
+}
+
 export interface ProcessScanner {
   list(): Promise<ProcessInfo[]>;
   /** Pids listening on this TCP port on this machine. */
   portOwners(port: number): Promise<number[]>;
-  /** Pids listening on any TCP port on this machine. */
-  listening(): Promise<number[]>;
+  /** What listens on any TCP port on this machine. */
+  listening(): Promise<Listener[]>;
 }
 
 const SCAN_TIMEOUT_MS = 15_000;
@@ -119,26 +127,42 @@ export const systemProcesses: ProcessScanner = {
     if (process.platform === 'win32') return windowsProcesses();
     return parsePs(await run('ps', PS_ARGS));
   },
-  portOwners: (port) => listeners(port),
-  listening: () => listeners(),
+  portOwners: async (port) => [...new Set((await listeners(port)).map((l) => l.pid))],
+  async listening() {
+    const found = await listeners();
+    // Windows itself always listens on some: none means the scan failed, not that nothing does.
+    if (process.platform === 'win32' && !found.length) throw new Error('Could not tell what listens.');
+    return found;
+  },
 };
 
-/** Pids listening on TCP: on `port`, or on any port. */
-async function listeners(port?: number): Promise<number[]> {
-  const out =
-    process.platform === 'win32'
-      ? await powershell(
-          `Get-NetTCPConnection -State Listen${port === undefined ? '' : ` -LocalPort ${port}`} -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess`,
-        )
-      : await run('lsof', ['-nP', port === undefined ? '-iTCP' : `-iTCP:${port}`, '-sTCP:LISTEN', '-t']);
-  return [
-    ...new Set(
-      out
-        .split(/\s+/)
-        .map(Number)
-        .filter((n) => Number.isInteger(n) && n > 0),
-    ),
-  ];
+/** What listens on TCP: on `port`, or on any port. */
+async function listeners(port?: number): Promise<Listener[]> {
+  if (process.platform === 'win32') {
+    return parseListeners(
+      await powershell(
+        `Get-NetTCPConnection -State Listen${port === undefined ? '' : ` -LocalPort ${port}`} -ErrorAction SilentlyContinue | ForEach-Object { "$($_.OwningProcess) $(if ($_.CreationTime) { $_.CreationTime.ToUniversalTime().ToString('o') })" }`,
+      ),
+    );
+  }
+  const out = await run('lsof', [
+    '-nP',
+    port === undefined ? '-iTCP' : `-iTCP:${port}`,
+    '-sTCP:LISTEN',
+    '-t',
+  ]);
+  return parseListeners(out);
+}
+
+/** Lines of a pid and, where the machine tells, when it started listening. */
+export function parseListeners(out: string): Listener[] {
+  return out.split('\n').flatMap((line) => {
+    const [id, at] = line.trim().split(/\s+/);
+    const pid = Number(id);
+    const since = at ? Date.parse(at) : NaN;
+    if (!Number.isInteger(pid) || pid <= 0) return [];
+    return [{ pid, ...(Number.isFinite(since) ? { since } : {}) }];
+  });
 }
 
 /**
@@ -152,16 +176,18 @@ const TEST_RUNNER =
 const bare = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
 
 /**
- * The background tasks that are servers: a command whose process (found under
- * the session's CLI by its command line), or anything it started, listens on a
- * TCP port. A server runs until stopped, so nobody waits on it to end.
+ * The tasks that are servers: a command whose process (found under the
+ * session's CLI by its command line), or anything it started, listens on a TCP
+ * port. A server runs until stopped, so nobody waits on it to end. Each with
+ * the earliest it can have started listening (epoch ms): that moment where the
+ * machine tells, else when the listening process started (0 if even that's unknown).
  */
 export function servingTasks(
   tasks: ReadonlyArray<{ id: string; command?: string }>,
   cliPid: number,
   list: ProcessInfo[],
-  listening: ReadonlySet<number>,
-): Set<string> {
+  listening: readonly Listener[],
+): Map<string, number> {
   const under = descendants(cliPid, list);
   const wants = new Map(
     tasks.flatMap((t) => {
@@ -179,14 +205,16 @@ export function servingTasks(
       if (line.includes(want) && want.length > (best?.[1] ?? 0)) best = [id, want.length];
     if (best) owner.set(p.pid, best[0]);
   }
-  const found = new Set<string>();
+  const started = new Map(list.map((p) => [p.pid, p.startedAt]));
+  const found = new Map<string, number>();
   for (const id of wants.keys()) {
     const runs = under.filter((p) => owner.get(p.pid) === id);
     const pids = new Set(runs.map((p) => p.pid));
     // The topmost of them: what's under it is the command's too.
     const tops = runs.filter((p) => !pids.has(p.ppid));
-    if (tops.some((p) => listening.has(p.pid) || descendants(p.pid, list).some((d) => listening.has(d.pid))))
-      found.add(id);
+    const its = new Set(tops.flatMap((p) => [p.pid, ...descendants(p.pid, list).map((d) => d.pid)]));
+    const since = listening.filter((l) => its.has(l.pid)).map((l) => l.since ?? started.get(l.pid) ?? 0);
+    if (since.length) found.set(id, Math.min(...since));
   }
   return found;
 }

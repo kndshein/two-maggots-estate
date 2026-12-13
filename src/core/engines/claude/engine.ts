@@ -683,12 +683,14 @@ class ClaudeSession implements AgentSession {
     });
   }
 
-  async serving(): Promise<Set<string>> {
+  async serving(): Promise<Map<string, number>> {
     const pid = this.cliPid;
-    const tasks = this.mapper.background.filter((t) => t.command);
-    if (pid === undefined || !tasks.length || this.input.isClosed) return new Set();
+    const tasks = [...this.mapper.background, ...this.mapper.holding].filter((t) => t.command);
+    if (pid === undefined || !tasks.length || this.input.isClosed) return new Map();
     const [list, listening] = await Promise.all([this.processes.list(), this.processes.listening()]);
-    return servingTasks(tasks, pid, list, new Set(listening));
+    // The CLI itself runs: without it, the scan failed.
+    if (!list.some((p) => p.pid === pid)) throw new Error('Could not see the processes of the session.');
+    return servingTasks(tasks, pid, list, listening);
   }
 
   /** What runs under the CLI (and the CLI itself, if asked); nothing if its pid isn't known. */

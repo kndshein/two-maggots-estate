@@ -280,8 +280,6 @@ describe('ClaudeEventMapper', () => {
       );
     call('c1', 'Bash', { command: 'npm run dev', run_in_background: true });
     call('c2', 'PowerShell', { command: 'npm run build', run_in_background: true });
-    // Not in the background: never a task of its own.
-    call('c3', 'Bash', { command: 'ls' });
     // Listed first, as usual: its start fills in the command.
     tasks(['t1']);
     expect(started('t1', 'c1')).toEqual([
@@ -298,8 +296,7 @@ describe('ClaudeEventMapper', () => {
         ],
       },
     ]);
-    // A subagent's start, or a foreground call's: no command, no event.
-    expect(started('t3', 'c3')).toEqual([]);
+    // A subagent's start: no command, no event.
     expect(started('t4', 'unknown')).toEqual([]);
     // Gone from the list: forgotten, so it isn't listed with it again.
     tasks(['t2']);
@@ -312,6 +309,107 @@ describe('ClaudeEventMapper', () => {
         ],
       },
     ]);
+  });
+
+  // As recorded from Claude Code (ME-186).
+  describe('commands the turn waits on', () => {
+    const call = (id: string, name: string, input: Record<string, unknown>, parent: string | null = null) =>
+      m({
+        type: 'assistant',
+        ...base,
+        parent_tool_use_id: parent,
+        message: { content: [{ type: 'tool_use', id, name, input }] },
+      });
+    const result = (id: string, parent: string | null = null) =>
+      m({
+        type: 'user',
+        ...base,
+        parent_tool_use_id: parent,
+        message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] },
+      });
+    const started = (taskId: string, toolUseId: string) =>
+      m({
+        type: 'system',
+        subtype: 'task_started',
+        ...base,
+        task_id: taskId,
+        tool_use_id: toolUseId,
+        description: '',
+      });
+    const tasks = (...ids: string[]) =>
+      m({
+        type: 'system',
+        subtype: 'background_tasks_changed',
+        ...base,
+        tasks: ids.map((id) => ({ task_id: id, task_type: 'local_bash', description: id })),
+      });
+    const held = (mapper: ClaudeEventMapper) => mapper.holding.map((t) => t.id);
+
+    it('says so when commands are all it waits on, its own or a subagent’s', () => {
+      const mapper = new ClaudeEventMapper();
+      expect(mapper.map(call('c1', 'Bash', { command: 'npm run dev' }))).toContainEqual({
+        kind: 'holding',
+        commands: [{ id: 'c1', description: 'npm run dev', command: 'npm run dev' }],
+      });
+      mapper.map(call('r1', 'Read', { file_path: 'a' }));
+      expect(held(mapper)).toEqual([]);
+      mapper.map(result('r1'));
+      expect(held(mapper)).toEqual(['c1']);
+      expect(mapper.map(result('c1'))).toContainEqual({ kind: 'holding', commands: [] });
+
+      mapper.map(call('a1', 'Agent', { prompt: 'Review' }));
+      expect(held(mapper)).toEqual([]); // The subagent is thinking.
+      expect(mapper.map(call('s1', 'PowerShell', { command: 'npm start' }, 'a1'))).toEqual([
+        { kind: 'holding', commands: [{ id: 's1', description: 'npm start', command: 'npm start' }] },
+      ]);
+      mapper.map(result('s1', 'a1'));
+      expect(held(mapper)).toEqual([]);
+      mapper.map(result('a1'));
+      // A background subagent's: the turn doesn't wait on it.
+      mapper.map(call('s2', 'Bash', { command: 'npm start' }, 'a1'));
+      expect(held(mapper)).toEqual([]);
+    });
+
+    it('is over with the turn, after the turn is said to be idle', () => {
+      const mapper = new ClaudeEventMapper();
+      mapper.map(call('c1', 'Bash', { command: 'npm run dev' }));
+      const end = mapper.map(
+        m({ type: 'result', ...base, subtype: 'error_during_execution', is_error: true }),
+      );
+      expect(end.slice(-2)).toEqual([
+        { kind: 'status', status: 'idle' },
+        { kind: 'holding', commands: [] },
+      ]);
+    });
+
+    it('follows a command moved to the background, as one that runs long is', () => {
+      const mapper = new ClaudeEventMapper();
+      mapper.map(call('c1', 'Bash', { command: 'npm run dev' }));
+      expect(mapper.map(started('t1', 'c1'))).toEqual([]);
+      mapper.map(tasks('t0')); // Other work coming and going doesn't lose it.
+      mapper.map(tasks());
+      expect(mapper.map(tasks('t1'))).toEqual([
+        {
+          kind: 'background',
+          tasks: [{ id: 't1', description: 't1', command: 'npm run dev', heldAs: 'c1' }],
+        },
+        { kind: 'holding', commands: [] },
+      ]);
+      mapper.map(result('c1'));
+      mapper.map(tasks('t1', 't2'));
+      expect(mapper.background[0]).toMatchObject({ id: 't1', command: 'npm run dev' });
+    });
+
+    it('tells what a subagent’s background command runs', () => {
+      const mapper = new ClaudeEventMapper();
+      mapper.map(call('a1', 'Agent', { prompt: 'Review' }));
+      mapper.map(call('s1', 'Bash', { command: 'npm run dev', run_in_background: true }, 'a1'));
+      expect(held(mapper)).toEqual([]);
+      mapper.map(tasks('t1'));
+      expect(mapper.map(started('t1', 's1'))).toEqual([
+        { kind: 'background', tasks: [{ id: 't1', description: 't1', command: 'npm run dev' }] },
+      ]);
+    });
   });
 
   it('keeps the background list after an interrupt, which doesn’t stop that work', () => {

@@ -18,6 +18,8 @@ import { turnFailed } from '../../shared/agent-events';
 import { chatEntries, clip, decisionQuestion } from './chat-text';
 import { NamePool, type NamePoolDeps } from './name-pool';
 import { nameStyle } from './names';
+import { Waits } from './waits';
+import type { Span } from '../time/spans';
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
 import { APP_MCP_NAME } from '../engines/claude/engine';
@@ -99,10 +101,6 @@ interface LiveAgent {
   /** The model and effort it runs on, as last set (the majordomo's follow the person's settings). */
   config?: string;
 }
-
-/** When new background commands are checked for servers: they take a moment to start listening. */
-// The last for one slow to start (an install first, or a long first build).
-const SERVING_CHECKS_MS = [0, 15_000, 60_000, 5 * 60_000];
 
 export const MAJORDOMO_NAME = 'Majordomo';
 
@@ -255,6 +253,8 @@ export interface AgentManagerDeps {
   leadConfig?: () => { model?: string; effort?: EffortLevel };
   /** Making up standby names once the app's own run out (NamePool); tests set a small pool and short waits. */
   names?: Pick<NamePoolDeps, 'ask' | 'size' | 'retryMs'>;
+  /** The clock what agents wait on is timed by: the time keeper's, whose time it comes off. */
+  now?: () => number;
 }
 
 function callEach<A extends unknown[]>(listeners: Array<(...args: A) => void>, ...args: A): void {
@@ -316,19 +316,16 @@ export class AgentManager {
   private promptListeners: Array<(p: OpenPermission) => void> = [];
   private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
   private backgroundListeners: Array<(agentId: string) => void> = [];
+  private waitListeners: Array<(agentId: string, serverTime: Span[]) => void> = [];
   private stoppingListeners: Array<(agentId: string, stopping: Promise<void>) => void> = [];
   private sessionErrorListeners: Array<(agentId: string, message: string) => void> = [];
+  /** The work each agent's session runs in the background and the commands holding its turn, servers told apart. */
+  private readonly waits: Waits;
   /**
-   * Per agent: the work its session runs in the background, and what of it
-   * ended since its last turn began (the engine may start a turn about that).
+   * Per agent: the background work that ended since its last turn began, as
+   * the engine summed it up (it may start a turn about that).
    */
-  private background = new Map<string, { tasks: BackgroundTask[]; ended: string[] }>();
-  /**
-   * Per agent: its background tasks found to be servers (see awaitedBackground),
-   * and the checks for them still to come. A server stays one until it ends.
-   */
-  private serving = new Map<string, Set<string>>();
-  private servingChecks = new Map<string, Array<ReturnType<typeof setTimeout>>>();
+  private ended = new Map<string, string[]>();
   /** Event pumps still running, so shutdown can wait for their last events. */
   private pumps = new Set<Promise<void>>();
   /** Names (lower case) of agents being made: not in the database until their worktree is made. */
@@ -347,7 +344,13 @@ export class AgentManager {
   private archiving = new Set<string>();
   private closing = false;
 
-  constructor(private readonly deps: AgentManagerDeps) {}
+  constructor(private readonly deps: AgentManagerDeps) {
+    this.waits = new Waits({ check: (id) => void this.checkServing(id), now: () => this.now() });
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
 
   /** Gives the majordomo its tools (from its next session on). */
   setLeadTools(tools: () => AppTool[]): void {
@@ -418,6 +421,15 @@ export class AgentManager {
   /** Calls `listener` whenever an agent's background work changes, or some of it ends. */
   onBackgroundChange(listener: (agentId: string) => void): void {
     this.backgroundListeners.push(listener);
+  }
+
+  /**
+   * Calls `listener` when what an agent's turn waits on changes (turnDoes), or
+   * a server is found among what it waited on: `serverTime` is when it waited
+   * on nothing else since that started listening, which isn't work.
+   */
+  onWaitChange(listener: (agentId: string, serverTime: Span[]) => void): void {
+    this.waitListeners.push(listener);
   }
 
   /**
@@ -691,7 +703,7 @@ export class AgentManager {
 
   /** What its session runs in the background now. */
   backgroundTasks(agentId: string): BackgroundTask[] {
-    return this.background.get(agentId)?.tasks ?? [];
+    return this.waits.background(agentId);
   }
 
   /**
@@ -702,35 +714,42 @@ export class AgentManager {
    * whether it can be archived or have its terminal opened all go by this.
    */
   awaitedBackground(agentId: string): BackgroundTask[] {
-    const servers = this.serving.get(agentId);
-    return this.backgroundTasks(agentId).filter((t) => !servers?.has(t.id));
+    return this.backgroundTasks(agentId).filter((t) => !this.isServer(agentId, t.id));
+  }
+
+  /**
+   * What its turn does: works, waits (only on commands, or on background work
+   * beside a server), or neither, held open by nothing but servers, which run
+   * until stopped.
+   */
+  turnDoes(agentId: string): 'works' | 'waits' | null {
+    const held = this.waits.heldBy(agentId);
+    if (!held) return 'works';
+    return held === 'commands' || this.awaitedBackground(agentId).length ? 'waits' : null;
   }
 
   /** Whether that task of its is a server (see awaitedBackground). */
   isServer(agentId: string, taskId: string): boolean {
-    return this.serving.get(agentId)?.has(taskId) ?? false;
+    return this.waits.isServer(agentId, taskId);
   }
 
-  /**
-   * Looks for servers among its background tasks. Servers take a moment to
-   * start listening, so this runs a few times after new work starts.
-   */
+  /** Looks for servers among the commands it waits on. Runs by itself while there are any (see Waits). */
   async checkServing(agentId: string): Promise<void> {
     const live = this.live.get(agentId);
     if (!live || this.closing) return;
-    let found: Set<string>;
+    const at = this.now();
+    let found: Map<string, number>;
     try {
-      found = (await (await live.session).serving?.()) ?? new Set();
+      const session = await live.session;
+      if (!session.serving) return;
+      found = await session.serving();
     } catch {
       return; // The next check may see it.
     }
     if (this.live.get(agentId) !== live) return;
-    const listed = new Set(this.backgroundTasks(agentId).map((t) => t.id));
-    const servers = this.serving.get(agentId) ?? new Set<string>();
-    const added = [...found].filter((id) => listed.has(id) && !servers.has(id));
-    if (!added.length) return;
-    for (const id of added) servers.add(id);
-    this.serving.set(agentId, servers);
+    const serverTime = this.waits.found(agentId, found, at);
+    if (!serverTime) return;
+    callEach(this.waitListeners, agentId, serverTime);
     this.syncWaiting(agentId);
     this.emitBackground(agentId);
   }
@@ -744,23 +763,9 @@ export class AgentManager {
     if (!waits && status === 'waiting_background') this.setStatus(agentId, 'idle');
   }
 
-  /** New background commands: checked for servers now, and again as they'd have started listening. */
-  private scheduleServingChecks(agentId: string, before: BackgroundTask[], now: BackgroundTask[]): void {
-    const had = new Map(before.map((t) => [t.id, t.command]));
-    // Only commands can be servers; a task's command can come after it's listed.
-    if (!now.some((t) => t.command && !had.get(t.id))) return;
-    for (const t of this.servingChecks.get(agentId) ?? []) clearTimeout(t);
-    const timers = SERVING_CHECKS_MS.map((ms) => {
-      const t = setTimeout(() => void this.checkServing(agentId), ms);
-      t.unref?.();
-      return t;
-    });
-    this.servingChecks.set(agentId, timers);
-  }
-
   /** How the background tasks that ended since its last turn began went, as the engine summed them up. */
   endedBackground(agentId: string): string[] {
-    return this.background.get(agentId)?.ended ?? [];
+    return this.ended.get(agentId) ?? [];
   }
 
   private waitingMessage(agent: Agent, before: string): string {
@@ -1694,8 +1699,7 @@ export class AgentManager {
     if (this.running.has(agentId)) return;
     this.running.add(agentId);
     // This turn hears about the background work that ended before it.
-    const bg = this.background.get(agentId);
-    if (bg?.ended.length) bg.ended = [];
+    this.ended.delete(agentId);
   }
 
   /** A turn ended: free its slot and start the next queued agent of that engine. */
@@ -1715,10 +1719,9 @@ export class AgentManager {
 
   /** Its session ended: whatever it ran in the background ended with it. */
   private forgetBackground(agentId: string): void {
-    for (const t of this.servingChecks.get(agentId) ?? []) clearTimeout(t);
-    this.servingChecks.delete(agentId);
-    this.serving.delete(agentId);
-    if (!this.background.delete(agentId)) return;
+    const had = this.backgroundTasks(agentId).length > 0;
+    this.waits.forget(agentId);
+    if (!this.ended.delete(agentId) && !had) return;
     if (this.deps.repos.agents.get(agentId)?.status === 'waiting_background') this.setStatus(agentId, 'idle');
     this.emitBackground(agentId);
   }
@@ -1948,10 +1951,7 @@ export class AgentManager {
         // A call cut off with its turn gets no tool_end.
         for (const [id, s] of this.started) if (s.agentId === agentId) this.started.delete(id);
         // What still runs in the background as the turn ends, as the engine has it then.
-        if (event.background) {
-          this.scheduleServingChecks(agentId, this.backgroundTasks(agentId), event.background);
-          this.background.set(agentId, { tasks: event.background, ended: this.endedBackground(agentId) });
-        }
+        if (event.background) this.waits.update(agentId, event.background, false);
         this.cancelPermissions(agentId);
         this.addMessage(agentId, {
           type: 'turn_end',
@@ -1974,22 +1974,20 @@ export class AgentManager {
         this.note(agentId, event.text);
         break;
       case 'background': {
-        const bg = this.background.get(agentId) ?? { tasks: [], ended: [] };
-        this.scheduleServingChecks(agentId, bg.tasks, event.tasks);
-        bg.tasks = event.tasks;
-        this.background.set(agentId, bg);
-        const servers = this.serving.get(agentId);
-        if (servers) for (const id of servers) if (!event.tasks.some((t) => t.id === id)) servers.delete(id);
+        this.waits.update(agentId, event.tasks, false);
         this.syncWaiting(agentId);
         this.emitBackground(agentId);
         break;
       }
+      case 'holding':
+        this.waits.update(agentId, event.commands, true);
+        callEach(this.waitListeners, agentId, []);
+        break;
       case 'background_done': {
-        const bg = this.background.get(agentId) ?? { tasks: [], ended: [] };
         // A server stopping isn't work it waited on ending: nothing to pick up about. It stays
         // a server until it leaves the list (which comes after), so it's never awaited meanwhile.
-        if (!this.isServer(agentId, event.taskId)) bg.ended.push(event.summary);
-        this.background.set(agentId, bg);
+        if (!this.isServer(agentId, event.taskId))
+          this.ended.set(agentId, [...this.endedBackground(agentId), event.summary]);
         this.emitBackground(agentId);
         this.hooks?.ended(agentId);
         break;
