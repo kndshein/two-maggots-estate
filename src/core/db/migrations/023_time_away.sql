@@ -1,7 +1,7 @@
 -- Time away (ME-152): when the person comes back to the app after more than
 -- the idle cutoff, the app asks whether to count the time they were away (at
 -- most AWAY_MAX_MS of it). What they count is ordinary activity with source
--- 'away' (021), so how much of a time away is counted, and on which issues,
+-- 'away' (022), so how much of a time away is counted, and on which issues,
 -- comes from those rows rather than being stored here too.
 
 -- The last moment the person was seen using the app (at most one row).

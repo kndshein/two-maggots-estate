@@ -412,6 +412,20 @@ function AutoStartQueued({ value }: { value: boolean }) {
   );
 }
 
+function UrgentHelpers({ value }: { value: boolean }) {
+  return (
+    <div className="settings-row">
+      <input
+        id="rooms.urgentHelpers"
+        type="checkbox"
+        checked={value}
+        onChange={(e) => void saveSetting('rooms.urgentHelpers', e.target.checked)}
+      />
+      <label htmlFor="rooms.urgentHelpers">{SETTINGS['rooms.urgentHelpers'].label}</label>
+    </div>
+  );
+}
+
 function DarkTheme({ value }: { value: boolean }) {
   return (
     <div className="settings-row">
@@ -616,10 +630,11 @@ function Sections({ settings }: { settings: Settings }) {
       </Section>
       <Section
         title="Rooms"
-        intro="How many issues can be in flight in each room: planned or worked on by the Majordomo's agents and not yet done (a plan with no issue counts too). When a room is full, new plans and work wait in its queue (the badge on the room in the sidebar counts it); once there's space, the Majordomo asks you in chat whether to start it, or with Start queued work automatically, the app starts it and the Majordomo tells you. Each room keeps a crew of agents for this: a Claude agent per issue it may have in flight, and one Antigravity agent; Needs you offers to archive any others once they're idle. Leave a room blank to use the default, or put 0 for no limit. Lowering a limit doesn't stop work under way."
+        intro="How many issues can be in flight in each room: planned or worked on by the Majordomo's agents and not yet done (a plan with no issue counts too). When a room is full, new plans and work wait in its queue (the badge on the room in the sidebar counts it); once there's space, the Majordomo asks you in chat whether to start it, or with Start queued work automatically, the app starts it and the Majordomo tells you. Each room keeps a crew of agents for this: a Claude agent per issue it may have in flight, and one Antigravity agent; Needs you offers to archive any others once they're idle. Leave a room blank to use the default, or put 0 for no limit. Lowering a limit doesn't stop work under way. Work on an issue that's Urgent in Linear starts at once, even in a full room. If the crew is busy then, Bring in a helper agent for urgent work has the app make one more agent for that issue alone, and archive it once the issue is done or released."
       >
         <RoomLimits fallback={settings['rooms.issueLimit']} />
         <AutoStartQueued value={settings['rooms.autoStartQueued']} />
+        <UrgentHelpers value={settings['rooms.urgentHelpers']} />
       </Section>
       <Section
         title="Dev servers"

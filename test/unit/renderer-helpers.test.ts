@@ -41,6 +41,7 @@ describe("the Needs-you card's archive offer", () => {
     permissionMode: 'default',
     createdAt: 0,
     archivedAt: null,
+    helperFor: null,
   });
   const item = {
     id: 'i',

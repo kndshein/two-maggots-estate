@@ -936,18 +936,25 @@ describe('LeadService (the majordomo’s tools)', () => {
         .tools()
         .find((t) => t.name === name)!
         .run(args, call);
-    /** What Needs-you does at the reply's end: opens what was coming. */
+    /** What Needs-you does at the reply's end: opens what was coming, stored as it stores them. */
     let coming: Decision[];
     const replyEnds = () => {
-      for (const d of coming.splice(0))
-        open.push({
+      for (const d of coming.splice(0)) {
+        const item: Open = {
           ...d,
           kind: 'decision',
           id: `d${open.length + 1}`,
           agentId: majordomo.id,
           createdAt: Date.now(),
           resolvedAt: null,
-        });
+        };
+        open.push(item);
+        repos.db
+          .prepare(
+            'INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?)',
+          )
+          .run(item.id, item.agentId, item.kind, JSON.stringify(d), item.createdAt);
+      }
     };
     const said = async (
       text: string,
@@ -1129,6 +1136,44 @@ describe('LeadService (the majordomo’s tools)', () => {
         ['ME-7', wrote],
         ['ME-8', wrote],
       ]);
+    });
+
+    it('records steps the person approved ahead, only on an issue and only as their words or the question name them', async () => {
+      const footer = { id: 'ME-7', title: 'Footer', url: 'https://linear.app/x/issue/ME-7' };
+      const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
+      repos.delegations.create({
+        leadAgentId: majordomo.id,
+        workerAgentId: pip.id,
+        goalId: 'g',
+        task: 't',
+        issue: footer,
+      });
+      // The font's issue isn't in flight in Workshop.
+      await askBoth({ garden: footer, workshop: { ...footer, id: 'ME-8', title: 'Font' } });
+      await said('Ship the footer, merge it once CI is green. Serif for the font, merge that too.');
+      await expect(
+        run('decided', {
+          decisionIds: ['d2'],
+          quote: 'Serif for the font, merge that too.',
+          approves: ['merge'],
+        }),
+      ).rejects.toThrow(/isn't about an issue in flight.*Nothing was closed/);
+      await expect(
+        run('decided', { decisionIds: ['d1'], quote: 'Ship the footer', approves: ['merge', 'release'] }),
+      ).rejects.toThrow(/name merge or release: only approve what they approved\. Nothing was closed/);
+      expect(open).toHaveLength(2);
+      expect(repos.approvals.list('ME-7', garden.id, 0)).toEqual([]);
+      await expect(
+        run('decided', { decisionIds: ['d1'], quote: 'merge it once CI is green', approves: ['merge'] }),
+      ).resolves.toMatch(
+        /approved merge for ME-7: go ahead with it when the time comes, without asking again/,
+      );
+      expect(repos.approvals.list('ME-7', garden.id, 0)).toMatchObject([{ step: 'merge', decisionId: 'd1' }]);
+      const rooms = JSON.parse(await run('list_rooms', {}));
+      expect(rooms.find((r: { name: string }) => r.name === 'Garden')).toMatchObject({
+        approved: { 'ME-7': ['merge'] },
+      });
+      expect(rooms.find((r: { name: string }) => r.name === 'Workshop').approved).toBeUndefined();
     });
 
     it('leaves decisions open when the person’s message settles none, or only some, of them', async () => {

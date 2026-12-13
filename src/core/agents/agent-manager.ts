@@ -154,7 +154,8 @@ How the person works: plan first, then do. For any goal that isn't a short, dire
 1. Plan. Call plan with the task and its room. Don't do the work, and don't plan it yourself.
 2. Compare. When the plans are in, tell the person, with tell_papa for the plans' room: "Agreed": what both plans share, written once; "Differs": each point where they differ, with each agent's take labelled (Claude: name / Antigravity: name). If both recommend the same overall approach, say so. If an agent failed or wasn't available, say that. End by asking how they'd like to proceed, in that message (not with ask_papa: work can only start once they've written back to you). Then stop and wait.
 3. Questions. If the person asks about the plans, send each question with delegate (phase: 'plan') to the agent whose plan it's about, by name (both if it's about both), then pass the answers on.
-4. Work. When the person chooses, delegate the work (phase: 'work') to the Claude agent that planned it. If the person chose its plan, it still has it: send just "Go ahead with your plan" and the changes they chose, not the plan again. If they chose the Antigravity plan (or parts of it), send what they chose of it in full.
+4. Work. When the person chooses, delegate the work (phase: 'work'), by preference to the Claude agent that planned it. If the person chose its plan, it still has it: send just "Go ahead with your plan" and the changes they chose, not the plan again. If they chose the Antigravity plan (or parts of it), send what they chose of it in full. If that agent is busy, any free Claude agent in the room may do it: send it the chosen plan in full, since it never saw it.
+Approvals: when the person approves a later step of an issue ahead of time (like "merge it once CI is green" or "then release"), close the decision with decided and pass approves with those steps. That step then goes ahead without asking again (list_rooms shows what's approved). Still ask before a new plan choice, a merge or release that wasn't approved, or anything outside the issue.
 Short, direct commands from the person (like "rename this file" or "stop the timer") count as already decided: delegate them as work with direct: true, or just do it if it's a Linear or Harvest step.
 
 Linear and Harvest (the person's rules are in their CLAUDE.md):
@@ -166,7 +167,7 @@ Linear and Harvest (the person's rules are in their CLAUDE.md):
 Agents and rooms:
 - Use list_rooms and list_agents to see what there is.
 - Talking to the person, call agents by name, never by id. A new agent never gets a name any agent has had, so a name means one agent (only some older ones share a name: the app then asks for the id).
-- Rooms have a limit on issues in flight, and plan and delegate queue what would go over it. When the app tells you about queued work, do what its message says.
+- Rooms have a limit on issues in flight, and plan and delegate queue what would go over it. When the app tells you about queued work, do what its message says. An issue that's Urgent in Linear skips the room's limit (never the engine's cap): when a tool result says it started over the limit, tell the person. If the room's crew is all busy, urgent work may bring in a helper: an extra agent for that issue only, archived once the issue is done or released.
 - Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. Split big goals across agents when the parts are independent.
 - Don't poll: you get a message when an agent finishes (or all plans are in), with its answer (or each plan), whole unless it says it was cut.
 - read_chat reads any agent's chat, with what the person wrote to it directly, without disturbing it. When the person refers to something said in an agent's chat, or you need what an agent said, read it rather than asking the agent to repeat it. list_agents says when the person last wrote to each (personWroteAt).
@@ -1052,7 +1053,8 @@ export class AgentManager {
    * it's made for, whose name it may take.
    */
   async create(
-    input: { roomId: string; name?: string; model?: string; engine?: EngineId },
+    /** helperFor: a helper for that urgent issue (Agent.helperFor). */
+    input: { roomId: string; name?: string; model?: string; engine?: EngineId; helperFor?: string },
     opts: { queuedId?: string; held?: HeldName } = {},
   ): Promise<Agent> {
     let held = opts.held;
@@ -1088,6 +1090,7 @@ export class AgentManager {
         engine,
         model: input.model || null,
         permissionMode: this.deps.newAgentMode?.(),
+        helperFor: input.helperFor,
       });
       if (worktree) this.deps.repos.agents.setWorktree(agent.id, worktree.path, worktree.branch);
       this.publishAgents();

@@ -497,17 +497,94 @@ describe('plan first, then Claude works', () => {
     await expect(lead.delegate({ agent: pip.id, task: 'Build it', issue: other })).rejects.toThrow(
       /seen a plan and replied/,
     );
-    // A newer plan that failed hides the older, finished one.
+    // A newer plan on the issue that failed hides the older, finished one.
     const latest = repos.delegations.create({
       leadAgentId: majordomo.id,
       workerAgentId: pip.id,
       goalId: 'g',
       task: 'Plan again',
       phase: 'plan',
+      issue: ISSUE,
     });
     repos.delegations.finish(latest.id, 'failed', null);
     await expect(lead.delegate({ agent: pip.id, task: 'Build it', issue: ISSUE })).rejects.toThrow(
       /seen a plan and replied/,
+    );
+  });
+
+  it('a plan group whose other planner failed still opens the way, on the plan that came in', async () => {
+    const garden = repos.rooms.list()[0]!;
+    const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
+    const moss = await agents.create({ roomId: garden.id, name: 'Moss', engine: 'antigravity' });
+    const plan = (workerAgentId: string) =>
+      repos.delegations.create({
+        leadAgentId: majordomo.id,
+        workerAgentId,
+        goalId: 'g',
+        task: 'Plan',
+        phase: 'plan',
+        planGroup: 'grp',
+        issue: ISSUE,
+      });
+    const mine = plan(pip.id);
+    // Moss's plan is the issue's latest, and it failed.
+    const theirs = plan(moss.id);
+    repos.delegations.finish(mine.id, 'done', 'Plan A');
+    repos.delegations.finish(theirs.id, 'failed', null);
+    repos.messages.add(majordomo.id, { type: 'user', text: 'The plans are in.', from: 'Pip & Moss' });
+    repos.delegations.markReported([mine.id, theirs.id], Date.now());
+    repos.messages.add(majordomo.id, { type: 'turn_end', result: 'success' });
+    await new Promise((r) => setTimeout(r, 5));
+    await personSays('Go with Pip.');
+    await until(() =>
+      repos.messages.list(majordomo.id).some((m) => m.body.type === 'user' && m.body.text === 'Go with Pip.'),
+    );
+    await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello, issue: ISSUE })).resolves.toMatch(
+      /Delegated to Pip/,
+    );
+  });
+
+  it('an agent that planned two issues may do the first’s work once the person replied to both', async () => {
+    const other: IssueRef = { ...ISSUE, id: 'GRN-50', title: 'Other' };
+    await lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE });
+    await until(() => fromWorkers().length === 1);
+    await majordomoReplied();
+    await new Promise((r) => setTimeout(r, 5));
+    await personSays("Go with Claude's plan.");
+    const pip = worker('claude');
+    await lead.delegate({ phase: 'plan', agent: pip.id, task: 'Plan the other', issue: other });
+    await until(() => fromWorkers().length === 2);
+    await majordomoReplied();
+    await new Promise((r) => setTimeout(r, 5));
+    await personSays('That one too.');
+    // Its latest plan is on GRN-50, but GRN-42's own latest plan was answered.
+    await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello, issue: ISSUE })).resolves.toMatch(
+      /Delegated to Pip/,
+    );
+  });
+
+  it('another Claude agent in the room may do the work the person chose', async () => {
+    await lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE });
+    await until(() => fromWorkers().length === 1);
+    await majordomoReplied();
+    await new Promise((r) => setTimeout(r, 5));
+    const pip = worker('claude');
+    const fern = await agents.create({ roomId: repos.rooms.list()[0]!.id, name: 'Fern' });
+    // Not before the person has answered, from any agent.
+    await expect(lead.delegate({ agent: fern.id, task: 'Build it', issue: ISSUE })).rejects.toThrow(
+      /seen a plan and replied/,
+    );
+    await personSays("Go with Claude's plan.");
+    await expect(lead.delegate({ agent: fern.id, task: PROMPTS.hello, issue: ISSUE })).resolves.toMatch(
+      /Delegated to Fern/,
+    );
+    // Even with the planner archived.
+    await until(() =>
+      repos.delegations.list({ workerAgentId: fern.id }).every((d) => d.status !== 'running'),
+    );
+    await agents.archive(pip.id);
+    await expect(lead.delegate({ agent: fern.id, task: PROMPTS.hello, issue: ISSUE })).resolves.toMatch(
+      /Delegated to Fern/,
     );
   });
 

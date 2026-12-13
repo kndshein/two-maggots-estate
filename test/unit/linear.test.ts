@@ -1,5 +1,5 @@
 import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { LinearService, toIssue } from '../../src/core/linear/linear-service';
 import { upNextOrder, type LinearIssue } from '../../src/shared/linear';
 
@@ -141,6 +141,39 @@ describe('LinearService', () => {
       issues: [],
     });
     expect(most).toBe(1);
+  });
+
+  it("tells an issue's priority as told in the last minute, else asks Linear, else as last told", async () => {
+    const calls: string[] = [];
+    let failing = false;
+    const { svc } = withClient(async (name, args) => {
+      calls.push(name);
+      if (failing) return { isError: true, content: [{ type: 'text', text: 'Linear is down' }] };
+      if (name === 'list_issues')
+        return text({ issues: [{ id: 'ME-1', title: 'One', priority: { value: 1 } }] });
+      if (args.id === 'ME-2') return text({ id: 'ME-2', title: 'Two', priority: { value: 2 } });
+      return { isError: true, content: [{ type: 'text', text: 'Issue not found' }] };
+    });
+    await svc.roomIssues({ kind: 'project', id: 'P-1' });
+    calls.length = 0;
+    await expect(svc.priority('ME-1')).resolves.toBe(1);
+    expect(calls).toEqual([]);
+    await expect(svc.priority('ME-2')).resolves.toBe(2);
+    await expect(svc.priority('ME-2')).resolves.toBe(2);
+    expect(calls).toEqual(['get_issue']);
+    await expect(svc.priority('ME-404')).resolves.toBeNull();
+    expect(svc.knownPriority('ME-2')).toBe(2);
+    expect(svc.knownPriority('ME-404')).toBeNull();
+    // A minute on, Linear is asked again; failing, the last told stands.
+    failing = true;
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 61_000 });
+    try {
+      await expect(svc.priority('ME-2')).resolves.toBe(2);
+      expect(calls.at(-1)).toBe('get_issue');
+    } finally {
+      vi.useRealTimers();
+    }
+    await expect(service(null).priority('ME-2')).resolves.toBeNull();
   });
 
   it('keeps the sign-in when a tool fails, and ends it when Linear refuses it', async () => {
