@@ -13,6 +13,7 @@ import {
 import {
   ADJUST_STEPS,
   AWAY_STEPS,
+  PANELS,
   type Agent,
   type AskedDecision,
   type ChatMessage,
@@ -20,6 +21,7 @@ import {
   type IssueTime,
   type LongRunningWork,
   type NeedsYouItem,
+  type OwnTime,
   type PermissionContext,
   type QueuedMessage,
   type TimeAway,
@@ -136,8 +138,13 @@ export const schemas = {
   'needsYou.dismiss': z.object({ id }),
   'needsYou.answer': z.object({ id, answer: z.string().trim().min(1).max(20_000) }),
   'needsYou.reply': z.object({ id, text: z.string().trim().min(1).max(20_000) }),
-  /** Which agent's chat the person has open, and whether the window has focus. */
-  'ui.viewing': z.object({ agentId: id.nullable(), focused: z.boolean() }),
+  /** Which agent's chat the person has open, or the panel showing in its place (and whose, if a room's), and whether the window has focus. */
+  'ui.viewing': z.object({
+    agentId: id.nullable(),
+    panel: z.enum(PANELS).nullable(),
+    roomId: id.nullable(),
+    focused: z.boolean(),
+  }),
   /** The person used the window (sent at most every so often while they do). */
   'ui.activity': z.object({}),
   /** The taskbar badge: an image the renderer drew, or none. */
@@ -204,6 +211,16 @@ export const schemas = {
   'time.uncountAway': z.object({ awayId: id, issueId: id }),
   /** "Not work": stops asking about a time away. */
   'time.dismissAway': z.object({ awayId: id }),
+  /** The person's time in the app that's on no issue (ME-186). */
+  'time.own': z.object({}),
+  /** Says what an unplaced message's time was for: an issue, or a client's Business Operations (null: the person's own). */
+  'time.place': z.object({
+    messageId: id,
+    to: z.union([
+      z.object({ issueId: id }),
+      z.object({ client: z.string().trim().min(1).max(200).nullable() }),
+    ]),
+  }),
   'settings.list': z.object({}),
   /** Only the person's settings: the value is checked against the setting's own type in main. */
   'settings.set': z.object({ key: z.enum(SETTING_KEYS), value: z.unknown() }),
@@ -310,6 +327,8 @@ export interface Outputs {
   'time.countAway': void;
   'time.uncountAway': void;
   'time.dismissAway': void;
+  'time.own': OwnTime;
+  'time.place': void;
   'settings.list': Settings;
   'settings.set': void;
   'system.pickFolder': string | null;
@@ -346,8 +365,8 @@ export type AppEvent =
   | { type: 'linear-changed'; linear: LinearSignIn }
   /** A setting changed (`key`); `settings` has them all. */
   | { type: 'settings-changed'; key: SettingKey; settings: Settings }
-  /** Time kept per open issue, the UAT timer, or time away asked about, changed. */
-  | { type: 'time-changed'; issues: IssueTime[]; uat: UatRun | null; away: TimeAway[] }
+  /** Time kept per open issue, the UAT timer, time away asked about, or the person's time on no issue, changed. */
+  | { type: 'time-changed'; issues: IssueTime[]; uat: UatRun | null; away: TimeAway[]; own: OwnTime }
   /** Which agents have their terminal open. */
   | { type: 'terminals-changed'; terminals: OpenTerminal[] }
   /** The dev servers the app runs changed. */

@@ -1,5 +1,5 @@
 import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { LinearService, toIssue } from '../../src/core/linear/linear-service';
 import { upNextOrder, type LinearIssue } from '../../src/shared/linear';
 
@@ -141,6 +141,60 @@ describe('LinearService', () => {
       issues: [],
     });
     expect(most).toBe(1);
+  });
+
+  it('knows the client of a source it has listed: its initiative, or a project’s only one', async () => {
+    const { svc } = withClient(async (name) =>
+      name === 'list_initiatives'
+        ? text({ initiatives: [{ id: 'i1', name: 'Moonbeam Pickles' }] })
+        : text({
+            projects: [
+              { id: 'P-1', name: 'Q4', initiatives: [{ name: 'Moonbeam Pickles' }] },
+              {
+                id: 'P-2',
+                name: 'Shared',
+                initiatives: [{ name: 'Moonbeam Pickles' }, { name: 'Snorkelby' }],
+              },
+              { id: 'P-3', name: 'Loose' },
+            ],
+          }),
+    );
+    expect(svc.knownClient({ kind: 'initiative', id: 'i1' })).toBeNull(); // Not told yet.
+    await svc.listSources();
+    expect(svc.knownClient({ kind: 'initiative', id: 'i1' })).toBe('Moonbeam Pickles');
+    expect(svc.knownClient({ kind: 'project', id: 'P-1' })).toBe('Moonbeam Pickles');
+    expect(svc.knownClient({ kind: 'project', id: 'P-2' })).toBeNull();
+    expect(svc.knownClient({ kind: 'project', id: 'P-3' })).toBeNull();
+    expect(svc.knownClient(null)).toBeNull();
+    await svc.signOut();
+    expect(svc.knownClient({ kind: 'initiative', id: 'i1' })).toBeNull();
+  });
+
+  it('asked for a client Linear never told, asks in the background, now and then', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => void vi.useRealTimers());
+    let down = true;
+    let asked = 0;
+    const { svc } = withClient(async (name) => {
+      if (name !== 'list_initiatives') return text({ projects: [{ id: 'P-1', name: 'Loose' }] });
+      asked++;
+      if (down) return { isError: true, content: [{ type: 'text', text: 'Linear is down' }] };
+      return text({ initiatives: [{ id: 'i1', name: 'Moonbeam Pickles' }] });
+    });
+    const room = { kind: 'initiative', id: 'i1' } as const;
+    expect(svc.knownClient(room)).toBeNull();
+    await vi.waitFor(() => expect(asked).toBe(1));
+    down = false;
+    expect(svc.knownClient(room)).toBeNull();
+    expect(asked).toBe(1); // Not each time.
+    vi.setSystemTime(Date.now() + 11 * 60_000);
+    svc.knownClient(room);
+    await vi.waitFor(() => expect(svc.knownClient(room)).toBe('Moonbeam Pickles'));
+    // Told it's under no initiative: nothing more to ask.
+    vi.setSystemTime(Date.now() + 11 * 60_000);
+    expect(svc.knownClient({ kind: 'project', id: 'P-1' })).toBeNull();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(asked).toBe(2);
   });
 
   it("tells an issue's priority as told in the last minute, else asks Linear, else as last told", async () => {

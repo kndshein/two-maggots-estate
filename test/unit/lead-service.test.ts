@@ -10,8 +10,16 @@ import type { DevServerService } from '../../src/core/dev/dev-servers';
 import { LeadService, RESUME_RETRY_MS, resetsIn } from '../../src/core/lead/lead-service';
 import { DEFAULT_ENGINE_CAP } from '../../src/shared/settings';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
-import type { Agent, Decision, IssueRef, MessageBody, NeedsYouItem, Room } from '../../src/shared/models';
-import type { TimeKeeper } from '../../src/core/time/time-keeper';
+import type {
+  Agent,
+  ChatMessage,
+  Decision,
+  IssueRef,
+  MessageBody,
+  NeedsYouItem,
+  Room,
+} from '../../src/shared/models';
+import type { MessageAbout, TimeKeeper } from '../../src/core/time/time-keeper';
 import type { UsageLimit } from '../../src/core/engines/types';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
@@ -855,7 +863,7 @@ describe('LeadService (the majordomo’s tools)', () => {
     it('a server isn’t waited on: once it’s found to be one, the task ends with the answer it gave, unnudged', async () => {
       const { id, pip, session } = await start({ name: 'Pip', task: FAKE_PROMPTS.server });
       expect(repos.delegations.get(id)?.status).toBe('running');
-      session.servers.add(FAKE_SERVER.id);
+      session.servers.set(FAKE_SERVER.id, 0);
       await agents.checkServing(pip.id);
       await until(() => repos.delegations.get(id)?.status === 'done');
       expect(repos.delegations.get(id)?.resultText).toContain('The dev server is up.');
@@ -868,7 +876,7 @@ describe('LeadService (the majordomo’s tools)', () => {
 
     it('a server that stops while its task is held is still no work that ended: no nudge', async () => {
       const { id, pip, session } = await start({ name: 'Pip', task: FAKE_PROMPTS.server });
-      session.servers.add(FAKE_SERVER.id);
+      session.servers.set(FAKE_SERVER.id, 0);
       await agents.checkServing(pip.id);
       // Before the wake: it stops (or crashes) right after it's found.
       await agents.stopBackground(pip.id);
@@ -880,7 +888,7 @@ describe('LeadService (the majordomo’s tools)', () => {
 
     it('work beside a server holds the task until it ends, and only that work is passed on', async () => {
       const { id, pip, session } = await start({ name: 'Pip', task: FAKE_PROMPTS.serverAndReviewer });
-      session.servers.add(FAKE_SERVER.id);
+      session.servers.set(FAKE_SERVER.id, 0);
       await agents.checkServing(pip.id);
       await new Promise((r) => setTimeout(r, 80));
       expect(repos.delegations.get(id)?.status).toBe('running');
@@ -1117,25 +1125,23 @@ describe('LeadService (the majordomo’s tools)', () => {
     });
 
     it('closes decisions in two rooms with one message of the person’s, crediting both issues’ time', async () => {
-      const times: Array<[string, number | undefined]> = [];
+      const times: Array<[string, string[]]> = [];
       decide = make({
-        about: (issue: IssueRef, at?: number) => times.push([issue.id, at]),
+        decided: (m: ChatMessage, issues: IssueRef[]) => times.push([m.id, issues.map((i) => i.id)]),
       } as unknown as TimeKeeper);
       const footer = { id: 'ME-7', title: 'Footer', url: 'https://linear.app/x/issue/ME-7' };
       const font = { id: 'ME-8', title: 'Font', url: 'https://linear.app/x/issue/ME-8' };
       await askBoth({ garden: footer, workshop: font });
       await said('Ship the footer, and use the serif font for the workshop.');
-      const wrote = repos.messages.list(majordomo.id).at(-1)!.createdAt;
+      const theirs = repos.messages.list(majordomo.id).findLast((m) => m.body.type === 'user')!;
       const call = toolCall();
       await expect(
         run('decided', { decisionIds: ['d1', 'd2'], quote: 'Ship the footer, and use the serif font' }, call),
       ).resolves.toBe('Closed: "Ship the footer?", "Which font?".');
       expect(open).toEqual([]);
       expect(call.ids).toEqual({ roomIds: [garden.id, workshop.id] });
-      expect(times).toEqual([
-        ['ME-7', wrote],
-        ['ME-8', wrote],
-      ]);
+      // One message, so its time is shared: told once, with both.
+      expect(times).toEqual([[theirs.id, ['ME-7', 'ME-8']]]);
     });
 
     it('records steps the person approved ahead, only on an issue and only as their words or the question name them', async () => {
@@ -1283,10 +1289,28 @@ describe('LeadService (the majordomo’s tools)', () => {
             { id: workshop.id, name: 'Workshop' },
           ],
           undefined,
+          undefined,
         ],
       ]);
       await expect(run('ask_papa', { question: 'x', rooms: ['Nowhere'] })).rejects.toThrow(/Nowhere/);
       expect(asked).toHaveLength(1);
+      const issues = [{ id: 'ME-7', title: 'Footer', url: 'https://linear.app/x/issue/ME-7' }];
+      await run('ask_papa', { question: 'Now?', issues });
+      expect(asked.at(-1)?.at(-1)).toEqual(issues);
+    });
+
+    it('says what the person’s message is about: issues, clients, neither, or an earlier message', async () => {
+      const said: MessageAbout[] = [];
+      decide = make({ saysAbout: (a: MessageAbout) => said.push(a) } as unknown as TimeKeeper);
+      const footer = { id: 'ME-7', title: 'Footer', url: 'https://linear.app/x/issue/ME-7' };
+      await expect(run('about_issue', { issues: [footer], clients: ['Moonbeam Pickles'] })).resolves.toBe(
+        "Noted: the person's message is about ME-7, Moonbeam Pickles's Business Operations.",
+      );
+      await expect(run('about_issue', { none: true, message: 'm1' })).resolves.toMatch(/no issue or client/);
+      expect(said).toEqual([
+        { issues: [footer], clients: ['Moonbeam Pickles'], none: false, messageId: undefined },
+        { issues: [], clients: [], none: true, messageId: 'm1' },
+      ]);
     });
   });
 

@@ -34,6 +34,8 @@ export const LINEAR_MCP_URL = 'https://mcp.linear.app/mcp';
 const SCOPE = 'read';
 const SIGN_IN_TIMEOUT_MS = 5 * 60_000;
 const ISSUES_FRESH_MS = 60_000;
+/** How long before asking again about a room's source whose client isn't known. */
+const CLIENTS_RETRY_MS = 10 * 60_000;
 /** How long a priority lookup waits on Linear before giving up (priority: last known, else null). */
 const PRIORITY_TIMEOUT_MS = 5_000;
 /** Pages of issues per project, at most: plenty for a quarter's work. */
@@ -82,6 +84,10 @@ export class LinearService {
   /** Issues' priorities as Linear last told them (a room's issues, or get_issue), and when. */
   private priorities = new Map<string, { at: number; priority: number }>();
   private sources: LinearSourceOption[] | null = null;
+  /** Each source's client, as Linear last told it: each client is an initiative. Null: it's under none, or several. */
+  private clients = new Map<string, string | null>();
+  /** When knownClient last had to ask. */
+  private clientsAskedAt = 0;
 
   private readonly serverUrl: string;
 
@@ -117,6 +123,8 @@ export class LinearService {
     this.issues.clear();
     this.priorities.clear();
     this.sources = null;
+    this.clients.clear();
+    this.clientsAskedAt = 0;
     this.setState({ state: 'signed-out' });
   }
 
@@ -125,6 +133,13 @@ export class LinearService {
     const [initiatives, projects] = await Promise.all([
       this.paged('list_initiatives', { fields: ['id', 'name'], limit: 250 }, 'initiatives'),
       this.paged('list_projects', { fields: ['id', 'name', 'initiatives', 'status'], limit: 50 }, 'projects'),
+    ]);
+    this.clients = new Map([
+      ...initiatives.map((i) => [`initiative:${str(i.id)}`, str(i.name)] as const),
+      ...projects.map((p) => {
+        const only = Array.isArray(p.initiatives) && p.initiatives.length === 1;
+        return [`project:${str(p.id)}`, (only && names(p.initiatives)) || null] as const;
+      }),
     ]);
     this.sources = [
       ...initiatives.map((i) => ({ kind: 'initiative' as const, id: str(i.id), name: str(i.name) })),
@@ -138,6 +153,25 @@ export class LinearService {
         })),
     ].sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
     return this.sources;
+  }
+
+  /**
+   * The client a room's source is for, as Linear last told it, without
+   * waiting. Null if it hasn't told (it's asked in the background, for next
+   * time) or can't tell.
+   */
+  knownClient(source: LinearSource | null): string | null {
+    if (!source) return null;
+    const client = this.clients.get(`${source.kind}:${source.id}`);
+    if (
+      client === undefined &&
+      this.state.state === 'signed-in' &&
+      Date.now() - this.clientsAskedAt > CLIENTS_RETRY_MS
+    ) {
+      this.clientsAskedAt = Date.now();
+      this.listSources().catch(() => undefined);
+    }
+    return client ?? null;
   }
 
   /** A source's open issues: from memory if fetched in the last minute, unless `refresh`. */

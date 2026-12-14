@@ -151,7 +151,13 @@ describe('issues in flight per room', () => {
       task: 't',
       issue: issue(4),
     });
-    expect(app.repos.issueTime.open('ME-4')).toEqual({ spans: [], uatSpans: [], awaySpans: [], adjustMs: 0 });
+    expect(app.repos.issueTime.open('ME-4')).toMatchObject({
+      spans: [],
+      exactSpans: [],
+      uatSpans: [],
+      awaySpans: [],
+      adjustMs: 0,
+    });
     expect(inFlight()).toEqual(['ME-4']);
     expect(await app.time.done('ME-4', 'majordomo')).toMatch(/No time was kept/);
     expect(inFlight()).toEqual([]);
@@ -901,7 +907,7 @@ describe('issues in flight per room', () => {
       expect(app.agents.get(helper.id)).toBeDefined();
 
       // Only the helper runs it, so only its scan finds it.
-      for (const s of engine.sessions) s.servers.add(FAKE_SERVER.id);
+      for (const s of engine.sessions) s.servers.set(FAKE_SERVER.id, 0);
       await app.agents.checkServing(helper.id);
       await until(() => !app.agents.get(helper.id));
       await app.lead.cancel(delegationId(one));

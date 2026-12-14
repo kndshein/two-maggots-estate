@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentManager } from '../../src/core/agents/agent-manager';
 import { AGENT_NAMES } from '../../src/core/agents/names';
 import { fakeNameModel, madeUpName } from '../fakes/fake-names';
@@ -941,6 +941,33 @@ describe('AgentManager', () => {
     await m.shutdown();
   });
 
+  it("a queued message counts as on its way until it's in the chat, with no gap as its reply starts", async () => {
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    await m.send(lead.id, PROMPTS.long);
+    await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+    await m.send(lead.id, 'Next.');
+    const { queuedAt } = m.queued(lead.id)[0]!;
+    let released: number[] | undefined;
+    let saved: number[] | undefined;
+    hub.subscribe((e) => {
+      if (e.type === 'queue-changed') queueMicrotask(() => (released ??= m.unsavedSince()));
+      if (e.type === 'message' && e.message.body.type === 'user') saved = m.unsavedSince();
+    });
+    expect(m.unsavedSince()).toEqual([queuedAt]);
+    await m.interrupt(lead.id);
+    await until(() => saved !== undefined);
+    expect([released, saved]).toEqual([[queuedAt], []]);
+    await m.shutdown();
+  });
+
   it("keeps the person's queued words in the chat if the app closes first", async () => {
     const m = new AgentManager({
       repos,
@@ -1005,6 +1032,32 @@ describe('AgentManager', () => {
     expect(saved.role).toBe(roleForBody(saved.body));
     expect(delivered).toEqual([]);
     await m.shutdown();
+  });
+
+  it("a session that can't start frees its turn once: the next message doesn't lose its own", async () => {
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    let fail!: (err: Error) => void;
+    const starts = vi.spyOn(engine, 'start');
+    starts.mockImplementationOnce(() => new Promise((_, reject) => (fail = reject)));
+    const first = m.send(lead.id, 'One.').catch((err: Error) => err.message);
+    await until(() => starts.mock.calls.length === 1);
+    starts.mockImplementationOnce(() => new Promise(() => {})); // The second's is slow.
+    await m.send(lead.id, 'Two.');
+    await m.send(lead.id, 'Three.');
+    fail(new Error('No luck.'));
+    expect(await first).toBe('No luck.');
+    await until(() => starts.mock.calls.length === 2);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(m.queued(lead.id).map((q) => q.text)).toEqual(['Three.']);
+    expect(m.unsavedSince()).toHaveLength(2);
   });
 
   it("doesn't strand held messages when the majordomo's session can't start", async () => {
@@ -1108,7 +1161,7 @@ describe('AgentManager', () => {
       await manager.send(agent.id, prompt);
       await until(() => manager.get(agent.id)?.status === 'waiting_background');
       const session = engine.sessions.at(-1)!;
-      for (const id of servers) session.servers.add(id);
+      for (const id of servers) session.servers.set(id, 0);
       await manager.checkServing(agent.id);
       return { agent, session };
     };
@@ -1153,7 +1206,7 @@ describe('AgentManager', () => {
       await manager.send(agent.id, FAKE_PROMPTS.server);
       await until(() => manager.get(agent.id)?.status === 'waiting_background');
       const session = engine.sessions.at(-1)!;
-      session.servers.add(FAKE_SERVER.id);
+      session.servers.set(FAKE_SERVER.id, 0);
       session.servingFails = true;
       await expect(manager.checkServing(agent.id)).resolves.toBeUndefined();
       expect(manager.get(agent.id)?.status).toBe('waiting_background');
@@ -1167,7 +1220,7 @@ describe('AgentManager', () => {
       const agent = await manager.create({ roomId, name: 'Pip' });
       await manager.send(agent.id, PROMPTS.hello);
       await until(() => transcript(agent.id).some((m) => m.type === 'turn_end'));
-      engine.sessions.at(-1)!.servers.add(FAKE_SERVER.id);
+      engine.sessions.at(-1)!.servers.set(FAKE_SERVER.id, 0);
       await manager.send(agent.id, FAKE_PROMPTS.server);
       // The first check runs as the command is listed.
       await until(() => manager.isServer(agent.id, FAKE_SERVER.id));

@@ -1,13 +1,15 @@
-// How activity becomes time worked (the person's rules). Activity is spans:
-// an agent working on the issue, or the person active on it in the app (a
-// moment, start = end). Time between two bits of activity counts only when the
-// next one came within IDLE_MS; a longer gap counts nothing, so time stops at
-// the last activity. Overlapping work on one issue counts once.
+// How activity becomes time worked (the person's rules). Activity is spans: an
+// agent working on the issue, or the person on it. Time between two bits of it
+// counts only when the next one came within IDLE_MS; a longer gap counts
+// nothing, so time stops at the last activity. Overlapping work on one issue
+// counts once.
 //
-// Time away the person counted (ME-152) is the exception: it counts as exactly
-// what they said, so it joins nothing across a gap, before or after. Otherwise
-// "5m" counted after leaving would join the issue's next activity up to ten
-// minutes later and count more, minutes they may have spent on another issue.
+// The person's own time is the exception: it counts as exactly its spans, and
+// joins nothing across a gap, before or after. In the app or on the UAT timer
+// (ME-186), the gap is time they spent on something else, which counts there.
+// Time away they counted (ME-152) is what they said: otherwise "5m" counted
+// after leaving would join the issue's next activity up to ten minutes later
+// and count more.
 
 import type { DayTime } from '../../shared/models';
 import { midnight } from '../../shared/days';
@@ -21,7 +23,7 @@ export type Span = readonly [start: number, end: number];
 
 /**
  * The stretches of work: spans joined across overlaps and gaps of at most
- * IDLE_MS, together with `exact` spans (time away counted), which join nothing.
+ * IDLE_MS, together with `exact` spans (the person's own time), which join nothing.
  */
 export function stretches(spans: readonly Span[], exact: readonly Span[] = []): Span[] {
   const sorted = [...spans].sort((a, b) => a[0] - b[0]);
@@ -147,4 +149,16 @@ export function subtract(a: readonly Span[], b: readonly Span[]): Span[] {
     if (s < e0) out.push([s, e0]);
   }
   return out;
+}
+
+/** `spans` (in order, not overlapping) cut into `n` parts of the same length: the first part, then the next. */
+export function shares(spans: readonly Span[], n: number): Span[][] {
+  const each = Math.floor(lengthMs(spans) / n);
+  let rest: Span[] = [...spans];
+  return Array.from({ length: n }, (_, i) => {
+    // The last takes what rounding left over.
+    const part = i === n - 1 ? rest : firstOf(rest, each);
+    rest = subtract(rest, part);
+    return part;
+  });
 }

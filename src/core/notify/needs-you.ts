@@ -24,6 +24,7 @@ import type {
   ChatMessage,
   Decision,
   DoNotDisturb,
+  IssueRef,
   NeedsYouItem,
   NeedsYouPayload,
   Room,
@@ -258,6 +259,7 @@ export class NeedsYouService {
     options?: string[],
     rooms?: RoomTag[],
     messageId?: string,
+    issues?: IssueRef[],
   ): Promise<string> {
     const item = this.add(agentId, {
       kind: 'question',
@@ -265,6 +267,7 @@ export class NeedsYouService {
       options: options?.length ? options : undefined,
       ...(rooms?.length ? { rooms } : {}),
       ...(messageId ? { messageId } : {}),
+      ...(issues?.length ? { issues } : {}),
     });
     return new Promise((resolve) => this.answers.set(item.id, resolve));
   }

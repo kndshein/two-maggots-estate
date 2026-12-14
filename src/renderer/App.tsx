@@ -59,7 +59,8 @@ function useActivity() {
 /** Tells main what the person is looking at, and keeps the taskbar badge current. */
 function useNeedsYouSync() {
   const selectedId = useAgents((s) => s.selectedId);
-  const panelOpen = useView((s) => s.panel !== null);
+  const panel = useView((s) => s.panel);
+  const roomId = useView((s) => s.roomId);
   const count = useNeedsYou((s) => s.items.length);
   const [focused, setFocused] = useState(document.hasFocus());
 
@@ -76,9 +77,9 @@ function useNeedsYouSync() {
 
   useEffect(() => {
     void estate
-      .invoke('ui.viewing', { agentId: panelOpen ? null : selectedId, focused })
+      .invoke('ui.viewing', { agentId: panel ? null : selectedId, panel, roomId, focused })
       .catch(() => undefined);
-  }, [selectedId, panelOpen, focused]);
+  }, [selectedId, panel, roomId, focused]);
 
   useEffect(() => {
     void estate

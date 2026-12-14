@@ -18,6 +18,8 @@ import { turnFailed } from '../../shared/agent-events';
 import { chatEntries, clip, decisionQuestion } from './chat-text';
 import { NamePool, type NamePoolDeps } from './name-pool';
 import { nameStyle } from './names';
+import { Waits } from './waits';
+import type { Span } from '../time/spans';
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
 import { APP_MCP_NAME } from '../engines/claude/engine';
@@ -100,10 +102,6 @@ interface LiveAgent {
   config?: string;
 }
 
-/** When new background commands are checked for servers: they take a moment to start listening. */
-// The last for one slow to start (an install first, or a long first build).
-const SERVING_CHECKS_MS = [0, 15_000, 60_000, 5 * 60_000];
-
 export const MAJORDOMO_NAME = 'Majordomo';
 
 /** Every source of names came up empty: plain, and says it sorts itself out. */
@@ -161,8 +159,8 @@ Short, direct commands from the person (like "rename this file" or "stop the tim
 Linear and Harvest (the person's rules are in their CLAUDE.md):
 - If the goal names a Linear issue (like GRN-42), look it up with the Linear tools and pass it as issue on plan, and on delegate's plans and work. Don't invent an issue; if you can't tell which one, ask.
 - Set an issue's Linear status when a tool result or a message from the app tells you to, and to its team's completed status when it's done. Status names differ between teams (done may be called "Done" or "Completed"): look up the issue's team's statuses with list_issue_statuses and use the one of the right type.
-- The app keeps the time per issue, from the agents' work and the person's (about_issue, issue_done). When you learn an issue's PR merged, set it to its completed status and call issue_done.
-- Harvest runs one timer at a time, so time is logged afterwards. When issue_done or a message from the app gives you time to log, log one entry per line with Harvest's log_time, at the hours and on the date given, with the client and notes as the CLAUDE.md says. The project is that client's only active one (if there are several, ask with ask_papa which, suggesting the one used most recently), and the task is the one used most recently on that project. Don't start or stop timers for agents' work. Say briefly what you logged.
+- The app keeps the time per issue, from the agents' work and the person's (about_issue, issue_done). Start every reply to a message of the person's by saying what it's about with about_issue: the issues, the client when it's about a client but no issue, or none. When you learn an issue's PR merged, set it to its completed status and call issue_done.
+- Harvest runs one timer at a time, so time is logged afterwards. When issue_done or a message from the app gives you time to log, log one entry per line with Harvest's log_time, at the hours and on the date given, with the client and notes as the CLAUDE.md says. The project is that client's only active one (if there are several, ask with ask_papa which, suggesting the one used most recently), and the task is the one used most recently on that project. Business Operations time (the person's, on no issue) comes from the app once a day, per client: log each line on that client's active project (again, ask which if there are several), with the Business Operations task, a short description and no link; time for no client goes on the person's own Freelance project the same way. Don't start or stop timers for agents' work. Say briefly what you logged.
 
 Agents and rooms:
 - Use list_rooms and list_agents to see what there is.
@@ -255,6 +253,8 @@ export interface AgentManagerDeps {
   leadConfig?: () => { model?: string; effort?: EffortLevel };
   /** Making up standby names once the app's own run out (NamePool); tests set a small pool and short waits. */
   names?: Pick<NamePoolDeps, 'ask' | 'size' | 'retryMs'>;
+  /** The clock what agents wait on is timed by: the time keeper's, whose time it comes off. */
+  now?: () => number;
 }
 
 function callEach<A extends unknown[]>(listeners: Array<(...args: A) => void>, ...args: A): void {
@@ -270,8 +270,8 @@ function callEach<A extends unknown[]>(listeners: Array<(...args: A) => void>, .
 export class AgentManager {
   private live = new Map<string, LiveAgent>();
   private pending = new Map<string, PendingPermission>();
-  /** Agents with a turn under way: they count toward their engine's cap. */
-  private running = new Set<string>();
+  /** Agents with a turn under way, and its slot (takeSlot): they count toward their engine's cap. */
+  private running = new Map<string, symbol>();
   /** Agents waiting for a free slot, oldest first, with what they were sent. */
   private queue: Array<{ agentId: string; texts: string[] }> = [];
   /** Recaps for fresh sessions not started yet, taken when the old session ended. */
@@ -295,6 +295,8 @@ export class AgentManager {
     resolve: () => void;
     reject: (err: Error) => void;
   }> = [];
+  /** The person's message that has left `held` and isn't in the transcript yet. */
+  private releasing: { opts: SendOptions; queuedAt: number } | null = null;
   /** Agents whose session is open in the terminal: chat can't drive it meanwhile. */
   private inTerminal = new Set<string>();
   /** Branches being switched to, to the agent switching: held from the check until the switch is saved. */
@@ -316,19 +318,16 @@ export class AgentManager {
   private promptListeners: Array<(p: OpenPermission) => void> = [];
   private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
   private backgroundListeners: Array<(agentId: string) => void> = [];
+  private waitListeners: Array<(agentId: string, serverTime: Span[], now: number) => void> = [];
   private stoppingListeners: Array<(agentId: string, stopping: Promise<void>) => void> = [];
   private sessionErrorListeners: Array<(agentId: string, message: string) => void> = [];
+  /** The work each agent's session runs in the background and the commands holding its turn, servers told apart. */
+  private readonly waits: Waits;
   /**
-   * Per agent: the work its session runs in the background, and what of it
-   * ended since its last turn began (the engine may start a turn about that).
+   * Per agent: the background work that ended since its last turn began, as
+   * the engine summed it up (it may start a turn about that).
    */
-  private background = new Map<string, { tasks: BackgroundTask[]; ended: string[] }>();
-  /**
-   * Per agent: its background tasks found to be servers (see awaitedBackground),
-   * and the checks for them still to come. A server stays one until it ends.
-   */
-  private serving = new Map<string, Set<string>>();
-  private servingChecks = new Map<string, Array<ReturnType<typeof setTimeout>>>();
+  private ended = new Map<string, string[]>();
   /** Event pumps still running, so shutdown can wait for their last events. */
   private pumps = new Set<Promise<void>>();
   /** Names (lower case) of agents being made: not in the database until their worktree is made. */
@@ -347,7 +346,13 @@ export class AgentManager {
   private archiving = new Set<string>();
   private closing = false;
 
-  constructor(private readonly deps: AgentManagerDeps) {}
+  constructor(private readonly deps: AgentManagerDeps) {
+    this.waits = new Waits({ check: (id) => void this.checkServing(id), now: () => this.now() });
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
 
   /** Gives the majordomo its tools (from its next session on). */
   setLeadTools(tools: () => AppTool[]): void {
@@ -418,6 +423,16 @@ export class AgentManager {
   /** Calls `listener` whenever an agent's background work changes, or some of it ends. */
   onBackgroundChange(listener: (agentId: string) => void): void {
     this.backgroundListeners.push(listener);
+  }
+
+  /**
+   * Calls `listener` when what an agent waits on changes (turnDoes,
+   * backgroundWorks), or a server is found among what it waited on:
+   * `serverTime` is when it waited on nothing else since that started
+   * listening, up to `now`, which isn't work.
+   */
+  onWaitChange(listener: (agentId: string, serverTime: Span[], now: number) => void): void {
+    this.waitListeners.push(listener);
   }
 
   /**
@@ -691,7 +706,7 @@ export class AgentManager {
 
   /** What its session runs in the background now. */
   backgroundTasks(agentId: string): BackgroundTask[] {
-    return this.background.get(agentId)?.tasks ?? [];
+    return this.waits.background(agentId);
   }
 
   /**
@@ -702,35 +717,53 @@ export class AgentManager {
    * whether it can be archived or have its terminal opened all go by this.
    */
   awaitedBackground(agentId: string): BackgroundTask[] {
-    const servers = this.serving.get(agentId);
-    return this.backgroundTasks(agentId).filter((t) => !servers?.has(t.id));
+    return this.backgroundTasks(agentId).filter((t) => !this.isServer(agentId, t.id));
+  }
+
+  /**
+   * What its turn does: works, waits (only on commands, or on background work
+   * beside a server), or neither, held open by nothing but servers, which run
+   * until stopped.
+   */
+  turnDoes(agentId: string): 'works' | 'waits' | null {
+    const held = this.waits.heldBy(agentId);
+    if (!held) return 'works';
+    return held === 'commands' || this.backgroundWorks(agentId) ? 'waits' : null;
+  }
+
+  /**
+   * Whether any background work it waits on gets anywhere now. A subagent
+   * sitting on a server of its own doesn't, so that isn't time, but it's still
+   * awaited: it goes on once its command is cut off or moved to the background.
+   */
+  backgroundWorks(agentId: string): boolean {
+    return this.waits.backgroundWorks(agentId);
   }
 
   /** Whether that task of its is a server (see awaitedBackground). */
   isServer(agentId: string, taskId: string): boolean {
-    return this.serving.get(agentId)?.has(taskId) ?? false;
+    return this.waits.isServer(agentId, taskId);
   }
 
-  /**
-   * Looks for servers among its background tasks. Servers take a moment to
-   * start listening, so this runs a few times after new work starts.
-   */
+  /** Looks for servers among the commands it waits on. Runs by itself while there are any (see Waits). */
   async checkServing(agentId: string): Promise<void> {
     const live = this.live.get(agentId);
     if (!live || this.closing) return;
-    let found: Set<string>;
+    const at = this.now();
+    let found: Map<string, number>;
     try {
-      found = (await (await live.session).serving?.()) ?? new Set();
+      const session = await live.session;
+      if (!session.serving) return;
+      found = await session.serving();
     } catch {
       return; // The next check may see it.
     }
     if (this.live.get(agentId) !== live) return;
-    const listed = new Set(this.backgroundTasks(agentId).map((t) => t.id));
-    const servers = this.serving.get(agentId) ?? new Set<string>();
-    const added = [...found].filter((id) => listed.has(id) && !servers.has(id));
-    if (!added.length) return;
-    for (const id of added) servers.add(id);
-    this.serving.set(agentId, servers);
+    // One moment for all of it: what's taken off ends where the time counted does.
+    const now = this.now();
+    const serverTime = this.waits.found(agentId, found, at, now);
+    if (!serverTime) return;
+    callEach(this.waitListeners, agentId, serverTime, now);
     this.syncWaiting(agentId);
     this.emitBackground(agentId);
   }
@@ -744,23 +777,9 @@ export class AgentManager {
     if (!waits && status === 'waiting_background') this.setStatus(agentId, 'idle');
   }
 
-  /** New background commands: checked for servers now, and again as they'd have started listening. */
-  private scheduleServingChecks(agentId: string, before: BackgroundTask[], now: BackgroundTask[]): void {
-    const had = new Map(before.map((t) => [t.id, t.command]));
-    // Only commands can be servers; a task's command can come after it's listed.
-    if (!now.some((t) => t.command && !had.get(t.id))) return;
-    for (const t of this.servingChecks.get(agentId) ?? []) clearTimeout(t);
-    const timers = SERVING_CHECKS_MS.map((ms) => {
-      const t = setTimeout(() => void this.checkServing(agentId), ms);
-      t.unref?.();
-      return t;
-    });
-    this.servingChecks.set(agentId, timers);
-  }
-
   /** How the background tasks that ended since its last turn began went, as the engine summed them up. */
   endedBackground(agentId: string): string[] {
-    return this.background.get(agentId)?.ended ?? [];
+    return this.ended.get(agentId) ?? [];
   }
 
   private waitingMessage(agent: Agent, before: string): string {
@@ -1157,6 +1176,13 @@ export class AgentManager {
     }));
   }
 
+  /** When the person wrote each message that waited in the majordomo's queue and isn't in the chat yet. */
+  unsavedSince(): number[] {
+    return [...this.held.filter((h) => !h.opts.from), ...(this.releasing ? [this.releasing] : [])].map(
+      (h) => h.queuedAt,
+    );
+  }
+
   /** Takes one of the person's queued messages back (to edit it, say). Returns its text. */
   unqueue(agentId: string, id: string): string {
     if (this.deps.repos.agents.get(agentId)?.role !== 'lead')
@@ -1211,6 +1237,11 @@ export class AgentManager {
       ...(opts.queuedAt ? { queuedAt: opts.queuedAt } : {}),
       ...(!opts.from && opts.answering ? { answering: opts.answering } : {}),
     });
+    const save = () =>
+      messages.map((m) => {
+        if (this.releasing?.opts === m.opts) this.releasing = null;
+        return this.addMessage(agentId, userMsg(m));
+      });
     const texts = messages.map((m) => (m.opts.preface ? `${m.opts.preface}\n\n${m.text}` : m.text));
     if (this.inTerminal.has(agentId)) {
       throw new Error(`${agent.name} is open in the terminal. Close the terminal to chat here again.`);
@@ -1218,7 +1249,7 @@ export class AgentManager {
     const queued = this.queue.find((q) => q.agentId === agentId);
     if (queued) {
       queued.texts.push(...texts);
-      for (const m of messages) this.addMessage(agentId, userMsg(m));
+      save();
       return;
     }
     if (
@@ -1227,29 +1258,29 @@ export class AgentManager {
       this.runningCount(agent.engine) >= this.cap(agent.engine)
     ) {
       this.queue.push({ agentId, texts });
-      for (const m of messages) this.addMessage(agentId, userMsg(m));
+      save();
       this.setStatus(agentId, 'queued');
       return;
     }
     // Take the slot before starting, so two quick sends can't both squeeze under the cap.
     const steering = this.running.has(agentId);
-    this.takeSlot(agentId);
+    const slot = this.takeSlot(agentId);
     let session: AgentSession;
     try {
       session = await this.ensureSession(agent);
     } catch (err) {
-      if (!steering) this.turnDone(agentId);
+      if (!steering) this.turnDone(agentId, slot);
       throw err;
     }
     if (agent.role === 'lead' && !steering) await this.applyLeadConfig(agentId, session);
     // Saved first, so the chat shows it at once (and before anything said back).
-    const saved = messages.map((m) => this.addMessage(agentId, userMsg(m)));
+    const saved = save();
     try {
       await session.send(texts.join(TOGETHER));
     } catch (thrown) {
       const err = thrown instanceof Error ? thrown : new Error(String(thrown));
       // It never went out: its turn isn't running, so it mustn't hold a slot.
-      if (!steering) this.turnDone(agentId);
+      if (!steering) this.turnDone(agentId, slot);
       // The person's words become a note that they never went, so nothing counts them as said.
       for (const msg of saved) {
         if (msg.body.type !== 'user' || msg.body.from) continue;
@@ -1649,9 +1680,11 @@ export class AgentManager {
       text: h.text,
       opts: h.opts.from ? h.opts : { ...h.opts, queuedAt: h.queuedAt },
     }));
+    if (fromPerson) this.releasing = { opts: messages[0]!.opts, queuedAt: first.queuedAt };
     this.deliver(agent, messages).then(
       () => batch.forEach((h) => h.resolve()),
       (err: Error) => {
+        if (this.releasing?.opts === messages[0]!.opts) this.releasing = null;
         // Unless it was saved before it failed: then deliver made that its note.
         if (fromPerson && !(err as { kept?: boolean }).kept)
           this.unsent(agentId, first, `couldn't send it: ${err.message}`);
@@ -1675,7 +1708,7 @@ export class AgentManager {
   /** Turns under way for an engine. The majordomo doesn't count: it only hands out work. */
   private runningCount(engine: EngineId): number {
     let n = 0;
-    for (const id of this.running) {
+    for (const id of this.running.keys()) {
       const a = this.deps.repos.agents.get(id);
       if (a?.engine === engine && a.role !== 'lead') n++;
     }
@@ -1689,17 +1722,24 @@ export class AgentManager {
     return true;
   }
 
-  /** A turn starts: it holds one of its engine's slots until turnDone. */
-  private takeSlot(agentId: string): void {
-    if (this.running.has(agentId)) return;
-    this.running.add(agentId);
+  /** A turn starts: it holds one of its engine's slots until turnDone. Returns the slot. */
+  private takeSlot(agentId: string): symbol {
+    const held = this.running.get(agentId);
+    if (held) return held;
+    const slot = Symbol();
+    this.running.set(agentId, slot);
     // This turn hears about the background work that ended before it.
-    const bg = this.background.get(agentId);
-    if (bg?.ended.length) bg.ended = [];
+    this.ended.delete(agentId);
+    return slot;
   }
 
-  /** A turn ended: free its slot and start the next queued agent of that engine. */
-  private turnDone(agentId: string): boolean {
+  /**
+   * A turn ended: free its slot and start the next queued agent of that engine.
+   * `slot`: only if the turn still holds that one. Its session may have freed it
+   * as it ended, and the agent's next turn have started.
+   */
+  private turnDone(agentId: string, slot?: symbol): boolean {
+    if (slot && this.running.get(agentId) !== slot) return false;
     if (!this.running.delete(agentId)) return false;
     const engine = this.deps.repos.agents.get(agentId)?.engine;
     if (engine) this.drain(engine);
@@ -1715,10 +1755,9 @@ export class AgentManager {
 
   /** Its session ended: whatever it ran in the background ended with it. */
   private forgetBackground(agentId: string): void {
-    for (const t of this.servingChecks.get(agentId) ?? []) clearTimeout(t);
-    this.servingChecks.delete(agentId);
-    this.serving.delete(agentId);
-    if (!this.background.delete(agentId)) return;
+    const had = this.backgroundTasks(agentId).length > 0;
+    this.waits.forget(agentId);
+    if (!this.ended.delete(agentId) && !had) return;
     if (this.deps.repos.agents.get(agentId)?.status === 'waiting_background') this.setStatus(agentId, 'idle');
     this.emitBackground(agentId);
   }
@@ -1736,7 +1775,7 @@ export class AgentManager {
       if (!next) return;
       const agent = this.deps.repos.agents.get(next.agentId);
       if (!agent || agent.archivedAt) continue;
-      this.takeSlot(agent.id);
+      const slot = this.takeSlot(agent.id);
       // Everything sent while it waited goes as one message; the transcript already has each.
       this.ensureSession(agent)
         .then((session) => session.send(next.texts.join('\n\n')))
@@ -1749,7 +1788,7 @@ export class AgentManager {
           });
           this.setStatus(agent.id, 'error');
           // The session may have freed the slot already; either way this turn is over.
-          this.turnDone(agent.id);
+          this.turnDone(agent.id, slot);
           this.emitTurnEnd(agent.id, 'error');
         });
     }
@@ -1948,10 +1987,7 @@ export class AgentManager {
         // A call cut off with its turn gets no tool_end.
         for (const [id, s] of this.started) if (s.agentId === agentId) this.started.delete(id);
         // What still runs in the background as the turn ends, as the engine has it then.
-        if (event.background) {
-          this.scheduleServingChecks(agentId, this.backgroundTasks(agentId), event.background);
-          this.background.set(agentId, { tasks: event.background, ended: this.endedBackground(agentId) });
-        }
+        if (event.background) this.waits.update(agentId, event.background, false);
         this.cancelPermissions(agentId);
         this.addMessage(agentId, {
           type: 'turn_end',
@@ -1974,22 +2010,21 @@ export class AgentManager {
         this.note(agentId, event.text);
         break;
       case 'background': {
-        const bg = this.background.get(agentId) ?? { tasks: [], ended: [] };
-        this.scheduleServingChecks(agentId, bg.tasks, event.tasks);
-        bg.tasks = event.tasks;
-        this.background.set(agentId, bg);
-        const servers = this.serving.get(agentId);
-        if (servers) for (const id of servers) if (!event.tasks.some((t) => t.id === id)) servers.delete(id);
+        this.waits.update(agentId, event.tasks, false);
         this.syncWaiting(agentId);
+        callEach(this.waitListeners, agentId, [], this.now());
         this.emitBackground(agentId);
         break;
       }
+      case 'holding':
+        this.waits.update(agentId, event.commands, true);
+        callEach(this.waitListeners, agentId, [], this.now());
+        break;
       case 'background_done': {
-        const bg = this.background.get(agentId) ?? { tasks: [], ended: [] };
         // A server stopping isn't work it waited on ending: nothing to pick up about. It stays
         // a server until it leaves the list (which comes after), so it's never awaited meanwhile.
-        if (!this.isServer(agentId, event.taskId)) bg.ended.push(event.summary);
-        this.background.set(agentId, bg);
+        if (!this.isServer(agentId, event.taskId))
+          this.ended.set(agentId, [...this.endedBackground(agentId), event.summary]);
         this.emitBackground(agentId);
         this.hooks?.ended(agentId);
         break;

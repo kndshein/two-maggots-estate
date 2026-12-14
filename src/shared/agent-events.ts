@@ -33,12 +33,16 @@ export type AgentStatus =
   | 'error'
   | 'stopped';
 
-/** A command or subagent the session runs in the background. */
+/** A command or subagent the session runs in the background (or, as `holding`, a command its turn waits on). */
 export interface BackgroundTask {
   id: string;
   description: string;
-  /** The shell command it runs, for a background command the main session started. */
+  /** The shell command it runs, if it's one: the session's own or a subagent's. */
   command?: string;
+  /** For a command that held the turn before it was moved to the background: its id then. */
+  heldAs?: string;
+  /** For a subagent: the shell commands it waits on now, when it does nothing else. */
+  waitsOn?: BackgroundTask[];
 }
 
 /**
@@ -87,6 +91,11 @@ export type AgentEvent =
     }
   /** Everything the session runs in the background now (replaces the last list). */
   | { kind: 'background'; tasks: BackgroundTask[] }
+  /**
+   * The shell commands the turn waits on now, when it does nothing else
+   * (replaces the last list); none: it's doing something itself, or it ended.
+   */
+  | { kind: 'holding'; commands: BackgroundTask[] }
   /** A background task ended. */
   | { kind: 'background_done'; taskId: string; status: 'completed' | 'failed' | 'stopped'; summary: string }
   | { kind: 'error'; message: string }

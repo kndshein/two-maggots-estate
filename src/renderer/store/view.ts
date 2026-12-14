@@ -2,8 +2,7 @@
 // here rather than in the sidebar so the command palette can open them too.
 
 import { create } from 'zustand';
-
-export type Panel = 'needs-you' | 'time' | 'settings' | 'room';
+import type { Panel } from '../../shared/models';
 
 interface ViewState {
   /** A panel showing in place of the selected agent's chat, if any. */
