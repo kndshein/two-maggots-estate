@@ -36,7 +36,7 @@ function Bubble({ text, className }: { text: string; className: string }) {
 
 export function DecisionThread({ messages }: { messages: ChatMessage[] }) {
   const [open, setOpen] = useState(false);
-  // Every message but the newest has been answered.
+  // Only the newest may still want a reply: what came before it is drawn as dealt with.
   const replied = useMemo(() => new Set(messages.slice(0, -1).map((m) => m.id)), [messages]);
   const rows = useTranscriptMeta(messages, replied);
   const folds = messages.length > SHOWN_WHOLE;

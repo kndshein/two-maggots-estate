@@ -693,6 +693,31 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(lead.longRunningWork()).toEqual([]);
     });
 
+    it('is still work on its issue until the majordomo has read both that it was reported and that it finished', async () => {
+      const decision = {
+        id: 'd1',
+        room: { id: workshop.id, name: 'Workshop' },
+        question: 'Merge it?',
+        issue: { id: 'ME-1', title: 'Review it', url: 'https://linear.app/x/issue/ME-1' },
+      };
+      checkEveryMs = 40;
+      await agents.create({ roomId: workshop.id, name: 'Pip' });
+      await agents.send(majordomo.id, PROMPTS.long);
+      const { session } = await start({ agent: 'Pip', issue: decision.issue });
+      await until(() => agents.queued(majordomo.id).length === 1);
+      // Between the two, so they're read in turns of their own.
+      await agents.send(majordomo.id, PROMPTS.long);
+      session.finishBackground({ wake: true, reply: 'The reviewer found nothing.' });
+      await until(() => agents.queued(majordomo.id).length === 3);
+      await agents.interrupt(majordomo.id);
+      await until(() => agents.queued(majordomo.id).length === 1 && agents.isBusy(majordomo.id));
+      expect(reportsFrom('Pip')).toHaveLength(1);
+      expect(lead.workingOn(decision)).toBe(true);
+      await agents.interrupt(majordomo.id);
+      await until(() => reportsFrom('Pip').length === 2 && !agents.isBusy(majordomo.id));
+      expect(lead.workingOn(decision)).toBe(false);
+    });
+
     it('background work that ends after the turn did, with no pickup: it’s told, then the majordomo hears once', async () => {
       const { pip, session } = await reportedEarly();
       session.finishBackground({ wake: false });

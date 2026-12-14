@@ -33,6 +33,7 @@ const issue = (n: number): IssueRef => ({
 describe('what the person’s messages are about', () => {
   let dir: string;
   let app: App;
+  let engine: FakeEngine;
   let notices: Notice[];
   let lead: Agent;
   let garden: string;
@@ -45,10 +46,11 @@ describe('what the person’s messages are about', () => {
   beforeEach(async () => {
     dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'estate-message-links-')));
     notices = [];
+    engine = new FakeEngine();
     app = createApp({
       notify: (n) => notices.push(n),
       dataDir: join(dir, 'data'),
-      engines: { claude: new FakeEngine() },
+      engines: { claude: engine },
       processes: noProcesses,
       askModel: fakeNameModel().ask,
     });
@@ -714,6 +716,72 @@ describe('what the person’s messages are about', () => {
         `You: ${PROMPTS.long}`,
         'Majordomo: The links get bigger. Merge it?',
       ]);
+    });
+
+    it('doesn’t notify about a follow-up while an answer to it is still on its way', async () => {
+      await asks(['Garden', 1, MERGE]);
+      const { id } = asked(MERGE);
+      await busy();
+      await tool('tell_papa', {
+        text: 'It can go now. Merge it?',
+        room: 'Garden',
+        decision: { question: MERGE, issueId: 'ME-1', updates: id },
+      });
+      await answer(MERGE, PROMPTS.long);
+      const before = notices.length;
+      await app.agents.interrupt(lead.id);
+      await until(() => !app.agents.queued(lead.id).length && app.agents.isBusy(lead.id));
+      expect(lists()).toEqual([]);
+      expect(notices.slice(before)).toEqual([]);
+      await rests();
+      expect(lists()).toEqual([MERGE]);
+    });
+
+    it('stays away while work handed out from its answer runs, whatever else its agent is on', async () => {
+      await asks(['Garden', 1, MERGE], ['Garden', 2, COLOUR]);
+      await answer(MERGE, 'Have Moss check the links first');
+      // No issue named; Moss is on ME-2.
+      await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
+      await settledLead();
+      expect(lists()).toEqual([COLOUR]);
+      await app.agents.interrupt(moss.id);
+      await settled();
+      expect(lists()).toEqual([MERGE, COLOUR]);
+    });
+
+    it('leaves on a newer message about it when its card’s answer never went', async () => {
+      await asks(['Garden', 1, MERGE]);
+      await busy();
+      await answer(MERGE, 'Merge it');
+      await tick();
+      await app.agents.send(lead.id, PROMPTS.long);
+      const session = engine.sessions[engine.started.findIndex((o) => o.agentId === lead.id)]!;
+      const send = session.send.bind(session);
+      session.send = () => {
+        session.send = send;
+        return Promise.reject(new Error('Gone'));
+      };
+      await app.agents.interrupt(lead.id);
+      await until(() => !app.agents.queued(lead.id).length && app.agents.isBusy(lead.id));
+      expect(lists()).toEqual([MERGE]);
+      expect(asked(MERGE).unsent).toMatchObject({ text: 'Merge it' });
+      await tool('about_issue', { decisions: [asked(MERGE).id] });
+      expect(lists()).toEqual([]);
+      await rests();
+      expect(lists()).toEqual([MERGE]);
+      expect(asked(MERGE)).not.toHaveProperty('unsent');
+    });
+
+    it('leaves when the majordomo says in a later reply that the last message was about it', async () => {
+      await asks(['Garden', 1, MERGE], ['Garden', 2, COLOUR]);
+      await says('Green, I think');
+      await tool('about_issue', { decisions: [asked(MERGE).id] });
+      await replyEnds();
+      await busy();
+      expect(lists()).toEqual([MERGE, COLOUR]);
+      await tool('about_issue', { decisions: [asked(COLOUR).id] });
+      expect(lists()).toEqual([MERGE]);
+      await rests();
     });
 
     it('stays away while an agent works on its issue, and until the majordomo has read how that ended', async () => {

@@ -186,8 +186,7 @@ export class NeedsYouService {
         ...(thread.length ? { thread } : {}),
         ...(at !== undefined ? { answeredAt: at } : {}),
         ...(inHand.has(i.id) ? { inHand: true as const } : {}),
-        // Not if they've answered again since.
-        ...(lost && lostBody?.unsent && (at === undefined || at < lost.createdAt)
+        ...(lost && lostBody?.unsent
           ? { unsent: { text: lostBody.text, reason: lostBody.unsent.reason, createdAt: lost.createdAt } }
           : {}),
       };
@@ -213,7 +212,7 @@ export class NeedsYouService {
         .filter((d) => {
           if (onTheWay.has(d.id)) return true;
           const reply = replies.get(d.id);
-          if (!reply || (unsent.get(d.id)?.createdAt ?? 0) > reply.at) return false;
+          if (!reply || unsent.has(d.id)) return false;
           const done = this.doneUpTo.get(d.agentId) ?? this.linksAtStart;
           return (reply.seq > done && this.deps.agents.isBusy(d.agentId)) || (this.lead?.working(d) ?? false);
         })
@@ -588,7 +587,10 @@ export class NeedsYouService {
     // First what's open now, so a message never shows as asking something closed.
     this.publish();
     for (const id of linked) publishLinks(this.deps, agentId, id);
-    if (fresh[0]) this.ping(fresh[0]);
+    // Not about one their answer, still on its way, has put in hand again.
+    const waiting = new Set(this.waiting().map((i) => i.id));
+    const first = fresh.find((i) => waiting.has(i.id));
+    if (first) this.ping(first);
     return true;
   }
 

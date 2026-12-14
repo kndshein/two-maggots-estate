@@ -880,6 +880,18 @@ describe('database', () => {
     }
   });
 
+  it('counts a message said anew to be about a decision as linked later than everything before', () => {
+    const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
+    const ask = (question: string) =>
+      repos.needsYou.add(lead.id, { kind: 'decision', room: null, question }).id;
+    const [merge, gate] = [ask('Merge it?'), ask('Which colour?')];
+    const reply = repos.messages.add(lead.id, { type: 'user', text: 'Green' }).id;
+    repos.links.setAbout(reply, [{ decisionId: merge }]);
+    const before = repos.links.lastSeq();
+    repos.links.setAbout(reply, [{ decisionId: gate }]);
+    expect(repos.links.replies().get(gate)?.seq).toBeGreaterThan(before);
+  });
+
   it('runs a one-off data change once, recording it, and not at all if it throws', () => {
     let runs = 0;
     expect(runOnce(repos.db, 'test-change', () => void runs++)).toBe(true);

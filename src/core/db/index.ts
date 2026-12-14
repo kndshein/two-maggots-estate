@@ -2134,18 +2134,26 @@ export class MessageLinkRepo {
     return rows.map(toMessage);
   }
 
-  /** The person's latest answer to each open decision that never went (an unsent note). */
+  /**
+   * The person's latest answer from its card to each open decision that never
+   * went (an unsent note), unless they've replied to it since (see replies).
+   */
   unsentAnswers(): Map<string, ChatMessage> {
+    const replies = this.replies();
     const rows = this.db
       .prepare(
-        `SELECT m.*, l.decision_id FROM message_links l
+        `SELECT m.*, l.decision_id, l.rowid AS seq FROM message_links l
          JOIN messages m ON m.id = l.message_id
          JOIN needs_you d ON d.id = l.decision_id AND d.resolved_at IS NULL
          WHERE l.role = 'answers' AND json_extract(m.body_json, '$.unsent') IS NOT NULL
-         ORDER BY m.created_at, m.rowid`,
+         ORDER BY l.rowid`,
       )
-      .all() as Array<MessageRow & { decision_id: string }>;
-    return new Map(rows.map((r) => [r.decision_id, toMessage(r)]));
+      .all() as Array<MessageRow & { decision_id: string; seq: number }>;
+    return new Map(
+      rows
+        .filter((r) => r.seq > (replies.get(r.decision_id)?.seq ?? 0))
+        .map((r) => [r.decision_id, toMessage(r)]),
+    );
   }
 
   /** When links began to be kept: what an earlier message was about isn't known. */
