@@ -16,6 +16,7 @@ import { useNeedsYou } from './store/needs-you';
 import { useView } from './store/view';
 import { TimeView } from './TimeView';
 import { AwayBar } from './TimeAway';
+import { HoldBar } from './HoldBar';
 
 /** A red disc with the count, for the taskbar overlay. */
 function badgeImage(count: number): string | null {
@@ -183,6 +184,7 @@ export function App() {
   useActivity();
   useShortcuts();
   const collapsed = useView((s) => s.collapsed);
+  const hold = useAppState((s) => s.hold);
 
   return (
     <div className={collapsed ? 'app collapsed' : 'app'}>
@@ -190,7 +192,8 @@ export function App() {
       <main className="main">
         <Main />
       </main>
-      <AwayBar />
+      {/* Nothing can be counted on hold, so the time-away bar gives way. */}
+      {hold ? <HoldBar hold={hold} /> : <AwayBar />}
       <StatusBar />
       <Toast />
       <CommandPalette />

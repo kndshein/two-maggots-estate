@@ -56,6 +56,11 @@ const migrations = import.meta.glob('./migrations/*.sql', {
   eager: true,
 }) as Record<string, string>;
 
+/** Opens a database to look at only, as whichever version of the app left it. */
+export function openToRead(file: string): Db {
+  return new Database(file, { readonly: true });
+}
+
 /** Opens (or creates) the app database and brings its schema up to date. */
 export function openDatabase(file: string): Db {
   const db = new Database(file);

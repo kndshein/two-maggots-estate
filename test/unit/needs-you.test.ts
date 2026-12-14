@@ -24,6 +24,13 @@ async function until(pred: () => boolean, ms = 2000): Promise<void> {
   }
 }
 
+/** Made and started, as on the app's own data folder (app.ts). */
+function startNeedsYou(deps: ConstructorParameters<typeof NeedsYouService>[0]): NeedsYouService {
+  const made = new NeedsYouService(deps);
+  made.start();
+  return made;
+}
+
 const at = (hh: number, mm = 0) => new Date(2026, 11, 3, hh, mm);
 
 describe('do-not-disturb hours', () => {
@@ -73,7 +80,7 @@ describe('NeedsYouService', () => {
     });
     notices = [];
     now = at(12);
-    needsYou = new NeedsYouService({
+    needsYou = startNeedsYou({
       repos,
       hub,
       agents,
@@ -634,7 +641,7 @@ describe('NeedsYouService', () => {
     it('turns an open Plans ready item from before into a decision about no room', () => {
       const lead = agents.ensureLead();
       const old = repos.needsYou.add(lead.id, { kind: 'plans', task: 'Add a footer' } as never);
-      const again = new NeedsYouService({
+      const again = startNeedsYou({
         repos,
         hub,
         agents,
@@ -947,7 +954,7 @@ describe('NeedsYouService', () => {
       questions,
     });
     repos.needsYou.add(pip.id, { kind: 'done', summary: 'Did it.' });
-    const after = new NeedsYouService({
+    const after = startNeedsYou({
       repos,
       hub,
       agents,

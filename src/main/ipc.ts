@@ -1,7 +1,7 @@
 // IPC wiring: one invoke channel, every input validated with zod before it
 // reaches core. Errors come back as readable messages, never stack traces.
 
-import { BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { app as electron, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { INVOKE_CHANNEL } from '../shared/channels';
 import { schemas, type Channel, type IpcResult, type Outputs } from '../shared/ipc';
 import type { EngineId, PermissionMode } from '../shared/agent-events';
@@ -12,6 +12,8 @@ import { setBadge } from './notifier';
 import { checkForUpdate, restartToUpdate, updateStatus } from './updates';
 import { editorsFound, openInEditor, openInExplorer } from './open-room';
 import type { App } from './app';
+import { useAsOwn } from './data-folder';
+import { throughHold } from './hold';
 
 // The app has one window.
 const appWindow = () => BrowserWindow.getAllWindows()[0];
@@ -33,6 +35,15 @@ function handlers(app: App): Handlers {
   const publishRooms = () => hub.publish({ type: 'rooms-changed', rooms: rooms.list() });
 
   const h = {
+    'hold.status': () => app.hold,
+    'hold.use': () => {
+      if (!app.hold?.canUse) throw new Error('This data folder can’t be made your real one here.');
+      useAsOwn(repos, app.dataDir);
+      // Into a waiting update at once, if there's one. Either way, closing first as any quit does.
+      if (updateStatus().state === 'ready') return restartToUpdate();
+      electron.relaunch();
+      electron.quit();
+    },
     'rooms.list': () => rooms.list(),
     'rooms.create': (input: {
       kind: 'repo' | 'workspace';
@@ -274,7 +285,7 @@ export function registerIpc(app: App): void {
         };
       }
       try {
-        const value = await (table[c] as (i: unknown) => unknown)(parsed.data);
+        const value = await throughHold(app, c, () => (table[c] as (i: unknown) => unknown)(parsed.data));
         return { ok: true, value };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };

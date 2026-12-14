@@ -2,9 +2,11 @@ import { create } from 'zustand';
 import type { EngineLogin, OpenTerminal, UpdateStatus } from '../../shared/ipc';
 import type { LinearSignIn } from '../../shared/linear';
 import type { DevServerInfo } from '../../shared/dev-servers';
-import type { IssueTime, LongRunningWork, OwnTime, TimeAway, UatRun } from '../../shared/models';
+import type { Hold, IssueTime, LongRunningWork, OwnTime, TimeAway, UatRun } from '../../shared/models';
 
 interface AppState {
+  /** Why the data folder is on hold; null when it isn't (or until main says). */
+  hold: Hold | null;
   logins: EngineLogin[];
   /** Time kept per issue not yet logged. */
   issueTimes: IssueTime[];
@@ -28,6 +30,7 @@ interface AppState {
   linear: LinearSignIn | null;
   /** Last error to show in the toast, if any. */
   error: string | null;
+  setHold(hold: Hold | null): void;
   setLogins(logins: EngineLogin[]): void;
   setIssueTimes(issueTimes: IssueTime[]): void;
   setUat(uat: UatRun | null): void;
@@ -43,6 +46,7 @@ interface AppState {
 }
 
 export const useAppState = create<AppState>((set) => ({
+  hold: null,
   logins: [],
   issueTimes: [],
   uat: null,
@@ -55,6 +59,7 @@ export const useAppState = create<AppState>((set) => ({
   restarting: false,
   linear: null,
   error: null,
+  setHold: (hold) => set({ hold }),
   setLogins: (logins) => set({ logins }),
   setIssueTimes: (issueTimes) => set({ issueTimes }),
   setUat: (uat) => set({ uat }),

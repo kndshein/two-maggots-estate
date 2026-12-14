@@ -92,9 +92,10 @@ export class TimeKeeper {
   /** Issues it's been sent a report on: its next reply is about them. */
   private leadNext = new Set<string>();
   private leadInTurn = false;
-  private unsubscribe: () => void;
-  private saver: ReturnType<typeof setInterval>;
+  private unsubscribe: (() => void) | undefined;
+  private saver: ReturnType<typeof setInterval> | undefined;
 
+  /** Reads only: nothing is changed, watched or timed until start(). */
   constructor(
     private readonly deps: {
       repos: Repos;
@@ -121,18 +122,7 @@ export class TimeKeeper {
         return (roomId && deps.clientOf?.(roomId)) || null;
       },
     });
-    // Messages whose reply a crash cut off.
-    this.person.settleLeft((id) => {
-      const m = deps.repos.messages.get(id);
-      const issue = m && this.answeredIssue(m);
-      return issue ? [issue.id] : [];
-    });
-    this.unsubscribe = deps.hub.subscribe((e) => {
-      if (e.type === 'agent-event' && e.event.kind === 'status') this.status(e.agentId, e.event.status);
-      if (e.type !== 'message') return;
-      if (e.message.body.type === 'user' && !e.message.body.from) this.wrote(e.message);
-      else if (e.message.body.type === 'note' && e.message.body.unsent) this.person.unsent(e.message.id);
-    });
+    // Here, not in start(): what listens for a turn's end hears it in the order the services are made.
     deps.agents.onTurnEnd((agentId) => {
       if (deps.agents.get(agentId)?.role !== 'lead') return;
       this.leadInTurn = false;
@@ -151,9 +141,27 @@ export class TimeKeeper {
       if (status) this.status(agentId, status, now);
       if (serverTime.length) this.publish();
     });
+  }
+
+  /** Settles what the last run left, then keeps the time. Not on a folder on hold (app.ts). */
+  start(): void {
+    const { repos, hub } = this.deps;
+    // Messages whose reply a crash cut off.
+    this.person.settleLeft((id) => {
+      const m = repos.messages.get(id);
+      const issue = m && this.answeredIssue(m);
+      return issue ? [issue.id] : [];
+    });
+    this.unsubscribe = hub.subscribe((e) => {
+      if (e.type === 'agent-event' && e.event.kind === 'status') this.status(e.agentId, e.event.status);
+      if (e.type !== 'message') return;
+      if (e.message.body.type === 'user' && !e.message.body.from) this.wrote(e.message);
+      else if (e.message.body.type === 'note' && e.message.body.unsent) this.person.unsent(e.message.id);
+    });
     // A timer left from a crash: its time is saved up to when it was last seen running.
-    const left = deps.repos.issueTime.uatTimer();
-    if (left) deps.repos.issueTime.stopUat(left.lastSeenAt);
+    const left = repos.issueTime.uatTimer();
+    if (left) repos.issueTime.stopUat(left.lastSeenAt);
+    this.settleAways();
     this.saver = setInterval(() => this.save(), SAVE_EVERY_MS);
     this.saver.unref?.();
   }
@@ -486,24 +494,40 @@ export class TimeKeeper {
 
   /**
    * Time away still asked about, oldest first, and what each issue can count of
-   * it. One the person counted, with nothing left to count or undo, is answered
-   * here, so it can't come back later unasked (say, all of it counted, then
-   * logged). One they never counted any of isn't shown while no issue can take
-   * it, but stays open, as an issue may yet open that can.
+   * it. One with nothing left to count or undo isn't shown. Reads only, as the
+   * window asks for it on a folder on hold too: `settleAways` answers those.
    */
   aways(): TimeAway[] {
+    return this.openAways().shown;
+  }
+
+  /**
+   * Answers each time away the person counted that has nothing left to count or
+   * undo, so it can't come back later unasked (say, all of it counted, then
+   * logged). One they never counted any of stays open, as an issue may yet open
+   * that can take it. Returns the ones still asked about.
+   */
+  private settleAways(): TimeAway[] {
+    const { shown, over } = this.openAways();
+    for (const id of over) this.deps.repos.issueTime.answerAway(id, this.now());
+    return shown;
+  }
+
+  private openAways(): { shown: TimeAway[]; over: string[] } {
     const { issueTime } = this.deps.repos;
     const now = this.now();
-    return issueTime.openAways().flatMap((a) => {
+    const over: string[] = [];
+    const shown = issueTime.openAways().flatMap((a) => {
       const { leftMs, offers } = this.assess(a, now);
       // Nothing left to count. Time counted and not logged keeps it shown (falls through), so
       // the person can still undo until they say they're done with it.
       if (leftMs < AWAY_MIN_MS && !offers.some((o) => o.countedMs > 0)) {
-        if (issueTime.awayCountedIn(a.startAt, a.endAt)) issueTime.answerAway(a.id, now);
+        if (issueTime.awayCountedIn(a.startAt, a.endAt)) over.push(a.id);
         return [];
       }
       return [{ id: a.id, startAt: a.startAt, endAt: a.endAt, countEndAt: countEnd(a), leftMs, offers }];
     });
+    return { shown, over };
   }
 
   /**
@@ -836,7 +860,7 @@ export class TimeKeeper {
     this.save();
     this.endUat(this.now());
     this.working.clear();
-    this.unsubscribe();
+    this.unsubscribe?.();
   }
 
   /**
@@ -951,7 +975,7 @@ export class TimeKeeper {
       type: 'time-changed',
       issues: this.list(),
       uat: this.uat(),
-      away: this.aways(),
+      away: this.settleAways(),
       own: this.own(),
     });
   }

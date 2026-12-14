@@ -263,6 +263,8 @@ describe('database', () => {
     old.close();
     const app = createApp({
       dataDir: dir,
+      // As the installed app finds it on its first start after an update from before folder marks.
+      folder: { installed: true, usual: dir },
       engines: { claude: new FakeEngine() },
       processes: noProcesses,
       askModel: fakeNameModel().ask,
@@ -333,6 +335,8 @@ describe('database', () => {
     old.close();
     const app = createApp({
       dataDir: dir,
+      // As the installed app finds it on its first start after an update from before folder marks.
+      folder: { installed: true, usual: dir },
       engines: { claude: new FakeEngine() },
       processes: noProcesses,
       askModel: fakeNameModel().ask,

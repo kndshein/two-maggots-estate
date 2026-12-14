@@ -459,6 +459,19 @@ export interface Delegation {
   resumeAt: number | null;
 }
 
+/**
+ * Why the data folder is on hold (ME-166): everything can be read, nothing runs
+ * or changes. `copy`: it belongs to another folder, or doesn't say and may be a
+ * copy. `sample`: made-up data.
+ */
+export interface Hold {
+  why: 'copy' | 'sample';
+  /** The person may say it's their real data now: copies, in the installed app. */
+  canUse: boolean;
+  /** The folder it was copied from, if it says. */
+  from: string | null;
+}
+
 /** What a Needs-you item is about. */
 export type NeedsYouPayload =
   | ({ kind: 'permission' } & ShownPermission)
