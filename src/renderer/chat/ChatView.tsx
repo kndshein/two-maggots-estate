@@ -1,13 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type {
-  Agent,
-  ChatMessage,
-  Decision,
-  IssueRef,
-  NeedsYouItem,
-  QueuedMessage,
-  Room,
-} from '../../shared/models';
+import type { Agent, ChatMessage, Decision, IssueRef, QueuedMessage, Room } from '../../shared/models';
 import { APP_SENDER } from '../../shared/models';
 import { useTimeNow } from '../issue-time';
 import { useAgents } from '../store/agents';
@@ -243,6 +235,7 @@ export function ChatView({ agent }: { agent: Agent }) {
   const streaming = useChat((s) => s.streaming[agent.id] ?? '');
   const permissions = useChat((s) => s.permissions[agent.id]);
   const allWaiting = useNeedsYou((s) => s.items);
+  const openDecisions = useNeedsYou((s) => s.openDecisions);
   const questions = allWaiting.flatMap((i) => (i.agentId === agent.id && i.kind === 'question' ? [i] : []));
   const rooms = useRooms((s) => s.rooms);
   const room = rooms.find((r) => r.id === agent.roomId);
@@ -280,9 +273,8 @@ export function ChatView({ agent }: { agent: Agent }) {
   }, [roomMessages]);
   const asking = useMemo(() => {
     const by = new Map<string, Array<string | null>>();
-    // An answered decision waits on the majordomo now, so its message no longer asks.
     for (const i of allWaiting)
-      if (i.kind === 'decision' && i.agentId === agent.id && i.messageId && !i.answeredAt)
+      if (i.kind === 'decision' && i.agentId === agent.id && i.messageId)
         by.set(i.messageId, [...(by.get(i.messageId) ?? []), i.room?.id ?? null]);
     return by;
   }, [allWaiting, agent.id]);
@@ -302,11 +294,6 @@ export function ChatView({ agent }: { agent: Agent }) {
     () => [...answersOf.values(), ...queued.flatMap((q) => (q.answering ? [q.answering] : []))],
     [answersOf, queued],
   );
-  const openDecisions = useMemo(() => {
-    const open = new Map<string, NeedsYouItem & { kind: 'decision' }>();
-    for (const i of allWaiting) if (i.kind === 'decision') open.set(i.id, i);
-    return open;
-  }, [allWaiting]);
   const asked = useNeedsYou((s) => s.asked);
   const lookUp = useNeedsYou((s) => s.lookUp);
   const answering = useMemo(() => {
@@ -320,15 +307,14 @@ export function ChatView({ agent }: { agent: Agent }) {
   useEffect(() => {
     lookUp(answered.filter((id) => !openDecisions.has(id)));
   }, [answered, openDecisions, lookUp]);
-  const replied = useMemo(
-    () =>
-      !isLead
-        ? repliedInWorkersChat(messages)
-        : links
-          ? repliedInMajordomosChat(messages, links, openDecisions)
-          : NONE_REPLIED,
-    [isLead, messages, links, openDecisions],
-  );
+  const replied = useMemo(() => {
+    if (!isLead) return repliedInWorkersChat(messages);
+    if (!links) return NONE_REPLIED;
+    const said = repliedInMajordomosChat(messages, links, openDecisions);
+    // A decision back in Needs-you waits on them again, though they replied: marked, so not greyed.
+    for (const id of asking.keys()) said.delete(id);
+    return said;
+  }, [isLead, messages, links, openDecisions, asking]);
   const rows = useTranscriptMeta(messages, replied);
   const focus = useView((s) => (isLead ? s.focusMessage : null));
   const loaded = useChat((s) => Boolean(s.loaded[agent.id]));

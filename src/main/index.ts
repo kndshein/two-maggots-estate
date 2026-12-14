@@ -88,7 +88,7 @@ function run(): void {
     if (win.isMinimized()) win.restore();
     win.show();
     win.focus();
-    if (core && core.needsYou.list().length > 0) core.hub.publish({ type: 'show-needs-you' });
+    if (core && core.needsYou.waiting().length > 0) core.hub.publish({ type: 'show-needs-you' });
   });
 
   app.whenReady().then(() => {

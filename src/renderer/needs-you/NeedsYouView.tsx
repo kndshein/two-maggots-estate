@@ -1,7 +1,7 @@
 // The Needs-you panel: everything waiting on the person, in a box per room, oldest first.
 // Permission prompts here work the same as in chat.
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { agentWorktrees, type Agent, type NeedsYouItem } from '../../shared/models';
 import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
@@ -10,7 +10,7 @@ import { archiveAgent } from '../chat/agent-actions';
 import { estate } from '../estate';
 import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
-import { awaitsMajordomo, useNeedsYou } from '../store/needs-you';
+import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { useView } from '../store/view';
 import { decisionDraftKey, useDrafts } from '../store/drafts';
@@ -18,7 +18,8 @@ import { summaryLine } from '../chat/report';
 import { saveSetting, useSettings } from '../store/settings';
 import { showInChat } from '../rooms/RoomMessage';
 import { NamePill } from '../rooms/AgentPill';
-import { groupByRoom, groupRoom, needsYouOrder } from './grouping';
+import { DecisionThread } from './DecisionThread';
+import { groupByRoom, groupRoom } from './grouping';
 import { crewAgents } from './crew';
 import { sendKey } from '../chat/composer-keys';
 
@@ -107,33 +108,21 @@ function CrewCard({ item }: { item: Extract<NeedsYouItem, { kind: 'crew' }> }) {
   );
 }
 
-/** How tall the majordomo's message shows on a decision before it folds, in px (as in the CSS). */
-const FOLD_PX = 260;
-
 /** Unsent answers (by their note's time) put back in their box already this run, so clearing one keeps it clear. */
 const restored = new Set<string>();
 
 const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
 /**
- * The majordomo's message asking, folded when long, and a box to answer it
- * here: the answer goes to the majordomo as the person's own message, and the
- * decision stays until the majordomo closes it. Half-typed answers are kept
- * per decision, like the chat's drafts.
+ * What was said about the decision, and a box to answer it here: the answer goes
+ * to the majordomo as the person's own message, and the card leaves until it's
+ * needed again. Half-typed answers are kept per decision, like the chat's drafts.
  */
 function DecisionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'decision' }> }) {
   const key = decisionDraftKey(item.id);
   const draft = useDrafts((s) => s.drafts[key] ?? '');
   const setDraft = useDrafts((s) => s.setDraft);
   const [sending, setSending] = useState(false);
-  const [unfolded, setUnfolded] = useState(false);
-  const [long, setLong] = useState(false);
-  const message = useRef<HTMLDivElement>(null);
-  const text = item.message?.text;
-  useLayoutEffect(() => {
-    const el = message.current;
-    setLong(Boolean(el && el.scrollHeight > FOLD_PX + 1));
-  }, [text]);
   // An answer that never went goes back in the box, unless something's typed there.
   const unsent = item.unsent;
   useEffect(() => {
@@ -160,18 +149,7 @@ function DecisionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'decision'
   return (
     <div className="ny-body">
       <p className="ny-question">{item.question}</p>
-      {text && (
-        <>
-          <div ref={message} className={`ny-message msg msg-assistant ${long && !unfolded ? 'folded' : ''}`}>
-            <Markdown text={text} />
-          </div>
-          {long && (
-            <button className="link" onClick={() => setUnfolded((u) => !u)}>
-              {unfolded ? 'Show less' : 'Show full message'}
-            </button>
-          )}
-        </>
-      )}
+      {item.thread?.length ? <DecisionThread messages={item.thread} /> : null}
       <div className="ny-reply">
         <textarea
           value={draft}
@@ -194,7 +172,7 @@ function DecisionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'decision'
         {unsent
           ? `Your last answer wasn't sent (${unsent.reason}).${draft.includes(unsent.text) ? " It's back in the box to send again." : ` It was: “${summaryLine(unsent.text)}”`}`
           : item.answeredAt
-            ? `You answered at ${clock(item.answeredAt)}. It stays here until the majordomo closes it.`
+            ? 'You answered this, but it’s still open and nobody is working on it.'
             : 'Or reply in the majordomo’s chat.'}
       </p>
     </div>
@@ -213,10 +191,8 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
   const room = useRooms((s) => s.rooms.find((r) => r.id === roomId));
   const select = useAgents((s) => s.select);
   const name = agent?.name ?? 'An agent';
-  // Greyed once answered, while it waits on the majordomo to close it.
-  const answered = awaitsMajordomo(item);
   return (
-    <li className={`ny-item ny-${item.kind}${answered ? ' answered' : ''}`}>
+    <li className={`ny-item ny-${item.kind}`}>
       <div className="ny-head">
         {agent ? <NamePill agent={agent} /> : <strong>{name}</strong>}
         {room && <span className="ny-room">{room.name}</span>}
@@ -274,7 +250,7 @@ async function timeUat(needsYouId: string): Promise<void> {
 }
 
 export function NeedsYouView() {
-  const items = needsYouOrder(useNeedsYou((s) => s.items));
+  const items = useNeedsYou((s) => s.items);
   return (
     <section className="needs-you">
       <header className="chat-header">

@@ -4,11 +4,11 @@
 // its acronym, and settings.
 
 import type { ReactNode } from 'react';
-import type { Room } from '../../shared/models';
+import { waitsIn, type Room } from '../../shared/models';
 import { Icon } from '../icons';
 import { onRoomCard, useAgents } from '../store/agents';
 import { useChat } from '../store/chat';
-import { agentNeedsYou, useNeedsYou, waitsOnPerson } from '../store/needs-you';
+import { agentNeedsYou, useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { useView } from '../store/view';
 import { acronyms } from './acronyms';
@@ -117,7 +117,7 @@ function Strip() {
   const showRoom = useView((s) => s.showRoom);
   const panel = useView((s) => s.panel);
   const openRoom = useView((s) => (s.panel === 'room' ? s.roomId : null));
-  const waits = new Set(items.flatMap(waitsOnPerson));
+  const waits = new Set(items.flatMap(waitsIn));
   const short = acronyms(rooms);
   const count = items.length;
   return (

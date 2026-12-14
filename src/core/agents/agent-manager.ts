@@ -174,7 +174,13 @@ Agents and rooms:
 - Coordinate rather than doing repo work yourself: for a question about a room's code that isn't about a plan (step 3), ask an agent there (delegate, phase: 'ask') rather than reading or searching it yourself. Your own folder is only a scratch space.
 - If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa (with the rooms it's about): it notifies the person and waits for their answer.
 - Messages about a room: tell the person each room's news (a report on its work, plans compared, a question about it) with tell_papa, one call per room, never several rooms in one. It shows in your chat as your own message, labelled with its room, and is the latest message on the room's page. Don't repeat it in your reply. What's about no room (Harvest, a general question) goes in your reply as usual.
-- Decisions: when a message of yours leaves a decision to the person (a question at the end of a report, options, an approval), give its tell_papa call the decision, so it's listed in Needs-you, where the person can answer it, and its room shows it waits on them. One about no room goes in a tell_papa call without a room. Plans you compare and queued work the app asks about are marked already: give those no decision. The person answers however they like. In chat (or an ask_papa answer), one message may settle several open decisions, across rooms, part of one, or none: work out which open decisions it settles (list_decisions shows them), close each with decided, quoting their words (one quote can close several), and leave the rest open. Never take one message as answering exactly one decision. Then send each agent only the part about its own issue: one whose decision the person didn't make gets nothing from it, and stays waiting. An answer from a Needs-you card comes as their message, with the app's note of the decision it answers before it: it answers that card's decision only, so read it as that and don't use it to close any other. A decision stays one card: to ask it again (once an agent has answered their question about it, say), give its id as updates; a second, different question on the same issue is separate. Handing out more work on an issue doesn't close its decisions: only decided does, or the issue being done, released or dropped from the queue. A plan's decision closes once you hand out the work they chose on its issue (close one with no issue with decided), and a planner's answer to a follow-up question updates it. The app's queued-work asks close once the work starts or is dropped, or the room fills.`;
+- Decisions: when a message of yours leaves a decision to the person (a question at the end of a report, options, an approval), give its tell_papa call the decision, so it's listed in Needs-you, where the person can answer it, and its room shows it waits on them. One about no room goes in a tell_papa call without a room. Plans you compare and queued work the app asks about are marked already: give those no decision. The person answers however they like. In chat (or an ask_papa answer), one message may settle several open decisions, across rooms, part of one, or none: work out which open decisions it settles (list_decisions shows them), close each with decided, quoting their words (one quote can close several), and leave the rest open. Never take one message as answering exactly one decision. Then send each agent only the part about its own issue: one whose decision the person didn't make gets nothing from it, and stays waiting. An answer from a Needs-you card comes as their message, with the app's note of the decision it answers before it: it answers that card's decision only, so read it as that and don't use it to close any other. A decision stays one card: to ask it again (once an agent has answered their question about it, say), give its id as updates; a second, different question on the same issue is separate. Handing out more work on an issue doesn't close its decisions: only decided does, or the issue being done, released or dropped from the queue. Once the person answers one, it leaves Needs-you while you or an agent in its room are on it (a task you handed out on its issue, or from their answer), and comes back with the whole exchange when that stops with it still open. So don't end your reply to an answer with the decision simply left: close it with decided, hand out what it needs, or reply to them with tell_papa giving its id as updates (an answer to their question, what's still missing), which shows on its card under their words. A plan's decision closes once you hand out the work they chose on its issue (close one with no issue with decided), and a planner's answer to a follow-up question updates it. The app's queued-work asks close once the work starts or is dropped, or the room fills.`;
+
+/** An answer to a decision (a Needs-you item's id) that isn't in the transcript yet, and when the person wrote it. */
+export interface AnswerOnTheWay {
+  decisionId: string;
+  at: number;
+}
 
 export interface SendOptions {
   /** Who sent it when it isn't the person (the majordomo, a worker reporting, the app). */
@@ -298,6 +304,8 @@ export class AgentManager {
   }> = [];
   /** The person's message that has left `held` and isn't in the transcript yet. */
   private releasing: { opts: SendOptions; queuedAt: number } | null = null;
+  /** The person's answers to decisions being delivered, until they're in the transcript (see answersOnTheWay). */
+  private delivering = new Set<AnswerOnTheWay>();
   /** Agents whose session is open in the terminal: chat can't drive it meanwhile. */
   private inTerminal = new Set<string>();
   /** Branches being switched to, to the agent switching: held from the check until the switch is saved. */
@@ -1184,6 +1192,21 @@ export class AgentManager {
     );
   }
 
+  /**
+   * The person's answers to decisions that aren't in the transcript yet, however
+   * far they've got: queued, leaving the queue, or waiting on the session. One
+   * may be listed twice as it moves from one to the next, and never drops out
+   * before it's saved or has failed.
+   */
+  answersOnTheWay(): AnswerOnTheWay[] {
+    return [
+      ...[...this.held, ...(this.releasing ? [this.releasing] : [])].flatMap(({ opts, queuedAt }) =>
+        !opts.from && opts.answering ? [{ decisionId: opts.answering, at: queuedAt }] : [],
+      ),
+      ...this.delivering,
+    ];
+  }
+
   /** Takes one of the person's queued messages back (to edit it, say). Returns its text. */
   unqueue(agentId: string, id: string): string {
     if (this.deps.repos.agents.get(agentId)?.role !== 'lead')
@@ -1211,6 +1234,24 @@ export class AgentManager {
    * Each still goes in the transcript as its own message.
    */
   private async deliver(agent: Agent, messages: Array<{ text: string; opts: SendOptions }>): Promise<void> {
+    const answers = messages.flatMap(({ opts }) =>
+      !opts.from && opts.answering ? [{ decisionId: opts.answering, at: opts.queuedAt ?? Date.now() }] : [],
+    );
+    const landed = () => answers.forEach((a) => this.delivering.delete(a));
+    for (const a of answers) this.delivering.add(a);
+    try {
+      await this.deliverNow(agent, messages, landed);
+    } finally {
+      landed();
+    }
+  }
+
+  /** deliver, calling `saving` just before the messages go in the transcript. */
+  private async deliverNow(
+    agent: Agent,
+    messages: Array<{ text: string; opts: SendOptions }>,
+    saving: () => void,
+  ): Promise<void> {
     const agentId = agent.id;
     const resetting = this.resets.get(agentId);
     if (resetting) {
@@ -1237,11 +1278,13 @@ export class AgentManager {
       ...(opts.from && opts.fromRoomIds?.length ? { fromRoomIds: opts.fromRoomIds } : {}),
       ...(opts.queuedAt ? { queuedAt: opts.queuedAt } : {}),
     });
-    const save = () =>
-      messages.map((m) => {
+    const save = () => {
+      saving();
+      return messages.map((m) => {
         if (this.releasing?.opts === m.opts) this.releasing = null;
         return this.addMessage(agentId, userMsg(m), m.opts.from ? undefined : m.opts.answering);
       });
+    };
     const texts = messages.map((m) => (m.opts.preface ? `${m.opts.preface}\n\n${m.text}` : m.text));
     if (this.inTerminal.has(agentId)) {
       throw new Error(`${agent.name} is open in the terminal. Close the terminal to chat here again.`);
@@ -1663,8 +1706,17 @@ export class AgentManager {
     const fromPerson = !first.opts.from;
     const end = fromPerson ? 1 : this.held.findIndex((h) => !h.opts.from);
     const batch = this.held.splice(0, end < 0 ? this.held.length : end);
+    // The person's queued message carries when they wrote it: a plan only counts as
+    // chosen by a message written after its comparison was shown.
+    const messages = batch.map((h) => ({
+      text: h.text,
+      opts: h.opts.from ? h.opts : { ...h.opts, queuedAt: h.queuedAt },
+    }));
+    // Before the queue says it's gone: it's still on its way.
+    if (fromPerson) this.releasing = { opts: messages[0]!.opts, queuedAt: first.queuedAt };
     this.publishQueue(agentId);
     if (this.closing) {
+      if (fromPerson) this.releasing = null;
       for (const h of batch) h.reject(new Error('Two Maggots Estate is closing.'));
       return this.releaseHeld(agentId);
     }
@@ -1672,16 +1724,10 @@ export class AgentManager {
     try {
       agent = this.requireAgent(agentId);
     } catch (err) {
+      if (fromPerson) this.releasing = null;
       for (const h of batch) h.reject(err as Error);
       return;
     }
-    // The person's queued message carries when they wrote it: a plan only counts as
-    // chosen by a message written after its comparison was shown.
-    const messages = batch.map((h) => ({
-      text: h.text,
-      opts: h.opts.from ? h.opts : { ...h.opts, queuedAt: h.queuedAt },
-    }));
-    if (fromPerson) this.releasing = { opts: messages[0]!.opts, queuedAt: first.queuedAt };
     this.deliver(agent, messages).then(
       () => batch.forEach((h) => h.resolve()),
       (err: Error) => {

@@ -530,15 +530,24 @@ export type AskedDecision = Pick<Decision, 'question' | 'room'>;
 
 /**
  * What Needs-you shows with a decision, looked up as it's listed (never
- * stored with it): the message that last asked it, when the person last
- * answered it since (from its card, maybe still in the majordomo's queue, or
- * in a message the majordomo said is about it), and an answer of theirs that
- * never went.
+ * stored with it).
  */
 export interface DecisionShown {
+  /** The message that last asked it. */
   messageId?: string;
-  message?: { text: string; createdAt: number };
+  /** What was said about it, oldest first: the messages that asked it, and the person's replies. */
+  thread?: ChatMessage[];
+  /**
+   * When the person last answered it since it was last asked: from its card
+   * (maybe still in the majordomo's queue), or in a message the majordomo said
+   * is about it.
+   */
   answeredAt?: number;
+  /**
+   * Answered, and the majordomo or an agent is on it, so it doesn't wait on the
+   * person: Needs-you leaves it out until that stops with it still open.
+   */
+  inHand?: true;
   /** Their latest answer from Needs-you that never went (the app closed while it was queued), unless answered since. */
   unsent?: { text: string; reason: string; createdAt: number };
 }
@@ -556,10 +565,14 @@ export function isBlocking(item: NeedsYouItem): boolean {
 }
 
 /** Whether one of the majordomo's items waits on the person as the majordomo's own: anything
-    blocking, or a decision not about a room that they haven't answered (one about a room shows
-    on that room instead; an answered one waits on the majordomo now). */
+    blocking, or a decision not about a room (one about a room shows on that room instead). */
 export function waitsOnMajordomo(item: NeedsYouItem): boolean {
-  return isBlocking(item) || (item.kind === 'decision' && !item.room && !item.answeredAt);
+  return isBlocking(item) || (item.kind === 'decision' && !item.room);
+}
+
+/** Whether an open item waits on the person now: an answered decision being seen to doesn't. */
+export function waitsOnPerson(item: NeedsYouItem): boolean {
+  return item.kind !== 'decision' || !item.inHand;
 }
 
 /** Something waiting on the person. Open until resolved. */

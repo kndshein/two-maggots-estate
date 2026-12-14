@@ -1,0 +1,49 @@
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import type { NeedsYouItem } from '../../src/shared/models';
+
+const decision = (id: string, over: object = {}): NeedsYouItem => ({
+  id,
+  agentId: 'lead',
+  kind: 'decision',
+  room: null,
+  question: `${id}?`,
+  createdAt: 1,
+  resolvedAt: null,
+  ...over,
+});
+
+describe('the window’s Needs-you list', () => {
+  let useNeedsYou: (typeof import('../../src/renderer/store/needs-you'))['useNeedsYou'];
+  let drafts: typeof import('../../src/renderer/store/drafts');
+
+  beforeAll(async () => {
+    // The renderer reads the preload API as it loads.
+    vi.stubGlobal('window', { estate: {} });
+    ({ useNeedsYou } = await import('../../src/renderer/store/needs-you'));
+    drafts = await import('../../src/renderer/store/drafts');
+    return () => vi.unstubAllGlobals();
+  });
+
+  it('holds what waits on the person, and keeps every open decision for the chat', () => {
+    const { setDraft } = drafts.useDrafts.getState();
+    for (const id of ['merge', 'colour', 'gone']) setDraft(drafts.decisionDraftKey(id), `About ${id}`);
+
+    useNeedsYou
+      .getState()
+      .setItems([
+        decision('merge', { answeredAt: 2, inHand: true }),
+        decision('colour', { answeredAt: 2 }),
+        decision('sign'),
+      ]);
+
+    const { items, openDecisions } = useNeedsYou.getState();
+    // Answered but with nobody on it waits on them again.
+    expect(items.map((i) => i.id)).toEqual(['colour', 'sign']);
+    expect([...openDecisions.keys()]).toEqual(['merge', 'colour', 'sign']);
+    // Away for now: what they'd begun to write is still there when it returns.
+    expect(Object.keys(drafts.useDrafts.getState().drafts)).toEqual([
+      drafts.decisionDraftKey('merge'),
+      drafts.decisionDraftKey('colour'),
+    ]);
+  });
+});

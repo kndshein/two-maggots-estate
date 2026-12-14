@@ -167,6 +167,7 @@ describe('NeedsYouService', () => {
       spare: () => [],
       hears: (id) => lead.hears(id),
       settled: () => false,
+      working: () => false,
     });
     agents.ensureLead();
     await lead.delegate({ room: 'Garden', task: PROMPTS.hello, direct: true });
@@ -224,6 +225,7 @@ describe('NeedsYouService', () => {
         spare: () => [],
         hears: (id) => lead.hears(id),
         settled: () => false,
+        working: () => false,
       });
     });
 
@@ -589,6 +591,7 @@ describe('NeedsYouService', () => {
         spare: () => [],
         hears: () => false,
         settled: (d) => moved.has(d.question),
+        working: () => false,
       });
       moved.add('Start ME-2?');
       needsYou.decisionComing(lead.id, { room: garden(), question: 'Start ME-2?', queuedId: 'q1' });
@@ -667,7 +670,7 @@ describe('NeedsYouService', () => {
       expect(d).toMatchObject({
         kind: 'decision',
         messageId: told?.id,
-        message: { text: 'Start ME-2 in Garden?', createdAt: told?.createdAt },
+        thread: [told],
       });
       expect(events.findLast((e) => e.type === 'needs-you-changed')).toEqual({
         type: 'needs-you-changed',
@@ -693,6 +696,22 @@ describe('NeedsYouService', () => {
       await agents.send(lead.id, `${FAKE_PROMPTS.appTool}tell_papa {"text":"Garden is quiet."}`);
       await until(() => kinds().includes('decision'));
       expect(decisions()[0]?.messageId).toBeUndefined();
+    });
+
+    it('leaves an answered decision being seen to out of the summary after do-not-disturb', async () => {
+      const lead = agents.ensureLead();
+      settings.set('notify.dnd', { enabled: true, start: '22:00', end: '08:00' });
+      now = at(23);
+      for (const question of ['Ship the footer?', 'Ship the header?'])
+        needsYou.decisionComing(lead.id, { room: garden(), question });
+      await agents.send(lead.id, 'Report.', { from: 'Moss' });
+      await until(() => decisions().length === 2);
+      await agents.send(lead.id, PROMPTS.long);
+      await needsYou.reply(decisions()[0]!.id, 'Yes');
+      expect(needsYou.waiting()).toMatchObject([{ question: 'Ship the header?' }]);
+      settings.set('notify.dnd', { enabled: false, start: '22:00', end: '08:00' });
+      expect(notices).toEqual([{ title: 'Two Maggots Estate', body: '1 thing needs you.' }]);
+      await agents.interrupt(lead.id);
     });
 
     it('takes the person’s answer to a decision as their own message to the majordomo, queued like one typed', async () => {
@@ -803,6 +822,7 @@ describe('NeedsYouService', () => {
         spare: (id) => (id === roomId && spare.length ? [{ surplus, agents: spare }] : []),
         hears: () => false,
         settled: () => false,
+        working: () => false,
       });
 
     beforeEach(() => {

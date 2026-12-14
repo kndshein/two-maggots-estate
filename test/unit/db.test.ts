@@ -6,6 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRepos, migrate, openDatabase, runOnce, type Repos } from '../../src/core/db';
 import { FIX_NAME } from '../../src/core/time/server-fix';
 import { totalMs } from '../../src/core/time/spans';
+import { createApp } from '../../src/main/app';
+import { DB_FILE } from '../../src/main/legacy-data';
+import { FakeEngine } from '../fakes/fake-engine';
+import { fakeNameModel } from '../fakes/fake-names';
+import { noProcesses } from '../fakes/fake-processes';
 
 // Tests stay in memory unless the file itself is what they test: on Windows CI,
 // creating, syncing and deleting SQLite files is slow and sometimes stalls for
@@ -173,6 +178,9 @@ describe('database', () => {
     expect(links.answeredAt()).toEqual(new Map([['merge', 19]]));
     expect(links.unsentAnswers().get('merge')?.id).toBe('m3');
     expect(links.asked('merge')).toMatchObject({ messageId: 'm1', at: 10 });
+    // Its card's thread, from what was said before the upgrade: not what never went.
+    expect(links.thread('merge').map((m) => m.id)).toEqual(['m1', 'm2']);
+    expect(links.thread('plan')).toEqual([]);
     expect(messages.list('lead').map((m) => m.body)).toEqual([
       { type: 'assistant', text: 'Merge it?', roomId: 'r1' },
       { type: 'user', text: 'Yes', queuedAt: 19 },
@@ -234,6 +242,44 @@ describe('database', () => {
     });
     expect(upgraded.delegations.issuesInFlight().map((f) => f.issue?.id)).toEqual(['ME-2', 'ME-1']);
     upgraded.db.close();
+  });
+
+  it('brings decisions from before the upgrade back with what was said about them', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'estate-upgrade-'));
+    const old = oldDatabase('026', (db) => {
+      db.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES ('r1', 'Garden', 'workspace', '/g', 1);
+        INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
+          ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1);
+        INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at) VALUES
+          ('answered', 'lead', 'decision', '{"question":"Merge it?","room":{"id":"r1","name":"Garden"},"messageId":"m1"}', 10),
+          ('new', 'lead', 'decision', '{"question":"Which colour?","messageId":"m3"}', 30);
+        INSERT INTO messages (id, agent_id, role, body_json, created_at) VALUES
+          ('m1', 'lead', 'assistant', '{"type":"assistant","text":"Merge it?","roomId":"r1"}', 9),
+          ('m2', 'lead', 'user', '{"type":"user","text":"After lunch","answering":"answered"}', 20),
+          ('m3', 'lead', 'assistant', '{"type":"assistant","text":"Which colour?"}', 29);`);
+    });
+    old.prepare('VACUUM INTO ?').run(join(dir, DB_FILE));
+    old.close();
+    const app = createApp({
+      dataDir: dir,
+      engines: { claude: new FakeEngine() },
+      processes: noProcesses,
+      askModel: fakeNameModel().ask,
+    });
+    try {
+      // Nobody is on either now, so both wait on the person.
+      expect(
+        app.needsYou
+          .waiting()
+          .map((i) => i.kind === 'decision' && [i.id, i.answeredAt, i.thread?.map((m) => m.id)]),
+      ).toEqual([
+        ['answered', 20, ['m1', 'm2']],
+        ['new', undefined, ['m3']],
+      ]);
+    } finally {
+      await app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("fills in the ids of the agents and rooms the majordomo's earlier calls and reports were about, once", () => {
@@ -787,6 +833,51 @@ describe('database', () => {
     expect([...repos.links.answeredAt().keys()]).toEqual([d2]);
     repos.needsYou.resolve([d2]);
     expect(repos.links.answeredAt().size).toBe(0);
+  });
+
+  it('keeps a decision’s thread oldest first, with an answer to a question of the majordomo’s among the messages', () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1);
+    const at = (n: number) => now.mockReturnValue(n);
+    try {
+      const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
+      const decisionId = repos.needsYou.add(lead.id, {
+        kind: 'decision',
+        room: null,
+        question: 'Merge it?',
+      }).id;
+      const say = (role: 'user' | 'assistant', text: string) =>
+        repos.messages.add(lead.id, { type: role, text }).id;
+      const asked = say('assistant', 'Merge it?');
+      at(2);
+      const question = repos.needsYou.add(lead.id, { kind: 'question', question: 'Before lunch?' }).id;
+      at(3);
+      repos.needsYou.update(question, lead.id, {
+        kind: 'question',
+        question: 'Before lunch?',
+        answer: 'After',
+      });
+      repos.needsYou.resolve([question]);
+      at(4);
+      const again = say('assistant', 'Really merge it?');
+      at(5);
+      const reply = say('user', 'Yes');
+      say('user', 'Something else');
+      // Linked out of order, and one twice: the majordomo says what a message is about after it’s read.
+      repos.links.add(reply, 'about', { decisionId });
+      repos.links.add(asked, 'asks', { decisionId });
+      repos.links.add(again, 'updates', { decisionId });
+      repos.links.setAbout(question, [{ decisionId }]);
+      repos.links.add(reply, 'settles', { decisionId });
+      expect(repos.links.thread(decisionId)).toMatchObject([
+        { id: asked, body: { type: 'assistant', text: 'Merge it?' } },
+        { id: question, role: 'user', createdAt: 3, body: { type: 'user', text: 'After' } },
+        { id: again },
+        { id: reply, body: { type: 'user', text: 'Yes' } },
+      ]);
+      expect(repos.links.thread(decisionId)).toHaveLength(4);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it('runs a one-off data change once, recording it, and not at all if it throws', () => {

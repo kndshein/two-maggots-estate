@@ -19,7 +19,6 @@ import { attempt, useAppState } from '../store/app';
 import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { LatestFromMajordomo } from './RoomMessage';
-import { needsYouOrder } from '../needs-you/grouping';
 import { useLinearNames } from '../store/linear-names';
 
 const PRIORITY = ['', 'Urgent', 'High', 'Medium', 'Low'];
@@ -441,7 +440,7 @@ export function RoomPage({ roomId }: { roomId: string }) {
           <>
             <h3>Waiting on you</h3>
             <ul className="ny-list rp-waiting">
-              {needsYouOrder(waiting).map((i) => (
+              {waiting.map((i) => (
                 <NeedsYouCard key={i.id} item={i} />
               ))}
             </ul>
