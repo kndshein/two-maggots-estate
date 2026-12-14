@@ -460,6 +460,27 @@ describe('a question left by work the majordomo handed out', () => {
     ]);
   });
 
+  it('is asked on after a restart when the majordomo settled what came before it meanwhile', async () => {
+    await handOut(pip, PAINT);
+    const { id } = decisions()[0]!;
+    holdNext(engine.sessions[1]!);
+    await app.needsYou.reply(id, 'Green');
+    await until(() => app.agents.isBusy(lead.id));
+    await app.lead.delegate({
+      direct: true,
+      agent: pip.id,
+      task: 'They said green.\n\nNeeds an answer: Dark or light green?',
+      issue: ISSUE,
+    });
+    await until(() => app.agents.queued(lead.id).length === 1);
+    await tool('decided', { decisionIds: [id], quote: 'Green' });
+    expect(decisions()).toEqual([]);
+    await restart();
+    app.lead.resendLost();
+    await settled();
+    expect(decisions()).toMatchObject([{ question: 'Dark or light green?' }]);
+  });
+
   it('isn’t asked when the majordomo sends the agent on in the same reply', async () => {
     let on: Promise<unknown> | undefined;
     const stop = app.hub.subscribe((e) => {
@@ -702,6 +723,21 @@ describe('what the person tells an agent on work the majordomo handed out', () =
     await handOut(await make('Moss'), 'Paint the gate');
     await handOut(pip, 'Oil the hinges');
     expect(heard(pip)[1]).toContain('Pip replied:\n\necho: Do the steps too');
+  });
+
+  it('is told as cut off when the app crashed before the agent answered', async () => {
+    await app.agents.send(pip.id, `${PROMPTS.long} Do the steps too`);
+    await until(() => app.agents.isBusy(pip.id));
+    await closedWith(({ db }) =>
+      db
+        .prepare(
+          `DELETE FROM messages WHERE rowid = (SELECT MAX(rowid) FROM messages
+             WHERE agent_id = ? AND json_extract(body_json, '$.type') = 'turn_end')`,
+        )
+        .run(pip.id),
+    );
+    await handOut(pip, 'Oil the hinges');
+    expect(heard(pip)[1]).toMatch(/Do the steps too[\s\S]*was stopped before it finished answering/);
   });
 
   it('tries only the oldest while the majordomo can’t be told, then tells all in order', async () => {

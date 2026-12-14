@@ -1275,9 +1275,12 @@ export class LeadService {
           for (const { d, m } of found) this.deps.repos.links.add(m.id, 'settles', { decisionId: d.id });
           this.heard([...ds, ...early], quote);
           decisions.decided(ids, Math.min(...found.map(({ m }) => writtenAt(m))));
-          // All but what this reply asks anew.
+          // Not what this reply asks anew, or what an agent has asked since that it's still to read.
           const asking = new Set(decisions.asking(lead.id).map((c) => c.id));
-          for (const id of ids) if (!asking.has(id)) this.deps.repos.leadNews.settled(id);
+          const read = new Set([...this.telling].flatMap((t) => (t.read ? [t.newsId] : [])));
+          for (const { id, asks } of this.deps.repos.leadNews.list())
+            if (asks && read.has(id) && ids.includes(asks.id) && !asking.has(asks.id))
+              this.deps.repos.leadNews.settled(id);
           for (const m of new Set(found.map((f) => f.m))) this.deps.linked?.(m.agentId, m.id);
           // Their message was about each decision's issue (one answered from Needs-you, or to an agent on it, counted already).
           const about = new Map<ChatMessage, IssueRef[]>();
@@ -3916,8 +3919,14 @@ export class LeadService {
     const owed = this.owing.has(worker.id);
     this.oweNothing(worker.id);
     if (owed) this.saidMore(worker, 'success');
-    else if (this.personsWords(worker.id))
-      this.exchanged(worker, this.deps.repos.messages.lastTurnEnd(worker.id)?.result ?? 'interrupted');
+    else if (this.personsWords(worker.id)) {
+      const { agents, messages } = this.deps.repos;
+      const end = messages.lastTurnEnd(worker.id);
+      const last = messages.fromPersonAfter(worker.id, messages.seq(agents.passedOn(worker.id).wrote)).at(-1);
+      // A turn that a crash cut off has no end of its own.
+      const ended = end && end.seq > messages.seq(last?.id ?? null);
+      this.exchanged(worker, ended ? end.result : 'interrupted');
+    }
   }
 
   /** On start: what an agent said that was still to be passed on when the app closed or crashed (see owing). */
