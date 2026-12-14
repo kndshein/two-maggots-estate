@@ -2102,15 +2102,11 @@ export class MessageLinkRepo {
     ).seq;
   }
 
-  /** The person's messages that reply to the decision (a question's answer by the question's id), whenever it was asked. */
-  replyIds(decisionId: string): string[] {
-    return (
-      this.db
-        .prepare(
-          "SELECT DISTINCT message_id AS id FROM message_links WHERE decision_id = ? AND role IN ('answers', 'about')",
-        )
-        .all(decisionId) as Array<{ id: string }>
-    ).map((r) => r.id);
+  /** The decisions the person's message replies to: from its card, or as the majordomo said. */
+  repliesTo(messageId: string): string[] {
+    return this.of(messageId).flatMap((l) =>
+      l.decisionId && (l.role === 'answers' || l.role === 'about') ? [l.decisionId] : [],
+    );
   }
 
   /**
@@ -2136,24 +2132,27 @@ export class MessageLinkRepo {
 
   /**
    * The person's latest answer from its card to each open decision that never
-   * went (an unsent note), unless they've replied to it since (see replies).
+   * went (an unsent note), unless a reply of theirs that did go entered the chat
+   * after it. Not by the links' order, as what a message is about may be said much later.
    */
   unsentAnswers(): Map<string, ChatMessage> {
-    const replies = this.replies();
     const rows = this.db
       .prepare(
-        `SELECT m.*, l.decision_id, l.rowid AS seq FROM message_links l
+        `SELECT m.*, l.decision_id FROM message_links l
          JOIN messages m ON m.id = l.message_id
          JOIN needs_you d ON d.id = l.decision_id AND d.resolved_at IS NULL
          WHERE l.role = 'answers' AND json_extract(m.body_json, '$.unsent') IS NOT NULL
-         ORDER BY l.rowid`,
+           AND NOT EXISTS (
+             SELECT 1 FROM message_links r
+             LEFT JOIN messages rm ON rm.id = r.message_id
+             LEFT JOIN needs_you q ON q.id = r.message_id
+             WHERE r.decision_id = l.decision_id AND r.role IN ('answers', 'about')
+               AND json_extract(rm.body_json, '$.unsent') IS NULL
+               AND (COALESCE(rm.created_at, q.resolved_at), COALESCE(rm.rowid, 0)) > (m.created_at, m.rowid))
+         ORDER BY m.created_at, m.rowid`,
       )
-      .all() as Array<MessageRow & { decision_id: string; seq: number }>;
-    return new Map(
-      rows
-        .filter((r) => r.seq > (replies.get(r.decision_id)?.seq ?? 0))
-        .map((r) => [r.decision_id, toMessage(r)]),
-    );
+      .all() as Array<MessageRow & { decision_id: string }>;
+    return new Map(rows.map((r) => [r.decision_id, toMessage(r)]));
   }
 
   /** When links began to be kept: what an earlier message was about isn't known. */

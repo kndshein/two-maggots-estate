@@ -739,6 +739,9 @@ describe('what the person’s messages are about', () => {
 
     it('stays away while work handed out from its answer runs, whatever else its agent is on', async () => {
       await asks(['Garden', 1, MERGE], ['Garden', 2, COLOUR]);
+      // Answered too, but the work isn't for it.
+      await answer(COLOUR, 'Not sure yet');
+      await settled();
       await answer(MERGE, 'Have Moss check the links first');
       // No issue named; Moss is on ME-2.
       await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
@@ -749,18 +752,23 @@ describe('what the person’s messages are about', () => {
       expect(lists()).toEqual([MERGE, COLOUR]);
     });
 
-    it('leaves on a newer message about it when its card’s answer never went', async () => {
-      await asks(['Garden', 1, MERGE]);
-      await busy();
-      await answer(MERGE, 'Merge it');
-      await tick();
-      await app.agents.send(lead.id, PROMPTS.long);
+    /** The next message to the majordomo fails to go. */
+    const nextFails = () => {
       const session = engine.sessions[engine.started.findIndex((o) => o.agentId === lead.id)]!;
       const send = session.send.bind(session);
       session.send = () => {
         session.send = send;
         return Promise.reject(new Error('Gone'));
       };
+    };
+
+    it('leaves on a newer message about it when its card’s answer never went', async () => {
+      await asks(['Garden', 1, MERGE]);
+      await busy();
+      await answer(MERGE, 'Merge it');
+      await tick();
+      await app.agents.send(lead.id, PROMPTS.long);
+      nextFails();
       await app.agents.interrupt(lead.id);
       await until(() => !app.agents.queued(lead.id).length && app.agents.isBusy(lead.id));
       expect(lists()).toEqual([MERGE]);
@@ -768,6 +776,37 @@ describe('what the person’s messages are about', () => {
       await tool('about_issue', { decisions: [asked(MERGE).id] });
       expect(lists()).toEqual([]);
       await rests();
+      expect(lists()).toEqual([MERGE]);
+      expect(asked(MERGE)).not.toHaveProperty('unsent');
+    });
+
+    it('still shows the answer that never went when an older message turns out to be about it', async () => {
+      await asks(['Garden', 1, MERGE]);
+      await says('Is the footer ready?');
+      nextFails();
+      await expect(answer(MERGE, 'Merge it')).rejects.toThrow('Gone');
+      await busy();
+      await tool('about_issue', { decisions: [asked(MERGE).id] });
+      expect(lists()).toEqual([MERGE]);
+      expect(asked(MERGE).unsent).toMatchObject({ text: 'Merge it' });
+      await rests();
+    });
+
+    it('doesn’t bring back an answer that never went once another did, even when asked again', async () => {
+      await asks(['Garden', 1, MERGE]);
+      const { id } = asked(MERGE);
+      nextFails();
+      await expect(answer(MERGE, 'Merge it')).rejects.toThrow('Gone');
+      expect(asked(MERGE).unsent).toMatchObject({ text: 'Merge it' });
+      await answer(MERGE, 'Merge it after lunch');
+      await settled();
+      expect(asked(MERGE)).not.toHaveProperty('unsent');
+      await tool('tell_papa', {
+        text: 'Today or tomorrow?',
+        room: 'Garden',
+        decision: { question: MERGE, issueId: 'ME-1', updates: id },
+      });
+      await replyEnds();
       expect(lists()).toEqual([MERGE]);
       expect(asked(MERGE)).not.toHaveProperty('unsent');
     });

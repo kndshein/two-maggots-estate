@@ -1539,8 +1539,8 @@ export class LeadService {
    * as they're concerned: a task on what it's about, in its room, that's running,
    * paused (it carries on by itself), still finishing in the background, or whose
    * end the majordomo hasn't dealt with yet. What isn't on an issue or plan (a
-   * question to an agent, a small command) counts if it was handed out from one
-   * of their replies to it, else as the issue its agent is on.
+   * question to an agent, a small command) is for the decisions the message it was
+   * handed out from replies to, or with none, for the issue its agent is on.
    */
   workingOn(d: Decision & { id: string }): boolean {
     const { agents, delegations, links } = this.deps.repos;
@@ -1554,13 +1554,13 @@ export class LeadService {
     ];
     if (!live.length) return false;
     const key = this.keyOf(d);
-    const replies = new Set(links.replyIds(d.id));
     return live.some((t) => {
       if (d.room && agents.get(t.workerAgentId)?.roomId !== d.room.id) return false;
-      const named = t.issue || t.draft;
-      if ((!named || !key) && replies.has(t.goalId)) return true;
-      const on = named ? t : this.latestInFlight(t.workerAgentId);
-      return !!key && !!on && inFlightKey(on) === key;
+      if (key && (t.issue || t.draft)) return inFlightKey(t) === key;
+      const repliedTo = links.repliesTo(t.goalId);
+      if (repliedTo.length || !key) return repliedTo.includes(d.id);
+      const on = this.latestInFlight(t.workerAgentId);
+      return !!on && inFlightKey(on) === key;
     });
   }
 
