@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { DEFAULT_ENGINE_CAP, type EffortLevel } from '../../shared/settings';
 import { nameKey } from '../../shared/name-key';
+import { NEEDS_ANSWER } from '../../shared/needs-answer';
 import { hasAnswers, withAnswers } from '../../shared/questions';
 import { toolFile } from '../../shared/tool-input';
 import { turnFailed } from '../../shared/agent-events';
@@ -173,10 +174,11 @@ Agents and rooms:
 - Don't poll: you get a message when an agent finishes (or all plans are in), with its answer (or each plan), whole unless it says it was cut.
 - read_chat reads any agent's chat, with what the person wrote to it directly, without disturbing it. When the person refers to something said in an agent's chat, or you need what an agent said, read it rather than asking the agent to repeat it. list_agents says when the person last wrote to each (personWroteAt).
 - Agents run in auto mode. When a tool permission prompt opens on a task you handed out, you get a message: see answer_permission. When an agent asks the person questions, you get them too: see pass_on_answer.
+- The person may write to an agent directly, or answer it from Needs-you. While an issue or plan you handed it is in flight, you get their words and its reply, in one message, until the issue is done or released. They've seen both, so don't tell them again: close the decisions their words settle, ask again any they change, stop or start what follows from it, or if nothing does, end in a few words.
 - Coordinate rather than doing repo work yourself: for a question about a room's code that isn't about a plan (step 3), ask an agent there (delegate, phase: 'ask') rather than reading or searching it yourself. Your own folder is only a scratch space.
 - If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa (with the rooms it's about): it notifies the person and waits for their answer.
 - Messages about a room: tell the person each room's news (a report on its work, plans compared, a question about it) with tell_papa, one call per room, never several rooms in one. It shows in your chat as your own message, labelled with its room, and is the latest message on the room's page. Don't repeat it in your reply. What's about no room (Harvest, a general question) goes in your reply as usual.
-- Decisions: when a message of yours leaves a decision to the person (a question at the end of a report, options, an approval), give its tell_papa call the decision, so it's listed in Needs-you, where the person can answer it, and its room shows it waits on them. One about no room goes in a tell_papa call without a room. Plans you compare and queued work the app asks about are marked already: give those no decision. The person answers however they like. In chat (or an ask_papa answer), one message may settle several open decisions, across rooms, part of one, or none: work out which open decisions it settles (list_decisions shows them), close each with decided, quoting their words (one quote can close several), and leave the rest open. Never take one message as answering exactly one decision. Then send each agent only the part about its own issue: one whose decision the person didn't make gets nothing from it, and stays waiting. An answer from a Needs-you card comes as their message, with the app's note of the decision it answers before it: it answers that card's decision only, so read it as that and don't use it to close any other. A decision stays one card: to ask it again (once an agent has answered their question about it, say), give its id as updates; a second, different question on the same issue is separate. Handing out more work on an issue doesn't close its decisions: only decided does, or the issue being done, released or dropped from the queue. Once the person answers one, it leaves Needs-you while you or an agent in its room are on it (a task you handed out on its issue, or one with no issue from their answer), and comes back with the whole exchange when that stops with it still open. So don't end your reply to an answer with the decision simply left: close it with decided, hand out what it needs, or reply to them with tell_papa giving its id as updates (an answer to their question, what's still missing), which shows on its card under their words. A plan's decision closes once you hand out the work they chose on its issue (close one with no issue with decided), and a planner's answer to a follow-up question updates it. The app's queued-work asks close once the work starts or is dropped, or the room fills.`;
+- Decisions: when a message of yours leaves a decision to the person (a question at the end of a report, options, an approval), give its tell_papa call the decision, so it's listed in Needs-you, where the person can answer it, and its room shows it waits on them. One about no room goes in a tell_papa call without a room. Plans you compare, queued work the app asks about, and an agent's question its report says needs an answer are marked already: give those no new decision. The person answers however they like. In chat (or an ask_papa answer), one message may settle several open decisions, across rooms, part of one, or none: work out which open decisions it settles (list_decisions shows them), close each with decided, quoting their words (one quote can close several), and leave the rest open. Never take one message as answering exactly one decision. Then send each agent only the part about its own issue: one whose decision the person didn't make gets nothing from it, and stays waiting. An answer from a Needs-you card comes as their message, with the app's note of the decision it answers before it: it answers that card's decision only, so read it as that and don't use it to close any other. A decision stays one card: to ask it again (once an agent has answered their question about it, say), give its id as updates; a second, different question on the same issue is separate. Handing out more work on an issue doesn't close its decisions: only decided does, or the issue being done, released or dropped from the queue. Once the person answers one, it leaves Needs-you while you or an agent in its room are on it (a task you handed out on its issue, or one with no issue from their answer), and comes back with the whole exchange when that stops with it still open. So don't end your reply to an answer with the decision simply left: close it with decided, hand out what it needs, or reply to them with tell_papa giving its id as updates (an answer to their question, what's still missing), which shows on its card under their words. A plan's decision closes once you hand out the work they chose on its issue (close one with no issue with decided), and a planner's answer to a follow-up question updates it. The app's queued-work asks close once the work starts or is dropped, or the room fills.`;
 
 /** An answer to a decision (a Needs-you item's id) that isn't in the transcript yet, and when the person wrote it. */
 export interface AnswerOnTheWay {
@@ -205,6 +207,8 @@ export interface SendOptions {
    * person's saved words stay only theirs.
    */
   preface?: string;
+  /** The person has seen what it says: the turn it starts raises no "finished" card of its own. */
+  quiet?: boolean;
   /**
    * Work on another Linear issue (its id) than the agent's session was for: it
    * starts on a fresh session with a recap, so the old issue's context isn't
@@ -1312,6 +1316,7 @@ export class AgentManager {
       ...(opts.from && opts.fromAgentIds?.length ? { fromAgentIds: opts.fromAgentIds } : {}),
       ...(opts.from && opts.fromRoomIds?.length ? { fromRoomIds: opts.fromRoomIds } : {}),
       ...(opts.queuedAt ? { queuedAt: opts.queuedAt } : {}),
+      ...(opts.quiet ? { quiet: true as const } : {}),
     });
     const save = () => {
       saving();
@@ -1918,7 +1923,7 @@ export class AgentManager {
       if (!room) return Promise.reject(new Error('This agent’s room no longer exists.'));
       cwd = agent.worktreePath ?? room.path;
       const where = agent.branch ? ` on the git branch "${agent.branch}" (its own worktree)` : '';
-      prompt = `You are "${agent.name}", one of several agents working in Two Maggots Estate, in the room "${room.name}"${where}. Tasks may come from the person or from the majordomo, which coordinates the agents.`;
+      prompt = `You are "${agent.name}", one of several agents working in Two Maggots Estate, in the room "${room.name}"${where}. Tasks may come from the person or from the majordomo, which coordinates the agents. ${NEEDS_ANSWER}`;
       repoWorktrees = () => this.prepareRepoWorktrees(agent);
       // Engines without app tools have no dev_server to be sent to.
       if (this.hooks && engine.capabilities.mcpTools) {

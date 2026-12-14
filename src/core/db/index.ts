@@ -393,6 +393,20 @@ export class MessageRepo {
     return rows.map(toMessage);
   }
 
+  /** The agent's latest turn that ended, and anything since: all after the end of the one before. */
+  lastTurn(agentId: string): ChatMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages WHERE agent_id = @agentId AND rowid > COALESCE((
+           SELECT rowid FROM messages WHERE agent_id = @agentId
+             AND json_extract(body_json, '$.type') = 'turn_end'
+           ORDER BY rowid DESC LIMIT 1 OFFSET 1), 0)
+         ORDER BY rowid`,
+      )
+      .all({ agentId }) as MessageRow[];
+    return rows.map(toMessage);
+  }
+
   get(id: string): ChatMessage | undefined {
     const row = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as MessageRow | undefined;
     return row && toMessage(row);
@@ -450,6 +464,28 @@ export class MessageRepo {
       )
       .get(agentId, ...(roomId === undefined ? [] : [roomId])) as (MessageRow & { seq: number }) | undefined;
     return row && { ...toMessage(row), seq: row.seq };
+  }
+
+  /**
+   * What the person wrote to the agent after the message with this seq; without
+   * one, in its latest turn that wasn't interrupted (which may just have ended).
+   */
+  fromPersonAfter(agentId: string, seq?: number): Array<{ text: string }> {
+    return this.db
+      .prepare(
+        `SELECT json_extract(body_json, '$.text') AS text FROM messages
+         WHERE agent_id = @agentId AND json_extract(body_json, '$.type') = 'user'
+           AND COALESCE(json_extract(body_json, '$.from'), '') = ''
+           AND rowid > COALESCE(@seq, (
+             SELECT rowid FROM messages WHERE agent_id = @agentId
+               AND json_extract(body_json, '$.type') = 'turn_end'
+               AND json_extract(body_json, '$.result') <> 'interrupted'
+               AND rowid < (SELECT MAX(rowid) FROM messages WHERE agent_id = @agentId
+                 AND json_extract(body_json, '$.type') = 'user' AND COALESCE(json_extract(body_json, '$.from'), '') = '')
+             ORDER BY rowid DESC LIMIT 1), 0)
+         ORDER BY rowid`,
+      )
+      .all({ agentId, seq: seq ?? null }) as Array<{ text: string }>;
   }
 
   /** Whether the message was the last its agent had been sent by then, by anyone: what it was on. */

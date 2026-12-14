@@ -634,7 +634,7 @@ describe('plan first, then Claude works', () => {
     await expect(lead.delegate({ agent: pip.id, task: 'Build it' })).rejects.toThrow(
       /seen a plan and replied/,
     );
-    lead.resendLostPlans();
+    lead.resendLost();
     await until(() =>
       fromWorkers().some((b) => /The plans are in for: Plan the footer[\s\S]*sticky footer/.test(b.text)),
     );

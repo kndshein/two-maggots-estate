@@ -172,6 +172,7 @@ describe('NeedsYouService', () => {
       settled: () => false,
       working: () => false,
       decisionsOn: () => [],
+      answered: () => undefined,
     });
     agents.ensureLead();
     await lead.delegate({ room: 'Garden', task: PROMPTS.hello, direct: true });
@@ -231,6 +232,7 @@ describe('NeedsYouService', () => {
         settled: () => false,
         working: () => false,
         decisionsOn: () => [],
+        answered: () => undefined,
       });
     });
 
@@ -601,6 +603,7 @@ describe('NeedsYouService', () => {
         settled: (d) => moved.has(d.question),
         working: () => false,
         decisionsOn: () => [],
+        answered: () => undefined,
       });
       moved.add('Start ME-2?');
       needsYou.decisionComing(lead.id, { room: garden(), question: 'Start ME-2?', queuedId: 'q1' });
@@ -833,6 +836,7 @@ describe('NeedsYouService', () => {
         settled: () => false,
         working: () => false,
         decisionsOn: () => [],
+        answered: () => undefined,
       });
 
     beforeEach(() => {

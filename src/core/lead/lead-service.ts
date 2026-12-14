@@ -53,6 +53,7 @@ import {
   type AgentManager,
   type HeldName,
   type OpenPermission,
+  type SendOptions,
   type TurnResult,
 } from '../agents/agent-manager';
 import { answeredQuestion } from '../agents/chat-text';
@@ -84,6 +85,7 @@ import {
   type RoomTag,
 } from '../../shared/models';
 import { nameKey } from '../../shared/name-key';
+import { NEEDS_ANSWER, needsAnswer } from '../../shared/needs-answer';
 import { crewSize, DEFAULT_ROOM_LIMIT, issueLimitOf } from '../../shared/settings';
 import type { Question } from '../../shared/questions';
 import { senderLabel, senders } from '../../shared/senders';
@@ -226,9 +228,8 @@ const issueInput = z
 const READ_ONLY =
   "don't edit files, run commands that change anything, or create or change anything in Linear or GitHub. Reading code, searching and research are fine.";
 const PLAN_NOTE = `Plan only, don't do it yet: ${READ_ONLY} Lay out the options, check whether each is viable and what it affects downstream, and recommend one. End with your recommended plan as a numbered list. (From the majordomo: the person chooses before any work starts.)`;
-const ASK_NOTE = `Answer only: ${READ_ONLY} Keep the answer short and point to file:line. (From the majordomo.)`;
-const WORK_NOTE =
-  "(From the majordomo. When you're done, end with a short summary of what you did and anything left open. Work you start in the background (a command, a subagent) keeps your task open until it ends, but nothing watches an outside check like CI: don't end a reply waiting on one; wait for it in your turn, or watch it in the background.)";
+const ASK_NOTE = `Answer only: ${READ_ONLY} Keep the answer short and point to file:line. ${NEEDS_ANSWER} (From the majordomo.)`;
+const WORK_NOTE = `(From the majordomo. When you're done, end with a short summary of what you did and anything left open. ${NEEDS_ANSWER} Work you start in the background (a command, a subagent) keeps your task open until it ends, but nothing watches an outside check like CI: don't end a reply waiting on one; wait for it in your turn, or watch it in the background.)`;
 const NOTE: Record<Delegation['phase'], string> = { plan: PLAN_NOTE, ask: ASK_NOTE, work: WORK_NOTE };
 /** What a paused task's agent is told when it carries on (resumeDue). */
 const CARRY_ON =
@@ -442,7 +443,9 @@ export class LeadService {
    * Workers whose task ended (done, reported at a background check, failed, paused at the usage limit or cancelled), with how,
    * and where the person's latest message to it stood then. Until the person writes to one or it's handed new work, what it
    * does next (a turn it starts by itself, an error) is still that task's, and
-   * goes to the majordomo: see hears.
+   * goes to the majordomo alone: see hears. Once they write, its turns are
+   * theirs (their own Needs-you cards), and the majordomo hears of them too
+   * while what it's on is in flight: see exchanged.
    */
   private ended = new Map<string, { personSaid: number; status: EndedStatus }>();
   /**
@@ -452,6 +455,10 @@ export class LeadService {
    * person until then (see workingOn): the majordomo may follow it up.
    */
   private telling = new Set<Telling>();
+  /** Per worker, the person's last message to it (its seq) that the majordomo has been told of, or that came before its task. */
+  private heardUpTo = new Map<string, number>();
+  /** Per worker, the questions it asked mid-turn that the person answered in the app, until the majordomo is told. */
+  private answered = new Map<string, string[]>();
   /**
    * In the majordomo's turn under way, as inFlightKey: what it last said the
    * person's latest message is about (about_issue), what else they said in it
@@ -1048,6 +1055,14 @@ export class LeadService {
     return [...said, ...answered].sort((a, b) => a.createdAt - b.createdAt);
   }
 
+  /** What the person wrote to agents on what the decision is about, oldest first, as NeedsYouService linked it. */
+  private toAgentsAbout(decisionId: string): ChatMessage[] {
+    const lead = this.deps.agents.lead();
+    return this.deps.repos.links
+      .thread(decisionId)
+      .filter((m) => m.agentId !== lead?.id && m.body.type === 'user' && !m.body.from);
+  }
+
   /** For the majordomo: telling the person about a room, what that leaves to them, and passing on their decisions. */
   private decisionTools(): AppTool[] {
     const decisions = this.deps.decisions;
@@ -1161,7 +1176,7 @@ export class LeadService {
       {
         name: 'decided',
         description:
-          "Closes decisions (list_decisions) the person has made, in chat or from Needs-you. Never from your own judgment. However the person answers is up to them: work out which open decisions their words settle. One message may settle several (across rooms), part of one, or none: close only those it settles, all with one call if one quote settles them, and leave the rest open. quote: the person's own words, word for word, from one message they wrote you (or one ask_papa answer) after the reply that asked it ended, that make the decision (not the app's note of which decision an answer is to). An answer from a Needs-you card answers that card's decision only: it can't close another. approves: the later steps of each decision's issue the person approved ahead with these words (like \"merge it when CI passes\"), each named in the quote or the decision's question; each decision needs an issue in flight (tell_papa's issueId). list_rooms shows them until the issue is done or released: go ahead with those steps without asking again.",
+          "Closes decisions (list_decisions) the person has made, in chat or from Needs-you. Never from your own judgment. However the person answers is up to them: work out which open decisions their words settle. One message may settle several (across rooms), part of one, or none: close only those it settles, all with one call if one quote settles them, and leave the rest open. quote: the person's own words, word for word, from one message they wrote you (or one ask_papa answer, or one to an agent on the decision's issue, as its message to you quotes it) after the reply that asked it ended, that make the decision (not the app's note of which decision an answer is to). An answer from a Needs-you card answers that card's decision only: it can't close another. approves: the later steps of each decision's issue the person approved ahead with these words (like \"merge it when CI passes\"), each named in the quote or the decision's question; each decision needs an issue in flight (tell_papa's issueId). list_rooms shows them until the issue is done or released: go ahead with those steps without asking again.",
         input: {
           decisionIds: z.array(z.string().min(1).max(100)).min(1).max(20),
           quote: z.string().min(1).max(2_000).describe("The person's words that decide them, word for word."),
@@ -1206,9 +1221,10 @@ export class LeadService {
                 );
             }
           }
-          const theirs = this.theirMessages(lead.id);
+          const toLead = this.theirMessages(lead.id);
           const answers = (m: ChatMessage) => this.deps.repos.links.answering(m.id);
           const found = ds.map((d) => {
+            const theirs = [...this.toAgentsAbout(d.id), ...toLead];
             // Written after it was asked: one typed while the reply was still being written doesn't count.
             const after = theirs.filter((m) => this.sinceAsked(m, d));
             // A Needs-you answer goes with its own card's decision only.
@@ -1237,11 +1253,12 @@ export class LeadService {
           for (const { d, m } of found) this.deps.repos.links.add(m.id, 'settles', { decisionId: d.id });
           this.heard(ds, quote);
           decisions.decided(ids, Math.min(...found.map(({ m }) => writtenAt(m))));
-          for (const id of new Set(found.map(({ m }) => m.id))) this.deps.linked?.(lead.id, id);
-          // Their message was about each decision's issue (one answered from Needs-you counted already).
+          for (const m of new Set(found.map((f) => f.m))) this.deps.linked?.(m.agentId, m.id);
+          // Their message was about each decision's issue (one answered from Needs-you, or to an agent on it, counted already).
           const about = new Map<ChatMessage, IssueRef[]>();
           for (const { d, m } of found)
-            if (d.issue && !answers(m)) about.set(m, [...(about.get(m) ?? []), d.issue]);
+            if (d.issue && !answers(m) && m.agentId === lead.id)
+              about.set(m, [...(about.get(m) ?? []), d.issue]);
           for (const [m, issues] of about) this.deps.time?.decided(m, issues);
           const ok = approves.length
             ? ` The person approved ${approves.join(' and ')} for ${[...new Set(ds.map((d) => (d.issue as IssueRef).id))].join(', ')}: go ahead with ${approves.length === 1 ? 'it' : 'them'} when the time comes, without asking again.`
@@ -2691,6 +2708,7 @@ export class LeadService {
 
     // A new task: what it says from here belongs to that, not to the one before.
     this.ended.delete(worker.id);
+    this.caughtUp(worker.id);
     // Its session is taken to be for the issue it was last handed work on; another issue starts afresh.
     const sessionIssue = repos.delegations.list({ workerAgentId: worker.id }).find((x) => x.issue)?.issue;
     // A plan with no issue it follows (linked here) is what its session is on, whatever came before.
@@ -3184,7 +3202,8 @@ export class LeadService {
    * written to the majordomo since its
    * reply about it (for a plan group, the comparison of all of them) ended, so
    * they could have read it: a message typed while it was still writing
-   * doesn't count, except an answer from the plan's own card (answersAsLastAsked). The
+   * doesn't count, except an answer from the plan's own card (answersAsLastAsked).
+   * Or they've written to one of its planners since, while its decision waited. The
    * message must be about this plan: it answers or replies to the plan's
    * decision (its card, about_issue, decided). Once that's closed (they
    * dismissed it, say), one about its room will do, or about its issue, as
@@ -3226,6 +3245,16 @@ export class LeadService {
       repos.links
         .forAgent(leadId)
         .some((l) => l.role === 'settles' && l.at >= shown && !!l.decisionId && aboutThis(l.decisionId))
+    )
+      return true;
+    // Said to a planner instead, in its own chat.
+    const planners = new Set(group.map((g) => g.workerAgentId));
+    if (
+      [...planners].some((id) =>
+        repos.links
+          .forAgent(id)
+          .some((l) => l.role !== 'asks' && l.at >= shown && !!l.decisionId && aboutThis(l.decisionId)),
+      )
     )
       return true;
     // Written after it was shown: one queued while it was still writing arrives later, but doesn't count.
@@ -3857,7 +3886,8 @@ export class LeadService {
   /**
    * A task reported at a check while its agent still worked, now done (no turn
    * under way, no background work left): the majordomo hears its final answer,
-   * once. Not if the person has written to the agent since: what it said is theirs.
+   * once. If the person has written to the agent since, what it said is theirs,
+   * and the majordomo hears it as that (exchanged).
    */
   private finished(agentId: string): void {
     const held = this.holding.get(agentId);
@@ -3867,6 +3897,7 @@ export class LeadService {
     const d = held && repos.delegations.get(held.delegationId);
     const lead = d && agents.get(d.leadAgentId);
     if (!worker || !d || !lead || !this.endedFor(agentId)) {
+      if (worker && d && lead) this.exchanged(worker, 'success');
       this.changed();
       return;
     }
@@ -3874,10 +3905,12 @@ export class LeadService {
     // For collect: the answer the report had is out of date.
     if (reply) repos.delegations.setResult(d.id, reply);
     const what = `the ${NOUN[d.phase]}${d.issue ? ` on ${d.issue.id} "${d.issue.title}"` : ''} (delegation ${d.id})`;
+    const asks = this.asksOf(lead.id, d, reply);
     const text = [
       `${worker.name} finished ${what}, reported earlier while its background work still ran.`,
       reply ? reported(reply, TASK_REPORT_MAX) : '(No reply.)',
       ...(worker.branch ? [`Branch: ${worker.branch}`] : []),
+      ...(asks ? [asks.text] : []),
     ].join('\n\n');
     const telling = this.tell([d.id]);
     agents
@@ -3885,9 +3918,10 @@ export class LeadService {
         from: worker.name,
         fromAgentIds: [worker.id],
         // As for a report: the person reads about the issue next.
-        onDeliver: () => {
+        onDeliver: (m) => {
           telling.read = true;
           if (d.issue) this.deps.time?.waitsOnPerson(d.issue);
+          asks?.told(m);
         },
       })
       .catch((err: Error) => {
@@ -3929,7 +3963,7 @@ export class LeadService {
       this.close(
         d,
         'done',
-        `\n\n(Reported after ${minutes} minutes of work in the background, still running: ${what}. It isn't stopped by itself, and its time counts toward the issue until it ends; stop_background stops it. Once it finishes, you'll hear its final answer, unless it's stopped or the person writes to it first.)`,
+        `\n\n(Reported after ${minutes} minutes of work in the background, still running: ${what}. It isn't stopped by itself, and its time counts toward the issue until it ends; stop_background stops it. Once it finishes, you'll hear its final answer, unless it's stopped.)`,
       );
       return;
     }
@@ -3947,9 +3981,10 @@ export class LeadService {
   }
 
   /**
-   * Whether the majordomo hears how the agent's turn under way ends (or of an
-   * error now): it's on a task handed out, or still on one that ended (see
-   * ended). Needs-you leaves those to the majordomo.
+   * Whether how the agent's turn under way ends (or an error now) is the
+   * majordomo's to tell the person: it's on a task handed out, or still on one
+   * that ended (see ended). Needs-you leaves those to it. Of a turn that's the
+   * person's, they get their own card, even if the majordomo hears it too (exchanged).
    */
   hears(agentId: string): boolean {
     return (
@@ -3983,6 +4018,7 @@ export class LeadService {
     const e = this.endedFor(worker.id);
     if (!e) {
       this.ended.delete(worker.id);
+      this.exchanged(worker, result);
       return;
     }
     const { agents } = this.deps;
@@ -3996,7 +4032,145 @@ export class LeadService {
 
 ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it said before')}`
         : `${worker.name} ${result === 'limited' ? 'hit the usage limit' : 'hit an error'} after its task ${this.endedAs(e.status)}: ${agents.turnError(worker.id) ?? 'The turn ended with an error.'}`;
-    this.tellLead(worker, text);
+    const lead = agents.lead();
+    const d = this.deps.repos.delegations.list({ workerAgentId: worker.id })[0];
+    const asks =
+      lead && d && result === 'success' ? this.asksOf(lead.id, d, agents.lastReply(worker.id)) : undefined;
+    this.tellLead(worker, asks ? `${text}\n\n${asks.text}` : text, undefined, { onDeliver: asks?.told });
+  }
+
+  /**
+   * A turn of an agent that's the person's: they wrote to it since its task
+   * ended (or the app restarted since). While an issue or plan it was handed is
+   * in flight, the majordomo hears it too, so it keeps up with what they settle
+   * between them: their words and the reply, in one message. They've seen it,
+   * so a reply of the majordomo's that only takes note of it raises no card.
+   */
+  private exchanged(worker: Agent, result: TurnResult): void {
+    const { agents, repos } = this.deps;
+    const on = this.latestInFlight(worker.id);
+    if (!on || result === 'interrupted') return;
+    // As for a task's: what it says once its background work ends, with their words until then.
+    if (result === 'success' && agents.awaitedBackground(worker.id).length) return;
+    const theirs = this.personsWords(worker.id);
+    const replied =
+      result === 'success'
+        ? `${worker.name} replied:\n\n${reported(agents.lastReply(worker.id) ?? '(No reply.)', TASK_REPORT_MAX)}`
+        : `${worker.name} ${result === 'limited' ? 'hit the usage limit' : 'hit an error'}: ${agents.turnError(worker.id) ?? 'The turn ended with an error.'}`;
+    const open = this.decisionsOn(worker.id).flatMap((id) => {
+      const i = repos.needsYou.get(id);
+      return i?.kind === 'decision' ? [`decision ${id} ("${clip(i.question, 120)}")`] : [];
+    });
+    const name = on.issue ? `${on.issue.id} "${on.issue.title}"` : 'its plan';
+    const text = [
+      theirs
+        ? `The person wrote to ${worker.name} directly, in its own chat (it's on ${name}).`
+        : `${worker.name} said more in its chat with the person (it's on ${name}).`,
+      ...(theirs ? [theirs] : []),
+      replied,
+      `They have this in ${worker.name}'s chat and Needs-you, so don't tell them again. ${
+        open.length
+          ? `If their words to it settle ${open.join(' or ')}, close it with decided, quoting them; if this changes what it asks, ask it again (tell_papa, its id as updates).`
+          : 'None of your open decisions is on it.'
+      } If that leaves nothing for you to do, end your reply in a few words.`,
+    ].join('\n\n');
+    const telling = this.tell([on.id]);
+    const heardBefore = this.heardUpTo.get(worker.id);
+    const answeredBefore = this.answered.get(worker.id);
+    this.caughtUp(worker.id);
+    agents
+      .send(agents.lead()?.id ?? on.leadAgentId, text, {
+        from: worker.name,
+        fromAgentIds: [worker.id],
+        quiet: true,
+        onDeliver: () => (telling.read = true),
+      })
+      .catch(() => {
+        this.toldNothing(telling);
+        // It still hasn't heard them: they go with what the agent says next.
+        if (heardBefore === undefined) this.heardUpTo.delete(worker.id);
+        else this.heardUpTo.set(worker.id, heardBefore);
+        if (answeredBefore) this.answered.set(worker.id, answeredBefore);
+      });
+  }
+
+  /**
+   * What the person told the agent that the majordomo hasn't heard yet: their
+   * messages, and their answers to what it asked mid-turn. After a restart,
+   * those of its latest turn.
+   */
+  private personsWords(workerId: string): string | undefined {
+    const wrote = this.deps.repos.messages
+      .fromPersonAfter(workerId, this.heardUpTo.get(workerId))
+      .map((m) => `They wrote:\n\n${reported(m.text, TASK_REPORT_MAX)}`);
+    const all = [...(this.answered.get(workerId) ?? []), ...wrote];
+    return all.length ? all.join('\n\n') : undefined;
+  }
+
+  /** The majordomo is told all the person said to the agent so far (or needn't be: it came before its task). */
+  private caughtUp(workerId: string): void {
+    this.heardUpTo.set(workerId, this.deps.agents.lastFromPersonSeq(workerId));
+    this.answered.delete(workerId);
+  }
+
+  /** The person answered a worker's questions while it waited on them, so no message of theirs in its chat says what. */
+  personAnswered(agentId: string, questions: Question[], answers: string[]): void {
+    if (this.deps.agents.get(agentId)?.role === 'lead') return;
+    const said = questions.map((q, i) => `Asked "${q.question}", they answered: ${answers[i]?.trim() ?? ''}`);
+    this.answered.set(agentId, [...(this.answered.get(agentId) ?? []), ...said]);
+  }
+
+  /**
+   * What an agent's reply on a task leaves to the person (its "Needs an answer"
+   * line), as a decision of the majordomo's: `text` tells it so, and `told`
+   * raises it once that reaches it, so it's asked when its reply ends even if
+   * that doesn't. Asked again, not twice, if the person has answered it before
+   * (or it's the same question still open), so it joins that exchange. Not if
+   * the majordomo gives the agent something to go on with in that reply: then
+   * it has answered it from what the person said before. Not for plans, which
+   * have a decision of their own.
+   */
+  private asksOf(
+    leadId: string,
+    d: Delegation & { goalId: string },
+    reply: string | null | undefined,
+  ): { text: string; told: (m: ChatMessage) => void } | undefined {
+    const { agents, decisions, repos, rooms } = this.deps;
+    const question = d.phase === 'plan' || !reply ? undefined : needsAnswer(reply);
+    if (!question || !decisions) return undefined;
+    const roomId = agents.get(d.workerAgentId)?.roomId;
+    const room = roomId ? rooms.get(roomId) : undefined;
+    const f =
+      d.issue &&
+      repos.delegations.issuesInFlight(roomId ?? undefined).find((x) => x.issue?.id === d.issue?.id);
+    const about: Decision = {
+      room: room ? tagOf(room) : null,
+      question,
+      // An issue no longer in flight would close it at once.
+      ...(d.issue && f ? { issue: d.issue, handOut: f.delegationId } : {}),
+    };
+    const key = this.keyOf(about);
+    const replied = repos.links.answeredAt();
+    const from = repos.links.repliesTo(d.goalId);
+    const same = decisions.open().filter((i) => {
+      if (i.plan || i.queuedId || i.room?.id !== about.room?.id || this.keyOf(i) !== key) return false;
+      return i.question === question || (replied.has(i.id) && (key !== undefined || from.includes(i.id)));
+    });
+    // Several could be the one: a card too many is better than one that loses its question.
+    const id =
+      (same.find((i) => i.question === question) ?? (same.length === 1 ? same[0] : undefined))?.id ??
+      randomUUID();
+    return {
+      text: `It needs an answer from the person: "${question}". The app asks them, as decision ${id}, so give that no decision of its own: tell them about this with tell_papa giving its id as updates. If they answered it already in what they told you, send the agent their answer instead, and it isn't asked.`,
+      told: (m) => {
+        const before = repos.delegations.list({ workerAgentId: d.workerAgentId })[0]?.id;
+        decisions.coming(leadId, about, {
+          raisedBy: m.id,
+          updates: id,
+          moot: () => repos.delegations.list({ workerAgentId: d.workerAgentId })[0]?.id !== before,
+        });
+      },
+    };
   }
 
   /**
@@ -4016,10 +4190,11 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
     worker: Pick<Agent, 'id' | 'name'>,
     text: string,
     leadId = this.deps.agents.lead()?.id,
+    opts: Pick<SendOptions, 'onDeliver'> = {},
   ): void {
     if (!leadId) return;
     this.deps.agents
-      .send(leadId, text, { from: worker.name, fromAgentIds: [worker.id] })
+      .send(leadId, text, { ...opts, from: worker.name, fromAgentIds: [worker.id] })
       .catch(() => undefined);
   }
 
@@ -4063,6 +4238,7 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
     let ended: Delegation[];
     // A group's report holds every plan, so it's from all of them, not just the last to finish.
     let sender = from;
+    const asks = opts.quiet || d.status !== 'done' ? undefined : this.asksOf(lead.id, d, d.resultText);
     if (d.planGroup) {
       if (this.openGroups.has(d.planGroup) || this.reportedGroups.has(d.planGroup)) return;
       ended = repos.delegations.group(d.planGroup);
@@ -4089,6 +4265,8 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
       ended = [d];
       const tellIn = this.tellIn(d.workerAgentId);
       if (!opts.quiet) {
+        const theirs = this.personsWords(d.workerAgentId);
+        this.caughtUp(d.workerAgentId);
         parts = [
           `${from} ${what(d.status)} the ${NOUN[d.phase]} (delegation ${d.id}).`,
           ...(d.status === 'paused' && d.resumeAt
@@ -4098,9 +4276,13 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
             : []),
           d.resultText ? reported(d.resultText, TASK_REPORT_MAX) : '(No reply.)',
           ...(worker?.branch ? [`Branch: ${worker.branch}`] : []),
+          ...(theirs
+            ? [`Meanwhile, the person spoke to ${from} directly, in its own chat.\n\n${theirs}`]
+            : []),
           d.phase === 'plan' && d.status === 'done'
             ? `Show it to the person${tellIn}, then wait for their decision.`
             : `Tell the person about it${tellIn}, giving it a decision if it leaves one to them.`,
+          ...(asks ? [asks.text] : []),
         ];
       }
     }
@@ -4124,6 +4306,7 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
           // Reports queue, so the reply this starts is the one that shows the plans.
           const plan = this.planDecision(ended);
           if (plan) this.deps.decisions?.coming(lead.id, plan, { raisedBy: m.id });
+          asks?.told(m);
         },
       })
       .then(() => repos.delegations.markReported(ids, Date.now()))
@@ -4177,17 +4360,24 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
   }
 
   /**
-   * Plans whose report never reached the majordomo (the app quit, or sending
-   * failed): sends them again, so the person can still choose.
+   * Plans, and replies that need an answer, whose report never reached the
+   * majordomo (the app quit, or sending failed): sends them again, so the
+   * person can still choose or answer.
    */
-  resendLostPlans(): void {
+  resendLost(): void {
     const { agents, repos } = this.deps;
     if (!agents.lead()) return;
-    const lostPlans = repos.delegations
+    const lost = repos.delegations
       .list()
-      .filter((d) => d.phase === 'plan' && d.status !== 'running' && d.reportedAt === null);
+      .filter(
+        (d) =>
+          d.reportedAt === null &&
+          (d.phase === 'plan'
+            ? d.status !== 'running'
+            : d.status === 'done' && needsAnswer(d.resultText ?? '')),
+      );
     const seen = new Set<string>();
-    for (const d of lostPlans) {
+    for (const d of lost) {
       const key = d.planGroup ?? d.id;
       if (seen.has(key)) continue;
       seen.add(key);

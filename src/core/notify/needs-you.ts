@@ -106,6 +106,8 @@ export interface LeadWatch {
   working: (d: Decision & { id: string }) => boolean;
   /** LeadService.decisionsOn. */
   decisionsOn: (agentId: string) => string[];
+  /** LeadService.personAnswered. */
+  answered: (agentId: string, questions: Question[], answers: string[]) => void;
 }
 
 /** What asks a decision: the majordomo's own message (tell_papa), or what raised it, if the app did. */
@@ -113,8 +115,10 @@ export interface AskedBy {
   messageId?: string;
   /** The report or the app's message, for when the reply says nothing about its room. */
   raisedBy?: string;
-  /** The decision this asks again, if it does (open, or left by the same reply). */
+  /** The decision this asks again, if it does (open, or left by the same reply); or for a new one, its id. */
   updates?: string;
+  /** Whether what it asks was seen to before the reply ended, so there's nothing to ask. */
+  moot?: () => boolean;
 }
 
 /** A decision a reply under way leaves to the person. */
@@ -351,7 +355,8 @@ export class NeedsYouService {
   async answerQuestions(requestId: string, answers: string[]): Promise<boolean> {
     const { agents } = this.deps;
     if (agents.openPermissions().some((p) => p.requestId === requestId)) {
-      agents.answerQuestion(requestId, answers);
+      const p = agents.answerQuestion(requestId, answers);
+      this.lead?.answered(p.agentId, p.questions ?? [], answers);
       return true;
     }
     const item = this.open().find(
@@ -452,6 +457,8 @@ export class NeedsYouService {
 
   close(): void {
     this.closed = true;
+    // Cut off by the quit, as by a crash: what its reply was to ask still waits on the person.
+    for (const agentId of [...this.coming.keys()]) this.endTurn(agentId);
     this.unsubscribe();
     if (this.timer) clearInterval(this.timer);
   }
@@ -735,9 +742,11 @@ export class NeedsYouService {
       (d.room ? inReply(this.deps.agents.lastReplyMessage(agentId, d.room.id)) : undefined) ??
       raisedBy;
     const asked = decisions.filter(
-      ({ d, id, updates }, n) =>
+      ({ d, id, updates, messageId, moot }, n) =>
+        !moot?.() &&
         !this.lead?.settled(updates ? { ...d, id } : d) &&
-        !decisions.slice(n + 1).some((later) => this.sameAsk(d, later.d)),
+        // What the app raised, the majordomo's own message on it stands in for.
+        !decisions.slice(n + 1).some((later) => this.sameAsk(d, later.d) || (!messageId && later.id === id)),
     );
     if (!asked.length) return false;
     // The reply's "finished" would say the same.
@@ -988,7 +997,7 @@ export class NeedsYouService {
 
   /** The agent's turn ended well (its last one at `since`): it waits on the person, unless the majordomo hears of it. */
   private finished(agentId: string, since: number): void {
-    if (this.handedOut(agentId)) return;
+    if (this.handedOut(agentId) || this.onlyTookNote(agentId)) return;
     const reply = this.deps.agents.lastReplyMessage(agentId);
     const payload = {
       kind: 'done' as const,
@@ -1006,6 +1015,20 @@ export class NeedsYouService {
       false,
     );
     this.add(agentId, payload);
+  }
+
+  /**
+   * Whether the agent's (the majordomo's) turn was only about what the person
+   * already has (SendOptions.quiet), with nothing from it for them (tell_papa).
+   */
+  private onlyTookNote(agentId: string): boolean {
+    const turn = this.deps.repos.messages.lastTurn(agentId);
+    const sent = turn.flatMap((m) => (m.body.type === 'user' ? [m.body] : []));
+    return (
+      sent.length > 0 &&
+      sent.every((b) => b.quiet) &&
+      !turn.some((m) => m.body.type === 'assistant' && m.body.roomId)
+    );
   }
 
   private turnProblem(agentId: string, message: string): void {
@@ -1057,6 +1080,7 @@ export class NeedsYouService {
   }
 
   private ping(item: NeedsYouItem): void {
+    if (this.closed) return;
     // Looking right at it: the chat shows it already.
     if (this.isLookingAt(item.agentId)) return;
     if (inDoNotDisturb(this.deps.dnd(), this.now())) {

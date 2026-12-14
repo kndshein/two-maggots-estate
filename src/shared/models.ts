@@ -130,7 +130,8 @@ export type MessageBody =
   /** `queuedAt`: when the person wrote it, if it waited in the majordomo's queue. */
   /** `fromAgentIds`: the agents a report is from. The chat adds their rooms as they are when shown,
       so nothing stored goes stale; messages without it (older ones, the app's) show `from` alone. */
-  /** `fromRoomIds`: the rooms a message from the app (no agent) is about, shown the same way. */
+  /** `fromRoomIds`: the rooms a message from the app (no agent) is about, shown the same way.
+      `quiet`: the person has seen what it says (SendOptions.quiet). */
   | {
       type: 'user';
       text: string;
@@ -138,6 +139,7 @@ export type MessageBody =
       fromAgentIds?: string[];
       fromRoomIds?: string[];
       queuedAt?: number;
+      quiet?: true;
     }
   /** `roomId`: the room the majordomo's message is about (tell_papa), shown with its name as it is
       when shown. The room's latest message is its latest one with it (see RoomMessage). */

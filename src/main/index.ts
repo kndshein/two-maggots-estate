@@ -120,7 +120,7 @@ function run(): void {
       .refreshLogins()
       .catch((err) => console.error('[estate] login check failed', err))
       .then(() => {
-        core?.lead.resendLostPlans();
+        core?.lead.resendLost();
         // Once sign-ins and limits are known: a task paused before the quit carries on now, or when due.
         core?.lead.start();
         core?.time.resendUnsent();
