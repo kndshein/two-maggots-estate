@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { JOIN_MS, stretches, subtract, type Span } from '../time/spans';
 import type { Target, View } from '../time/person-time';
+import type { TurnResult } from '../../shared/agent-events';
 import { midnight } from '../../shared/days';
 import type { LinearSource } from '../../shared/linear';
 import {
@@ -29,6 +30,7 @@ import {
   type LinkRole,
   type LinkTarget,
   type MessageLink,
+  type Decision,
   type NeedsYouItem,
   type NeedsYouKind,
   type NeedsYouPayload,
@@ -359,6 +361,17 @@ export class AgentRepo {
     this.db.prepare('UPDATE agents SET status = ? WHERE id = ?').run(status, id);
   }
 
+  /** How far into its chat the majordomo has been told; from its start, for an agent not handed anything yet. */
+  passedOn(id: string): PassedOn {
+    const row = this.db.prepare('SELECT passed_on_json AS json FROM agents WHERE id = ?').get(id) as
+      { json: string | null } | undefined;
+    return row?.json ? (JSON.parse(row.json) as PassedOn) : { wrote: null, said: null, answered: [] };
+  }
+
+  setPassedOn(id: string, passedOn: PassedOn): void {
+    this.db.prepare('UPDATE agents SET passed_on_json = ? WHERE id = ?').run(JSON.stringify(passedOn), id);
+  }
+
   setSessionId(id: string, sessionId: string | null): void {
     this.db.prepare('UPDATE agents SET session_id = ? WHERE id = ?').run(sessionId, id);
   }
@@ -390,6 +403,24 @@ export class MessageRepo {
     const rows = this.db
       .prepare('SELECT * FROM messages WHERE agent_id = ? ORDER BY created_at, rowid')
       .all(agentId) as MessageRow[];
+    return rows.map(toMessage);
+  }
+
+  /**
+   * Everything since the agent's last turn that ended: the turn it's on, also as
+   * that one's turn_end event comes (stored after it). `ended`: its end is stored
+   * already, so the turn is the one before that.
+   */
+  thisTurn(agentId: string, ended = false): ChatMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages WHERE agent_id = @agentId AND rowid > COALESCE((
+           SELECT rowid FROM messages WHERE agent_id = @agentId
+             AND json_extract(body_json, '$.type') = 'turn_end'
+           ORDER BY rowid DESC LIMIT 1 OFFSET @skip), 0)
+         ORDER BY rowid`,
+      )
+      .all({ agentId, skip: ended ? 1 : 0 }) as MessageRow[];
     return rows.map(toMessage);
   }
 
@@ -434,13 +465,14 @@ export class MessageRepo {
    */
   latest(
     agentId: string,
-    kind: 'reply' | 'said' | 'fromPerson',
+    kind: 'reply' | 'said' | 'sent' | 'fromPerson',
     roomId?: string,
   ): (ChatMessage & { seq: number }) | undefined {
     const type = "json_extract(body_json, '$.type')";
     const which = {
       reply: `${type} = 'assistant'`,
       said: `${type} IN ('user', 'assistant')`,
+      sent: `${type} = 'user'`,
       fromPerson: `${type} = 'user' AND COALESCE(json_extract(body_json, '$.from'), '') = ''`,
     }[kind];
     const room = roomId === undefined ? '' : " AND json_extract(body_json, '$.roomId') = ?";
@@ -450,6 +482,36 @@ export class MessageRepo {
       )
       .get(agentId, ...(roomId === undefined ? [] : [roomId])) as (MessageRow & { seq: number }) | undefined;
     return row && { ...toMessage(row), seq: row.seq };
+  }
+
+  /** Where a message stands among all stored (`latest`'s seq); 0 for none. */
+  seq(id: string | null): number {
+    const row = this.db.prepare('SELECT rowid AS seq FROM messages WHERE id = ?').get(id) as
+      { seq: number } | undefined;
+    return row?.seq ?? 0;
+  }
+
+  /** The agent's last turn to end: how, and its seq (see latest). */
+  lastTurnEnd(agentId: string): { result: TurnResult; seq: number } | undefined {
+    return this.db
+      .prepare(
+        `SELECT json_extract(body_json, '$.result') AS result, rowid AS seq FROM messages
+         WHERE agent_id = ? AND json_extract(body_json, '$.type') = 'turn_end' ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(agentId) as { result: TurnResult; seq: number } | undefined;
+  }
+
+  /** What the person wrote to the agent after the message with this seq. */
+  fromPersonAfter(agentId: string, seq: number): Array<{ id: string; text: string }> {
+    return this.db
+      .prepare(
+        `SELECT id, json_extract(body_json, '$.text') AS text FROM messages
+         WHERE agent_id = @agentId AND json_extract(body_json, '$.type') = 'user'
+           AND COALESCE(json_extract(body_json, '$.from'), '') = ''
+           AND rowid > @seq
+         ORDER BY rowid`,
+      )
+      .all({ agentId, seq }) as Array<{ id: string; text: string }>;
   }
 
   /** Whether the message was the last its agent had been sent by then, by anyone: what it was on. */
@@ -917,6 +979,19 @@ export class NeedsYouRepo {
         )
         .all(agentId) as NeedsYouRow[]
     ).map(toNeedsYou) as Array<NeedsYouItem & { kind: 'question'; answer: string; resolvedAt: number }>;
+  }
+
+  /**
+   * Opens cards again that a message cleared, as it never went. Not a decision
+   * (one stays open until it's settled), nor a finish a later one has replaced.
+   */
+  reopen(ids: string[]): void {
+    const stmt = this.db.prepare(
+      `UPDATE needs_you SET resolved_at = NULL WHERE id = ? AND kind IN ('done', 'error', 'permission')
+         AND NOT (kind = 'done' AND EXISTS (SELECT 1 FROM needs_you n WHERE n.agent_id = needs_you.agent_id
+           AND n.kind = 'done' AND n.resolved_at IS NULL AND n.rowid > needs_you.rowid))`,
+    );
+    for (const id of ids) stmt.run(id);
   }
 
   /** Resolves items; returns how many were open. */
@@ -2014,6 +2089,16 @@ export class MessageLinkRepo {
       .run(messageId, role, to.decisionId ?? null, to.roomId ?? null, Date.now());
   }
 
+  /** Adds the link, as the latest even if it was there before. */
+  renew(messageId: string, role: LinkRole, to: { decisionId: string }): void {
+    this.db.transaction(() => {
+      this.db
+        .prepare('DELETE FROM message_links WHERE message_id = ? AND role = ? AND decision_id = ?')
+        .run(messageId, role, to.decisionId);
+      this.add(messageId, role, to);
+    })();
+  }
+
   /** What the message is about now, in place of what was said before. */
   setAbout(messageId: string, to: LinkTarget[]): void {
     this.db.transaction(() => {
@@ -2033,7 +2118,8 @@ export class MessageLinkRepo {
 
   /**
    * A decision's room is read from it rather than kept twice. An answer that
-   * never went (its message is an unsent note now) answers nothing.
+   * never went (its message is an unsent note now) answers nothing. What cleared
+   * any other card isn't about a decision, so it's left out (see cleared).
    */
   private query(where: string, param: string): MessageLink[] {
     const rows = this.db
@@ -2046,6 +2132,7 @@ export class MessageLinkRepo {
          LEFT JOIN needs_you q ON q.id = l.message_id
          LEFT JOIN needs_you d ON d.id = l.decision_id
          WHERE ${where} AND json_extract(m.body_json, '$.unsent') IS NULL
+           AND (l.role <> 'answers' OR d.id IS NULL OR d.kind = 'decision')
          ORDER BY l.rowid`,
       )
       .all(param) as MessageLinkRow[];
@@ -2061,11 +2148,22 @@ export class MessageLinkRepo {
 
   /** The decision the message answers from its Needs-you card, if it does. */
   answering(messageId: string): string | undefined {
-    return (
-      this.db
-        .prepare("SELECT decision_id AS id FROM message_links WHERE message_id = ? AND role = 'answers'")
-        .get(messageId) as { id: string } | undefined
-    )?.id;
+    return this.answered(messageId, "d.kind = 'decision'")[0];
+  }
+
+  /** The other Needs-you cards the person's message cleared: a reply, its errors, a question left unanswered. */
+  cleared(messageId: string): string[] {
+    return this.answered(messageId, "d.kind <> 'decision'");
+  }
+
+  private answered(messageId: string, which: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT l.decision_id AS id FROM message_links l JOIN needs_you d ON d.id = l.decision_id
+         WHERE l.message_id = ? AND l.role = 'answers' AND ${which} ORDER BY l.rowid`,
+      )
+      .all(messageId) as Array<{ id: string }>;
+    return rows.map((r) => r.id);
   }
 
   /** The latest message that asked the decision, and when the person could first see it ask. */
@@ -2085,13 +2183,15 @@ export class MessageLinkRepo {
 
   /**
    * The person's replies to each open decision since it was last asked: from its
-   * card, or in a message the majordomo said is about it. `at`: when they wrote
-   * the last of them; `seq`: the last link that made one.
+   * card, in a message the majordomo said is about it, or in one to the agent
+   * working on it. `at`: when they wrote the last of them; `seq`: the last link
+   * that made one; `to`: the agent that one was written to.
    */
-  replies(): Map<string, { at: number; seq: number }> {
+  replies(): Map<string, { at: number; seq: number; to: string }> {
     const rows = this.db
       .prepare(
-        `SELECT l.decision_id AS decision, MAX(l.rowid) AS seq,
+        `SELECT r.*, COALESCE(lm.agent_id, lq.agent_id) AS "to" FROM (
+         SELECT l.decision_id AS decision, MAX(l.rowid) AS seq,
            MAX(COALESCE(json_extract(m.body_json, '$.queuedAt'), m.created_at, q.resolved_at)) AS at
          FROM message_links l
          JOIN needs_you d ON d.id = l.decision_id AND d.resolved_at IS NULL
@@ -2101,10 +2201,13 @@ export class MessageLinkRepo {
            AND COALESCE(m.id, q.id) IS NOT NULL
            AND l.rowid > COALESCE((SELECT MAX(a.rowid) FROM message_links a
              WHERE a.decision_id = l.decision_id AND a.role IN ('asks', 'updates')), 0)
-         GROUP BY l.decision_id`,
+         GROUP BY l.decision_id) r
+         JOIN message_links last ON last.rowid = r.seq
+         LEFT JOIN messages lm ON lm.id = last.message_id
+         LEFT JOIN needs_you lq ON lq.id = last.message_id`,
       )
-      .all() as Array<{ decision: string; at: number; seq: number }>;
-    return new Map(rows.map((r) => [r.decision, { at: r.at, seq: r.seq }]));
+      .all() as Array<{ decision: string; at: number; seq: number; to: string }>;
+    return new Map(rows.map(({ decision, ...r }) => [decision, r]));
   }
 
   /** The seq of the last link made, 0 for none. */
@@ -2124,7 +2227,10 @@ export class MessageLinkRepo {
   /**
    * What was said about the decision, oldest first: each message that asked it,
    * and the person's replies. An answer of theirs to a question of the
-   * majordomo's (ask_papa) reads as a message they wrote. Not what never went.
+   * majordomo's (ask_papa) reads as a message they wrote, and a question they
+   * hadn't answered when its turn ended as one the majordomo wrote (the call's
+   * card asked it). Not what never went. What first asked it comes first, even if
+   * they answered the agent whose question it is before the majordomo asked it.
    */
   thread(decisionId: string): ChatMessage[] {
     const rows = this.db
@@ -2132,20 +2238,25 @@ export class MessageLinkRepo {
         `SELECT l.message_id AS id, COALESCE(m.agent_id, q.agent_id) AS agent_id, COALESCE(m.role, 'user') AS role,
            COALESCE(m.body_json, json_object('type', 'user', 'text', json_extract(q.payload_json, '$.answer'))) AS body_json,
            COALESCE(m.created_at, q.resolved_at) AS created_at
-         FROM (SELECT message_id, MIN(rowid) AS seq FROM message_links WHERE decision_id = ? GROUP BY message_id) l
+         FROM (SELECT message_id, MIN(rowid) AS seq FROM message_links WHERE decision_id = @decisionId GROUP BY message_id) l
          LEFT JOIN messages m ON m.id = l.message_id
          LEFT JOIN needs_you q ON q.id = l.message_id AND json_extract(q.payload_json, '$.answer') IS NOT NULL
          WHERE COALESCE(m.id, q.id) IS NOT NULL AND json_extract(m.body_json, '$.unsent') IS NULL
-         ORDER BY created_at, m.rowid, l.seq`,
+         ORDER BY l.seq = (SELECT MIN(rowid) FROM message_links WHERE decision_id = @decisionId AND role = 'asks') DESC,
+           created_at, m.rowid, l.seq`,
       )
-      .all(decisionId) as MessageRow[];
-    return rows.map(toMessage);
+      .all({ decisionId }) as MessageRow[];
+    return rows.map(toMessage).map((m): ChatMessage => {
+      if (m.body.type !== 'tool') return m;
+      const { question } = (m.body.input ?? {}) as { question?: unknown };
+      const body = { type: 'assistant' as const, text: typeof question === 'string' ? question : '' };
+      return { ...m, role: roleForBody(body), body };
+    });
   }
 
   /**
-   * The person's latest answer from its card to each open decision that never
-   * went (an unsent note), unless a reply of theirs that did go entered the chat
-   * after it. Not by the links' order, as what a message is about may be said much later.
+   * The person's latest answer to each open card that never went (an unsent
+   * note), unless a reply of theirs that did go entered the chat after it. Not by the links' order, as what a message is about may be said much later.
    */
   unsentAnswers(): Map<string, ChatMessage> {
     const rows = this.db
@@ -2177,6 +2288,71 @@ export class MessageLinkRepo {
   }
 }
 
+/** How far into an agent's chat the majordomo has been told, or needn't be: it came before the agent's task. */
+export interface PassedOn {
+  /** The last message of the person's, and the last reply of the agent's. */
+  wrote: string | null;
+  said: string | null;
+  /** The person's answers to what it asked mid-turn since then, which no message of theirs holds. */
+  answered: string[];
+}
+
+/** Something the majordomo has to be told of an agent's work. */
+export interface LeadNews {
+  /**
+   * How a task ended (or a round of plans), how one reported while its
+   * background work ran finished, what its agent said after it ended, or an
+   * exchange of the person's with an agent.
+   */
+  kind: 'report' | 'finished' | 'more' | 'exchange';
+  text: string;
+  from: string;
+  workerIds: string[];
+  delegationIds: string[];
+  /** What it leaves to the person, the decision that asks them, and the last they'd written to the agent by then. */
+  asks?: { id: string; decision: Decision; wrote: string | null };
+  /** What the majordomo's chat says if it can't be told. */
+  failed?: string;
+}
+
+export type StoredNews = LeadNews & { id: string; createdAt: number };
+
+export class LeadNewsRepo {
+  constructor(private readonly db: Db) {}
+
+  add(news: LeadNews): StoredNews {
+    const id = randomUUID();
+    const createdAt = Date.now();
+    this.db
+      .prepare('INSERT INTO lead_news (id, body_json, created_at) VALUES (?, ?, ?)')
+      .run(id, JSON.stringify(news), createdAt);
+    return { ...news, id, createdAt };
+  }
+
+  /** Oldest first. */
+  list(): StoredNews[] {
+    const rows = this.db.prepare('SELECT * FROM lead_news ORDER BY rowid').all() as Array<{
+      id: string;
+      body_json: string;
+      created_at: number;
+    }>;
+    return rows.map((r) => ({
+      ...(JSON.parse(r.body_json) as LeadNews),
+      id: r.id,
+      createdAt: r.created_at,
+    }));
+  }
+
+  /** The person has settled what it asks: told again (after a crash, say), it only tells. */
+  settled(id: string): void {
+    this.db.prepare(`UPDATE lead_news SET body_json = json_remove(body_json, '$.asks') WHERE id = ?`).run(id);
+  }
+
+  remove(id: string): void {
+    this.db.prepare('DELETE FROM lead_news WHERE id = ?').run(id);
+  }
+}
+
 export interface Repos {
   db: Db;
   approvals: ApprovalRepo;
@@ -2184,6 +2360,7 @@ export interface Repos {
   needsYou: NeedsYouRepo;
   delegations: DelegationRepo;
   issueTime: IssueTimeRepo;
+  leadNews: LeadNewsRepo;
   links: MessageLinkRepo;
   personTime: PersonTimeRepo;
   workQueue: WorkQueueRepo;
@@ -2202,6 +2379,7 @@ export function createRepos(db: Db): Repos {
     devServers: new DevServerRepo(db),
     delegations: new DelegationRepo(db),
     issueTime: new IssueTimeRepo(db),
+    leadNews: new LeadNewsRepo(db),
     links: new MessageLinkRepo(db),
     personTime: new PersonTimeRepo(db),
     workQueue: new WorkQueueRepo(db),

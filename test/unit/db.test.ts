@@ -104,6 +104,7 @@ describe('database', () => {
       { name: '024_person_time.sql' },
       { name: '025_waiting_time.sql' },
       { name: '026_message_links.sql' },
+      { name: '027_lead_news.sql' },
     ]);
   });
 
@@ -276,6 +277,80 @@ describe('database', () => {
         ['answered', 20, ['m1', 'm2']],
         ['new', undefined, ['m3']],
       ]);
+    } finally {
+      await app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('starts with nothing to tell the majordomo, and keeps what it has to from then on', () => {
+    const body = (b: object) => JSON.stringify(b);
+    const old = oldDatabase('027', (db) => {
+      db.exec(`INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
+        ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1), ('pip', NULL, 'Pip', 'claude', 'worker', 'idle', 1)`);
+      const add = db.prepare(
+        "INSERT INTO messages (id, agent_id, role, body_json, created_at) VALUES (?, 'pip', 'x', ?, ?)",
+      );
+      add.run('m1', body({ type: 'user', text: 'Sweep the path' }), 10);
+      add.run('m2', body({ type: 'assistant', text: 'Swept.' }), 20);
+      add.run('m3', body({ type: 'user', text: 'A report.', from: 'Moss' }), 30);
+      add.run('m4', '{"type":"assis', 40);
+    });
+    migrate(old);
+    const { agents, leadNews } = createRepos(old);
+    expect(leadNews.list()).toEqual([]);
+    expect(agents.passedOn('lead')).toEqual({ wrote: null, said: null, answered: [] });
+    // What was said before counts as told.
+    expect(agents.passedOn('pip')).toEqual({ wrote: 'm1', said: 'm2', answered: [] });
+
+    const news = { kind: 'more' as const, text: 'Done.', from: 'Pip', workerIds: [], delegationIds: [] };
+    const [first, second] = [leadNews.add(news), leadNews.add({ ...news, text: 'And swept.' })];
+    expect(leadNews.list()).toEqual([first, second]);
+    leadNews.remove(first!.id);
+    expect(leadNews.list()).toEqual([second]);
+    const passedOn = { wrote: 'm1', said: null, answered: ['Green'] };
+    agents.setPassedOn('lead', passedOn);
+    expect(agents.passedOn('lead')).toEqual(passedOn);
+    old.close();
+  });
+
+  it('keeps finished work, errors and questions from before the upgrade, to be answered', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'estate-upgrade-'));
+    const old = oldDatabase('026', (db) => {
+      db.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES ('r1', 'Garden', 'workspace', '${dir}', 1);
+        INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
+          ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1),
+          ('pip', 'r1', 'Pip', 'claude', 'worker', 'idle', 1),
+          ('moss', 'r1', 'Moss', 'claude', 'worker', 'error', 1),
+          ('fern', 'r1', 'Fern', 'claude', 'worker', 'waiting_permission', 1);
+        INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at) VALUES
+          ('done', 'pip', 'done', '{"summary":"Swept the path."}', 10),
+          ('error', 'moss', 'error', '{"message":"It broke"}', 20),
+          ('asks', 'fern', 'permission', '{"requestId":"q","tool":"AskUserQuestion","input":{},"questions":[{"question":"Which gate?","options":[{"label":"Front"}]}]}', 30),
+          ('tool', 'fern', 'permission', '{"requestId":"t","tool":"Bash","input":{}}', 40);`);
+    });
+    old.prepare('VACUUM INTO ?').run(join(dir, DB_FILE));
+    old.close();
+    const app = createApp({
+      dataDir: dir,
+      engines: { claude: new FakeEngine() },
+      processes: noProcesses,
+      askModel: fakeNameModel().ask,
+    });
+    try {
+      // Not the tool prompt: nothing is left to allow.
+      expect(app.needsYou.waiting()).toMatchObject([
+        { id: 'done', kind: 'done', summary: 'Swept the path.' },
+        { id: 'error', kind: 'error', message: 'It broke' },
+        { id: 'asks', kind: 'permission', late: true },
+      ]);
+      await app.refreshLogins();
+      await app.needsYou.reply('done', 'Now the steps');
+      await app.needsYou.answerQuestions('q', ['Front']);
+      const sent = (id: string) => app.repos.messages.list(id).map((m) => m.body);
+      expect(sent('pip')).toContainEqual({ type: 'user', text: 'Now the steps' });
+      expect(sent('fern')).toContainEqual({ type: 'user', text: 'Front' });
+      expect(app.needsYou.waiting().map((i) => i.id)).toEqual(['error']);
     } finally {
       await app.close();
       rmSync(dir, { recursive: true, force: true });

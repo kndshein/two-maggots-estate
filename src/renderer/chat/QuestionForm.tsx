@@ -19,11 +19,14 @@ export function QuestionForm({
   questions,
   onAnswer,
   onSkip,
+  note,
 }: {
   questions: Question[];
   /** One answer per question, in order. */
   onAnswer: (answers: string[]) => Promise<void>;
   onSkip?: () => Promise<void>;
+  /** Shown under the buttons. */
+  note?: string;
 }) {
   const [picks, setPicks] = useState<Pick[]>(() => questions.map(() => ({ chosen: [], other: '' })));
   const [busy, setBusy] = useState(false);
@@ -121,6 +124,7 @@ export function QuestionForm({
           </button>
         )}
       </div>
+      {note && <p className="question-note muted">{note}</p>}
     </form>
   );
 }

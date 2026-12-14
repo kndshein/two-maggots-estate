@@ -186,10 +186,11 @@ function handlers(app: App): Handlers {
       agents.respondPermission(input.requestId, input.decision);
       if (agentId) app.time.respondToAgent(agentId);
     },
-    'permissions.answer': (input: { requestId: string; answers: string[] }) => {
+    'permissions.answer': async (input: { requestId: string; answers: string[] }) => {
       const agentId = askedBy(input.requestId);
-      agents.answerQuestion(input.requestId, input.answers);
-      if (agentId) app.time.respondToAgent(agentId);
+      const waited = await app.needsYou.answerQuestions(input.requestId, input.answers);
+      // Answered late, it went as a message, which the time counts itself.
+      if (waited && agentId) app.time.respondToAgent(agentId);
     },
     'permissions.context': (input: { requestId: string }) => agents.permissionContext(input.requestId),
     'engines.loginStatus': (input: { refresh?: boolean }) =>

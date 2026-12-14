@@ -130,7 +130,8 @@ export type MessageBody =
   /** `queuedAt`: when the person wrote it, if it waited in the majordomo's queue. */
   /** `fromAgentIds`: the agents a report is from. The chat adds their rooms as they are when shown,
       so nothing stored goes stale; messages without it (older ones, the app's) show `from` alone. */
-  /** `fromRoomIds`: the rooms a message from the app (no agent) is about, shown the same way. */
+  /** `fromRoomIds`: the rooms a message from the app (no agent) is about, shown the same way.
+      `quiet`: the person has seen what it says (SendOptions.quiet). */
   | {
       type: 'user';
       text: string;
@@ -138,6 +139,7 @@ export type MessageBody =
       fromAgentIds?: string[];
       fromRoomIds?: string[];
       queuedAt?: number;
+      quiet?: true;
     }
   /** `roomId`: the room the majordomo's message is about (tell_papa), shown with its name as it is
       when shown. The room's latest message is its latest one with it (see RoomMessage). */
@@ -474,7 +476,12 @@ export type NeedsYouPayload =
       answer?: string;
     }
   | { kind: 'error'; message: string }
-  | { kind: 'done'; summary: string }
+  /**
+   * Its turn ended. `messageId`: what it said last, which `summary` is read from
+   * as it's listed (older items kept a shortened copy instead). Neither: it said
+   * nothing. `asks`: the question that leaves to the person (needsAnswer), as listed.
+   */
+  | { kind: 'done'; messageId?: string; summary?: string; asks?: string }
   /**
    * The majordomo's message (`messageId`) leaves a decision to the person: plans
    * to choose from, a question at the end of a report, queued work to start.
@@ -543,13 +550,23 @@ export interface DecisionShown {
    * is about it.
    */
   answeredAt?: number;
+}
+
+/** What Needs-you shows with any item, looked up as it's listed (never stored with it). */
+export interface ItemShown {
   /**
-   * Answered, and the majordomo or an agent is on it, so it doesn't wait on the
-   * person: Needs-you leaves it out until that stops with it still open.
+   * Answered, and that's on its way or being seen to (for a decision, the
+   * majordomo or an agent is on it), so it doesn't wait on the person: Needs-you
+   * leaves it out until that stops with it still open.
    */
   inHand?: true;
-  /** Their latest answer from Needs-you that never went (the app closed while it was queued), unless answered since. */
+  /** Their latest answer to it that never went (the app closed while it was queued), unless answered since. */
   unsent?: { text: string; reason: string; createdAt: number };
+  /**
+   * An agent's questions whose prompt is gone (its turn ended, the app was
+   * restarted): the answer goes to it as a message instead.
+   */
+  late?: true;
 }
 
 /** The rooms a Needs-you item waits on the person in. */
@@ -559,9 +576,11 @@ export function waitsIn(item: NeedsYouItem): string[] {
   return [];
 }
 
-/** Items that block an agent until the person acts: prompts and questions. */
+/** Items that keep an agent from going on until the person acts: prompts and questions. */
 export function isBlocking(item: NeedsYouItem): boolean {
-  return item.kind === 'permission' || item.kind === 'question';
+  return (
+    item.kind === 'permission' || item.kind === 'question' || (item.kind === 'done' && Boolean(item.asks))
+  );
 }
 
 /** Whether one of the majordomo's items waits on the person as the majordomo's own: anything
@@ -570,18 +589,19 @@ export function waitsOnMajordomo(item: NeedsYouItem): boolean {
   return isBlocking(item) || (item.kind === 'decision' && !item.room);
 }
 
-/** Whether an open item waits on the person now: an answered decision being seen to doesn't. */
+/** Whether an open item waits on the person now: an answered one being seen to doesn't. */
 export function waitsOnPerson(item: NeedsYouItem): boolean {
-  return item.kind !== 'decision' || !item.inHand;
+  return !item.inHand;
 }
 
 /** Something waiting on the person. Open until resolved. */
-export type NeedsYouItem = NeedsYouPayload & {
-  id: string;
-  agentId: string;
-  createdAt: number;
-  resolvedAt: number | null;
-};
+export type NeedsYouItem = NeedsYouPayload &
+  ItemShown & {
+    id: string;
+    agentId: string;
+    createdAt: number;
+    resolvedAt: number | null;
+  };
 
 /** Do-not-disturb hours, local time, as HH:MM. The window may cross midnight. */
 export interface DoNotDisturb {

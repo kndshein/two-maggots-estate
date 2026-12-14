@@ -6,9 +6,18 @@
 // they wait silently and one summary follows when the hours end.
 //
 // Kept quiet on purpose: no "finished" item for an agent the person is looking
-// at, and none (nor errors) for work the majordomo handed out, including what a
-// worker does after its task ended: the majordomo hears about those itself
-// (LeadService.hears) and reports back.
+// at, unless it needs an answer, and none (nor errors) for work the majordomo
+// handed out, including what a worker does after its task ended: the majordomo
+// hears about those itself (LeadService.hears) and reports back.
+//
+// Looking at an agent's chat clears nothing: what it said or asked stays until
+// the person writes to it (from the card or in its chat) or dismisses it. The
+// majordomo's chat is about many things, so a message there clears only what
+// it's about. Cards a message cleared come back if it turns out it never went.
+//
+// Questions outlive the turn that asked them, and a restart: an agent's are
+// then answered with a message to it (late), and the majordomo's become
+// decisions, which its next turns can see and close.
 //
 // A decision the person answered leaves them alone (inHand) while the majordomo
 // or an agent is on it, and waits on them again once that stops with it still
@@ -25,6 +34,9 @@ import type { EventHub } from '../events/event-hub';
 import { publishLinks } from '../lead/message-links';
 import { agentUncommitted } from '../rooms/worktrees';
 import type { AppEvent } from '../../shared/ipc';
+import { needsAnswer } from '../../shared/needs-answer';
+import { withAnswers, type Question } from '../../shared/questions';
+import { repliedInMajordomosChat } from '../../shared/replied';
 import {
   inFlightKey,
   waitsOnPerson,
@@ -43,8 +55,12 @@ import { inDoNotDisturb } from '../../shared/settings';
 import { turnFailed } from '../../shared/agent-events';
 import { plainText } from './plain-text';
 
-/** What a question gets when its turn ends unanswered. */
-const NO_ANSWER = "The person didn't answer before the turn ended.";
+/** What the majordomo's question gets when its turn ends unanswered. */
+const noAnswer = (id: string) =>
+  `The person hasn't answered yet, and this turn is over. The question stays listed in Needs-you, as decision ${id}: their answer comes as a message.`;
+
+/** What an agent whose questions are answered by a message reads instead of an answer to them. */
+const ANSWERED_IN_CHAT = 'The person answered in the chat instead: their message follows.';
 
 /** A notification to show. Clicking it should open `agentId`, if set. */
 export interface Notice {
@@ -63,7 +79,19 @@ const cut = (t: string, n: number) => {
 };
 
 type CrewItem = NeedsYouItem & { kind: 'crew' };
+type DoneItem = NeedsYouItem & { kind: 'done' };
 type DecisionItem = NeedsYouItem & { kind: 'decision' };
+/** An agent's questions: asked as a tool prompt, so they block it like one. */
+type AgentQuestions = NeedsYouItem & { kind: 'permission'; questions: Question[] };
+
+const isAgentQuestions = (i: NeedsYouItem): i is AgentQuestions =>
+  i.kind === 'permission' && Boolean(i.questions?.length);
+
+/** A question on its own, as a decision reads: its options at the end. */
+const withOptions = (question: string, options: string[] = []) =>
+  options.length ? `${question} (${options.join(' / ')})` : question;
+
+const textOf = (questions: Question[]) => questions.map((q) => q.question).join('\n');
 
 /** What this service needs from LeadService (made after it): for reviewCrew, and for handed-out work. */
 export interface LeadWatch {
@@ -76,6 +104,10 @@ export interface LeadWatch {
   settled: (d: Decision & { id?: string }) => boolean;
   /** LeadService.workingOn. */
   working: (d: Decision & { id: string }) => boolean;
+  /** LeadService.decisionsOn. */
+  decisionsOn: (agentId: string) => string[];
+  /** LeadService.personAnswered. */
+  answered: (agentId: string, questions: Question[], answers: string[]) => void;
 }
 
 /** What asks a decision: the majordomo's own message (tell_papa), or what raised it, if the app did. */
@@ -83,8 +115,12 @@ export interface AskedBy {
   messageId?: string;
   /** The report or the app's message, for when the reply says nothing about its room. */
   raisedBy?: string;
-  /** The decision this asks again, if it does (open, or left by the same reply). */
+  /** The decision this asks again, if it does (open, or left by the same reply); or for a new one, its id. */
   updates?: string;
+  /** Whether what it asks was seen to before the reply ended, so there's nothing to ask. */
+  moot?: () => boolean;
+  /** The person's messages to the agent that asked it, from before this opened: replies to it. */
+  replies?: () => string[];
 }
 
 /** A decision a reply under way leaves to the person. */
@@ -105,14 +141,19 @@ export class NeedsYouService {
   private held = 0;
   /** Per agent (the majordomo), the decisions its reply under way leaves to the person. */
   private coming = new Map<string, Coming[]>();
-  /** When each agent's last turn ended: a reply from before isn't the one asking. */
-  private turnEnded = new Map<string, number>();
   /**
    * The last message link made before each agent's (the majordomo's) last turn
    * ended, or before the app started: it's done with the replies up to there.
    */
   private doneUpTo = new Map<string, number>();
+  /** When each agent last failed, to tell one error that arrives twice from the next. */
+  private erredAt = new Map<string, number>();
   private readonly linksAtStart: number;
+  /**
+   * Decisions that opened in hand, as the person had written to the agent whose
+   * question it is, perhaps without seeing it: they're notified once it waits on them.
+   */
+  private unheard = new Set<string>();
   /** The decisions in hand when the list was last published, to tell when that changes. */
   private inHand = '';
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -140,17 +181,21 @@ export class NeedsYouService {
       now?: () => Date;
     },
   ) {
-    // Nothing is live after a restart: open prompts and questions can't be answered any more.
-    const stale = deps.repos.needsYou.open().filter((i) => i.kind === 'permission' || i.kind === 'question');
-    deps.repos.needsYou.resolve(stale.map((i) => i.id));
+    // Nothing is live after a restart: what a tool prompt asked to do can't be allowed any more.
+    const open = deps.repos.needsYou.open();
+    deps.repos.needsYou.resolve(
+      open.filter((i) => i.kind === 'permission' && !isAgentQuestions(i)).map((i) => i.id),
+    );
+    for (const i of open) this.keepQuestion(i);
     this.convertPlans();
     this.linksAtStart = deps.repos.links.lastSeq();
     this.unsubscribe = deps.hub.subscribe((e) => this.handle(e));
     deps.agents.onTurnEnd((agentId) => {
       if (this.closed) return;
       // A reply that ended without a turn_end event (its session crashed or stopped):
-      // what it was to ask still waits on the person.
-      this.endTurn(agentId);
+      // what it was to ask still waits on the person. The transcript has its end already.
+      this.endTurn(agentId, true);
+      this.inHandChanged();
       // A turn outside a task (the person's chat with it, or one it starts itself after a task).
       // A task handed out ends later, when LeadService closes it (after any background work),
       // and that reviews it again.
@@ -161,36 +206,56 @@ export class NeedsYouService {
   }
 
   /**
-   * What's open: each decision with what was said about it, when the person
-   * answered it and whether that's in hand, so that it doesn't wait on them now
-   * (see waiting). Those are listed too, as the chat shows what they're about.
+   * What's open, with what the person sees on it: what an agent said in full,
+   * what was said about a decision, an answer that never went, and whether one
+   * that did is in hand, so that it doesn't wait on them now (see waiting).
+   * Those are listed too, as the chat shows what they're about.
    */
   list(): NeedsYouItem[] {
     const items = this.open();
-    const decisions = items.filter((i): i is DecisionItem => i.kind === 'decision');
-    if (!decisions.length) return items;
-    const answered = this.answeredAt(decisions);
+    if (!items.length) return items;
     const { links } = this.deps.repos;
+    const answered = this.answeredAt(items);
     const unsent = links.unsentAnswers();
-    const inHand = this.handled(decisions, unsent);
-    return items.map((i) => {
-      if (i.kind !== 'decision') return i;
-      const messageId = links.asked(i.id)?.messageId;
-      const thread = links.thread(i.id);
-      const at = answered.get(i.id);
+    const inHand = this.handled(items, unsent);
+    return items.map((i): NeedsYouItem => {
       const lost = unsent.get(i.id);
       const lostBody = lost?.body.type === 'note' && lost.body.unsent ? lost.body : undefined;
-      return {
+      const shown: NeedsYouItem = {
         ...i,
-        ...(messageId ? { messageId } : {}),
-        ...(thread.length ? { thread } : {}),
-        ...(at !== undefined ? { answeredAt: at } : {}),
         ...(inHand.has(i.id) ? { inHand: true as const } : {}),
         ...(lost && lostBody?.unsent
           ? { unsent: { text: lostBody.text, reason: lostBody.unsent.reason, createdAt: lost.createdAt } }
           : {}),
       };
+      if (shown.kind === 'done') return this.withReply(shown);
+      if (isAgentQuestions(shown)) return this.isLive(shown) ? shown : { ...shown, late: true };
+      if (shown.kind !== 'decision') return shown;
+      const messageId = links.asked(i.id)?.messageId;
+      const thread = links.thread(i.id);
+      const at = answered.get(i.id);
+      return {
+        ...shown,
+        ...(messageId ? { messageId } : {}),
+        ...(thread.length ? { thread } : {}),
+        ...(at !== undefined ? { answeredAt: at } : {}),
+      };
     });
+  }
+
+  /** A finished item with what the agent said last, and the question that leaves to the person, if any. */
+  private withReply(item: DoneItem): DoneItem {
+    const body = item.messageId ? this.deps.repos.messages.get(item.messageId)?.body : undefined;
+    if (body?.type !== 'assistant') return item;
+    // The majordomo asks with decisions instead.
+    const isLead = this.deps.agents.get(item.agentId)?.role === 'lead';
+    const asks = isLead ? undefined : needsAnswer(body.text);
+    return { ...item, summary: body.text, ...(asks ? { asks } : {}) };
+  }
+
+  /** Whether the agent still waits on the prompt, so an answer can go straight back to it. */
+  private isLive(item: AgentQuestions): boolean {
+    return this.deps.agents.openPermissions(item.agentId).some((p) => p.requestId === item.requestId);
   }
 
   /** What waits on the person now. */
@@ -199,24 +264,27 @@ export class NeedsYouService {
   }
 
   /**
-   * The decisions the person answered that are being seen to: their answer is on
-   * its way to the majordomo, its turn under way is the one that got it, or work
-   * on it is under way (LeadService.workingOn). Not one whose latest answer never
-   * went: that waits on them, whatever else is going on.
+   * The items the person answered that are being seen to: their answer is on its
+   * way to the agent, or for a decision (the others close once it's there), the
+   * turn under way is the one that got it (the majordomo's, or that of the agent
+   * they wrote to), or work on it is under way (LeadService.workingOn). Not one
+   * whose latest answer never went: that waits on them, whatever else is going on.
    */
-  private handled(decisions: DecisionItem[], unsent: Map<string, ChatMessage>): Set<string> {
-    const replies = this.deps.repos.links.replies();
-    const onTheWay = new Set(this.deps.agents.answersOnTheWay().map((a) => a.decisionId));
+  private handled(items: NeedsYouItem[], unsent: Map<string, ChatMessage>): Set<string> {
+    const { agents, repos } = this.deps;
+    const replies = repos.links.replies();
+    const onTheWay = new Set(agents.answersOnTheWay().map((a) => a.decisionId));
     return new Set(
-      decisions
-        .filter((d) => {
-          if (onTheWay.has(d.id)) return true;
-          const reply = replies.get(d.id);
-          if (!reply || unsent.has(d.id)) return false;
-          const done = this.doneUpTo.get(d.agentId) ?? this.linksAtStart;
-          return (reply.seq > done && this.deps.agents.isBusy(d.agentId)) || (this.lead?.working(d) ?? false);
+      items
+        .filter((i) => {
+          if (onTheWay.has(i.id)) return true;
+          const reply = replies.get(i.id);
+          if (i.kind !== 'decision' || !reply || unsent.has(i.id)) return false;
+          const on = (id: string) =>
+            reply.seq > (this.doneUpTo.get(id) ?? this.linksAtStart) && agents.isBusy(id);
+          return on(i.agentId) || on(reply.to) || (this.lead?.working(i) ?? false);
         })
-        .map((d) => d.id),
+        .map((i) => i.id),
     );
   }
 
@@ -226,40 +294,58 @@ export class NeedsYouService {
   }
 
   /**
-   * When the person last answered each decision since it was last asked (when
-   * they wrote it), counting answers still on their way to the majordomo.
+   * When the person last answered each item since it was last asked (when they
+   * wrote it), counting answers still on their way to the agent.
    */
-  private answeredAt(decisions: DecisionItem[]): Map<string, number> {
+  private answeredAt(items: NeedsYouItem[]): Map<string, number> {
     const at = this.deps.repos.links.answeredAt();
-    const asked = new Set(decisions.map((d) => d.id));
+    const asked = new Set(items.map((i) => i.id));
     for (const a of this.deps.agents.answersOnTheWay())
       if (asked.has(a.decisionId)) at.set(a.decisionId, Math.max(at.get(a.decisionId) ?? 0, a.at));
     return at;
   }
 
   /**
-   * The person's answer to a decision, typed in Needs-you: it goes to the
-   * majordomo as their own message, waiting its turn in its queue like one
-   * typed in the chat. Saved as they wrote it, and linked to the decision; the
-   * majordomo is told which decision it answers apart from their words, so the
-   * question can't count as their words when it closes it (decided). It stops
-   * waiting on them at once, but stays open until the majordomo closes it, since
-   * the answer may not settle it.
+   * The person's answer, typed on a card: it goes to the card's agent as their
+   * own message, the majordomo's waiting its turn in its queue, as one typed in
+   * the chat. Saved as they wrote it, and linked to the card; what it answers is
+   * told apart from their words, so a decision's question can't count as their
+   * words when the majordomo closes it (decided). The card stops waiting on them
+   * at once. A decision stays open until the majordomo closes it, since the
+   * answer may not settle it; any other card closes once the agent has it.
    */
   async reply(id: string, text: string): Promise<void> {
     const item = this.deps.repos.needsYou.get(id);
-    if (!item || item.kind !== 'decision' || item.resolvedAt)
-      throw new Error('That decision is no longer open, so your answer wasn’t sent.');
+    if (!item || item.resolvedAt) throw new Error('That’s no longer open, so your answer wasn’t sent.');
+    if (item.kind !== 'decision' && item.kind !== 'done' && item.kind !== 'error')
+      throw new Error('That can’t be answered with a message.');
     const answer = text.trim();
     if (!answer) throw new Error('Write your answer first.');
-    // Its current name: the room may have been renamed since.
-    const room = item.room && (this.deps.repos.rooms.get(item.room.id)?.name ?? item.room.name);
-    const about = room ? ` about ${room}` : '';
+    await this.sendAnswer(item, answer, this.prefaceFor(item));
+  }
+
+  /** What the agent is told a card's answer is to, where its own chat doesn't make that clear. */
+  private prefaceFor(item: NeedsYouItem & { kind: 'decision' | 'done' | 'error' }): string | undefined {
+    const follows = 'Their words follow, as they wrote them.';
+    if (item.kind === 'decision') {
+      // Its current name: the room may have been renamed since.
+      const room = item.room && (this.deps.repos.rooms.get(item.room.id)?.name ?? item.room.name);
+      const about = room ? ` about ${room}` : '';
+      return `[The app: the person answered this from Needs-you. It's their answer to decision ${item.id}${about}: "${item.question}". ${follows}]`;
+    }
+    // A worker's chat is about one thing at a time; the majordomo may have said more since.
+    if (this.deps.agents.get(item.agentId)?.role !== 'lead') return undefined;
+    const said = item.kind === 'error' ? item.message : this.withReply(item).summary;
+    const what = item.kind === 'error' ? 'the error' : 'your message';
+    return `[The app: the person answered ${said ? `${what} "${oneLine(said, 300)}"` : 'your last reply'} from Needs-you. ${follows}]`;
+  }
+
+  private async sendAnswer(item: NeedsYouItem, answer: string, preface?: string): Promise<void> {
     const sent = this.deps.agents.send(item.agentId, answer, {
-      answering: id,
-      preface: `[The app: the person answered this from Needs-you. It's their answer to decision ${id}${about}: "${item.question}". Their words follow, as they wrote them.]`,
+      answering: item.id,
+      ...(preface ? { preface } : {}),
     });
-    // On its way now; starting the majordomo's session can take a while.
+    // On its way now; starting the agent's session can take a while.
     this.publish();
     try {
       await sent;
@@ -268,10 +354,36 @@ export class NeedsYouService {
     }
   }
 
-  /** The person is looking at this agent (or none): its finished/error items are seen. */
+  /**
+   * The person's answers to an agent's questions, one each: straight back to
+   * the prompt while the agent waits on it, else as their message to it, with
+   * the questions told apart from their words. Returns whether it still waited.
+   */
+  async answerQuestions(requestId: string, answers: string[]): Promise<boolean> {
+    const { agents } = this.deps;
+    if (agents.openPermissions().some((p) => p.requestId === requestId)) {
+      const p = agents.answerQuestion(requestId, answers);
+      this.lead?.answered(p.agentId, p.questions ?? [], answers);
+      return true;
+    }
+    const item = this.open().find(
+      (i): i is AgentQuestions => isAgentQuestions(i) && i.requestId === requestId,
+    );
+    if (!item) throw new Error('Those questions are no longer open, so your answer wasn’t sent.');
+    // Checks them as for a live prompt: one for each.
+    withAnswers({}, item.questions, answers);
+    const list = item.questions.map((q) => `"${q.question}"`).join(', ');
+    await this.sendAnswer(
+      item,
+      answers.map((a) => a.trim()).join('\n'),
+      `[The app: the person answered what you asked earlier, after that turn had ended: ${list}. Their answer follows, one line for each question.]`,
+    );
+    return false;
+  }
+
+  /** The person is looking at this agent (or none). Seeing an item doesn't clear it. */
   setViewing(agentId: string | null, focused: boolean): void {
     this.viewing = { agentId, focused };
-    if (agentId && focused) this.seen(agentId);
   }
 
   /** The decisions asked, open or closed (closed ones are kept), by id. */
@@ -285,13 +397,15 @@ export class NeedsYouService {
   }
 
   /**
-   * Clears a finished, error or decision item, or keeps a crew's agents (no new
-   * offer until another is spare). Prompts and questions need an answer instead.
+   * Clears a finished, error or decision item, or an agent's questions it no
+   * longer waits on, or keeps a crew's agents (no new offer until another is
+   * spare). Prompts and questions an agent waits on need an answer instead.
    */
   dismiss(id: string): void {
     const item = this.deps.repos.needsYou.get(id);
     if (!item || item.resolvedAt) return;
-    if (item.kind === 'permission' || item.kind === 'question') {
+    const waitsOn = isAgentQuestions(item) ? this.isLive(item) : item.kind === 'permission';
+    if (waitsOn || item.kind === 'question') {
       throw new Error('That needs an answer, not a dismissal.');
     }
     if (item.kind === 'crew') {
@@ -303,6 +417,8 @@ export class NeedsYouService {
       });
     }
     this.resolve([id]);
+    // With nothing left unseen from it, its agent may be spare.
+    if (item.kind !== 'crew') this.reviewCrewOf(item.agentId, true);
   }
 
   /**
@@ -348,6 +464,8 @@ export class NeedsYouService {
 
   close(): void {
     this.closed = true;
+    // Cut off by the quit, as by a crash: what its reply was to ask still waits on the person.
+    for (const agentId of [...this.coming.keys()]) this.endTurn(agentId);
     this.unsubscribe();
     if (this.timer) clearInterval(this.timer);
   }
@@ -374,6 +492,12 @@ export class NeedsYouService {
     if (e.type === 'agents-changed') {
       // Made (by hand, say) or archived: an offer only narrows, so making one never brings one up.
       for (const id of new Set(this.crewItems().map((i) => i.room.id))) void this.reviewCrew(false, id);
+      // An archived agent can't be answered any more.
+      const gone = this.list().filter(
+        (i) =>
+          (isAgentQuestions(i) || (i.kind === 'done' && i.asks)) && !e.agents.some((a) => a.id === i.agentId),
+      );
+      this.resolve(gone.map((i) => i.id));
       return;
     }
     if (e.type === 'terminals-changed') {
@@ -387,15 +511,17 @@ export class NeedsYouService {
     }
     // An answer from Needs-you joining the majordomo's queue or taken back off it: whether it's answered changes.
     if (e.type === 'queue-changed') {
-      if (this.decisions().length) this.publish();
+      if (this.open().length) this.publish();
       return;
     }
     if (e.type === 'permission-resolved') {
-      this.resolve(
-        this.openFor(e.agentId, 'permission')
-          .filter((i) => i.requestId === e.requestId)
-          .map((i) => i.id),
-      );
+      const prompts = this.openFor(e.agentId, 'permission').filter((i) => i.requestId === e.requestId);
+      if (e.outcome !== 'cancelled') return this.resolve(prompts.map((i) => i.id));
+      // Cut off (its turn ended) isn't answered: its questions still wait on the person.
+      const kept = prompts.filter(isAgentQuestions);
+      this.resolve(prompts.filter((i) => !isAgentQuestions(i)).map((i) => i.id));
+      for (const i of kept) this.keepQuestion(i);
+      if (kept.length) this.publish();
       return;
     }
     // New work for an agent (a task handed out, or the person writing to it): archiving it
@@ -411,19 +537,35 @@ export class NeedsYouService {
             false,
           );
       }
+      if (!e.message.body.from) this.wrote(e.message);
+      return;
+    }
+    // One of theirs never went: the cards it had cleared are open again.
+    if (e.type === 'message' && e.message.body.type === 'note' && e.message.body.unsent) {
+      this.publish();
+      return;
     }
     // A message of the person's was linked to a decision: an answer from its card (saved at last, or
     // never sent, which its card shows), or one the majordomo says is about it. What asks one is
     // published as it opens (openDecisions).
     if (e.type === 'links-changed') {
-      if (!e.links.some((l) => l.role === 'asks' || l.role === 'updates') && this.decisions().length)
-        this.publish();
+      if (e.links.some((l) => l.role === 'asks' || l.role === 'updates')) return;
+      this.clearReplied(e.agentId);
+      if (this.decisions().length) this.publish();
       return;
     }
     if (e.type !== 'agent-event') return;
     const { agentId, event } = e;
     switch (event.kind) {
-      case 'permission_request':
+      case 'permission_request': {
+        // Asked again: the same questions from before its turn ended would be a second card.
+        const again = event.questions && textOf(event.questions);
+        this.resolve(
+          this.openFor(agentId, 'permission')
+            .filter((i) => isAgentQuestions(i) && textOf(i.questions) === again && !this.isLive(i))
+            .map((i) => i.id),
+          false,
+        );
         this.add(agentId, {
           kind: 'permission',
           requestId: event.requestId,
@@ -435,23 +577,81 @@ export class NeedsYouService {
           ...(event.questions ? { questions: event.questions } : {}),
         });
         break;
+      }
       case 'error':
         this.turnProblem(agentId, event.message);
         break;
       case 'status':
-        // The session ended (stopped, crashed): so did any question it was waiting on.
-        if (event.status === 'stopped' || event.status === 'error') this.dropQuestions(agentId);
+        // The session ended (stopped, crashed): nothing waits on its questions any more.
+        if (event.status === 'stopped' || event.status === 'error') this.keepQuestions(agentId);
         break;
       case 'turn_end': {
-        // A question can't outlive the turn that asked it.
-        this.dropQuestions(agentId);
+        // Nor once the turn that asked them has ended.
+        this.keepQuestions(agentId);
         if (turnFailed(event.result))
           this.turnProblem(agentId, event.text ?? 'The turn ended with an error.');
         // Interrupted or failed too: the plans or queued work it was to ask about still wait on the person.
         if (!this.endTurn(agentId) && event.result === 'success') this.finished(agentId);
+        if (event.result === 'success') this.pastErrors(agentId);
+        this.inHandChanged();
         break;
       }
     }
+  }
+
+  /**
+   * The person wrote to an agent. One other than the majordomo is on one thing
+   * at a time, so that replies to what it said or asked, and to the majordomo's
+   * open decisions on the issue it's on. What a message from a card answers is
+   * linked already (send). Tool prompts still need allowing or denying.
+   */
+  private wrote(m: ChatMessage): void {
+    const { agents, repos } = this.deps;
+    if (agents.get(m.agentId)?.role !== 'lead') {
+      for (const i of this.open())
+        if (i.agentId === m.agentId && (i.kind === 'done' || i.kind === 'error' || isAgentQuestions(i)))
+          repos.links.add(m.id, 'answers', { decisionId: i.id });
+      for (const id of this.lead?.decisionsOn(m.agentId) ?? [])
+        repos.links.add(m.id, 'about', { decisionId: id });
+    }
+    const cleared = repos.links.cleared(m.id);
+    const live = this.open().filter(
+      (i): i is AgentQuestions => cleared.includes(i.id) && isAgentQuestions(i) && this.isLive(i),
+    );
+    repos.needsYou.resolve(cleared);
+    this.publish();
+    // Before the message goes to it: it can't read one while it waits on an answer.
+    for (const i of live)
+      agents.respondPermission(i.requestId, { behavior: 'deny', message: ANSWERED_IN_CHAT });
+  }
+
+  /** Closes the majordomo's finished item once a message of the person's is about what it said, as its chat dims it. */
+  private clearReplied(agentId: string): void {
+    const { agents, repos } = this.deps;
+    if (agents.get(agentId)?.role !== 'lead') return;
+    const done = this.openFor(agentId, 'done').flatMap((i) => {
+      const m = i.messageId ? repos.messages.get(i.messageId) : undefined;
+      return m ? [{ id: i.id, m }] : [];
+    });
+    if (!done.length) return;
+    const replied = repliedInMajordomosChat(
+      done.map((d) => d.m),
+      { links: repos.links.forAgent(agentId), since: repos.links.since() },
+      new Map(this.list().flatMap((i) => (i.kind === 'decision' ? [[i.id, i] as const] : []))),
+    );
+    this.resolve(done.filter((d) => replied.has(d.m.id)).map((d) => d.id));
+  }
+
+  /** The majordomo's errors are over once it has answered the person again. (Writing to any other agent clears its own.) */
+  private pastErrors(agentId: string): void {
+    const { agents } = this.deps;
+    if (agents.get(agentId)?.role !== 'lead') return;
+    const wroteAt = agents.lastFromPerson(agentId) ?? 0;
+    this.resolve(
+      this.openFor(agentId, 'error')
+        .filter((i) => i.createdAt < wroteAt)
+        .map((i) => i.id),
+    );
   }
 
   /**
@@ -481,15 +681,19 @@ export class NeedsYouService {
   /**
    * Closes decisions the majordomo passed the person's answer on for. If they
    * wrote it (`wroteAt`) once its reply under way had asked again, that's made
-   * too; words from before that don't answer what it asks now.
+   * too; words from before that don't answer what it asks now. One not open yet
+   * isn't asked at all: they answered the agent that asked it.
    */
   decided(ids: string[], wroteAt: number): void {
     const made = this.decisions().filter((i) => ids.includes(i.id));
+    const unasked = new Set(ids.filter((id) => !made.some((i) => i.id === id)));
     for (const [agentId, coming] of this.coming)
       this.coming.set(
         agentId,
         coming.filter(
-          (c) => c.raisedAt > wroteAt || !made.some((i) => i.id === c.id || this.asksAgain(i, c.d)),
+          (c) =>
+            !unasked.has(c.id) &&
+            (c.raisedAt > wroteAt || !made.some((i) => i.id === c.id || this.asksAgain(i, c.d))),
         ),
       );
     this.resolve(ids);
@@ -509,48 +713,67 @@ export class NeedsYouService {
         .filter((i) => lead.settled(i))
         .map((i) => i.id),
     );
+    this.inHandChanged();
+  }
+
+  /** Publishes if what's in hand has changed since the list last was. */
+  private inHandChanged(): void {
     if (this.inHandNow(this.list()) !== this.inHand) this.publish();
+    // Once all that hear of the turn's end have: LeadService may be about to
+    // pass it on, and the majordomo to settle the question from it.
+    if (this.unheard.size) queueMicrotask(() => this.notifyUnheard());
+  }
+
+  /** Notifies of what opened in hand (see unheard) and now waits on the person. */
+  private notifyUnheard(): void {
+    if (this.closed) return;
+    const open = new Set(this.decisions().map((i) => i.id));
+    for (const id of this.unheard) if (!open.has(id)) this.unheard.delete(id);
+    const item = this.waiting().find((i) => this.unheard.has(i.id));
+    if (!item) return;
+    for (const { id } of this.waiting()) this.unheard.delete(id);
+    this.ping(item);
   }
 
   private inHandNow(items: NeedsYouItem[]): string {
     return items.flatMap((i) => (waitsOnPerson(i) ? [] : [i.id])).join();
   }
 
-  /** The turn ended: opens what it left to the person, if anything (true). */
-  private endTurn(agentId: string): boolean {
+  /** The turn ended (`stored`: its end is in the transcript): opens what it left to the person, if anything (true). */
+  private endTurn(agentId: string, stored = false): boolean {
     const decisions = this.coming.get(agentId);
     this.coming.delete(agentId);
-    const since = this.turnEnded.get(agentId) ?? 0;
-    this.turnEnded.set(agentId, Date.now());
     // Before what it asks is linked: that's asked of the person, not a reply of theirs.
     this.doneUpTo.set(agentId, this.deps.repos.links.lastSeq());
-    return !!decisions && this.openDecisions(agentId, decisions, since);
+    return !!decisions && this.openDecisions(agentId, decisions, stored);
   }
 
   /**
-   * Opens what the reply that just ended (after `since`) left to the person,
-   * linked to its message. One asked again keeps its item, so what they said
-   * about it stays with it. Notifies only about what newly waits on them.
-   * False: all of it was settled already.
+   * Opens what the reply that just ended left to the person, linked to its
+   * message. One asked again keeps its item, so what they said about it stays
+   * with it. Notifies only about what newly waits on them. False: all of it was
+   * settled already.
    */
-  private openDecisions(agentId: string, decisions: Coming[], since: number): boolean {
-    const { needsYou, links } = this.deps.repos;
+  private openDecisions(agentId: string, decisions: Coming[], stored: boolean): boolean {
+    const { needsYou, links, messages } = this.deps.repos;
+    const reply = messages.thisTurn(agentId, stored);
     // tell_papa's own message, else (plans and queued work the app marked) the reply's
     // latest about the room, else the report or the app's message that raised it.
-    const inReply = (m: ChatMessage | undefined) => (m && m.createdAt >= since ? m.id : undefined);
+    const aboutRoom = (id: string) =>
+      reply.findLast((m) => m.body.type === 'assistant' && m.body.roomId === id)?.id;
     const messageOf = ({ d, messageId, raisedBy }: Coming) =>
-      messageId ??
-      (d.room ? inReply(this.deps.agents.lastReplyMessage(agentId, d.room.id)) : undefined) ??
-      raisedBy;
+      messageId ?? (d.room ? aboutRoom(d.room.id) : undefined) ?? raisedBy;
     const asked = decisions.filter(
-      ({ d, id, updates }, n) =>
+      ({ d, id, updates, messageId, moot }, n) =>
+        !moot?.() &&
         !this.lead?.settled(updates ? { ...d, id } : d) &&
-        !decisions.slice(n + 1).some((later) => this.sameAsk(d, later.d)),
+        // What the app raised, the majordomo's own message on it stands in for.
+        !decisions.slice(n + 1).some((later) => this.sameAsk(d, later.d) || (!messageId && later.id === id)),
     );
     if (!asked.length) return false;
     // The reply's "finished" would say the same.
     this.resolve(
-      this.openFor(agentId, 'done').map((i) => i.id),
+      this.openFor(agentId, 'done').flatMap((i) => (this.withReply(i).asks ? [] : [i.id])),
       false,
     );
     const answered = this.answeredAt(this.decisions());
@@ -580,9 +803,15 @@ export class NeedsYouService {
         if (!last) fresh.push(item);
       }
       const messageId = messageOf(c);
-      if (!messageId) continue;
-      links.add(messageId, again ? 'updates' : 'asks', { decisionId: id });
-      linked.add(messageId);
+      if (messageId) {
+        links.add(messageId, again ? 'updates' : 'asks', { decisionId: id });
+        linked.add(messageId);
+      }
+      // Whichever of the reply's asks this one stands in for, what they wrote replies to it.
+      for (const reply of decisions.flatMap((o) => (o.id === c.id && o.replies?.()) || [])) {
+        links.renew(reply, 'about', { decisionId: id });
+        if (fresh.some((i) => i.id === id)) this.unheard.add(id);
+      }
     }
     // First what's open now, so a message never shows as asking something closed.
     this.publish();
@@ -590,6 +819,7 @@ export class NeedsYouService {
     // Not about one their answer, still on its way, has put in hand again.
     const waiting = new Set(this.waiting().map((i) => i.id));
     const first = fresh.find((i) => waiting.has(i.id));
+    for (const id of waiting) this.unheard.delete(id);
     if (first) this.ping(first);
     return true;
   }
@@ -750,39 +980,106 @@ export class NeedsYouService {
     this.roomLimits = new Map(rooms.map((r) => [r.id, r.issueLimit]));
   }
 
-  /** Closes the agent's open questions, telling whoever waits that no answer came. */
-  private dropQuestions(agentId: string): void {
-    const open = this.openFor(agentId, 'question');
-    if (open.length === 0) return;
-    this.resolve(open.map((i) => i.id));
+  /** Nothing waits on the agent's open questions any more, but the person can still answer them. */
+  private keepQuestions(agentId: string): void {
+    const open = this.open().filter((i) => i.agentId === agentId && this.keepQuestion(i));
+    if (open.length) this.publish();
     for (const q of open) {
       const reply = this.answers.get(q.id);
       this.answers.delete(q.id);
-      reply?.(NO_ANSWER);
+      reply?.(noAnswer(q.id));
     }
   }
 
+  /**
+   * A question of the majordomo's that nothing waits on any more becomes a
+   * decision, keeping its item: its next turns see it listed, and close it when
+   * they pass on the person's answer. About no issue: the question outlives
+   * whatever work it was about. Another agent's stays as it is (late). Returns
+   * whether it became one.
+   */
+  private keepQuestion(i: NeedsYouItem): boolean {
+    const { needsYou, links, agents } = this.deps.repos;
+    const question =
+      i.kind === 'question'
+        ? withOptions(i.question, i.options)
+        : isAgentQuestions(i) && agents.get(i.agentId)?.role === 'lead'
+          ? i.questions
+              .map((q) =>
+                withOptions(
+                  q.question,
+                  q.options.map((o) => o.label),
+                ),
+              )
+              .join('\n')
+          : undefined;
+    if (question === undefined) return false;
+    const rooms = (i.kind === 'question' && i.rooms) || [];
+    needsYou.update(i.id, i.agentId, {
+      kind: 'decision',
+      room: (rooms.length === 1 && rooms[0]) || null,
+      question,
+    });
+    if (i.kind === 'question' && i.messageId) links.add(i.messageId, 'asks', { decisionId: i.id });
+    return true;
+  }
+
+  /** The agent's turn ended well: it waits on the person, unless the majordomo hears of it. */
   private finished(agentId: string): void {
-    if (this.isLookingAt(agentId) || this.handedOut(agentId)) return;
-    // One "finished" per agent: the newest replaces the last.
+    if (this.handedOut(agentId) || this.onlyTookNote(agentId)) return;
+    // What it said in an earlier turn isn't what it finished with.
+    const reply = this.deps.repos.messages.thisTurn(agentId).findLast((m) => m.body.type === 'assistant');
+    const payload = { kind: 'done' as const, ...(reply ? { messageId: reply.id } : {}) };
+    const asksNow = this.withReply({ ...payload, id: '', agentId, createdAt: 0, resolvedAt: null }).asks;
+    // They're reading it as it finishes: only what it needs from them stays.
+    if (this.isLookingAt(agentId) && !asksNow) return;
+    // One "finished" per agent: the newest replaces the last, unless that still needs an answer to something else.
     this.resolve(
-      this.openFor(agentId, 'done').map((i) => i.id),
+      this.openFor(agentId, 'done').flatMap((i) => {
+        const { asks } = this.withReply(i);
+        return !asks || asks === asksNow ? [i.id] : [];
+      }),
       false,
     );
-    const reply = this.deps.agents.lastReply(agentId);
-    this.add(agentId, { kind: 'done', summary: reply ? cut(reply, 1000) : 'Finished.' });
+    this.add(agentId, payload);
+  }
+
+  /**
+   * Whether the agent's (the majordomo's) turn was only about what the person
+   * already has (SendOptions.quiet), with nothing from it for them (tell_papa).
+   */
+  private onlyTookNote(agentId: string): boolean {
+    const turn = this.deps.repos.messages.thisTurn(agentId);
+    const sent = turn.flatMap((m) => (m.body.type === 'user' ? [m.body] : []));
+    return (
+      sent.length > 0 &&
+      sent.every((b) => b.quiet) &&
+      !turn.some((m) => m.body.type === 'assistant' && m.body.roomId)
+    );
   }
 
   private turnProblem(agentId: string, message: string): void {
     if (this.handedOut(agentId)) return;
     // An error usually arrives twice (the error, then the turn ending with it): notify once.
     const prev = this.openFor(agentId, 'error');
-    const repeat = prev.some((i) => Date.now() - i.createdAt < 5_000);
+    const now = Date.now();
+    const repeat = prev.length > 0 && now - (this.erredAt.get(agentId) ?? 0) < 5_000;
+    this.erredAt.set(agentId, now);
+    const payload = { kind: 'error' as const, message: message.trim() };
+    // Their reply to one that never went is on its card, to send again: that card stays, with the new error.
+    const unsent = this.deps.repos.links.unsentAnswers();
+    const kept = prev.find((i) => unsent.has(i.id));
     this.resolve(
-      prev.map((i) => i.id),
+      prev.flatMap((i) => (i === kept ? [] : [i.id])),
       false,
     );
-    this.add(agentId, { kind: 'error', message: cut(message, 1000) }, !repeat);
+    if (!kept) {
+      this.add(agentId, payload, !repeat);
+      return;
+    }
+    this.deps.repos.needsYou.update(kept.id, agentId, payload);
+    this.publish();
+    if (!repeat) this.ping({ ...kept, ...payload });
   }
 
   /** Work from the majordomo, which hears how it goes and tells the person. */
@@ -792,11 +1089,6 @@ export class NeedsYouService {
 
   private isLookingAt(agentId: string): boolean {
     return this.viewing.focused && this.viewing.agentId === agentId;
-  }
-
-  private seen(agentId: string): void {
-    const items = [...this.openFor(agentId, 'done'), ...this.openFor(agentId, 'error')];
-    this.resolve(items.map((i) => i.id));
   }
 
   private openFor<K extends NeedsYouItem['kind']>(
@@ -827,6 +1119,7 @@ export class NeedsYouService {
   }
 
   private ping(item: NeedsYouItem): void {
+    if (this.closed) return;
     // Looking right at it: the chat shows it already.
     if (this.isLookingAt(item.agentId)) return;
     if (inDoNotDisturb(this.deps.dnd(), this.now())) {
@@ -851,8 +1144,12 @@ export class NeedsYouService {
         return { title: `${name} has a question`, body: plainText(item.question, 200) };
       case 'error':
         return { title: `${name} hit an error`, body: oneLine(item.message, 200) };
-      case 'done':
-        return { title: `${name} finished`, body: plainText(item.summary, 200) };
+      case 'done': {
+        const { asks, summary } = this.withReply(item);
+        return asks
+          ? { title: `${name} needs an answer`, body: plainText(asks, 200) }
+          : { title: `${name} finished`, body: plainText(summary ?? 'Finished.', 200) };
+      }
       case 'decision':
         return {
           title: item.room ? `${item.room.name} waits on you` : `${name} waits on you`,

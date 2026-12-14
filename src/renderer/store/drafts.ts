@@ -14,9 +14,9 @@ function load(): Record<string, string> {
   }
 }
 
-/** Where a Needs-you decision's half-typed answer is kept, beside the chats' drafts. */
-const DECISION = 'decision:';
-export const decisionDraftKey = (id: string) => `${DECISION}${id}`;
+/** Where a Needs-you card's half-typed reply is kept, beside the chats' drafts (named from when only decisions had one). */
+const CARD = 'decision:';
+export const cardDraftKey = (id: string) => `${CARD}${id}`;
 
 function save(drafts: Record<string, string>): void {
   try {
@@ -27,11 +27,11 @@ function save(drafts: Record<string, string>): void {
 }
 
 interface DraftState {
-  /** By agent id, or decisionDraftKey. */
+  /** By agent id, or cardDraftKey. */
   drafts: Record<string, string>;
   setDraft(key: string, text: string): void;
-  /** Drops the half-typed answers to decisions no longer open. */
-  keepDecisions(openIds: string[]): void;
+  /** Drops the half-typed replies to cards no longer open. */
+  keepCards(openIds: Iterable<string>): void;
 }
 
 export const useDrafts = create<DraftState>((set) => ({
@@ -44,10 +44,10 @@ export const useDrafts = create<DraftState>((set) => ({
       save(drafts);
       return { drafts };
     }),
-  keepDecisions: (openIds) =>
+  keepCards: (openIds) =>
     set((s) => {
-      const open = new Set(openIds.map(decisionDraftKey));
-      const closed = Object.keys(s.drafts).filter((k) => k.startsWith(DECISION) && !open.has(k));
+      const open = new Set([...openIds].map(cardDraftKey));
+      const closed = Object.keys(s.drafts).filter((k) => k.startsWith(CARD) && !open.has(k));
       if (!closed.length) return s;
       const drafts = { ...s.drafts };
       for (const k of closed) delete drafts[k];

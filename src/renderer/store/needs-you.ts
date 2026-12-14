@@ -21,7 +21,9 @@ interface NeedsYouState {
   items: NeedsYouItem[];
   /** By id, every open decision: an answered one being seen to isn't in `items`. */
   openDecisions: ReadonlyMap<string, DecisionItem>;
-  /** Everything open: answers half-typed to decisions not among them are dropped. */
+  /** The ids of all that's open, in `items` or not (a reply to it is queued, say). */
+  openCards: ReadonlySet<string>;
+  /** Everything open: replies half-typed to cards not among them are dropped. */
   setItems(items: NeedsYouItem[]): void;
   /** Decisions looked up by id, open or closed (null: no such decision). */
   asked: Record<string, Asked | null>;
@@ -32,6 +34,7 @@ interface NeedsYouState {
 export const useNeedsYou = create<NeedsYouState>((set, get) => ({
   items: [],
   openDecisions: new Map(),
+  openCards: new Set(),
   asked: {},
   lookUp: (ids) => {
     const missing = [...new Set(ids)].filter((id) => !(id in get().asked));
@@ -49,8 +52,9 @@ export const useNeedsYou = create<NeedsYouState>((set, get) => ({
     const openDecisions = new Map(
       items.flatMap((i) => (i.kind === 'decision' ? [[i.id, i as DecisionItem] as const] : [])),
     );
-    set({ items: items.filter(waitsOnPerson), openDecisions });
-    useDrafts.getState().keepDecisions([...openDecisions.keys()]);
+    const openCards = new Set(items.map((i) => i.id));
+    set({ items: items.filter(waitsOnPerson), openDecisions, openCards });
+    useDrafts.getState().keepCards(openCards);
   },
 }));
 

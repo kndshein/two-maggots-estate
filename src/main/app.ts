@@ -77,8 +77,6 @@ export function createApp(opts: {
   mkdirSync(opts.dataDir, { recursive: true });
   const dataDir = realFolder(opts.dataDir);
   const repos = createRepos(openDatabase(join(dataDir, DB_FILE)));
-  // Nothing is live after a restart; agents resume their session on the next message.
-  repos.agents.resetStatuses();
   // Tasks the majordomo handed out before a quit can't still be running.
   // Only left running by a crash: a normal quit closes them.
   repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK);
@@ -134,6 +132,8 @@ export function createApp(opts: {
       };
     },
   });
+  // Nothing is live after a restart; agents resume their session on the next message.
+  agents.recover();
   hub.subscribe((e) => {
     if (e.type !== 'settings-changed') return;
     for (const engine of AVAILABLE_ENGINES) if (e.key === engineCapKey(engine)) agents.capChanged(engine);
@@ -283,6 +283,8 @@ export function createApp(opts: {
     hears: (id) => lead.hears(id),
     settled: (d) => lead.decisionSettled(d),
     working: (d) => lead.workingOn(d),
+    decisionsOn: (id) => lead.decisionsOn(id),
+    answered: (id, questions, answers) => lead.personAnswered(id, questions, answers),
   });
 
   // Older replies get the room their turn was about, once (ME-138), before rooms' latest messages are read.

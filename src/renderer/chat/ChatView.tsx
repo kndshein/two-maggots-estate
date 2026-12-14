@@ -22,7 +22,7 @@ import { noteText } from '../../shared/notes';
 import { repliedInMajordomosChat, repliedInWorkersChat } from '../../shared/replied';
 import { useShallow } from 'zustand/react/shallow';
 import { sendKey } from './composer-keys';
-import { decisionDraftKey, useDrafts } from '../store/drafts';
+import { cardDraftKey, useDrafts } from '../store/drafts';
 import { BUSY_STATUSES } from '../status';
 import { Icon } from '../icons';
 import { ChatHeader } from './ChatHeader';
@@ -235,7 +235,12 @@ export function ChatView({ agent }: { agent: Agent }) {
   const permissions = useChat((s) => s.permissions[agent.id]);
   const allWaiting = useNeedsYou((s) => s.items);
   const openDecisions = useNeedsYou((s) => s.openDecisions);
+  const openCards = useNeedsYou((s) => s.openCards);
   const questions = allWaiting.flatMap((i) => (i.agentId === agent.id && i.kind === 'question' ? [i] : []));
+  // Its own questions whose prompt is gone: no longer among `permissions`.
+  const late = allWaiting.flatMap((i) =>
+    i.agentId === agent.id && i.kind === 'permission' && i.late ? [i] : [],
+  );
   const rooms = useRooms((s) => s.rooms);
   const room = rooms.find((r) => r.id === agent.roomId);
   const isLead = agent.role === 'lead';
@@ -378,7 +383,7 @@ export function ChatView({ agent }: { agent: Agent }) {
       return;
     }
     toBottom();
-  }, [pin, toBottom, messages.length, streaming, permissions?.length, questions.length]);
+  }, [pin, toBottom, messages.length, streaming, permissions?.length, questions.length, late.length]);
 
   // Opening the chat (it mounts per agent) and coming back from the terminal tab start at the latest.
   useLayoutEffect(() => {
@@ -510,6 +515,9 @@ export function ChatView({ agent }: { agent: Agent }) {
           {permissions?.map((p) => (
             <PermissionPrompt key={p.requestId} p={p} />
           ))}
+          {late.map((q) => (
+            <PermissionPrompt key={q.id} p={q} lateId={q.id} />
+          ))}
           {questions.map((q) => (
             <QuestionCard key={q.id} item={q} />
           ))}
@@ -534,7 +542,7 @@ export function ChatView({ agent }: { agent: Agent }) {
                 {q.answering && (
                   <span className="queue-answering">
                     {' '}
-                    answering {answering.get(q.answering) ?? 'a decision from Needs-you'}
+                    answering {answering.get(q.answering) ?? 'a card from Needs-you'}
                   </span>
                 )}
               </span>
@@ -550,16 +558,16 @@ export function ChatView({ agent }: { agent: Agent }) {
                   className="icon"
                   aria-label="Take it back to edit"
                   title={
-                    q.answering && openDecisions.has(q.answering)
+                    q.answering && openCards.has(q.answering)
                       ? 'Take it back to edit in Needs-you'
                       : 'Take it back to edit'
                   }
                   onClick={() =>
                     void attempt(async () => {
                       const text = await estate.invoke('agents.unqueue', { id: agent.id, queuedId: q.id });
-                      // An answer goes back to its open decision's box, so it's still sent as the answer.
-                      if (q.answering && openDecisions.has(q.answering)) {
-                        const key = decisionDraftKey(q.answering);
+                      // An answer goes back to its open card's box, so it's still sent as the answer.
+                      if (q.answering && openCards.has(q.answering)) {
+                        const key = cardDraftKey(q.answering);
                         const d = useDrafts.getState().drafts[key];
                         setDraftText(key, d ? `${text}\n${d}` : text);
                         useView.getState().show('needs-you');

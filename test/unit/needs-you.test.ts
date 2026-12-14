@@ -133,9 +133,12 @@ describe('NeedsYouService', () => {
     await agents.send(pip.id, PROMPTS.hello);
     await until(() => kinds().includes('done'));
     expect(notices.at(-1)).toMatchObject({ title: 'Pip finished', body: 'pong' });
-    // Opening its chat counts as seeing it.
+    // Opening its chat doesn't clear it; writing to it there does, at once.
     needsYou.setViewing(pip.id, true);
-    expect(kinds()).toEqual([]);
+    expect(kinds()).toEqual(['done']);
+    const sent = agents.send(pip.id, PROMPTS.hello);
+    await until(() => kinds().length === 0);
+    await sent;
   });
 
   it("keeps a finished reply's Markdown for the panel, and strips it for the notification", async () => {
@@ -144,7 +147,7 @@ describe('NeedsYouService', () => {
     await until(() => kinds().includes('done'));
     const done = needsYou.list().find((i) => i.kind === 'done');
     expect(done).toMatchObject({ summary: expect.stringContaining('**Done.**') });
-    expect(done?.kind === 'done' && done.summary.includes('\n- `a.ts`')).toBe(true);
+    expect(done?.kind === 'done' && done.summary?.includes('\n- `a.ts`')).toBe(true);
     expect(notices.at(-1)?.body).toBe('echo: Done. Changed: a.ts docs');
   });
 
@@ -168,6 +171,8 @@ describe('NeedsYouService', () => {
       hears: (id) => lead.hears(id),
       settled: () => false,
       working: () => false,
+      decisionsOn: () => [],
+      answered: () => undefined,
     });
     agents.ensureLead();
     await lead.delegate({ room: 'Garden', task: PROMPTS.hello, direct: true });
@@ -226,6 +231,8 @@ describe('NeedsYouService', () => {
         hears: (id) => lead.hears(id),
         settled: () => false,
         working: () => false,
+        decisionsOn: () => [],
+        answered: () => undefined,
       });
     });
 
@@ -455,13 +462,16 @@ describe('NeedsYouService', () => {
     expect(needsYou.list()[0]).toMatchObject({ question: 'Ship it?', issues });
   });
 
-  it('tells a waiting question that no answer came when the turn ends', async () => {
+  it('keeps a question its turn didn’t wait for, as a decision the majordomo is told the id of', async () => {
     const lead = agents.ensureLead();
     await agents.send(lead.id, PROMPTS.long);
-    const answer = needsYou.ask(lead.id, 'Carry on?');
+    const answer = needsYou.ask(lead.id, 'Carry on?', ['Yes', 'No']);
     await agents.interrupt(lead.id);
-    await expect(answer).resolves.toMatch(/didn't answer/);
-    expect(needsYou.list().filter((i) => i.kind === 'question')).toEqual([]);
+    const told = await answer;
+    const kept = needsYou.list().find((i) => i.kind === 'decision');
+    expect(told).toContain(`as decision ${kept?.id}`);
+    expect(kept).toMatchObject({ question: 'Carry on? (Yes / No)', room: null });
+    expect(kinds()).not.toContain('question');
   });
 
   describe('decisions', () => {
@@ -592,6 +602,8 @@ describe('NeedsYouService', () => {
         hears: () => false,
         settled: (d) => moved.has(d.question),
         working: () => false,
+        decisionsOn: () => [],
+        answered: () => undefined,
       });
       moved.add('Start ME-2?');
       needsYou.decisionComing(lead.id, { room: garden(), question: 'Start ME-2?', queuedId: 'q1' });
@@ -823,6 +835,8 @@ describe('NeedsYouService', () => {
         hears: () => false,
         settled: () => false,
         working: () => false,
+        decisionsOn: () => [],
+        answered: () => undefined,
       });
 
     beforeEach(() => {
@@ -920,9 +934,18 @@ describe('NeedsYouService', () => {
     });
   });
 
-  it('drops prompts and questions left over from before a restart', () => {
+  it('after a restart: keeps what was asked, and drops what a tool wanted to do', () => {
     const pip = repos.agents.create({ roomId, name: 'Pip', engine: 'claude' });
+    const questions = [{ question: 'Which database?', header: 'DB', options: [], multiSelect: false }];
     repos.needsYou.add(pip.id, { kind: 'question', question: 'Still there?' });
+    repos.needsYou.add(pip.id, { kind: 'permission', requestId: 'r1', tool: 'Bash', input: {} });
+    repos.needsYou.add(pip.id, {
+      kind: 'permission',
+      requestId: 'r2',
+      tool: 'AskUserQuestion',
+      input: {},
+      questions,
+    });
     repos.needsYou.add(pip.id, { kind: 'done', summary: 'Did it.' });
     const after = new NeedsYouService({
       repos,
@@ -931,7 +954,12 @@ describe('NeedsYouService', () => {
       notify: () => undefined,
       dnd: () => settings.get('notify.dnd'),
     });
-    expect(after.list().map((i) => i.kind)).toEqual(['done']);
+    expect(after.list()).toMatchObject([
+      { kind: 'decision', question: 'Still there?' },
+      { kind: 'permission', requestId: 'r2', late: true },
+      // Kept shortened by an older version: as it was.
+      { kind: 'done', summary: 'Did it.' },
+    ]);
     after.close();
   });
 });

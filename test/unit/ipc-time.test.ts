@@ -22,6 +22,7 @@ const { registerIpc } = await import('../../src/main/ipc');
 describe('the person’s responses in the window', () => {
   let did: unknown[][];
   let fail: boolean;
+  let late: boolean;
 
   beforeEach(() => {
     did = [];
@@ -41,6 +42,7 @@ describe('the person’s responses in the window', () => {
       queue.delete(id); // As the app does: the issue has to be read before.
     };
     const open = [{ requestId: 'r1', agentId: 'pip' }];
+    late = false;
     const answered = () => {
       act();
       open.pop();
@@ -54,8 +56,15 @@ describe('the person’s responses in the window', () => {
         releaseTasks: act,
         resumeTaskOf: act,
       },
-      needsYou: { dismiss: act, answer: act },
-      agents: { openPermissions: () => open, respondPermission: answered, answerQuestion: answered },
+      needsYou: {
+        dismiss: act,
+        answer: act,
+        answerQuestions: async () => {
+          answered();
+          return !late;
+        },
+      },
+      agents: { openPermissions: () => open, respondPermission: answered },
       repos: {
         workQueue: { get: (id: string) => queue.get(id) },
         delegations: { get: (id: string) => (id === 'd1' ? { issue: { id: 'GRN-2' } } : undefined) },
@@ -92,6 +101,12 @@ describe('the person’s responses in the window', () => {
     did = [];
     fail = true;
     expect(await invoke(null, channel, input)).toMatchObject({ ok: false });
+    expect(did).toEqual([]);
+  });
+  it('leaves late answers to the message they go as, which the time counts itself', async () => {
+    late = true;
+    const input = { requestId: 'r1', answers: ['Yes'] };
+    expect(await (bridge.invoke as Invoke)(null, 'permissions.answer', input)).toMatchObject({ ok: true });
     expect(did).toEqual([]);
   });
 });
