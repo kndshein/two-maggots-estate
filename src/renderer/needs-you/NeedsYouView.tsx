@@ -209,7 +209,7 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
       )}
       {item.kind === 'done' && (
         <div className="ny-body">
-          <Markdown text={item.summary} />
+          <Markdown text={item.summary ?? 'Finished.'} />
         </div>
       )}
       {item.kind === 'crew' && <CrewCard item={item} />}

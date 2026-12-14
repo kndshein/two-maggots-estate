@@ -1335,7 +1335,10 @@ export class AgentManager {
       !this.running.has(agentId) &&
       this.runningCount(agent.engine) >= this.cap(agent.engine)
     ) {
-      this.queue.push({ agentId, texts, saved: save() });
+      // Queued before it's saved: the agent counts as busy with it by the time anything hears of it.
+      const entry = { agentId, texts, saved: [] as ChatMessage[] };
+      this.queue.push(entry);
+      entry.saved.push(...save());
       this.setStatus(agentId, 'queued');
       return;
     }

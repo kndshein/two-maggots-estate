@@ -2111,13 +2111,15 @@ export class MessageLinkRepo {
 
   /**
    * The person's replies to each open decision since it was last asked: from its
-   * card, or in a message the majordomo said is about it. `at`: when they wrote
-   * the last of them; `seq`: the last link that made one.
+   * card, in a message the majordomo said is about it, or in one to the agent
+   * working on it. `at`: when they wrote the last of them; `seq`: the last link
+   * that made one; `to`: the agent that one was written to.
    */
-  replies(): Map<string, { at: number; seq: number }> {
+  replies(): Map<string, { at: number; seq: number; to: string }> {
     const rows = this.db
       .prepare(
-        `SELECT l.decision_id AS decision, MAX(l.rowid) AS seq,
+        `SELECT r.*, COALESCE(lm.agent_id, lq.agent_id) AS "to" FROM (
+         SELECT l.decision_id AS decision, MAX(l.rowid) AS seq,
            MAX(COALESCE(json_extract(m.body_json, '$.queuedAt'), m.created_at, q.resolved_at)) AS at
          FROM message_links l
          JOIN needs_you d ON d.id = l.decision_id AND d.resolved_at IS NULL
@@ -2127,10 +2129,13 @@ export class MessageLinkRepo {
            AND COALESCE(m.id, q.id) IS NOT NULL
            AND l.rowid > COALESCE((SELECT MAX(a.rowid) FROM message_links a
              WHERE a.decision_id = l.decision_id AND a.role IN ('asks', 'updates')), 0)
-         GROUP BY l.decision_id`,
+         GROUP BY l.decision_id) r
+         JOIN message_links last ON last.rowid = r.seq
+         LEFT JOIN messages lm ON lm.id = last.message_id
+         LEFT JOIN needs_you lq ON lq.id = last.message_id`,
       )
-      .all() as Array<{ decision: string; at: number; seq: number }>;
-    return new Map(rows.map((r) => [r.decision, { at: r.at, seq: r.seq }]));
+      .all() as Array<{ decision: string; at: number; seq: number; to: string }>;
+    return new Map(rows.map(({ decision, ...r }) => [decision, r]));
   }
 
   /** The seq of the last link made, 0 for none. */
@@ -2150,7 +2155,9 @@ export class MessageLinkRepo {
   /**
    * What was said about the decision, oldest first: each message that asked it,
    * and the person's replies. An answer of theirs to a question of the
-   * majordomo's (ask_papa) reads as a message they wrote. Not what never went.
+   * majordomo's (ask_papa) reads as a message they wrote, and a question they
+   * hadn't answered when its turn ended as one the majordomo wrote (the call's
+   * card asked it). Not what never went.
    */
   thread(decisionId: string): ChatMessage[] {
     const rows = this.db
@@ -2165,13 +2172,17 @@ export class MessageLinkRepo {
          ORDER BY created_at, m.rowid, l.seq`,
       )
       .all(decisionId) as MessageRow[];
-    return rows.map(toMessage);
+    return rows.map(toMessage).map((m): ChatMessage => {
+      if (m.body.type !== 'tool') return m;
+      const { question } = (m.body.input ?? {}) as { question?: unknown };
+      const body = { type: 'assistant' as const, text: typeof question === 'string' ? question : '' };
+      return { ...m, role: roleForBody(body), body };
+    });
   }
 
   /**
-   * The person's latest answer to each open card that never
-   * went (an unsent note), unless a reply of theirs that did go entered the chat
-   * after it. Not by the links' order, as what a message is about may be said much later.
+   * The person's latest answer to each open card that never went (an unsent
+   * note), unless a reply of theirs that did go entered the chat after it. Not by the links' order, as what a message is about may be said much later.
    */
   unsentAnswers(): Map<string, ChatMessage> {
     const rows = this.db

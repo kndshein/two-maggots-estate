@@ -1568,6 +1568,19 @@ export class LeadService {
     });
   }
 
+  /** The majordomo's open decisions on the issue or plan an agent is on: what the person writes to it is about those. */
+  decisionsOn(agentId: string): string[] {
+    const on = this.latestInFlight(agentId);
+    const key = on && inFlightKey(on);
+    if (!key) return [];
+    const roomId = this.deps.agents.get(agentId)?.roomId;
+    return this.deps.repos.needsYou
+      .open()
+      .flatMap((i) =>
+        i.kind === 'decision' && i.room?.id === roomId && this.keyOf(i) === key ? [i.id] : [],
+      );
+  }
+
   /** For the majordomo: agents' dev servers, each in its agent's worktree, on its room's port. */
   private devServerTools(): AppTool[] {
     const dev = this.deps.devServers;
