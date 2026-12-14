@@ -472,6 +472,8 @@ code {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  /* For all in it, not just messages: a long path or link in an error or a question would be cut off. */
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
 }
@@ -1306,6 +1308,9 @@ code.branch {
   display: flex;
   gap: 8px;
   margin-top: 10px;
+}
+.question-note {
+  margin: 10px 0 0;
 }
 .dnd-status {
   font-size: 14px;

@@ -563,6 +563,83 @@ describe('a question left by work the majordomo handed out', () => {
     expect(app.repos.leadNews.list()).toEqual([]);
   });
 
+  it('isn’t notified while the majordomo reads what may settle it', async () => {
+    await busyLead();
+    await app.lead.delegate({ direct: true, agent: pip.id, task: PAINT, issue: ISSUE });
+    await until(() => app.agents.queued(lead.id).length === 1);
+    await tick();
+    await app.agents.send(pip.id, `${PROMPTS.long} Green`);
+    await until(() => app.agents.isBusy(pip.id));
+    await app.agents.interrupt(lead.id);
+    // It opens in hand, as the agent is still on what they wrote.
+    await until(() => decisions().length === 1 && !app.agents.isBusy(lead.id));
+    expect(cards(lead, 'decision')).toEqual([]);
+    const [onLead, onPip] = engine.sessions;
+    holdNext(onLead!);
+    onPip!.finishLong();
+    await until(() => app.agents.isBusy(lead.id));
+    await tick();
+    const told = () => notices.filter((n) => n.body.includes(QUESTION));
+    expect(told()).toEqual([]);
+    await tool('decided', { decisionIds: [decisions()[0]!.id], quote: 'Green' });
+    onLead!.finishLong();
+    await settled();
+    await tick();
+    expect(told()).toEqual([]);
+  });
+
+  describe('that the agent asks again, word for word, before the majordomo reads that', () => {
+    let id: string;
+
+    beforeEach(async () => {
+      await handOut(pip, PAINT);
+      id = decisions()[0]!.id;
+    });
+
+    it('isn’t asked anew once settled, if its report couldn’t be sent at first', async () => {
+      const session = engine.sessions[1]!;
+      refuseOnce(session);
+      await app.lead.delegate({ direct: true, agent: pip.id, task: PAINT, issue: ISSUE });
+      await until(() => !app.agents.isBusy(pip.id) && app.repos.leadNews.list().length === 1);
+      await tick();
+      holdNext(session);
+      await app.needsYou.reply(id, 'Green');
+      await until(() => app.agents.isBusy(lead.id));
+      await tool('decided', { decisionIds: [id], quote: 'Green' });
+      session.finishLong();
+      await settled();
+      expect(app.repos.leadNews.list()).toEqual([]);
+      expect(heard(pip).at(-1)).toContain(QUESTION);
+      expect(decisions()).toEqual([]);
+    });
+
+    it('isn’t asked anew once settled, if its report was waiting its turn', async () => {
+      await busyLead();
+      await app.lead.delegate({ direct: true, agent: pip.id, task: PAINT, issue: ISSUE });
+      await until(() => app.agents.queued(lead.id).length === 1);
+      await tick();
+      await app.agents.send(pip.id, 'Green');
+      await until(() => app.agents.queued(lead.id).length === 2);
+      await tool('decided', { decisionIds: [id], quote: 'Green' });
+      await app.agents.interrupt(lead.id);
+      await settled();
+      expect(decisions()).toEqual([]);
+    });
+
+    it('is asked when their words came before it', async () => {
+      await busyLead();
+      await app.agents.send(pip.id, 'Green');
+      await until(() => app.agents.queued(lead.id).length === 1);
+      await tick();
+      await app.lead.delegate({ direct: true, agent: pip.id, task: PAINT, issue: ISSUE });
+      await until(() => app.agents.queued(lead.id).length === 2);
+      await tool('decided', { decisionIds: [id], quote: 'Green' });
+      await app.agents.interrupt(lead.id);
+      await settled();
+      expect(decisions()).toMatchObject([{ question: QUESTION }]);
+    });
+  });
+
   describe('that the person answers in its chat before the majordomo reads it', () => {
     beforeEach(async () => {
       await busyLead();
@@ -725,19 +802,33 @@ describe('what the person tells an agent on work the majordomo handed out', () =
     expect(heard(pip)[1]).toContain('Pip replied:\n\necho: Do the steps too');
   });
 
+  /** The agent's last turn has no end, as a crash would leave it. */
+  const cutOff = ({ db }: Repos) =>
+    db
+      .prepare(
+        `DELETE FROM messages WHERE rowid = (SELECT MAX(rowid) FROM messages
+           WHERE agent_id = ? AND json_extract(body_json, '$.type') = 'turn_end')`,
+      )
+      .run(pip.id);
+
   it('is told as cut off when the app crashed before the agent answered', async () => {
     await app.agents.send(pip.id, `${PROMPTS.long} Do the steps too`);
     await until(() => app.agents.isBusy(pip.id));
-    await closedWith(({ db }) =>
-      db
-        .prepare(
-          `DELETE FROM messages WHERE rowid = (SELECT MAX(rowid) FROM messages
-             WHERE agent_id = ? AND json_extract(body_json, '$.type') = 'turn_end')`,
-        )
-        .run(pip.id),
-    );
+    await closedWith(cutOff);
     await handOut(pip, 'Oil the hinges');
     expect(heard(pip)[1]).toMatch(/Do the steps too[\s\S]*was stopped before it finished answering/);
+  });
+
+  it('is told as cut off too when all they did was answer what it asked mid-turn', async () => {
+    await app.agents.send(pip.id, PROMPTS.long, { from: 'Bramble' });
+    await until(() => app.agents.isBusy(pip.id));
+    await closedWith((repos) => {
+      cutOff(repos);
+      const passed = repos.agents.passedOn(pip.id);
+      repos.agents.setPassedOn(pip.id, { ...passed, answered: ['Asked "Which gate?", they answered: Both'] });
+    });
+    await handOut(pip, 'Oil the hinges');
+    expect(heard(pip)[1]).toMatch(/they answered: Both[\s\S]*was stopped before it finished answering/);
   });
 
   it('tries only the oldest while the majordomo can’t be told, then tells all in order', async () => {

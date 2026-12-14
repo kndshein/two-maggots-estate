@@ -465,13 +465,14 @@ export class MessageRepo {
    */
   latest(
     agentId: string,
-    kind: 'reply' | 'said' | 'fromPerson',
+    kind: 'reply' | 'said' | 'sent' | 'fromPerson',
     roomId?: string,
   ): (ChatMessage & { seq: number }) | undefined {
     const type = "json_extract(body_json, '$.type')";
     const which = {
       reply: `${type} = 'assistant'`,
       said: `${type} IN ('user', 'assistant')`,
+      sent: `${type} = 'user'`,
       fromPerson: `${type} = 'user' AND COALESCE(json_extract(body_json, '$.from'), '') = ''`,
     }[kind];
     const room = roomId === undefined ? '' : " AND json_extract(body_json, '$.roomId') = ?";

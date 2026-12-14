@@ -719,7 +719,14 @@ export class NeedsYouService {
   /** Publishes if what's in hand has changed since the list last was. */
   private inHandChanged(): void {
     if (this.inHandNow(this.list()) !== this.inHand) this.publish();
-    if (!this.unheard.size) return;
+    // Once all that hear of the turn's end have: LeadService may be about to
+    // pass it on, and the majordomo to settle the question from it.
+    if (this.unheard.size) queueMicrotask(() => this.notifyUnheard());
+  }
+
+  /** Notifies of what opened in hand (see unheard) and now waits on the person. */
+  private notifyUnheard(): void {
+    if (this.closed) return;
     const open = new Set(this.decisions().map((i) => i.id));
     for (const id of this.unheard) if (!open.has(id)) this.unheard.delete(id);
     const item = this.waiting().find((i) => this.unheard.has(i.id));
