@@ -2678,7 +2678,7 @@ code.branch {
 
 /* ---------- Names: agents teal, the majordomo plum ---------- */
 
-/* Doubled class so these beat `.msg-report .from`'s own colour. */
+/* Doubled class so these beat the colour `.from` has in a report or a decision's thread. */
 .name-lead.name-lead {
   color: var(--lead);
 }

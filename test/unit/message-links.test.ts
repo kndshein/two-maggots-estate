@@ -752,6 +752,22 @@ describe('what the person’s messages are about', () => {
       expect(lists()).toEqual([MERGE, COLOUR]);
     });
 
+    it('takes work handed out after a report as for the issue its agent is on, not their latest answer', async () => {
+      await asks(['Garden', 1, MERGE], ['Garden', 2, COLOUR]);
+      await answer(COLOUR, 'Not sure yet');
+      await settled();
+      await answer(MERGE, 'Let me think');
+      await settled();
+      await app.agents.send(lead.id, 'The paint is dry.', { from: 'Moss' });
+      await settled();
+      await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
+      await settledLead();
+      expect(lists()).toEqual([MERGE]);
+      await app.agents.interrupt(moss.id);
+      await settled();
+      expect(lists()).toEqual([MERGE, COLOUR]);
+    });
+
     /** The next message to the majordomo fails to go. */
     const nextFails = () => {
       const session = engine.sessions[engine.started.findIndex((o) => o.agentId === lead.id)]!;

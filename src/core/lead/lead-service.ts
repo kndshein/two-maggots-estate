@@ -1539,11 +1539,13 @@ export class LeadService {
    * as they're concerned: a task on what it's about, in its room, that's running,
    * paused (it carries on by itself), still finishing in the background, or whose
    * end the majordomo hasn't dealt with yet. What isn't on an issue or plan (a
-   * question to an agent, a small command) is for the decisions the message it was
-   * handed out from replies to, or with none, for the issue its agent is on.
+   * question to an agent, a small command) is for the decisions the message of
+   * theirs it was handed out from replies to, or with none, for the issue its
+   * agent is on. Their latest message isn't what it was handed out from when a
+   * report came in since: then the issue its agent is on says more.
    */
   workingOn(d: Decision & { id: string }): boolean {
-    const { agents, delegations, links } = this.deps.repos;
+    const { agents, delegations, links, messages } = this.deps.repos;
     const held = [...this.holding.values()].flatMap((h) => (h.reported ? [h.delegationId] : []));
     const live = [
       ...delegations.list({ status: 'running' }),
@@ -1558,9 +1560,10 @@ export class LeadService {
       if (d.room && agents.get(t.workerAgentId)?.roomId !== d.room.id) return false;
       if (key && (t.issue || t.draft)) return inFlightKey(t) === key;
       const repliedTo = links.repliesTo(t.goalId);
-      if (repliedTo.length || !key) return repliedTo.includes(d.id);
-      const on = this.latestInFlight(t.workerAgentId);
-      return !!on && inFlightKey(on) === key;
+      const on = key && this.latestInFlight(t.workerAgentId);
+      if (on && !(repliedTo.length && messages.lastSentBy(t.goalId, t.createdAt)))
+        return inFlightKey(on) === key;
+      return repliedTo.includes(d.id);
     });
   }
 

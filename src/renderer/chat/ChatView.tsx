@@ -32,7 +32,6 @@ import { TranscriptRow, useTranscriptMeta } from './transcript';
 const NO_MESSAGES: ChatMessage[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
 const NO_ROOMS: Room[] = [];
-const NONE_REPLIED: ReadonlySet<string> = new Set();
 
 /** A path's last folder, on either platform's separators. */
 const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
@@ -309,7 +308,7 @@ export function ChatView({ agent }: { agent: Agent }) {
   }, [answered, openDecisions, lookUp]);
   const replied = useMemo(() => {
     if (!isLead) return repliedInWorkersChat(messages);
-    if (!links) return NONE_REPLIED;
+    if (!links) return undefined;
     const said = repliedInMajordomosChat(messages, links, openDecisions);
     // A decision back in Needs-you waits on them again, though they replied: marked, so not greyed.
     for (const id of asking.keys()) said.delete(id);

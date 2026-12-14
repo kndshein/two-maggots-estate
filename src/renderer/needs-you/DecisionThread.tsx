@@ -11,17 +11,23 @@ import { useTranscriptMeta } from '../chat/transcript';
 const FOLD_PX = 260;
 
 /** With more messages than this, all but the newest can be hidden. */
-const ALWAYS_SHOWN = 3;
-
-/** The lines don't grey what was replied to: every one but the newest is softer. */
-const NONE_REPLIED: ReadonlySet<string> = new Set();
+const HIDES_ABOVE = 3;
 
 /** A message's text, folded when tall. */
 function Foldable({ text }: { text: string }) {
   const [unfolded, setUnfolded] = useState(false);
   const [long, setLong] = useState(false);
   const el = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => setLong((el.current?.scrollHeight ?? 0) > FOLD_PX + 1), [text]);
+  // Watched, as the window's width changes how tall the text is.
+  useLayoutEffect(() => {
+    const div = el.current;
+    if (!div) return;
+    const measure = () => setLong(div.scrollHeight > FOLD_PX + 1);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(div);
+    return () => ro.disconnect();
+  }, [text]);
   return (
     <div className="ny-foldable">
       <div className="msg">
@@ -40,8 +46,8 @@ function Foldable({ text }: { text: string }) {
 
 export function DecisionThread({ messages }: { messages: ChatMessage[] }) {
   const [open, setOpen] = useState(true);
-  const rows = useTranscriptMeta(messages, NONE_REPLIED);
-  const folds = messages.length > ALWAYS_SHOWN;
+  const rows = useTranscriptMeta(messages);
+  const folds = messages.length > HIDES_ABOVE;
   return (
     <div className="ny-thread">
       {folds && (
@@ -50,9 +56,9 @@ export function DecisionThread({ messages }: { messages: ChatMessage[] }) {
         </button>
       )}
       <div className="ny-lines">
-        {(open ? rows : rows.slice(-1)).map(({ message: { id, body }, meta }) =>
+        {(folds && !open ? rows.slice(-1) : rows).map(({ message: { id, body }, meta }) =>
           body.type === 'user' || body.type === 'assistant' ? (
-            <div key={id} className="ny-line" title={meta.time}>
+            <div key={id} className="ny-line" title={meta.title}>
               {body.type === 'assistant' ? (
                 <span className="from name-lead">Majordomo</span>
               ) : (

@@ -452,6 +452,18 @@ export class MessageRepo {
     return row && { ...toMessage(row), seq: row.seq };
   }
 
+  /** Whether the message was the last its agent had been sent by then, by anyone: what it was on. */
+  lastSentBy(id: string, at: number): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM messages m WHERE m.id = ? AND NOT EXISTS (
+           SELECT 1 FROM messages x WHERE x.agent_id = m.agent_id AND x.rowid > m.rowid
+             AND x.created_at >= m.created_at AND x.created_at <= ? AND json_extract(x.body_json, '$.type') = 'user')`,
+      )
+      .get(id, at);
+    return row !== undefined;
+  }
+
   add(agentId: string, body: MessageBody): ChatMessage {
     const msg: ChatMessage = {
       id: randomUUID(),
