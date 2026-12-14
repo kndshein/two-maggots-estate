@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { JOIN_MS, stretches, subtract, type Span } from '../time/spans';
 import type { Target, View } from '../time/person-time';
+import type { TurnResult } from '../../shared/agent-events';
 import { midnight } from '../../shared/days';
 import type { LinearSource } from '../../shared/linear';
 import {
@@ -360,11 +361,11 @@ export class AgentRepo {
     this.db.prepare('UPDATE agents SET status = ? WHERE id = ?').run(status, id);
   }
 
-  /** How far into its chat the majordomo has been told; undefined if that was never noted. */
-  passedOn(id: string): PassedOn | undefined {
+  /** How far into its chat the majordomo has been told; from its start, for an agent not handed anything yet. */
+  passedOn(id: string): PassedOn {
     const row = this.db.prepare('SELECT passed_on_json AS json FROM agents WHERE id = ?').get(id) as
       { json: string | null } | undefined;
-    return row?.json ? (JSON.parse(row.json) as PassedOn) : undefined;
+    return row?.json ? (JSON.parse(row.json) as PassedOn) : { wrote: null, said: null, answered: [] };
   }
 
   setPassedOn(id: string, passedOn: PassedOn): void {
@@ -405,17 +406,21 @@ export class MessageRepo {
     return rows.map(toMessage);
   }
 
-  /** Everything since the agent's last turn that ended: the turn it's on, also as that one's turn_end event comes (stored after it). */
-  thisTurn(agentId: string): ChatMessage[] {
+  /**
+   * Everything since the agent's last turn that ended: the turn it's on, also as
+   * that one's turn_end event comes (stored after it). `ended`: its end is stored
+   * already, so the turn is the one before that.
+   */
+  thisTurn(agentId: string, ended = false): ChatMessage[] {
     const rows = this.db
       .prepare(
         `SELECT * FROM messages WHERE agent_id = @agentId AND rowid > COALESCE((
            SELECT rowid FROM messages WHERE agent_id = @agentId
              AND json_extract(body_json, '$.type') = 'turn_end'
-           ORDER BY rowid DESC LIMIT 1), 0)
+           ORDER BY rowid DESC LIMIT 1 OFFSET @skip), 0)
          ORDER BY rowid`,
       )
-      .all({ agentId }) as MessageRow[];
+      .all({ agentId, skip: ended ? 1 : 0 }) as MessageRow[];
     return rows.map(toMessage);
   }
 
@@ -485,26 +490,27 @@ export class MessageRepo {
     return row?.seq ?? 0;
   }
 
-  /**
-   * What the person wrote to the agent after the message with this seq; without
-   * one, in its latest turn that wasn't interrupted (which may just have ended).
-   */
-  fromPersonAfter(agentId: string, seq?: number): Array<{ id: string; text: string }> {
+  /** The agent's last turn to end: how, and its seq (see latest). */
+  lastTurnEnd(agentId: string): { result: TurnResult; seq: number } | undefined {
+    return this.db
+      .prepare(
+        `SELECT json_extract(body_json, '$.result') AS result, rowid AS seq FROM messages
+         WHERE agent_id = ? AND json_extract(body_json, '$.type') = 'turn_end' ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(agentId) as { result: TurnResult; seq: number } | undefined;
+  }
+
+  /** What the person wrote to the agent after the message with this seq. */
+  fromPersonAfter(agentId: string, seq: number): Array<{ id: string; text: string }> {
     return this.db
       .prepare(
         `SELECT id, json_extract(body_json, '$.text') AS text FROM messages
          WHERE agent_id = @agentId AND json_extract(body_json, '$.type') = 'user'
            AND COALESCE(json_extract(body_json, '$.from'), '') = ''
-           AND rowid > COALESCE(@seq, (
-             SELECT rowid FROM messages WHERE agent_id = @agentId
-               AND json_extract(body_json, '$.type') = 'turn_end'
-               AND json_extract(body_json, '$.result') <> 'interrupted'
-               AND rowid < (SELECT MAX(rowid) FROM messages WHERE agent_id = @agentId
-                 AND json_extract(body_json, '$.type') = 'user' AND COALESCE(json_extract(body_json, '$.from'), '') = '')
-             ORDER BY rowid DESC LIMIT 1), 0)
+           AND rowid > @seq
          ORDER BY rowid`,
       )
-      .all({ agentId, seq: seq ?? null }) as Array<{ id: string; text: string }>;
+      .all({ agentId, seq }) as Array<{ id: string; text: string }>;
   }
 
   /** Whether the message was the last its agent had been sent by then, by anyone: what it was on. */
@@ -2082,6 +2088,16 @@ export class MessageLinkRepo {
       .run(messageId, role, to.decisionId ?? null, to.roomId ?? null, Date.now());
   }
 
+  /** Adds the link, as the latest even if it was there before. */
+  renew(messageId: string, role: LinkRole, to: { decisionId: string }): void {
+    this.db.transaction(() => {
+      this.db
+        .prepare('DELETE FROM message_links WHERE message_id = ? AND role = ? AND decision_id = ?')
+        .run(messageId, role, to.decisionId);
+      this.add(messageId, role, to);
+    })();
+  }
+
   /** What the message is about now, in place of what was said before. */
   setAbout(messageId: string, to: LinkTarget[]): void {
     this.db.transaction(() => {
@@ -2212,7 +2228,8 @@ export class MessageLinkRepo {
    * and the person's replies. An answer of theirs to a question of the
    * majordomo's (ask_papa) reads as a message they wrote, and a question they
    * hadn't answered when its turn ended as one the majordomo wrote (the call's
-   * card asked it). Not what never went.
+   * card asked it). Not what never went. What first asked it comes first, even if
+   * they answered the agent whose question it is before the majordomo asked it.
    */
   thread(decisionId: string): ChatMessage[] {
     const rows = this.db
@@ -2220,13 +2237,14 @@ export class MessageLinkRepo {
         `SELECT l.message_id AS id, COALESCE(m.agent_id, q.agent_id) AS agent_id, COALESCE(m.role, 'user') AS role,
            COALESCE(m.body_json, json_object('type', 'user', 'text', json_extract(q.payload_json, '$.answer'))) AS body_json,
            COALESCE(m.created_at, q.resolved_at) AS created_at
-         FROM (SELECT message_id, MIN(rowid) AS seq FROM message_links WHERE decision_id = ? GROUP BY message_id) l
+         FROM (SELECT message_id, MIN(rowid) AS seq FROM message_links WHERE decision_id = @decisionId GROUP BY message_id) l
          LEFT JOIN messages m ON m.id = l.message_id
          LEFT JOIN needs_you q ON q.id = l.message_id AND json_extract(q.payload_json, '$.answer') IS NOT NULL
          WHERE COALESCE(m.id, q.id) IS NOT NULL AND json_extract(m.body_json, '$.unsent') IS NULL
-         ORDER BY created_at, m.rowid, l.seq`,
+         ORDER BY l.seq = (SELECT MIN(rowid) FROM message_links WHERE decision_id = @decisionId AND role = 'asks') DESC,
+           created_at, m.rowid, l.seq`,
       )
-      .all(decisionId) as MessageRow[];
+      .all({ decisionId }) as MessageRow[];
     return rows.map(toMessage).map((m): ChatMessage => {
       if (m.body.type !== 'tool') return m;
       const { question } = (m.body.input ?? {}) as { question?: unknown };
@@ -2290,16 +2308,18 @@ export interface LeadNews {
   from: string;
   workerIds: string[];
   delegationIds: string[];
-  /** What it leaves to the person, and the decision that asks them. */
-  asks?: { id: string; decision: Decision };
+  /** What it leaves to the person, the decision that asks them, and the last they'd written to the agent by then. */
+  asks?: { id: string; decision: Decision; wrote: string | null };
   /** What the majordomo's chat says if it can't be told. */
   failed?: string;
 }
 
+export type StoredNews = LeadNews & { id: string; createdAt: number };
+
 export class LeadNewsRepo {
   constructor(private readonly db: Db) {}
 
-  add(news: LeadNews): LeadNews & { id: string; createdAt: number } {
+  add(news: LeadNews): StoredNews {
     const id = randomUUID();
     const createdAt = Date.now();
     this.db
@@ -2309,7 +2329,7 @@ export class LeadNewsRepo {
   }
 
   /** Oldest first. */
-  list(): Array<LeadNews & { id: string; createdAt: number }> {
+  list(): StoredNews[] {
     const rows = this.db.prepare('SELECT * FROM lead_news ORDER BY rowid').all() as Array<{
       id: string;
       body_json: string;

@@ -284,14 +284,24 @@ describe('database', () => {
   });
 
   it('starts with nothing to tell the majordomo, and keeps what it has to from then on', () => {
-    const old = oldDatabase('027', (db) =>
+    const body = (b: object) => JSON.stringify(b);
+    const old = oldDatabase('027', (db) => {
       db.exec(`INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
-        ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1)`),
-    );
+        ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1), ('pip', NULL, 'Pip', 'claude', 'worker', 'idle', 1)`);
+      const add = db.prepare(
+        "INSERT INTO messages (id, agent_id, role, body_json, created_at) VALUES (?, 'pip', 'x', ?, ?)",
+      );
+      add.run('m1', body({ type: 'user', text: 'Sweep the path' }), 10);
+      add.run('m2', body({ type: 'assistant', text: 'Swept.' }), 20);
+      add.run('m3', body({ type: 'user', text: 'A report.', from: 'Moss' }), 30);
+      add.run('m4', '{"type":"assis', 40);
+    });
     migrate(old);
     const { agents, leadNews } = createRepos(old);
     expect(leadNews.list()).toEqual([]);
-    expect(agents.passedOn('lead')).toBeUndefined();
+    expect(agents.passedOn('lead')).toEqual({ wrote: null, said: null, answered: [] });
+    // What was said before counts as told.
+    expect(agents.passedOn('pip')).toEqual({ wrote: 'm1', said: 'm2', answered: [] });
 
     const news = { kind: 'more' as const, text: 'Done.', from: 'Pip', workerIds: [], delegationIds: [] };
     const [first, second] = [leadNews.add(news), leadNews.add({ ...news, text: 'And swept.' })];

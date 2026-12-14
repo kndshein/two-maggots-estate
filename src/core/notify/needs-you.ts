@@ -119,6 +119,8 @@ export interface AskedBy {
   updates?: string;
   /** Whether what it asks was seen to before the reply ended, so there's nothing to ask. */
   moot?: () => boolean;
+  /** The person's messages to the agent that asked it, from before this opened: replies to it. */
+  replies?: () => string[];
 }
 
 /** A decision a reply under way leaves to the person. */
@@ -144,6 +146,8 @@ export class NeedsYouService {
    * ended, or before the app started: it's done with the replies up to there.
    */
   private doneUpTo = new Map<string, number>();
+  /** When each agent last failed, to tell one error that arrives twice from the next. */
+  private erredAt = new Map<string, number>();
   private readonly linksAtStart: number;
   /** The decisions in hand when the list was last published, to tell when that changes. */
   private inHand = '';
@@ -184,8 +188,8 @@ export class NeedsYouService {
     deps.agents.onTurnEnd((agentId) => {
       if (this.closed) return;
       // A reply that ended without a turn_end event (its session crashed or stopped):
-      // what it was to ask still waits on the person.
-      this.endTurn(agentId);
+      // what it was to ask still waits on the person. The transcript has its end already.
+      this.endTurn(agentId, true);
       this.inHandChanged();
       // A turn outside a task (the person's chat with it, or one it starts itself after a task).
       // A task handed out ends later, when LeadService closes it (after any background work),
@@ -672,15 +676,19 @@ export class NeedsYouService {
   /**
    * Closes decisions the majordomo passed the person's answer on for. If they
    * wrote it (`wroteAt`) once its reply under way had asked again, that's made
-   * too; words from before that don't answer what it asks now.
+   * too; words from before that don't answer what it asks now. One not open yet
+   * isn't asked at all: they answered the agent that asked it.
    */
   decided(ids: string[], wroteAt: number): void {
     const made = this.decisions().filter((i) => ids.includes(i.id));
+    const unasked = new Set(ids.filter((id) => !made.some((i) => i.id === id)));
     for (const [agentId, coming] of this.coming)
       this.coming.set(
         agentId,
         coming.filter(
-          (c) => c.raisedAt > wroteAt || !made.some((i) => i.id === c.id || this.asksAgain(i, c.d)),
+          (c) =>
+            !unasked.has(c.id) &&
+            (c.raisedAt > wroteAt || !made.some((i) => i.id === c.id || this.asksAgain(i, c.d))),
         ),
       );
     this.resolve(ids);
@@ -712,13 +720,13 @@ export class NeedsYouService {
     return items.flatMap((i) => (waitsOnPerson(i) ? [] : [i.id])).join();
   }
 
-  /** The turn ended: opens what it left to the person, if anything (true). */
-  private endTurn(agentId: string): boolean {
+  /** The turn ended (`stored`: its end is in the transcript): opens what it left to the person, if anything (true). */
+  private endTurn(agentId: string, stored = false): boolean {
     const decisions = this.coming.get(agentId);
     this.coming.delete(agentId);
     // Before what it asks is linked: that's asked of the person, not a reply of theirs.
     this.doneUpTo.set(agentId, this.deps.repos.links.lastSeq());
-    return !!decisions && this.openDecisions(agentId, decisions);
+    return !!decisions && this.openDecisions(agentId, decisions, stored);
   }
 
   /**
@@ -727,9 +735,9 @@ export class NeedsYouService {
    * with it. Notifies only about what newly waits on them. False: all of it was
    * settled already.
    */
-  private openDecisions(agentId: string, decisions: Coming[]): boolean {
+  private openDecisions(agentId: string, decisions: Coming[], stored: boolean): boolean {
     const { needsYou, links, messages } = this.deps.repos;
-    const reply = messages.thisTurn(agentId);
+    const reply = messages.thisTurn(agentId, stored);
     // tell_papa's own message, else (plans and queued work the app marked) the reply's
     // latest about the room, else the report or the app's message that raised it.
     const aboutRoom = (id: string) =>
@@ -776,9 +784,13 @@ export class NeedsYouService {
         if (!last) fresh.push(item);
       }
       const messageId = messageOf(c);
-      if (!messageId) continue;
-      links.add(messageId, again ? 'updates' : 'asks', { decisionId: id });
-      linked.add(messageId);
+      if (messageId) {
+        links.add(messageId, again ? 'updates' : 'asks', { decisionId: id });
+        linked.add(messageId);
+      }
+      // Whichever of the reply's asks this one stands in for, what they wrote replies to it.
+      for (const reply of decisions.flatMap((o) => (o.id === c.id && o.replies?.()) || []))
+        links.renew(reply, 'about', { decisionId: id });
     }
     // First what's open now, so a message never shows as asking something closed.
     this.publish();
@@ -1028,7 +1040,9 @@ export class NeedsYouService {
     if (this.handedOut(agentId)) return;
     // An error usually arrives twice (the error, then the turn ending with it): notify once.
     const prev = this.openFor(agentId, 'error');
-    const repeat = prev.some((i) => Date.now() - i.createdAt < 5_000);
+    const now = Date.now();
+    const repeat = prev.length > 0 && now - (this.erredAt.get(agentId) ?? 0) < 5_000;
+    this.erredAt.set(agentId, now);
     const payload = { kind: 'error' as const, message: message.trim() };
     // Their reply to one that never went is on its card, to send again: that card stays, with the new error.
     const unsent = this.deps.repos.links.unsentAnswers();
@@ -1043,7 +1057,7 @@ export class NeedsYouService {
     }
     this.deps.repos.needsYou.update(kept.id, agentId, payload);
     this.publish();
-    if (!repeat && kept.message !== payload.message) this.ping({ ...kept, ...payload });
+    if (!repeat) this.ping({ ...kept, ...payload });
   }
 
   /** Work from the majordomo, which hears how it goes and tells the person. */

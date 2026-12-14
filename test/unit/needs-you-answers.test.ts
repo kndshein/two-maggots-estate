@@ -6,7 +6,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, type App } from '../../src/main/app';
 import { DB_FILE } from '../../src/main/legacy-data';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
@@ -15,7 +15,7 @@ import type { Notice } from '../../src/core/notify/needs-you';
 import type { Agent, IssueRef, NeedsYouItem } from '../../src/shared/models';
 import { engineCapKey } from '../../src/shared/settings';
 import { fakeAcpAgent, type FakeAcp } from '../fakes/fake-acp-agent';
-import { FAKE_PROMPTS, FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FAKE_REVIEWER, FakeEngine } from '../fakes/fake-engine';
 import { fakeNameModel } from '../fakes/fake-names';
 import { noProcesses } from '../fakes/fake-processes';
 import { PROMPTS } from '../fakes/scripts';
@@ -127,6 +127,24 @@ const closedWith = async (edit: (repos: Repos) => void) => {
   edit(repos);
   repos.db.close();
   await start();
+};
+/** The agent's session ends by itself, as a crash of its process would. */
+const die = (session: FakeEngine['sessions'][number]) => {
+  (session as unknown as { ended: boolean }).ended = true;
+  session.events.close();
+};
+/** The next reply of the session lasts until it's let finish (finishLong) or dies. */
+const holdNext = (session: FakeEngine['sessions'][number]) => {
+  const send = session.send.bind(session);
+  session.send = () => {
+    session.send = send;
+    return send(PROMPTS.long);
+  };
+};
+/** Keeps the majordomo busy, so what it's told waits. */
+const busyLead = async () => {
+  await app.agents.send(lead.id, PROMPTS.long, { from: 'Bramble' });
+  await until(() => app.agents.isBusy(lead.id));
 };
 /** The agent's session won't take the next message. */
 const refuseOnce = (session: FakeEngine['sessions'][number]) => {
@@ -524,18 +542,61 @@ describe('a question left by work the majordomo handed out', () => {
     expect(app.repos.leadNews.list()).toEqual([]);
   });
 
-  it('isn’t asked any more once the person has told the agent before the majordomo reads it', async () => {
-    await app.agents.send(lead.id, PROMPTS.long, { from: 'Bramble' });
-    await until(() => app.agents.isBusy(lead.id));
-    await app.lead.delegate({ direct: true, agent: pip.id, task: PAINT, issue: ISSUE });
-    await until(() => app.agents.queued(lead.id).length === 1);
-    await tick();
-    await app.agents.send(pip.id, 'Green');
-    await until(() => app.agents.queued(lead.id).length === 2);
-    await app.agents.interrupt(lead.id);
-    await settled();
-    expect(heard(pip)).toHaveLength(2);
-    expect(decisions()).toEqual([]);
+  describe('that the person answers in its chat before the majordomo reads it', () => {
+    beforeEach(async () => {
+      await busyLead();
+      await app.lead.delegate({ direct: true, agent: pip.id, task: PAINT, issue: ISSUE });
+      await until(() => app.agents.queued(lead.id).length === 1);
+      await tick();
+      await app.agents.send(pip.id, 'Green');
+      await until(() => app.agents.queued(lead.id).length === 2);
+    });
+
+    it('is asked as one they’ve replied to, until the majordomo settles it', async () => {
+      await app.agents.interrupt(lead.id);
+      await settled();
+      const [asked] = decisions();
+      expect(decisions()).toMatchObject([{ question: QUESTION, answeredAt: expect.any(Number) }]);
+      expect(thread()).toEqual([expect.stringContaining(QUESTION), 'Green']);
+      expect(heard(pip)).toHaveLength(2);
+      expect(heard(pip)[1]).toContain(`decision ${asked!.id}`);
+      await tool('decided', { decisionIds: [asked!.id], quote: 'Green' });
+      expect(decisions()).toEqual([]);
+    });
+
+    it('can be settled in the very reply that was to ask it, by their words only', async () => {
+      const session = engine.sessions[0]!;
+      holdNext(session);
+      await app.agents.interrupt(lead.id);
+      await until(() => app.needsYou.decisionsComing(lead.id).length === 1);
+      const { id } = app.repos.leadNews.list().find((n) => n.asks)!.asks!;
+      const decided = (args: object) => tool('decided', { decisionIds: [id], ...args });
+      await expect(decided({ quote: 'Blue' })).rejects.toThrow('hasn\'t written "Blue"');
+      await expect(decided({ quote: 'Green', approves: ['push'] })).rejects.toThrow('leave out approves');
+      await expect(decided({ quote: 'Green' })).resolves.toContain(QUESTION);
+      session.finishLong();
+      await settled();
+      expect(decisions()).toEqual([]);
+    });
+  });
+
+  it('is asked with the majordomo’s own words when its session dies as it ends its reply', async () => {
+    const fern = await make('Fern');
+    await says(lead, 'How are things?');
+    const session = engine.sessions[0]!;
+    holdNext(session);
+    await app.lead.delegate({
+      direct: true,
+      agent: fern.id,
+      task: 'Plan the gate',
+      issue: ISSUE,
+      phase: 'plan',
+    });
+    await until(() => app.needsYou.decisionsComing(lead.id).length === 1);
+    await tool('tell_papa', { text: 'The plan is a low gate.', room: 'Garden' });
+    die(session);
+    await until(() => decisions().length === 1);
+    expect(thread()).toEqual(['The plan is a low gate.']);
   });
 
   it.each(['claude', 'antigravity'] as const)(
@@ -613,6 +674,80 @@ describe('what the person tells an agent on work the majordomo handed out', () =
     expect(heard(pip)[1]).toContain('(No reply.)');
     expect(heard(pip)[1]).not.toContain('echo: Sweep the path');
   });
+
+  it('goes to the majordomo before the agent’s next task, if its turn was stopped', async () => {
+    await app.agents.send(pip.id, `${PROMPTS.long} Do the steps too`);
+    await until(() => app.agents.isBusy(pip.id));
+    await app.agents.interrupt(pip.id);
+    await settled();
+    expect(heard(pip)).toHaveLength(1);
+    await handOut(pip, 'Paint the gate');
+    expect(heard(pip)).toHaveLength(3);
+    expect(heard(pip)[1]).toMatch(/Do the steps too[\s\S]*was stopped before it finished answering/);
+    expect(heard(pip)[2]).toContain('echo: Paint the gate');
+    expect(heard(pip)[2]).not.toContain('Do the steps too');
+  });
+
+  describe('while the agent’s background work keeps its reply waiting', () => {
+    beforeEach(async () => {
+      engine.sessions[0]!.runInBackground([FAKE_REVIEWER]);
+      await app.agents.send(pip.id, PAINT, { from: 'Bramble' });
+      await settled();
+      await tick();
+      expect(heard(pip)).toHaveLength(1);
+    });
+
+    it('is told after a restart, with what the agent asks, once', async () => {
+      await restart();
+      app.lead.resendLost();
+      await settled();
+      expect(heard(pip)).toHaveLength(2);
+      expect(heard(pip)[1]).toContain(`echo: ${PAINT}`);
+      expect(decisions().map((d) => d.question)).toEqual([QUESTION]);
+      await restart();
+      app.lead.resendLost();
+      await settled();
+      expect(heard(pip)).toHaveLength(2);
+    });
+
+    it('is told before its next task', async () => {
+      // It ended just now, and the app gives the agent a moment to carry on by itself.
+      engine.sessions[0]!.finishBackground({ wake: false });
+      await until(() => !app.agents.awaitedBackground(pip.id).length);
+      await handOut(pip, 'Oil the hinges');
+      expect(heard(pip)).toHaveLength(3);
+      expect(heard(pip)[1]).toContain(`echo: ${PAINT}`);
+      expect(heard(pip)[2]).toContain('echo: Oil the hinges');
+    });
+  });
+
+  it('isn’t told again, or of work the majordomo stopped itself, on the next start', async () => {
+    await app.lead.delegate({ direct: true, agent: pip.id, task: FAKE_PROMPTS.background, issue: ISSUE });
+    await until(() => app.agents.get(pip.id)?.status === 'waiting_background');
+    await tool('cancel', { agent: 'Pip' });
+    await settled();
+    const before = heard(pip).length;
+    await restart();
+    app.lead.resendLost();
+    await settled();
+    expect(heard(pip)).toHaveLength(before);
+  });
+
+  it('is told in the order it happened, what couldn’t be sent first', async () => {
+    refuseOnce(engine.sessions.at(-1)!);
+    expect(engine.sessions).toHaveLength(2);
+    await app.agents.send(pip.id, 'First the steps');
+    await settled();
+    await tick();
+    expect(app.repos.leadNews.list()).toHaveLength(1);
+    const before = heard(pip).length;
+    await says(pip, 'Then the gate');
+    expect(heard(pip).slice(before)).toEqual([
+      expect.stringContaining('First the steps'),
+      expect.stringContaining('Then the gate'),
+    ]);
+    expect(app.repos.leadNews.list()).toEqual([]);
+  });
 });
 
 it('a reply that never went stays on its error card when the agent fails again', async () => {
@@ -626,6 +761,27 @@ it('a reply that never went stays on its error card when the agent fails again',
   await app.agents.send(pip.id, FAKE_PROMPTS.fail, { from: 'Bramble' });
   await settled();
   expect(cards(pip)).toMatchObject([{ id: card!.id, kind: 'error', unsent: { text: 'Try the other gate' } }]);
+});
+
+it('the same error again on a card that’s kept is news once it’s not the same failure', async () => {
+  const pip = await make('Pip');
+  await says(pip, FAKE_PROMPTS.fail);
+  const [card] = cards(pip, 'error');
+  refuseOnce(engine.sessions[0]!);
+  await app.needsYou.reply(card!.id, 'Try the other gate').catch(() => undefined);
+  await settled();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now + 60_000);
+  const before = notices.length;
+  try {
+    await app.agents.send(pip.id, FAKE_PROMPTS.fail, { from: 'Bramble' });
+    await until(() => notices.length > before);
+    await new Promise((r) => setTimeout(r, 20));
+  } finally {
+    clock.mockRestore();
+  }
+  expect(notices.slice(before)).toHaveLength(1);
+  expect(cards(pip).map((i) => i.id)).toEqual([card!.id]);
 });
 
 describe('the majordomo’s own finished and error cards', () => {
