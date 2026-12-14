@@ -157,7 +157,10 @@ export class PersonTime {
     });
   }
 
-  /** Their message never went after all: its time waits for what they do next. */
+  /**
+   * Their message never went after all: its time waits for what they do next,
+   * or, if they've left since they read it, goes by placeLeftover.
+   */
   unsent(messageId: string): void {
     this.deps.repos.personTime.unsent(messageId);
     if (this.batch?.messages.delete(messageId) && !this.batch.messages.size) this.batch = null;
