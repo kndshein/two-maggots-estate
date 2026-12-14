@@ -139,8 +139,6 @@ export class NeedsYouService {
   private held = 0;
   /** Per agent (the majordomo), the decisions its reply under way leaves to the person. */
   private coming = new Map<string, Coming[]>();
-  /** When each agent's last turn ended: a reply from before isn't the one asking. */
-  private turnEnded = new Map<string, number>();
   /**
    * The last message link made before each agent's (the majordomo's) last turn
    * ended, or before the app started: it's done with the replies up to there.
@@ -583,9 +581,8 @@ export class NeedsYouService {
         this.keepQuestions(agentId);
         if (turnFailed(event.result))
           this.turnProblem(agentId, event.text ?? 'The turn ended with an error.');
-        const since = this.turnEnded.get(agentId) ?? 0;
         // Interrupted or failed too: the plans or queued work it was to ask about still wait on the person.
-        if (!this.endTurn(agentId) && event.result === 'success') this.finished(agentId, since);
+        if (!this.endTurn(agentId) && event.result === 'success') this.finished(agentId);
         if (event.result === 'success') this.pastErrors(agentId);
         this.inHandChanged();
         break;
@@ -719,28 +716,26 @@ export class NeedsYouService {
   private endTurn(agentId: string): boolean {
     const decisions = this.coming.get(agentId);
     this.coming.delete(agentId);
-    const since = this.turnEnded.get(agentId) ?? 0;
-    this.turnEnded.set(agentId, Date.now());
     // Before what it asks is linked: that's asked of the person, not a reply of theirs.
     this.doneUpTo.set(agentId, this.deps.repos.links.lastSeq());
-    return !!decisions && this.openDecisions(agentId, decisions, since);
+    return !!decisions && this.openDecisions(agentId, decisions);
   }
 
   /**
-   * Opens what the reply that just ended (after `since`) left to the person,
-   * linked to its message. One asked again keeps its item, so what they said
-   * about it stays with it. Notifies only about what newly waits on them.
-   * False: all of it was settled already.
+   * Opens what the reply that just ended left to the person, linked to its
+   * message. One asked again keeps its item, so what they said about it stays
+   * with it. Notifies only about what newly waits on them. False: all of it was
+   * settled already.
    */
-  private openDecisions(agentId: string, decisions: Coming[], since: number): boolean {
-    const { needsYou, links } = this.deps.repos;
+  private openDecisions(agentId: string, decisions: Coming[]): boolean {
+    const { needsYou, links, messages } = this.deps.repos;
+    const reply = messages.thisTurn(agentId);
     // tell_papa's own message, else (plans and queued work the app marked) the reply's
     // latest about the room, else the report or the app's message that raised it.
-    const inReply = (m: ChatMessage | undefined) => (m && m.createdAt >= since ? m.id : undefined);
+    const aboutRoom = (id: string) =>
+      reply.findLast((m) => m.body.type === 'assistant' && m.body.roomId === id)?.id;
     const messageOf = ({ d, messageId, raisedBy }: Coming) =>
-      messageId ??
-      (d.room ? inReply(this.deps.agents.lastReplyMessage(agentId, d.room.id)) : undefined) ??
-      raisedBy;
+      messageId ?? (d.room ? aboutRoom(d.room.id) : undefined) ?? raisedBy;
     const asked = decisions.filter(
       ({ d, id, updates, messageId, moot }, n) =>
         !moot?.() &&
@@ -995,14 +990,12 @@ export class NeedsYouService {
     return true;
   }
 
-  /** The agent's turn ended well (its last one at `since`): it waits on the person, unless the majordomo hears of it. */
-  private finished(agentId: string, since: number): void {
+  /** The agent's turn ended well: it waits on the person, unless the majordomo hears of it. */
+  private finished(agentId: string): void {
     if (this.handedOut(agentId) || this.onlyTookNote(agentId)) return;
-    const reply = this.deps.agents.lastReplyMessage(agentId);
-    const payload = {
-      kind: 'done' as const,
-      ...(reply && reply.createdAt >= since ? { messageId: reply.id } : {}),
-    };
+    // What it said in an earlier turn isn't what it finished with.
+    const reply = this.deps.repos.messages.thisTurn(agentId).findLast((m) => m.body.type === 'assistant');
+    const payload = { kind: 'done' as const, ...(reply ? { messageId: reply.id } : {}) };
     const asksNow = this.withReply({ ...payload, id: '', agentId, createdAt: 0, resolvedAt: null }).asks;
     // They're reading it as it finishes: only what it needs from them stays.
     if (this.isLookingAt(agentId) && !asksNow) return;
@@ -1036,11 +1029,21 @@ export class NeedsYouService {
     // An error usually arrives twice (the error, then the turn ending with it): notify once.
     const prev = this.openFor(agentId, 'error');
     const repeat = prev.some((i) => Date.now() - i.createdAt < 5_000);
+    const payload = { kind: 'error' as const, message: message.trim() };
+    // Their reply to one that never went is on its card, to send again: that card stays, with the new error.
+    const unsent = this.deps.repos.links.unsentAnswers();
+    const kept = prev.find((i) => unsent.has(i.id));
     this.resolve(
-      prev.map((i) => i.id),
+      prev.flatMap((i) => (i === kept ? [] : [i.id])),
       false,
     );
-    this.add(agentId, { kind: 'error', message: message.trim() }, !repeat);
+    if (!kept) {
+      this.add(agentId, payload, !repeat);
+      return;
+    }
+    this.deps.repos.needsYou.update(kept.id, agentId, payload);
+    this.publish();
+    if (!repeat && kept.message !== payload.message) this.ping({ ...kept, ...payload });
   }
 
   /** Work from the majordomo, which hears how it goes and tells the person. */

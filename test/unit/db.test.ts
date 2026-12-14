@@ -104,6 +104,7 @@ describe('database', () => {
       { name: '024_person_time.sql' },
       { name: '025_waiting_time.sql' },
       { name: '026_message_links.sql' },
+      { name: '027_lead_news.sql' },
     ]);
   });
 
@@ -280,6 +281,27 @@ describe('database', () => {
       await app.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('starts with nothing to tell the majordomo, and keeps what it has to from then on', () => {
+    const old = oldDatabase('027', (db) =>
+      db.exec(`INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
+        ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1)`),
+    );
+    migrate(old);
+    const { agents, leadNews } = createRepos(old);
+    expect(leadNews.list()).toEqual([]);
+    expect(agents.passedOn('lead')).toBeUndefined();
+
+    const news = { kind: 'more' as const, text: 'Done.', from: 'Pip', workerIds: [], delegationIds: [] };
+    const [first, second] = [leadNews.add(news), leadNews.add({ ...news, text: 'And swept.' })];
+    expect(leadNews.list()).toEqual([first, second]);
+    leadNews.remove(first!.id);
+    expect(leadNews.list()).toEqual([second]);
+    const passedOn = { wrote: 'm1', said: null, answered: ['Green'] };
+    agents.setPassedOn('lead', passedOn);
+    expect(agents.passedOn('lead')).toEqual(passedOn);
+    old.close();
   });
 
   it('keeps finished work, errors and questions from before the upgrade, to be answered', async () => {

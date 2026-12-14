@@ -974,7 +974,8 @@ export class AgentManager {
     for (const agent of agents.list()) {
       if (agent.status !== 'queued') continue;
       const chat = messages.list(agent.id);
-      const before = chat.findLastIndex((m) => m.body.type !== 'user');
+      // The app's notes can come between them, and don't mean it got them.
+      const before = chat.findLastIndex((m) => m.body.type !== 'user' && m.body.type !== 'note');
       this.markUnsent(agent.id, chat.slice(before + 1), CLOSED_WHILE_QUEUED);
     }
     agents.resetStatuses();

@@ -755,19 +755,52 @@ describe('LeadService (the majordomo’s tools)', () => {
       ).toHaveLength(0);
     });
 
-    it('once the person writes to it, its finish is theirs: no nudge, no finished message', async () => {
+    it('once the person writes to it, its finish is theirs: no nudge or finished message, only what they said', async () => {
       const { pip, session } = await reportedEarly();
       await agents.send(pip.id, PROMPTS.hello);
       await until(() => transcript(pip.id).filter((b) => b.type === 'turn_end').length === 2);
-      session.finishBackground({ wake: false });
+      // It may still start a turn about the work, which would say more.
       await settle();
       expect(reportsFrom('Pip')).toHaveLength(1);
+      session.finishBackground({ wake: false });
+      await settle();
+      expect(finishedMessages()).toEqual([]);
+      expect(reportsFrom('Pip').slice(1)).toEqual([
+        expect.objectContaining({
+          text: expect.stringMatching(/^The person wrote to Pip directly[\s\S]*Pip replied:\s+pong/),
+        }),
+      ]);
       expect(
         transcript(pip.id).filter((b) => b.type === 'user' && b.from === 'Two Maggots Estate'),
       ).toHaveLength(0);
       // Free for the next task.
       await expect(lead.delegate({ direct: true, agent: 'Pip', task: PROMPTS.hello })).resolves.toMatch(
         /Delegated/,
+      );
+    });
+
+    it('passes on what they said with the turn it starts about the work, once', async () => {
+      const { pip, session } = await reportedEarly();
+      await agents.send(pip.id, PROMPTS.hello);
+      await until(() => transcript(pip.id).filter((b) => b.type === 'turn_end').length === 2);
+      session.finishBackground({ wake: true, reply: 'The review is in: all clear.' });
+      await settle();
+      expect(reportsFrom('Pip').slice(1)).toEqual([
+        expect.objectContaining({
+          text: expect.stringMatching(
+            /^The person wrote to Pip directly[\s\S]*The review is in: all clear\./,
+          ),
+        }),
+      ]);
+    });
+
+    it('says in the finished message what they answered it meanwhile', async () => {
+      const { pip, session } = await reportedEarly();
+      lead.personAnswered(pip.id, [{ question: 'Which shelf?', options: [] }], ['The top one']);
+      session.finishBackground({ wake: true, reply: 'All clear.' });
+      await until(() => finishedMessages().length === 1);
+      expect((finishedMessages()[0] as { text: string }).text).toContain(
+        'Asked "Which shelf?", they answered: The top one',
       );
     });
 

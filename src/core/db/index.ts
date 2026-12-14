@@ -29,6 +29,7 @@ import {
   type LinkRole,
   type LinkTarget,
   type MessageLink,
+  type Decision,
   type NeedsYouItem,
   type NeedsYouKind,
   type NeedsYouPayload,
@@ -359,6 +360,17 @@ export class AgentRepo {
     this.db.prepare('UPDATE agents SET status = ? WHERE id = ?').run(status, id);
   }
 
+  /** How far into its chat the majordomo has been told; undefined if that was never noted. */
+  passedOn(id: string): PassedOn | undefined {
+    const row = this.db.prepare('SELECT passed_on_json AS json FROM agents WHERE id = ?').get(id) as
+      { json: string | null } | undefined;
+    return row?.json ? (JSON.parse(row.json) as PassedOn) : undefined;
+  }
+
+  setPassedOn(id: string, passedOn: PassedOn): void {
+    this.db.prepare('UPDATE agents SET passed_on_json = ? WHERE id = ?').run(JSON.stringify(passedOn), id);
+  }
+
   setSessionId(id: string, sessionId: string | null): void {
     this.db.prepare('UPDATE agents SET session_id = ? WHERE id = ?').run(sessionId, id);
   }
@@ -466,14 +478,21 @@ export class MessageRepo {
     return row && { ...toMessage(row), seq: row.seq };
   }
 
+  /** Where a message stands among all stored (`latest`'s seq); 0 for none. */
+  seq(id: string | null): number {
+    const row = this.db.prepare('SELECT rowid AS seq FROM messages WHERE id = ?').get(id) as
+      { seq: number } | undefined;
+    return row?.seq ?? 0;
+  }
+
   /**
    * What the person wrote to the agent after the message with this seq; without
    * one, in its latest turn that wasn't interrupted (which may just have ended).
    */
-  fromPersonAfter(agentId: string, seq?: number): Array<{ text: string }> {
+  fromPersonAfter(agentId: string, seq?: number): Array<{ id: string; text: string }> {
     return this.db
       .prepare(
-        `SELECT json_extract(body_json, '$.text') AS text FROM messages
+        `SELECT id, json_extract(body_json, '$.text') AS text FROM messages
          WHERE agent_id = @agentId AND json_extract(body_json, '$.type') = 'user'
            AND COALESCE(json_extract(body_json, '$.from'), '') = ''
            AND rowid > COALESCE(@seq, (
@@ -485,7 +504,7 @@ export class MessageRepo {
              ORDER BY rowid DESC LIMIT 1), 0)
          ORDER BY rowid`,
       )
-      .all({ agentId, seq: seq ?? null }) as Array<{ text: string }>;
+      .all({ agentId, seq: seq ?? null }) as Array<{ id: string; text: string }>;
   }
 
   /** Whether the message was the last its agent had been sent by then, by anyone: what it was on. */
@@ -2250,6 +2269,64 @@ export class MessageLinkRepo {
   }
 }
 
+/** How far into an agent's chat the majordomo has been told, or needn't be: it came before the agent's task. */
+export interface PassedOn {
+  /** The last message of the person's, and the last reply of the agent's. */
+  wrote: string | null;
+  said: string | null;
+  /** The person's answers to what it asked mid-turn since then, which no message of theirs holds. */
+  answered: string[];
+}
+
+/** Something the majordomo has to be told of an agent's work. */
+export interface LeadNews {
+  /**
+   * How a task ended (or a round of plans), how one reported while its
+   * background work ran finished, what its agent said after it ended, or an
+   * exchange of the person's with an agent.
+   */
+  kind: 'report' | 'finished' | 'more' | 'exchange';
+  text: string;
+  from: string;
+  workerIds: string[];
+  delegationIds: string[];
+  /** What it leaves to the person, and the decision that asks them. */
+  asks?: { id: string; decision: Decision };
+  /** What the majordomo's chat says if it can't be told. */
+  failed?: string;
+}
+
+export class LeadNewsRepo {
+  constructor(private readonly db: Db) {}
+
+  add(news: LeadNews): LeadNews & { id: string; createdAt: number } {
+    const id = randomUUID();
+    const createdAt = Date.now();
+    this.db
+      .prepare('INSERT INTO lead_news (id, body_json, created_at) VALUES (?, ?, ?)')
+      .run(id, JSON.stringify(news), createdAt);
+    return { ...news, id, createdAt };
+  }
+
+  /** Oldest first. */
+  list(): Array<LeadNews & { id: string; createdAt: number }> {
+    const rows = this.db.prepare('SELECT * FROM lead_news ORDER BY rowid').all() as Array<{
+      id: string;
+      body_json: string;
+      created_at: number;
+    }>;
+    return rows.map((r) => ({
+      ...(JSON.parse(r.body_json) as LeadNews),
+      id: r.id,
+      createdAt: r.created_at,
+    }));
+  }
+
+  remove(id: string): void {
+    this.db.prepare('DELETE FROM lead_news WHERE id = ?').run(id);
+  }
+}
+
 export interface Repos {
   db: Db;
   approvals: ApprovalRepo;
@@ -2257,6 +2334,7 @@ export interface Repos {
   needsYou: NeedsYouRepo;
   delegations: DelegationRepo;
   issueTime: IssueTimeRepo;
+  leadNews: LeadNewsRepo;
   links: MessageLinkRepo;
   personTime: PersonTimeRepo;
   workQueue: WorkQueueRepo;
@@ -2275,6 +2353,7 @@ export function createRepos(db: Db): Repos {
     devServers: new DevServerRepo(db),
     delegations: new DelegationRepo(db),
     issueTime: new IssueTimeRepo(db),
+    leadNews: new LeadNewsRepo(db),
     links: new MessageLinkRepo(db),
     personTime: new PersonTimeRepo(db),
     workQueue: new WorkQueueRepo(db),

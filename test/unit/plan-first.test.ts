@@ -156,6 +156,17 @@ describe('plan first, then Claude works', () => {
     expect(report?.text).toMatch(/## Antigravity: Moss/);
   });
 
+  it('reports with a plan what the person told its planner meanwhile', async () => {
+    await lead.plan({ room: 'Garden', task: 'Add a footer', issue: ISSUE });
+    await agents.send(worker('claude').id, 'Keep it to one line');
+    await until(() => fromWorkers().length === 1);
+    const parts = fromWorkers()[0]!.text.split('\n## ');
+    expect(parts.find((p) => p.startsWith('Fake engine: Pip'))).toMatch(
+      /the person spoke to Pip directly[\s\S]*Keep it to one line/,
+    );
+    expect(parts.find((p) => p.startsWith('Antigravity: Moss'))).not.toContain('Keep it to one line');
+  });
+
   it('reports each plan whole, so collect leaves it out unless asked', async () => {
     const task = `Add a footer ${'x'.repeat(10_000)}`;
     await lead.plan({ room: 'Garden', task });

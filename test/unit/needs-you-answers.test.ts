@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp, type App } from '../../src/main/app';
 import { DB_FILE } from '../../src/main/legacy-data';
-import { createRepos, openDatabase } from '../../src/core/db';
+import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
 import type { Notice } from '../../src/core/notify/needs-you';
 import type { Agent, IssueRef, NeedsYouItem } from '../../src/shared/models';
@@ -119,6 +119,22 @@ const says = async (agent: Agent, text: string) => {
   await app.agents.send(agent.id, text);
   await settled();
   await tick();
+};
+/** Changes what's stored while the app is closed, as a crash would have left it. */
+const closedWith = async (edit: (repos: Repos) => void) => {
+  await app.close();
+  const repos = createRepos(openDatabase(join(dir, 'data', DB_FILE)));
+  edit(repos);
+  repos.db.close();
+  await start();
+};
+/** The agent's session won't take the next message. */
+const refuseOnce = (session: FakeEngine['sessions'][number]) => {
+  const send = session.send.bind(session);
+  session.send = () => {
+    session.send = send;
+    return Promise.reject(new Error('It has ended'));
+  };
 };
 const handOut = async (agent: Agent, task: string, phase: 'work' | 'plan' | 'ask' = 'work') => {
   await app.lead.delegate({ direct: true, agent: agent.id, task, issue: ISSUE, phase });
@@ -265,19 +281,23 @@ describe('messages that wait for a slot and never go', () => {
     expect(cards(pip, 'done')).toMatchObject([{ id: card!.id }]);
   });
 
-  it('say so after a crash too', async () => {
+  it('say so after a crash too, with a note of the app’s between them', async () => {
     const [card] = cards(pip);
     await app.needsYou.reply(card!.id, 'Now the steps');
     const sent = app.repos.messages.list(pip.id).at(-1)!;
-    await app.close();
-    // As a crash leaves it: nothing marked it.
-    const repos = createRepos(openDatabase(join(dir, 'data', DB_FILE)));
-    repos.messages.updateBody(sent.id, sent.body);
-    repos.needsYou.resolve([card!.id]);
-    repos.agents.setStatus(pip.id, 'queued');
-    repos.db.close();
-    await start();
-    expect(unsent(pip)).toEqual([['Now the steps', 'the app closed while it was queued']]);
+    app.agents.note(pip.id, 'It waits for a slot.');
+    await app.agents.send(pip.id, 'And the gate');
+    const then = app.repos.messages.list(pip.id).at(-1)!;
+    // Nothing marked them.
+    await closedWith((repos) => {
+      for (const m of [sent, then]) repos.messages.updateBody(m.id, m.body);
+      repos.needsYou.resolve([card!.id]);
+      repos.agents.setStatus(pip.id, 'queued');
+    });
+    expect(unsent(pip)).toEqual([
+      ['Now the steps', 'the app closed while it was queued'],
+      ['And the gate', 'the app closed while it was queued'],
+    ]);
     expect(cards(pip)).toMatchObject([{ id: card!.id, unsent: { text: 'Now the steps' } }]);
     expect(app.agents.get(pip.id)?.status).not.toBe('queued');
   });
@@ -465,6 +485,59 @@ describe('a question left by work the majordomo handed out', () => {
     expect(decisions().map((d) => d.question)).toEqual([QUESTION]);
   });
 
+  it('is asked once a report the majordomo couldn’t take does reach it', async () => {
+    await says(lead, 'How are things?');
+    refuseOnce(engine.sessions[0]!);
+    await app.lead.delegate({ direct: true, agent: pip.id, task: PAINT, issue: ISSUE });
+    await until(() =>
+      app.repos.messages
+        .list(lead.id)
+        .some((m) => m.body.type === 'note' && m.body.text.includes("couldn't be told")),
+    );
+    expect(decisions()).toEqual([]);
+    // Its next reply shows it's working again.
+    await says(lead, 'And now?');
+    await until(() => decisions().length === 1);
+    expect(decisions()[0]).toMatchObject({ question: QUESTION });
+    await settled();
+    expect(app.repos.leadNews.list()).toEqual([]);
+  });
+
+  it('is asked after a crash while the majordomo read the report', async () => {
+    let news: ReturnType<Repos['leadNews']['list']> = [];
+    app.hub.subscribe((e) => {
+      if (e.type === 'message' && e.message.agentId === lead.id && e.message.body.type === 'user')
+        news = app.repos.leadNews.list();
+    });
+    await handOut(pip, PAINT);
+    expect(news).toMatchObject([{ kind: 'report', asks: { decision: { question: QUESTION } } }]);
+    const { id } = decisions()[0]!;
+    // Its turn never ended: the decision wasn't opened, and the news is still there.
+    await closedWith((repos) => {
+      repos.db.prepare('DELETE FROM needs_you WHERE id = ?').run(id);
+      repos.leadNews.add(news[0]!);
+    });
+    expect(decisions()).toEqual([]);
+    app.lead.resendLost();
+    await settled();
+    expect(decisions()).toMatchObject([{ question: QUESTION }]);
+    expect(app.repos.leadNews.list()).toEqual([]);
+  });
+
+  it('isn’t asked any more once the person has told the agent before the majordomo reads it', async () => {
+    await app.agents.send(lead.id, PROMPTS.long, { from: 'Bramble' });
+    await until(() => app.agents.isBusy(lead.id));
+    await app.lead.delegate({ direct: true, agent: pip.id, task: PAINT, issue: ISSUE });
+    await until(() => app.agents.queued(lead.id).length === 1);
+    await tick();
+    await app.agents.send(pip.id, 'Green');
+    await until(() => app.agents.queued(lead.id).length === 2);
+    await app.agents.interrupt(lead.id);
+    await settled();
+    expect(heard(pip)).toHaveLength(2);
+    expect(decisions()).toEqual([]);
+  });
+
   it.each(['claude', 'antigravity'] as const)(
     'lets work start on a plan agreed with its %s planner',
     async (by) => {
@@ -481,6 +554,78 @@ describe('a question left by work the majordomo handed out', () => {
       expect(decisions()).toEqual([]);
     },
   );
+});
+
+describe('what the person tells an agent on work the majordomo handed out', () => {
+  let pip: Agent;
+
+  beforeEach(async () => {
+    pip = await make('Pip');
+    await handOut(pip, 'Sweep the path');
+  });
+
+  it('reaches the majordomo after a restart, if it was still to read it', async () => {
+    await app.agents.send(lead.id, PROMPTS.long, { from: 'Bramble' });
+    await until(() => app.agents.isBusy(lead.id));
+    await app.agents.send(pip.id, 'Do the steps too');
+    await until(() => app.agents.queued(lead.id).length === 1);
+    const before = heard(pip).length;
+    await restart();
+    app.lead.resendLost();
+    await settled();
+    expect(heard(pip).slice(before)).toEqual([expect.stringContaining('Do the steps too')]);
+    // Told once: not with what they say next.
+    await says(pip, 'And the gate');
+    expect(heard(pip).at(-1)).toContain('And the gate');
+    expect(heard(pip).at(-1)).not.toContain('Do the steps too');
+  });
+
+  it('goes with the next exchange when its own turn was stopped, a restart between them', async () => {
+    await app.agents.send(pip.id, `${PROMPTS.long} Do the steps too`);
+    await until(() => app.agents.isBusy(pip.id));
+    await app.agents.interrupt(pip.id);
+    await settled();
+    expect(heard(pip)).toHaveLength(1);
+    await restart();
+    await says(pip, 'And the gate');
+    expect(heard(pip)).toHaveLength(2);
+    expect(heard(pip)[1]).toMatch(/Do the steps too[\s\S]*And the gate/);
+  });
+
+  it('says which questions a late answer answers', async () => {
+    await app.lead.delegate({ direct: true, agent: pip.id, task: FAKE_PROMPTS.question, issue: ISSUE });
+    await until(() => cards(pip, 'permission').length === 1);
+    await app.agents.interrupt(pip.id);
+    await settled();
+    const [item] = cards(pip, 'permission');
+    if (item?.kind !== 'permission') throw new Error('no questions');
+    await app.needsYou.answerQuestions(item.requestId, ['SQLite', 'Tests']);
+    await settled();
+    expect(heard(pip).at(-1)).toMatch(
+      /After it asked "Which database\?", "Which checks\?", they wrote:\s+SQLite\nTests/,
+    );
+  });
+
+  it('isn’t told with a reply of before, when the agent says nothing', async () => {
+    await handOut(pip, FAKE_PROMPTS.leavePlan);
+    expect(heard(pip)).toHaveLength(2);
+    expect(heard(pip)[0]).toContain('echo: Sweep the path');
+    expect(heard(pip)[1]).toContain('(No reply.)');
+    expect(heard(pip)[1]).not.toContain('echo: Sweep the path');
+  });
+});
+
+it('a reply that never went stays on its error card when the agent fails again', async () => {
+  const pip = await make('Pip');
+  await says(pip, FAKE_PROMPTS.fail);
+  const [card] = cards(pip, 'error');
+  refuseOnce(engine.sessions[0]!);
+  await app.needsYou.reply(card!.id, 'Try the other gate').catch(() => undefined);
+  await settled();
+  expect(cards(pip)).toMatchObject([{ id: card!.id, unsent: { text: 'Try the other gate' } }]);
+  await app.agents.send(pip.id, FAKE_PROMPTS.fail, { from: 'Bramble' });
+  await settled();
+  expect(cards(pip)).toMatchObject([{ id: card!.id, kind: 'error', unsent: { text: 'Try the other gate' } }]);
 });
 
 describe('the majordomo’s own finished and error cards', () => {
