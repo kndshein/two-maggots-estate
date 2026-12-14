@@ -98,6 +98,7 @@ describe('database', () => {
       { name: '023_time_away.sql' },
       { name: '024_person_time.sql' },
       { name: '025_waiting_time.sql' },
+      { name: '026_message_links.sql' },
     ]);
   });
 
@@ -118,6 +119,78 @@ describe('database', () => {
     const upgraded = createRepos(old);
     expect(upgraded.issueTime.open('ME-1').spans).toEqual([[1000, 61000]]);
     expect(old.prepare('SELECT source FROM issue_time').pluck().all()).toEqual([null]);
+    old.close();
+  });
+
+  it('moves what messages and decisions held about each other into links, losing nothing', () => {
+    const decision = (over: object) => JSON.stringify({ room: { id: 'r1', name: 'Garden' }, ...over });
+    const old = oldDatabase('026', (db) => {
+      db.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES ('r1', 'Garden', 'repo', '/g', 1);
+        INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
+          ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1);`);
+      const ask =
+        db.prepare(`INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at, resolved_at)
+        VALUES (?, 'lead', ?, ?, ?, ?)`);
+      ask.run('merge', 'decision', decision({ question: 'Merge it?', messageId: 'm1' }), 10, null);
+      ask.run('plan', 'decision', decision({ question: 'Choose a plan for ME-1 "Footer"' }), 11, null);
+      ask.run(
+        'queued',
+        'decision',
+        decision({ question: 'Choose a plan for lunch?', queuedId: 'q1', messageId: 'm1' }),
+        12,
+        50,
+      );
+      ask.run('done', 'done', '{"text":"Choose a plan for ME-2"}', 13, null);
+      const say = db.prepare(`INSERT INTO messages (id, agent_id, role, body_json, created_at)
+        VALUES (?, 'lead', ?, ?, ?)`);
+      say.run('m1', 'assistant', '{"type":"assistant","text":"Merge it?","roomId":"r1"}', 9);
+      say.run('m2', 'user', '{"type":"user","text":"Yes","answering":"merge","queuedAt":19}', 20);
+      say.run(
+        'm3',
+        'system',
+        '{"type":"note","text":"No","unsent":{"reason":"why","answering":"merge"}}',
+        21,
+      );
+      say.run('m4', 'user', '{"type":"user","text":"Hello"}', 22);
+      // Its decision is gone.
+      say.run('m5', 'user', '{"type":"user","text":"Lost","answering":"gone"}', 23);
+      // Torn rows are left as they are, rather than stopping the upgrade.
+      ask.run('torn', 'decision', '{"question":"Choose a plan for', 14, 15);
+      db.exec(`INSERT INTO agents (id, room_id, name, engine, role, status, created_at)
+        VALUES ('pip', 'r1', 'Pip', 'claude', 'worker', 'idle', 1);
+        INSERT INTO messages (id, agent_id, role, body_json, created_at)
+        VALUES ('torn', 'pip', 'user', '{"type":"user","answering":"mer', 24);`);
+    });
+
+    migrate(old);
+    migrate(old);
+    const { links, messages, needsYou } = createRepos(old);
+    expect(links.forAgent('lead').map((l) => [l.messageId, l.role, l.decisionId, l.roomId, l.at])).toEqual([
+      ['m1', 'asks', 'merge', 'r1', 9],
+      ['m1', 'asks', 'queued', 'r1', 9],
+      ['m2', 'answers', 'merge', 'r1', 19],
+    ]);
+    expect(links.answeredAt()).toEqual(new Map([['merge', 19]]));
+    expect(links.unsentAnswers().get('merge')?.id).toBe('m3');
+    expect(links.asked('merge')).toMatchObject({ messageId: 'm1', at: 10 });
+    expect(messages.list('lead').map((m) => m.body)).toEqual([
+      { type: 'assistant', text: 'Merge it?', roomId: 'r1' },
+      { type: 'user', text: 'Yes', queuedAt: 19 },
+      { type: 'note', text: 'No', unsent: { reason: 'why' } },
+      { type: 'user', text: 'Hello' },
+      { type: 'user', text: 'Lost' },
+    ]);
+    expect(needsYou.get('merge')).toMatchObject({ question: 'Merge it?', room: { id: 'r1' } });
+    expect(needsYou.get('merge')).not.toHaveProperty('messageId');
+    expect(needsYou.get('merge')).not.toHaveProperty('plan');
+    expect(needsYou.get('plan')).toMatchObject({ plan: true });
+    expect(needsYou.get('queued')).not.toHaveProperty('plan');
+    expect(needsYou.get('done')).not.toHaveProperty('plan');
+    expect(links.since()).toBeGreaterThan(23);
+    expect(old.prepare(`SELECT payload_json FROM needs_you WHERE id = 'torn'`).pluck().get()).toBe(
+      '{"question":"Choose a plan for',
+    );
+    expect(old.pragma('foreign_key_check')).toEqual([]);
     old.close();
   });
 
@@ -689,18 +762,31 @@ describe('database', () => {
     expect(repos.messages.latest(lead.id, 'reply')?.id).toBe(last.id);
     expect(repos.messages.latest(lead.id, 'reply', 'r3')).toBeUndefined();
 
-    const since = Date.now();
-    add({ type: 'user', text: 'Yes', answering: 'd1' });
-    const queued = add({ type: 'user', text: 'No, wait', answering: 'd1', queuedAt: since + 1 });
-    add({ type: 'user', text: 'B', answering: 'd2', queuedAt: 5 });
+    const decision = () =>
+      repos.needsYou.add(lead.id, { kind: 'decision', room: null, question: 'Ship it?' }).id;
+    const [d1, d2, d3] = [decision(), decision(), decision()];
+    const answer = (decisionId: string, queuedAt?: number) => {
+      const m = add({ type: 'user', text: 'Yes', ...(queuedAt ? { queuedAt } : {}) });
+      repos.links.add(m.id, 'answers', { decisionId });
+      return m;
+    };
+    for (const decisionId of [d1, d2, d3]) repos.links.add(last.id, 'asks', { decisionId });
+    const late = Date.now() + 1000;
+    answer(d1);
+    answer(d1, late);
+    answer(d2, 5);
     add({ type: 'user', text: 'Not an answer' });
-    expect(repos.messages.answeredAt(lead.id, since)).toEqual(
+    expect(repos.links.answeredAt()).toEqual(
       new Map([
-        ['d1', Math.max(queued.createdAt, since + 1)],
-        ['d2', 5],
+        [d1, late],
+        [d2, 5],
       ]),
     );
-    expect(repos.messages.answeredAt(lead.id, Date.now() + 60_000).size).toBe(0);
+    // Asked again since: what they said before answers the older question.
+    repos.links.add(hall.id, 'updates', { decisionId: d1 });
+    expect([...repos.links.answeredAt().keys()]).toEqual([d2]);
+    repos.needsYou.resolve([d2]);
+    expect(repos.links.answeredAt().size).toBe(0);
   });
 
   it('runs a one-off data change once, recording it, and not at all if it throws', () => {

@@ -301,7 +301,7 @@ describe('issues in flight per room', () => {
     expect(asked.body).toMatchObject({ from: APP_SENDER, fromRoomIds: [garden] });
     const waiting = () => app.needsYou.decisions().map((d) => [d.room?.name, d.queuedId]);
     await until(() => waiting().length === 1);
-    expect(app.needsYou.decisions()[0]).toMatchObject({
+    expect(app.needsYou.list().find((i) => i.kind === 'decision')).toMatchObject({
       room: { id: garden, name: 'Garden' },
       question: 'Start ME-2 "Issue 2" in Garden?',
       issue: { id: 'ME-2' },

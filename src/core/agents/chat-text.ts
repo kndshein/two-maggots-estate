@@ -40,13 +40,17 @@ export interface EntryOptions {
   sender?: (body: UserBody & { from: string }) => string;
   /** A room's name, for the agent's replies about one (tell_papa); undefined once it's gone. */
   roomName?: (roomId: string) => string | undefined;
-  /** What a decision asked, for the person's answers to it from Needs-you; undefined if not known. */
-  question?: (decisionId: string) => string | undefined;
+  /** What the decision asked that the person's message answers from Needs-you, if it does. */
+  question?: (m: ChatMessage) => string | undefined;
 }
 
-/** What a decision (a Needs-you item, open or closed) asked: for the person's answers to it. */
-export function decisionQuestion(repos: Pick<Repos, 'needsYou'>, id: string): string | undefined {
-  const item = repos.needsYou.get(id);
+/** What the decision (open or closed) asked that the message answers from Needs-you, if it does. */
+export function answeredQuestion(
+  repos: Pick<Repos, 'needsYou' | 'links'>,
+  messageId: string,
+): string | undefined {
+  const id = repos.links.answering(messageId);
+  const item = id ? repos.needsYou.get(id) : undefined;
   return item?.kind === 'decision' ? item.question : undefined;
 }
 
@@ -121,7 +125,7 @@ export function chatEntries(messages: ChatMessage[], opts: EntryOptions): ChatEn
     const entry = { id: m.id, at: m.createdAt };
     switch (b.type) {
       case 'user': {
-        const q = !b.from && b.answering ? opts.question?.(b.answering) : undefined;
+        const q = b.from ? undefined : opts.question?.(m);
         const who = b.from
           ? (opts.sender?.({ ...b, from: b.from }) ?? b.from)
           : q

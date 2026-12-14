@@ -13,22 +13,25 @@
 // It also offers, one card per room, to archive the agents a room has beyond
 // its crew (LeadService.spareIn), without a notification: see reviewCrew.
 
+import { randomUUID } from 'node:crypto';
 import { APP_SENDER, type AgentManager } from '../agents/agent-manager';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
+import { publishLinks } from '../lead/message-links';
 import { agentUncommitted } from '../rooms/worktrees';
 import type { AppEvent } from '../../shared/ipc';
-import type {
-  Agent,
-  AskedDecision,
-  ChatMessage,
-  Decision,
-  DoNotDisturb,
-  IssueRef,
-  NeedsYouItem,
-  NeedsYouPayload,
-  Room,
-  RoomTag,
+import {
+  inFlightKey,
+  type Agent,
+  type AskedDecision,
+  type ChatMessage,
+  type Decision,
+  type DoNotDisturb,
+  type IssueRef,
+  type NeedsYouItem,
+  type NeedsYouPayload,
+  type Room,
+  type RoomTag,
 } from '../../shared/models';
 import { inDoNotDisturb } from '../../shared/settings';
 import { turnFailed } from '../../shared/agent-events';
@@ -64,13 +67,24 @@ export interface LeadWatch {
   /** LeadService.hears. */
   hears: (agentId: string) => boolean;
   /** LeadService.decisionSettled. */
-  settled: (d: Decision) => boolean;
+  settled: (d: Decision & { id?: string }) => boolean;
 }
 
-/** A decision a reply under way leaves to the person, with the message that raised it if the app did. */
-interface Coming {
-  d: Decision;
+/** What asks a decision: the majordomo's own message (tell_papa), or what raised it, if the app did. */
+export interface AskedBy {
+  messageId?: string;
+  /** The report or the app's message, for when the reply says nothing about its room. */
   raisedBy?: string;
+  /** The decision this asks again, if it does (open, or left by the same reply). */
+  updates?: string;
+}
+
+/** A decision a reply under way leaves to the person. */
+interface Coming extends AskedBy {
+  /** What it has (or will have) as a Needs-you item. */
+  id: string;
+  d: Decision;
+  raisedAt: number;
 }
 
 /** Kinds that show the person hasn't seen what an agent said or asked yet. */
@@ -135,15 +149,18 @@ export class NeedsYouService {
     const decisions = items.filter((i): i is DecisionItem => i.kind === 'decision');
     if (!decisions.length) return items;
     const answered = this.answeredAt(decisions);
-    const unsent = this.unsentAnswers(decisions);
+    const { links } = this.deps.repos;
+    const unsent = links.unsentAnswers();
     return items.map((i) => {
       if (i.kind !== 'decision') return i;
-      const m = i.messageId ? this.deps.repos.messages.get(i.messageId) : undefined;
+      const messageId = links.asked(i.id)?.messageId;
+      const m = messageId ? this.deps.repos.messages.get(messageId) : undefined;
       const at = answered.get(i.id);
       const lost = unsent.get(i.id);
       const lostBody = lost?.body.type === 'note' && lost.body.unsent ? lost.body : undefined;
       return {
         ...i,
+        ...(messageId ? { messageId } : {}),
         // The majordomo's message, or the report or app's message that raised it.
         ...(m && (m.body.type === 'assistant' || (m.body.type === 'user' && m.body.from))
           ? { message: { text: m.body.text, createdAt: m.createdAt } }
@@ -157,40 +174,27 @@ export class NeedsYouService {
     });
   }
 
-  /** The person's latest answer to each decision that never went, by decision. */
-  private unsentAnswers(decisions: DecisionItem[]): Map<string, ChatMessage> {
-    const out = new Map<string, ChatMessage>();
-    for (const agentId of new Set(decisions.map((d) => d.agentId))) {
-      const since = Math.min(...decisions.filter((d) => d.agentId === agentId).map((d) => d.createdAt));
-      for (const [id, m] of this.deps.repos.messages.unsentAnswers(agentId, since)) out.set(id, m);
-    }
-    return out;
-  }
-
   /** What's open, as stored. */
   private open(): NeedsYouItem[] {
     return this.deps.repos.needsYou.open();
   }
 
   /**
-   * When the person last answered each decision from Needs-you (when they
-   * wrote it): delivered to the majordomo, or still in its queue.
+   * When the person last answered each decision since it was last asked (when
+   * they wrote it), counting answers still in the majordomo's queue.
    */
   private answeredAt(decisions: DecisionItem[]): Map<string, number> {
-    const at = new Map<string, number>();
-    for (const agentId of new Set(decisions.map((d) => d.agentId))) {
-      const since = Math.min(...decisions.filter((d) => d.agentId === agentId).map((d) => d.createdAt));
-      for (const [id, t] of this.deps.repos.messages.answeredAt(agentId, since)) at.set(id, t);
+    const at = this.deps.repos.links.answeredAt();
+    for (const agentId of new Set(decisions.map((d) => d.agentId)))
       for (const q of this.deps.agents.queued(agentId))
         if (q.answering) at.set(q.answering, Math.max(at.get(q.answering) ?? 0, q.queuedAt));
-    }
     return at;
   }
 
   /**
    * The person's answer to a decision, typed in Needs-you: it goes to the
    * majordomo as their own message, waiting its turn in its queue like one
-   * typed in the chat. Saved as they wrote it, with the decision's id; the
+   * typed in the chat. Saved as they wrote it, and linked to the decision; the
    * majordomo is told which decision it answers apart from their words, so the
    * question can't count as their words when it closes it (decided). It stays
    * open until the majordomo closes it, since the answer may not settle it.
@@ -222,8 +226,7 @@ export class NeedsYouService {
     const by: Record<string, AskedDecision> = {};
     for (const id of ids) {
       const item = this.deps.repos.needsYou.get(id);
-      if (item?.kind === 'decision')
-        by[id] = { question: item.question, room: item.room, messageId: item.messageId };
+      if (item?.kind === 'decision') by[id] = { question: item.question, room: item.room };
     }
     return by;
   }
@@ -279,6 +282,14 @@ export class NeedsYouService {
     this.answers.delete(id);
     this.deps.repos.needsYou.setAnswer(id, answer);
     this.resolve([id]);
+    // Asked about these rooms, so the answer is about them.
+    if (item.kind === 'question' && item.rooms?.length) {
+      this.deps.repos.links.setAbout(
+        id,
+        item.rooms.map((r) => ({ roomId: r.id })),
+      );
+      publishLinks(this.deps, item.agentId, id);
+    }
     resolve(answer);
   }
 
@@ -347,12 +358,13 @@ export class NeedsYouService {
             false,
           );
       }
-      // A queued answer, saved at last: it left the queue (queue-changed) before it was saved.
-      if (e.message.body.answering && this.decisions().length) this.publish();
     }
-    // A queued answer that couldn't be sent: its card shows it.
-    if (e.type === 'message' && e.message.body.type === 'note' && e.message.body.unsent?.answering) {
-      if (this.decisions().length) this.publish();
+    // A message of the person's was linked to a decision: an answer from its card (saved at last, or
+    // never sent, which its card shows), or one the majordomo says is about it. What asks one is
+    // published as it opens (openDecisions).
+    if (e.type === 'links-changed') {
+      if (!e.links.some((l) => l.role === 'asks' || l.role === 'updates') && this.decisions().length)
+        this.publish();
       return;
     }
     if (e.type !== 'agent-event') return;
@@ -391,13 +403,21 @@ export class NeedsYouService {
 
   /**
    * The agent's (the majordomo's) reply now under way leaves this decision to
-   * the person. When it ends, a decision item pointing at it takes the place of
-   * "finished", and stays until it's settled: looking at the chat, or writing
-   * about something else, isn't deciding.
+   * the person. When it ends, a decision item linked to its message takes the
+   * place of "finished", and stays until it's settled: looking at the chat, or
+   * writing about something else, isn't deciding. Returns the item's id.
    */
-  decisionComing(agentId: string, d: Decision, raisedBy?: string): void {
+  decisionComing(agentId: string, d: Decision, by: AskedBy = {}): string {
+    const id = by.updates ?? randomUUID();
     // Several reports can arrive together and share one reply.
-    this.coming.set(agentId, [...(this.coming.get(agentId) ?? []), { d, raisedBy }]);
+    this.coming.set(agentId, [...(this.coming.get(agentId) ?? []), { ...by, id, d, raisedAt: Date.now() }]);
+    return id;
+  }
+
+  /** What the agent's reply under way leaves to the person so far, each once, as last asked. */
+  decisionsComing(agentId: string): Array<Decision & { id: string }> {
+    const by = new Map((this.coming.get(agentId) ?? []).map((c) => [c.id, { ...c.d, id: c.id }]));
+    return [...by.values()];
   }
 
   /** The open decisions, all agents'. */
@@ -405,8 +425,20 @@ export class NeedsYouService {
     return this.open().filter((i): i is DecisionItem => i.kind === 'decision');
   }
 
-  /** Closes decisions the majordomo passed the person's answer on for. */
-  decided(ids: string[]): void {
+  /**
+   * Closes decisions the majordomo passed the person's answer on for. If they
+   * wrote it (`wroteAt`) once its reply under way had asked again, that's made
+   * too; words from before that don't answer what it asks now.
+   */
+  decided(ids: string[], wroteAt: number): void {
+    const made = this.decisions().filter((i) => ids.includes(i.id));
+    for (const [agentId, coming] of this.coming)
+      this.coming.set(
+        agentId,
+        coming.filter(
+          (c) => c.raisedAt > wroteAt || !made.some((i) => i.id === c.id || this.asksAgain(i, c.d)),
+        ),
+      );
     this.resolve(ids);
   }
 
@@ -432,42 +464,88 @@ export class NeedsYouService {
 
   /**
    * Opens what the reply that just ended (after `since`) left to the person,
-   * pointing at it. A newer ask about the same thing in the same room takes
-   * the older one's place, notifying only if it's new to them. False: all of
-   * it was settled already.
+   * linked to its message. One asked again keeps its item, so what they said
+   * about it stays with it. Notifies only about what newly waits on them.
+   * False: all of it was settled already.
    */
   private openDecisions(agentId: string, decisions: Coming[], since: number): boolean {
+    const { needsYou, links } = this.deps.repos;
     // tell_papa's own message, else (plans and queued work the app marked) the reply's
     // latest about the room, else the report or the app's message that raised it.
     const inReply = (m: ChatMessage | undefined) => (m && m.createdAt >= since ? m.id : undefined);
-    const messageOf = ({ d, raisedBy }: Coming) =>
-      d.messageId ??
+    const messageOf = ({ d, messageId, raisedBy }: Coming) =>
+      messageId ??
       (d.room ? inReply(this.deps.agents.lastReplyMessage(agentId, d.room.id)) : undefined) ??
       raisedBy;
-    // Queued work: one ask per room, about what's next there.
-    const same = (a: Decision, b: Decision) =>
-      a.room?.id === b.room?.id &&
-      ((!!a.handOut && a.handOut === b.handOut) || (!!a.queuedId && !!b.queuedId));
-    const open = decisions.filter(
-      ({ d }, n) => !this.lead?.settled(d) && !decisions.slice(n + 1).some((later) => same(d, later.d)),
+    const asked = decisions.filter(
+      ({ d, id, updates }, n) =>
+        !this.lead?.settled(updates ? { ...d, id } : d) &&
+        !decisions.slice(n + 1).some((later) => this.sameAsk(d, later.d)),
     );
-    if (!open.length) return false;
-    const replaced = this.decisions().filter((i) => open.some((c) => same(i, c.d)));
-    this.resolve(
-      replaced.map((i) => i.id),
-      false,
-    );
+    if (!asked.length) return false;
     // The reply's "finished" would say the same.
     this.resolve(
       this.openFor(agentId, 'done').map((i) => i.id),
       false,
     );
-    const fresh = open.filter((c) => !replaced.some((i) => same(i, c.d)));
-    open.forEach((c) => {
+    const answered = this.answeredAt(this.decisions());
+    const fresh: NeedsYouItem[] = [];
+    const linked = new Set<string>();
+    for (const c of asked) {
+      const open = this.decisions();
+      const last = open.find((i) => i.id !== c.id && this.sameAsk(i, c.d));
+      const again = open.find((i) => i.id === c.id) ?? open.find((i) => this.asksAgain(i, c.d));
+      let id: string;
+      // Other queued work than the room's last ask: this takes its place.
+      if (last && last !== again) this.resolve([last.id], false);
+      if (again) {
+        id = again.id;
+        // A plan with no issue is named by its task, and a follow-up's task is the follow-up question.
+        const question = c.d.plan && !c.d.issue ? again.question : c.d.question;
+        needsYou.update(id, agentId, { kind: 'decision', ...c.d, question });
+        if (answered.has(id)) fresh.push(needsYou.get(id) as NeedsYouItem);
+      } else {
+        // One to ask again that closed meanwhile (the person dismissed it) is a new one.
+        const item = needsYou.add(
+          agentId,
+          { kind: 'decision', ...c.d },
+          needsYou.get(c.id) ? undefined : c.id,
+        );
+        id = item.id;
+        if (!last) fresh.push(item);
+      }
       const messageId = messageOf(c);
-      this.add(agentId, { kind: 'decision', ...c.d, ...(messageId ? { messageId } : {}) }, c === fresh[0]);
-    });
+      if (!messageId) continue;
+      links.add(messageId, again ? 'updates' : 'asks', { decisionId: id });
+      linked.add(messageId);
+    }
+    // First what's open now, so a message never shows as asking something closed.
+    this.publish();
+    for (const id of linked) publishLinks(this.deps, agentId, id);
+    if (fresh[0]) this.ping(fresh[0]);
     return true;
+  }
+
+  /**
+   * Whether two of the app's own asks are one: about queued work, a room has
+   * one (what's next there); a plan has one, whichever of its hand-outs raised
+   * it. The majordomo's questions are each their own, unless it says otherwise.
+   */
+  private sameAsk(a: Decision, b: Decision): boolean {
+    if (a.room?.id !== b.room?.id) return false;
+    if (a.queuedId && b.queuedId) return true;
+    const planned = (d: Decision) => {
+      if (!d.plan || !d.handOut) return undefined;
+      const f = this.deps.repos.delegations.get(d.handOut);
+      return f && (f.issue || f.draft) ? inFlightKey(f) : d.handOut;
+    };
+    const key = planned(a);
+    return key !== undefined && key === planned(b);
+  }
+
+  /** Whether the app asks the open decision again: the same item then. Other queued work in the room is another. */
+  private asksAgain(open: Decision, d: Decision): boolean {
+    return this.sameAsk(open, d) && (!d.queuedId || open.queuedId === d.queuedId);
   }
 
   /** Plans items, from before decisions: each a decision about no room now. */
@@ -478,6 +556,7 @@ export class NeedsYouService {
       if (p.kind !== 'plans') continue;
       this.deps.repos.needsYou.update(p.id, p.agentId, {
         kind: 'decision',
+        plan: true,
         room: null,
         question: `Choose a plan for: ${cut(p.task, 300)}`,
       });

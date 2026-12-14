@@ -116,6 +116,10 @@ function handlers(app: App): Handlers {
     'agents.create': (input: { roomId: string; name: string; model?: string; engine?: EngineId }) =>
       agents.create(input),
     'agents.messages': (input: { id: string }) => agents.messages(input.id),
+    'agents.links': ({ id }: { id: string }) => ({
+      links: repos.links.forAgent(id),
+      since: repos.links.since(),
+    }),
     'agents.send': (input: { id: string; text: string; now?: boolean }) =>
       agents.send(input.id, input.text, { now: input.now }),
     'agents.queued': (input: { id: string }) => agents.queued(input.id),

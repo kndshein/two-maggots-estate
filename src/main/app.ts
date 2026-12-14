@@ -15,6 +15,7 @@ import type { AskModel } from '../core/agents/name-pool';
 import type { EngineId, EngineInfo, LoginStatus } from '../core/engines/types';
 import { EventHub } from '../core/events/event-hub';
 import { LeadService } from '../core/lead/lead-service';
+import { publishLinks } from '../core/lead/message-links';
 import { RoomMessages } from '../core/lead/room-messages';
 import { backfillRoomMessages } from '../core/lead/room-messages-backfill';
 import { LinearService, type SecretStore } from '../core/linear/linear-service';
@@ -194,10 +195,12 @@ export function createApp(opts: {
     time,
     ask: (...a) => needsYou.ask(...a),
     decisions: {
-      coming: (id, d, raisedBy) => needsYou.decisionComing(id, d, raisedBy),
+      coming: (id, d, by) => needsYou.decisionComing(id, d, by),
+      asking: (id) => needsYou.decisionsComing(id),
       open: () => needsYou.decisions(),
-      decided: (ids) => needsYou.decided(ids),
+      decided: (ids, wroteAt) => needsYou.decided(ids, wroteAt),
     },
+    linked: (agentId, messageId) => publishLinks({ repos, hub }, agentId, messageId),
     issueLimit: () => settings.get('rooms.issueLimit'),
     changed: () => roomsChanged(),
     released: () => void needsYou.reviewCrew(true),

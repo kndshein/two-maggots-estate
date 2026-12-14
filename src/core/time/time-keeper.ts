@@ -53,7 +53,8 @@ import {
 } from '../../shared/models';
 import type { AwayRecord } from '../db';
 import { JOIN_MS, byDay, dayOf, firstOf, lengthMs, stretches, subtract, totalMs, type Span } from './spans';
-import { PersonTime, messageText, refOf, writtenAt, type Target, type View } from './person-time';
+import { PersonTime, messageText, refOf, type Target, type View } from './person-time';
+import { writtenAt } from '../../shared/replied';
 
 /** Statuses in which an agent is working: not starting a session, nor waiting on a permission prompt. */
 const WORKING = new Set<AgentStatus>(['thinking', 'reading', 'editing', 'running_command']);
@@ -426,7 +427,7 @@ export class TimeKeeper {
 
   /** The issue of the decision the person's message answers, from Needs-you. */
   private answeredIssue(m: ChatMessage): IssueRef | null {
-    const id = m.body.type === 'user' ? m.body.answering : undefined;
+    const id = this.deps.repos.links.answering(m.id);
     const d = id ? this.deps.repos.needsYou.get(id) : undefined;
     return (d?.kind === 'decision' && d.issue) || null;
   }

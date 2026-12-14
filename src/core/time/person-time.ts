@@ -18,6 +18,7 @@
 
 import type { Reading, Repos } from '../db';
 import type { ChatMessage, IssueRef } from '../../shared/models';
+import { writtenAt } from '../../shared/replied';
 import { IDLE_MS, shares, subtract, type Span } from './spans';
 
 /**
@@ -368,10 +369,6 @@ export class PersonTime {
     return this.deps.repos.issueTime.isOpen(issueId);
   }
 }
-
-/** When the person wrote a message: before it was delivered, if it was queued. */
-export const writtenAt = (m: ChatMessage): number =>
-  (m.body.type === 'user' && m.body.queuedAt) || m.createdAt;
 
 /** The person's words, or the question they answered (its ask_papa card). */
 export function messageText(m: ChatMessage): string {
