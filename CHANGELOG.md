@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.24.0 — Each answer counts only for what it's about, decisions show the whole exchange, and you can reply to finished work and errors from Needs you
+
+- **Each answer counts only for what it's about.** The Majordomo now records which decisions and rooms each of your messages is about. One message can answer several decisions: each one it settles closes, and what you didn't mention stays open.
+  - In the Majordomo's chat, a message that asks you something dims once you've answered everything it asks. Its other messages dim once you write about their room.
+  - When it isn't clear what you mean ("Yes, do it" with three decisions open), nothing dims or closes, and the Majordomo asks you which one.
+  - Each agent gets only the part about its own issue. The app refuses to send an agent work from your message on an issue that still waits on your decision, unless the Majordomo has said the message is about that issue. It also stops an agent being sent your words about another issue, but only when they're repeated word for word.
+- **Decisions stay open until they're settled.** Handing out more work on an issue no longer closes its decision, though giving the work after you've replied to a plan does. A second question about the same issue gets a card of its own instead of replacing the first, and a question asked again keeps its card.
+- **The whole exchange on the card.** A decision in **Needs you** and on its room's page shows what you and the Majordomo said about it, oldest first. With more than three messages, **Hide earlier messages** leaves only the newest. A long message folds, with **Show full message**.
+- **Answered decisions leave Needs you.** An answer on the card clears it, and takes it off the count, at once. It used to stay, greyed, until the Majordomo closed it. After an answer in the Majordomo's chat, the card leaves once the Majordomo has read it and said which decision it's about.
+  - It comes back when the Majordomo follows up, when your answer wasn't sent or you took it back, or when work stops with the decision still open. The card says so when nobody is working on it. This holds after a restart too.
+- **Reply to finished work and errors.** Those cards have a reply box now. What you write goes to that agent, and the card leaves, as it does when you write in the agent's chat or click **Dismiss**. The Majordomo's own cards also leave once you've replied to what it said, or it has answered you after an error. Only looking at an agent's chat no longer clears its card. A finished card holds the agent's whole reply, not only its start.
+- **Agents' questions reach you.** An agent that needs something from you ends its reply with a line `Needs an answer: …`. On work the Majordomo handed out (other than a plan, which has its own decision), that becomes a decision. If you were the one talking to the agent, its card says **Needs an answer**, even if you were looking at its chat.
+- **Questions wait for you.** A question an agent asked stays until you answer or skip it, even after its turn ends or the app restarts. A late answer goes to the agent as a message. Writing in the agent's chat while it waits on a question counts as your answer.
+- **The Majordomo keeps up when you talk to an agent.** While an issue or plan it handed that agent is in flight, it gets your words and the agent's reply, so it can close a decision you settled there.
+- **Less gets lost.** If a message of yours never went (the app closed while it was queued, say), the chat says so, and the decision, finished work or error you answered comes back with your text in its box. What agents reported is kept until the Majordomo has read it, and sent again after a restart, a crash or a failed send.
+- **Messages from before this update** dim as they did: what they were about wasn't recorded, so anything you wrote after them, up to the update, counts as a reply.
+
 ## 0.23.0 — Your time counts on the issue you respond to, and an agent's time stops while it waits on a server
 
 - **Each minute of yours counts in one place.** In the chat of an agent on an open issue, it's that issue's. Anywhere else (the Majordomo's chat, a room's page, **Needs you**), it waits until you respond to something, and counts on the issue that's about, wherever you read up on it. It no longer counts on every issue that's waiting on you.
