@@ -768,6 +768,32 @@ describe('what the person’s messages are about', () => {
       expect(lists()).toEqual([MERGE, COLOUR]);
     });
 
+    it('isn’t kept away by work handed out after a report when nothing ties that work to it', async () => {
+      const HAT = 'Which hat for the scarecrow?';
+      await tool('tell_papa', { text: HAT, room: 'Garden', decision: { question: HAT } });
+      await replyEnds();
+      await answer(HAT, 'Not sure yet');
+      await settled();
+      await app.agents.send(lead.id, 'The paint is dry.', { from: 'Moss' });
+      await settled();
+      await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long, issue: issue(2) });
+      await settledLead();
+      expect(lists()).toEqual([HAT]);
+      await app.agents.interrupt(moss.id);
+      await settled();
+
+      // Nor one on an issue, by an agent that's on none.
+      const fern = await app.agents.create({ roomId: garden, name: 'Fern' });
+      await asks(['Garden', 1, MERGE]);
+      await answer(MERGE, 'Let me think');
+      await settled();
+      await app.agents.send(lead.id, 'The paint is dry.', { from: 'Moss' });
+      await settled();
+      await app.lead.delegate({ direct: true, agent: fern.id, task: PROMPTS.long });
+      await settledLead();
+      expect(lists()).toEqual([HAT, MERGE]);
+    });
+
     /** The next message to the majordomo fails to go. */
     const nextFails = () => {
       const session = engine.sessions[engine.started.findIndex((o) => o.agentId === lead.id)]!;
