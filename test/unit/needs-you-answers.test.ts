@@ -588,56 +588,26 @@ describe('a question left by work the majordomo handed out', () => {
     expect(told()).toEqual([]);
   });
 
-  describe('that the agent asks again, word for word, before the majordomo reads that', () => {
-    let id: string;
-
-    beforeEach(async () => {
-      await handOut(pip, PAINT);
-      id = decisions()[0]!.id;
+  it('is asked though another agent’s, in the same words, was settled meanwhile', async () => {
+    await handOut(pip, PAINT);
+    const { id } = decisions()[0]!;
+    const moss = await make('Moss');
+    await busyLead();
+    await app.lead.delegate({
+      direct: true,
+      agent: moss.id,
+      task: `Paint the shed.\n\nNeeds an answer: ${QUESTION}`,
+      issue: ISSUE,
     });
-
-    it('isn’t asked anew once settled, if its report couldn’t be sent at first', async () => {
-      const session = engine.sessions[1]!;
-      refuseOnce(session);
-      await app.lead.delegate({ direct: true, agent: pip.id, task: PAINT, issue: ISSUE });
-      await until(() => !app.agents.isBusy(pip.id) && app.repos.leadNews.list().length === 1);
-      await tick();
-      holdNext(session);
-      await app.needsYou.reply(id, 'Green');
-      await until(() => app.agents.isBusy(lead.id));
-      await tool('decided', { decisionIds: [id], quote: 'Green' });
-      session.finishLong();
-      await settled();
-      expect(app.repos.leadNews.list()).toEqual([]);
-      expect(heard(pip).at(-1)).toContain(QUESTION);
-      expect(decisions()).toEqual([]);
-    });
-
-    it('isn’t asked anew once settled, if its report was waiting its turn', async () => {
-      await busyLead();
-      await app.lead.delegate({ direct: true, agent: pip.id, task: PAINT, issue: ISSUE });
-      await until(() => app.agents.queued(lead.id).length === 1);
-      await tick();
-      await app.agents.send(pip.id, 'Green');
-      await until(() => app.agents.queued(lead.id).length === 2);
-      await tool('decided', { decisionIds: [id], quote: 'Green' });
-      await app.agents.interrupt(lead.id);
-      await settled();
-      expect(decisions()).toEqual([]);
-    });
-
-    it('is asked when their words came before it', async () => {
-      await busyLead();
-      await app.agents.send(pip.id, 'Green');
-      await until(() => app.agents.queued(lead.id).length === 1);
-      await tick();
-      await app.lead.delegate({ direct: true, agent: pip.id, task: PAINT, issue: ISSUE });
-      await until(() => app.agents.queued(lead.id).length === 2);
-      await tool('decided', { decisionIds: [id], quote: 'Green' });
-      await app.agents.interrupt(lead.id);
-      await settled();
-      expect(decisions()).toMatchObject([{ question: QUESTION }]);
-    });
+    await until(() => app.agents.queued(lead.id).length === 1);
+    await tick();
+    await app.agents.send(pip.id, 'Green');
+    await until(() => app.agents.queued(lead.id).length === 2);
+    await tool('decided', { decisionIds: [id], quote: 'Green' });
+    expect(decisions()).toEqual([]);
+    await app.agents.interrupt(lead.id);
+    await settled();
+    expect(decisions()).toMatchObject([{ question: QUESTION }]);
   });
 
   describe('that the person answers in its chat before the majordomo reads it', () => {

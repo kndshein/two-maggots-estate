@@ -1275,19 +1275,13 @@ export class LeadService {
           for (const { d, m } of found) this.deps.repos.links.add(m.id, 'settles', { decisionId: d.id });
           this.heard([...ds, ...early], quote);
           decisions.decided(ids, Math.min(...found.map(({ m }) => writtenAt(m))));
-          // Not what this reply asks anew, or what an agent has asked since that it's still to
-          // read, unless that's the very question their words, written after it, have settled.
+          // Not what this reply asks anew, or what an agent has asked since that it's still to read,
+          // even word for word: it can be about something else, or another agent's. Better asked twice than lost.
           const asking = new Set(decisions.asking(lead.id).map((c) => c.id));
           const read = new Set([...this.telling].flatMap((t) => (t.read ? [t.newsId] : [])));
-          const answered = (asks: { id: string; decision: Decision }, since: number) =>
-            found.some(
-              ({ d, m }) =>
-                d.id === asks.id && d.question === asks.decision.question && writtenAt(m) >= since,
-            );
-          for (const { id, asks, createdAt } of this.deps.repos.leadNews.list()) {
-            if (!asks || !ids.includes(asks.id) || asking.has(asks.id)) continue;
-            if (read.has(id) || answered(asks, createdAt)) this.deps.repos.leadNews.settled(id);
-          }
+          for (const { id, asks } of this.deps.repos.leadNews.list())
+            if (asks && read.has(id) && ids.includes(asks.id) && !asking.has(asks.id))
+              this.deps.repos.leadNews.settled(id);
           for (const m of new Set(found.map((f) => f.m))) this.deps.linked?.(m.agentId, m.id);
           // Their message was about each decision's issue (one answered from Needs-you, or to an agent on it, counted already).
           const about = new Map<ChatMessage, IssueRef[]>();
@@ -4518,14 +4512,12 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
   private raise(leadId: string, news: StoredNews, m: ChatMessage): void {
     const { decisions, repos } = this.deps;
     const [workerId] = news.workerIds;
-    // As it's kept now: what it asks may have been settled while it waited to be read.
-    const asks = repos.leadNews.list().find((n) => n.id === news.id)?.asks;
-    if (!workerId || !asks) return;
+    if (!workerId || !news.asks) return;
     const latest = () => repos.delegations.list({ workerAgentId: workerId })[0]?.id;
     const before = latest();
-    decisions?.coming(leadId, asks.decision, {
+    decisions?.coming(leadId, news.asks.decision, {
       raisedBy: m.id,
-      updates: asks.id,
+      updates: news.asks.id,
       moot: () => latest() !== before,
       replies: () => this.repliesTo(news).map((r) => r.id),
     });
