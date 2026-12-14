@@ -560,6 +560,11 @@ describe('a question left by work the majordomo handed out', () => {
       expect(thread()).toEqual([expect.stringContaining(QUESTION), 'Green']);
       expect(heard(pip)).toHaveLength(2);
       expect(heard(pip)[1]).toContain(`decision ${asked!.id}`);
+      // They may not have seen the question as they wrote.
+      const told = () => notices.filter((n) => n.body.includes(QUESTION));
+      await until(() => told().length > 0);
+      await says(lead, 'How are things?');
+      expect(told()).toHaveLength(1);
       await tool('decided', { decisionIds: [asked!.id], quote: 'Green' });
       expect(decisions()).toEqual([]);
     });
@@ -574,6 +579,8 @@ describe('a question left by work the majordomo handed out', () => {
       await expect(decided({ quote: 'Blue' })).rejects.toThrow('hasn\'t written "Blue"');
       await expect(decided({ quote: 'Green', approves: ['push'] })).rejects.toThrow('leave out approves');
       await expect(decided({ quote: 'Green' })).resolves.toContain(QUESTION);
+      // Nor asked after a crash, when the report is told again.
+      expect(app.repos.leadNews.list().some((n) => n.asks)).toBe(false);
       session.finishLong();
       await settled();
       expect(decisions()).toEqual([]);
@@ -686,6 +693,33 @@ describe('what the person tells an agent on work the majordomo handed out', () =
     expect(heard(pip)[1]).toMatch(/Do the steps too[\s\S]*was stopped before it finished answering/);
     expect(heard(pip)[2]).toContain('echo: Paint the gate');
     expect(heard(pip)[2]).not.toContain('Do the steps too');
+  });
+
+  it('is told as it ended when the issue was out of the majordomo’s hands meanwhile', async () => {
+    await tool('release_issue', { issueId: 'ME-1' });
+    await says(pip, 'Do the steps too');
+    expect(heard(pip)).toHaveLength(1);
+    await handOut(await make('Moss'), 'Paint the gate');
+    await handOut(pip, 'Oil the hinges');
+    expect(heard(pip)[1]).toContain('Pip replied:\n\necho: Do the steps too');
+  });
+
+  it('tries only the oldest while the majordomo can’t be told, then tells all in order', async () => {
+    const session = engine.sessions[1]!;
+    const send = session.send.bind(session);
+    session.send = () => Promise.reject(new Error('It has ended'));
+    for (const text of ['One', 'Two', 'Three']) await says(pip, text);
+    const tried = heard(pip).length;
+    expect(app.repos.leadNews.list()).toHaveLength(3);
+    const rows = () =>
+      app.repos.messages.list(lead.id).filter((m) => JSON.stringify(m.body).includes('They wrote:'));
+    expect(rows()).toHaveLength(3);
+    session.send = send;
+    await says(pip, 'Four');
+    await until(() => !app.repos.leadNews.list().length);
+    expect(heard(pip).slice(tried)).toEqual(
+      ['One', 'Two', 'Three', 'Four'].map((t) => expect.stringContaining(`echo: ${t}`)),
+    );
   });
 
   describe('while the agent’s background work keeps its reply waiting', () => {

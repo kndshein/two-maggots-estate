@@ -149,6 +149,11 @@ export class NeedsYouService {
   /** When each agent last failed, to tell one error that arrives twice from the next. */
   private erredAt = new Map<string, number>();
   private readonly linksAtStart: number;
+  /**
+   * Decisions that opened in hand, as the person had written to the agent whose
+   * question it is, perhaps without seeing it: they're notified once it waits on them.
+   */
+  private unheard = new Set<string>();
   /** The decisions in hand when the list was last published, to tell when that changes. */
   private inHand = '';
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -714,6 +719,13 @@ export class NeedsYouService {
   /** Publishes if what's in hand has changed since the list last was. */
   private inHandChanged(): void {
     if (this.inHandNow(this.list()) !== this.inHand) this.publish();
+    if (!this.unheard.size) return;
+    const open = new Set(this.decisions().map((i) => i.id));
+    for (const id of this.unheard) if (!open.has(id)) this.unheard.delete(id);
+    const item = this.waiting().find((i) => this.unheard.has(i.id));
+    if (!item) return;
+    for (const { id } of this.waiting()) this.unheard.delete(id);
+    this.ping(item);
   }
 
   private inHandNow(items: NeedsYouItem[]): string {
@@ -789,8 +801,10 @@ export class NeedsYouService {
         linked.add(messageId);
       }
       // Whichever of the reply's asks this one stands in for, what they wrote replies to it.
-      for (const reply of decisions.flatMap((o) => (o.id === c.id && o.replies?.()) || []))
+      for (const reply of decisions.flatMap((o) => (o.id === c.id && o.replies?.()) || [])) {
         links.renew(reply, 'about', { decisionId: id });
+        if (fresh.some((i) => i.id === id)) this.unheard.add(id);
+      }
     }
     // First what's open now, so a message never shows as asking something closed.
     this.publish();
@@ -798,6 +812,7 @@ export class NeedsYouService {
     // Not about one their answer, still on its way, has put in hand again.
     const waiting = new Set(this.waiting().map((i) => i.id));
     const first = fresh.find((i) => waiting.has(i.id));
+    for (const id of waiting) this.unheard.delete(id);
     if (first) this.ping(first);
     return true;
   }

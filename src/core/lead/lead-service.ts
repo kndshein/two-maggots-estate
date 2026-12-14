@@ -456,11 +456,15 @@ export class LeadService {
    * follow it up.
    */
   private telling = new Set<Telling>();
+  /** The last news sent to the majordomo didn't reach it. */
+  private untold = false;
+  /** News the person has been told the majordomo couldn't be told, where they need to know. */
+  private saidUntold = new Set<string>();
   /**
    * Workers with no task open whose last turn left work running in the
    * background: the majordomo hears what they said once that ends, from the turn
-   * they start about it, or if they start none, when the timer runs out, or before their
-   * next task (passOwed) or on the next start (passOwedBefore).
+   * they start about it, or if they start none, when the timer runs out, before
+   * their next task (passOwed) or on the next start (passOwedBefore).
    */
   private owing = new Map<string, NodeJS.Timeout | undefined>();
   /**
@@ -1271,6 +1275,9 @@ export class LeadService {
           for (const { d, m } of found) this.deps.repos.links.add(m.id, 'settles', { decisionId: d.id });
           this.heard([...ds, ...early], quote);
           decisions.decided(ids, Math.min(...found.map(({ m }) => writtenAt(m))));
+          // All but what this reply asks anew.
+          const asking = new Set(decisions.asking(lead.id).map((c) => c.id));
+          for (const id of ids) if (!asking.has(id)) this.deps.repos.leadNews.settled(id);
           for (const m of new Set(found.map((f) => f.m))) this.deps.linked?.(m.agentId, m.id);
           // Their message was about each decision's issue (one answered from Needs-you, or to an agent on it, counted already).
           const about = new Map<ChatMessage, IssueRef[]>();
@@ -3903,13 +3910,14 @@ export class LeadService {
   /**
    * Before its next task: the majordomo hears what it was still to hear of the
    * last. What it said while its background work ran, or what the person wrote
-   * in a turn that was stopped.
+   * that nothing passed on yet (in a turn that was stopped, mostly).
    */
   private passOwed(worker: Agent): void {
     const owed = this.owing.has(worker.id);
     this.oweNothing(worker.id);
     if (owed) this.saidMore(worker, 'success');
-    else if (this.personsWords(worker.id)) this.exchanged(worker, 'interrupted');
+    else if (this.personsWords(worker.id))
+      this.exchanged(worker, this.deps.repos.messages.lastTurnEnd(worker.id)?.result ?? 'interrupted');
   }
 
   /** On start: what an agent said that was still to be passed on when the app closed or crashed (see owing). */
@@ -4430,16 +4438,15 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
   }: Omit<LeadNews, 'asks'> & { asks?: ReturnType<LeadService['asksOf']> }): void {
     const { agents, leadNews } = this.deps.repos;
     const wrote = news.workerIds[0] ? agents.passedOn(news.workerIds[0]).wrote : null;
-    const { id } = leadNews.add({
+    leadNews.add({
       ...news,
       ...(asks ? { asks: { id: asks.id, decision: asks.decision, wrote } } : {}),
     });
     // After any that couldn't reach it before, so it hears things in the order they happened.
-    this.resendNews(id);
+    this.resendNews();
   }
 
-  /** `first`: not tried before, so the person hears if it fails. */
-  private sendNews(news: StoredNews, first: boolean): void {
+  private sendNews(news: StoredNews): void {
     const { agents, repos, time, decisions } = this.deps;
     const lead = agents.lead();
     if (!lead) return;
@@ -4467,13 +4474,22 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
       })
       .then(() => {
         if (isReport) repos.delegations.markReported(news.delegationIds, Date.now());
+        if (!this.untold) return;
+        this.untold = false;
+        this.resendNews();
       })
       .catch((err: Error) => {
         this.telling.delete(telling);
+        this.untold = true;
         this.changed();
         // Closing: it's sent again on the next start, so there's nothing to say now.
-        if (agents.isClosing() || !first || !news.failed) return;
-        agents.note(lead.id, `${news.failed}: ${err.message}`, news.workerIds.at(-1));
+        if (agents.isClosing()) return;
+        // The person hears of each once, those that waited behind this one too.
+        for (const n of this.waitingNews()) {
+          if (n.failed && !this.saidUntold.has(n.id))
+            agents.note(lead.id, `${n.failed}: ${err.message}`, n.workerIds.at(-1));
+          this.saidUntold.add(n.id);
+        }
       });
   }
 
@@ -4525,13 +4541,20 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
 
   /**
    * News that isn't on its way to the majordomo (sending it failed, or the app
-   * closed first): sends it, oldest first. `added`: the one that's new.
+   * closed first) or is new: sends it, oldest first. While sending fails, only
+   * the oldest is tried, as each try shows in its chat; the rest follow once it goes.
    */
-  private resendNews(added?: string): void {
-    const { agents, repos } = this.deps;
-    if (this.stopped || !agents.lead()) return;
+  private resendNews(): void {
+    if (this.stopped || !this.deps.agents.lead()) return;
+    if (this.untold && [...this.telling].some((t) => !t.read)) return;
+    const waiting = this.waitingNews();
+    for (const n of this.untold ? waiting.slice(0, 1) : waiting) this.sendNews(n);
+  }
+
+  /** News that isn't on its way to the majordomo, oldest first. */
+  private waitingNews(): StoredNews[] {
     const onItsWay = new Set([...this.telling].map((t) => t.newsId));
-    for (const n of repos.leadNews.list()) if (!onItsWay.has(n.id)) this.sendNews(n, n.id === added);
+    return this.deps.repos.leadNews.list().filter((n) => !onItsWay.has(n.id));
   }
 
   /**

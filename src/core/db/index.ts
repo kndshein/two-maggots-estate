@@ -2342,6 +2342,15 @@ export class LeadNewsRepo {
     }));
   }
 
+  /** The person has settled what it asks: told again (after a crash, say), it only tells. */
+  settled(decisionId: string): void {
+    this.db
+      .prepare(
+        `UPDATE lead_news SET body_json = json_remove(body_json, '$.asks') WHERE json_extract(body_json, '$.asks.id') = ?`,
+      )
+      .run(decisionId);
+  }
+
   remove(id: string): void {
     this.db.prepare('DELETE FROM lead_news WHERE id = ?').run(id);
   }
