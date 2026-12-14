@@ -464,7 +464,7 @@ describe('NeedsYouService', () => {
 
   describe('decisions', () => {
     const garden = () => ({ id: roomId, name: 'Garden' });
-    const decisions = () => needsYou.decisions();
+    const decisions = () => needsYou.list().flatMap((i) => (i.kind === 'decision' ? [i] : []));
 
     it('opens a decision instead of finished, pointing at the report that raised it, until it is settled', async () => {
       const lead = agents.ensureLead();
@@ -477,7 +477,7 @@ describe('NeedsYouService', () => {
           needsYou.decisionComing(
             lead.id,
             { room: garden(), question: 'Choose a plan for ME-1', handOut: 'h1' },
-            m.id,
+            { raisedBy: m.id },
           );
         },
       });
@@ -497,29 +497,70 @@ describe('NeedsYouService', () => {
       await agents.send(lead.id, 'Where is the content-prompts list?');
       await until(() => agents.messages(lead.id).filter((m) => m.body.type === 'turn_end').length === 2);
       expect(kinds()).toEqual(['decision']);
-      needsYou.decided([d!.id]);
+      needsYou.decided([d!.id], Date.now());
       expect(kinds()).toEqual([]);
     });
 
-    it('opens one per room a reply asks about, notifying once, and a newer ask takes an older one’s place', async () => {
+    it('opens each thing a reply asks, notifying once, and only asking one again takes its place', async () => {
       const lead = agents.ensureLead();
       needsYou.decisionComing(lead.id, { room: garden(), question: 'Merge it?', handOut: 'h1' });
       needsYou.decisionComing(lead.id, { room: null, question: 'Which Harvest project?' });
       await agents.send(lead.id, 'Report.', { from: 'Moss' });
       await until(() => decisions().length === 2);
       expect(notices).toHaveLength(1);
-      needsYou.decisionComing(lead.id, { room: garden(), question: 'Merge it now?', handOut: 'h1' });
+      const [merge] = decisions();
+      // A second question on the same issue leaves the first open (the 0.23.0 bug).
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Which colour?', handOut: 'h1' });
       await agents.send(lead.id, 'Another report.', { from: 'Moss' });
+      await until(() => decisions().length === 3);
+      expect(decisions().map((i) => i.question)).toEqual([
+        'Merge it?',
+        'Which Harvest project?',
+        'Which colour?',
+      ]);
+      expect(notices).toHaveLength(2);
+      // Asked again: the same card, so no news to them.
+      const again = agents.tell(lead.id, 'Merge it now?', roomId);
+      const id = needsYou.decisionComing(
+        lead.id,
+        { room: garden(), question: 'Merge it now?', handOut: 'h1' },
+        { updates: merge!.id, messageId: again.id },
+      );
+      expect(id).toBe(merge!.id);
+      await agents.send(lead.id, 'A third.', { from: 'Moss' });
       await until(() => decisions().some((i) => i.question === 'Merge it now?'));
-      expect(decisions().map((i) => i.question)).toEqual(['Which Harvest project?', 'Merge it now?']);
-      // Not new to them: no second notice.
-      expect(notices).toHaveLength(1);
+      expect(decisions()).toHaveLength(3);
+      expect(decisions()[0]).toMatchObject({ id: merge!.id, messageId: again.id });
+      expect(notices).toHaveLength(2);
+      // Answered, then asked once more: it waits on them again, so they hear.
+      await needsYou.reply(merge!.id, 'Not before lunch.');
+      await until(() => Boolean(decisions()[0]?.answeredAt));
+      const later = agents.tell(lead.id, 'After lunch, then?', roomId);
+      needsYou.decisionComing(
+        lead.id,
+        { room: garden(), question: 'After lunch, then?', handOut: 'h1' },
+        { updates: merge!.id, messageId: later.id },
+      );
+      await agents.send(lead.id, 'A fourth.', { from: 'Moss' });
+      await until(() => decisions()[0]?.question === 'After lunch, then?');
+      expect(decisions()[0]).not.toHaveProperty('answeredAt');
+      expect(notices).toHaveLength(3);
     });
 
     it('keeps one ask per room about its queued work, and one per thing within a reply', async () => {
       const lead = agents.ensureLead();
-      needsYou.decisionComing(lead.id, { room: garden(), question: 'Choose a plan', handOut: 'h1' });
-      needsYou.decisionComing(lead.id, { room: garden(), question: 'Choose a plan for ME-1', handOut: 'h1' });
+      needsYou.decisionComing(lead.id, {
+        room: garden(),
+        question: 'Choose a plan',
+        handOut: 'h1',
+        plan: true,
+      });
+      needsYou.decisionComing(lead.id, {
+        room: garden(),
+        question: 'Choose a plan for ME-1',
+        handOut: 'h1',
+        plan: true,
+      });
       needsYou.decisionComing(lead.id, { room: garden(), question: 'Start ME-2?', queuedId: 'q2' });
       await agents.send(lead.id, 'Report.', { from: 'Moss' });
       await until(() => decisions().length === 2);
@@ -673,15 +714,15 @@ describe('NeedsYouService', () => {
       expect(events.at(-1)).toEqual({ type: 'needs-you-changed', items: needsYou.list() });
 
       await agents.interrupt(lead.id);
-      await until(() => agents.messages(lead.id).some((m) => m.body.type === 'user' && m.body.answering));
-      const saved = agents.messages(lead.id).find((m) => m.body.type === 'user' && m.body.answering)!;
+      await until(() => agents.messages(lead.id).some((m) => repos.links.answering(m.id)));
+      const saved = agents.messages(lead.id).find((m) => repos.links.answering(m.id))!;
       // Saved as they wrote it; the app's note of which decision it answers goes to the model only.
       expect(saved.body).toEqual({
         type: 'user',
         text: 'Yes, ship it.',
-        answering: d!.id,
         queuedAt: q!.queuedAt,
       });
+      expect(repos.links.answering(saved.id)).toBe(d!.id);
       await until(() =>
         agents
           .messages(lead.id)
@@ -694,9 +735,7 @@ describe('NeedsYouService', () => {
       // It stays open until the majordomo closes it, showing when it was answered.
       expect(needsYou.list()[0]).toMatchObject({ kind: 'decision', answeredAt: q!.queuedAt });
       // The window was told once it was saved, not only as it left the queue (before it was).
-      const savedAt = events.findIndex(
-        (e) => e.type === 'message' && e.message.body.type === 'user' && !!e.message.body.answering,
-      );
+      const savedAt = events.findIndex((e) => e.type === 'links-changed' && e.messageId === saved.id);
       const next = events.slice(savedAt).find((e) => e.type === 'needs-you-changed');
       expect(next).toMatchObject({ items: [{ id: d!.id, answeredAt: q!.queuedAt }] });
 
@@ -718,7 +757,7 @@ describe('NeedsYouService', () => {
       expect(note.body).toEqual({
         type: 'note',
         text: 'Yes, ship it.',
-        unsent: { reason: 'the app closed while it was queued', answering: d!.id },
+        unsent: { reason: 'the app closed while it was queued' },
       });
       // Never answered (it never reached the chat), with the words to send again; the window was told.
       const [item] = needsYou.list();
@@ -736,7 +775,8 @@ describe('NeedsYouService', () => {
       });
       await new Promise((r) => setTimeout(r, 5));
       // Answered again since (after a restart, say): the old one's done with.
-      repos.messages.add(lead.id, { type: 'user', text: 'Yes.', answering: d!.id });
+      const again = repos.messages.add(lead.id, { type: 'user', text: 'Yes.' });
+      repos.links.add(again.id, 'answers', { decisionId: d!.id });
       expect(needsYou.list()[0]).not.toHaveProperty('unsent');
     });
 

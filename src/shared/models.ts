@@ -115,7 +115,8 @@ export interface QueuedMessage {
   fromAgentIds?: string[];
   /** See the message body's `fromRoomIds`. */
   fromRoomIds?: string[];
-  /** See the message body's `answering`. */
+  /** The decision (a Needs-you item's id) the person answered with it, from Needs-you. Once it's sent,
+      its `answers` link says so (see MessageLink). */
   answering?: string;
   queuedAt: number;
 }
@@ -130,8 +131,6 @@ export type MessageBody =
   /** `fromAgentIds`: the agents a report is from. The chat adds their rooms as they are when shown,
       so nothing stored goes stale; messages without it (older ones, the app's) show `from` alone. */
   /** `fromRoomIds`: the rooms a message from the app (no agent) is about, shown the same way. */
-  /** `answering`: the decision (a Needs-you item's id) the person answered with it, from Needs-you.
-      The text is only what they typed: the majordomo is told which decision apart from it. */
   | {
       type: 'user';
       text: string;
@@ -139,7 +138,6 @@ export type MessageBody =
       fromAgentIds?: string[];
       fromRoomIds?: string[];
       queuedAt?: number;
-      answering?: string;
     }
   /** `roomId`: the room the majordomo's message is about (tell_papa), shown with its name as it is
       when shown. The room's latest message is its latest one with it (see RoomMessage). */
@@ -163,10 +161,39 @@ export type MessageBody =
   /**
    * Something the app did, such as handing the agent a task. Links to `agentId`
    * if set. With `unsent`, the person's queued message that never went (`text`
-   * is their words, as written; noteText says so), and the decision it
-   * answered from Needs-you, if it did.
+   * is their words, as written; noteText says so).
    */
-  | { type: 'note'; text: string; agentId?: string; unsent?: { reason: string; answering?: string } };
+  | { type: 'note'; text: string; agentId?: string; unsent?: { reason: string } };
+
+/**
+ * How a message in the majordomo's chat is linked to what it's about: it asked
+ * a decision, or asked it again; or it's the person's, and answers one from its
+ * Needs-you card, is about one or a room (about_issue), or settled one (decided).
+ */
+export type LinkRole = 'asks' | 'updates' | 'answers' | 'about' | 'settles';
+
+/** A decision, a room, or neither: about nothing in particular (Harvest, a general question). */
+export type LinkTarget = { decisionId?: string; roomId?: string };
+
+/** One thing a message is about. A message can have several. */
+export interface MessageLink {
+  /** The order links were made in. */
+  seq: number;
+  /** A message's id, or an ask_papa question's, for the person's answer to it. */
+  messageId: string;
+  role: LinkRole;
+  decisionId: string | null;
+  /** The room it names, or its decision's. */
+  roomId: string | null;
+  /** When the message was written (before it waited in the queue, if it did), or the question answered. */
+  at: number;
+}
+
+/** A chat's links, and when they began to be kept (what earlier messages were about isn't known). */
+export interface ChatLinks {
+  links: MessageLink[];
+  since: number;
+}
 
 export type MessageRole = 'user' | 'assistant' | 'tool' | 'system';
 
@@ -476,33 +503,40 @@ export interface Decision {
   room: RoomTag | null;
   /** One line: what the person decides. */
   question: string;
-  /** The message that asks it: the majordomo's, else the report or the app's message that raised it. */
-  messageId?: string;
+  /** The issue it's about, in flight or queued in its room. */
   issue?: IssueRef;
   /**
    * The latest hand-out of what it's about in flight in its room, as it was
-   * asked: it settles once that isn't the room's latest any more (handed out
-   * again, done or released), even within the reply that asks it.
+   * asked. It settles once that's done or released, or left the room. Handing
+   * it out again isn't an answer, so doesn't settle it.
    */
   handOut?: string;
   /**
-   * Queued work it asks to start: settles once that's gone from the queue
-   * (started or dropped) or the room is full; a newer ask for the room (what's
-   * next after a move, say) takes its place.
+   * The app's own ask to start this queued work: settles once that's gone from
+   * the queue (started or dropped) or the room is full. A room has one: a newer
+   * ask (what's next after a move, say) takes its place.
    */
   queuedId?: string;
+  /**
+   * The app's own ask to choose a plan. What's planned has one: a planner's
+   * answer to a follow-up question asks it again. Handing the work out settles
+   * it once the person has answered.
+   */
+  plan?: true;
 }
 
-/** A decision looked up by id, open or closed: what an answer to it reads as, and the message that asked it. */
-export type AskedDecision = Pick<Decision, 'question' | 'room' | 'messageId'>;
+/** A decision looked up by id, open or closed: what an answer to it reads as. */
+export type AskedDecision = Pick<Decision, 'question' | 'room'>;
 
 /**
  * What Needs-you shows with a decision, looked up as it's listed (never
- * stored with it): the message that asks it, when the person last answered
- * it from Needs-you (their answer may still wait in the majordomo's queue),
- * and an answer of theirs that never went.
+ * stored with it): the message that last asked it, when the person last
+ * answered it since (from its card, maybe still in the majordomo's queue, or
+ * in a message the majordomo said is about it), and an answer of theirs that
+ * never went.
  */
 export interface DecisionShown {
+  messageId?: string;
   message?: { text: string; createdAt: number };
   answeredAt?: number;
   /** Their latest answer from Needs-you that never went (the app closed while it was queued), unless answered since. */

@@ -91,8 +91,10 @@ describe('plan first, then Claude works', () => {
       decisions: {
         coming: (_id, d, by) => {
           comparing.push(d);
-          raisedBy.push(by);
+          raisedBy.push(by.raisedBy);
+          return 'd1';
         },
+        asking: () => [],
         open: () => [],
         decided: () => {},
       },
@@ -115,6 +117,13 @@ describe('plan first, then Claude works', () => {
   const worker = (engine: string) =>
     agents.list().find((a) => a.role !== 'lead' && a.engine === engine) as Agent;
   const personSays = (text: string) => agents.send(majordomo.id, text);
+  /** The majordomo matches their latest message to Garden, as about_issue does. */
+  const aboutGarden = async (text: string) => {
+    const said = () =>
+      repos.messages.list(majordomo.id).findLast((m) => m.body.type === 'user' && m.body.text === text);
+    await until(() => Boolean(said()), 5000);
+    repos.links.setAbout(said()!.id, [{ roomId: repos.rooms.list()[0]!.id }]);
+  };
   /** The majordomo's turn after the latest report ended: its comparison is shown. */
   const majordomoReplied = () =>
     until(() => {
@@ -193,6 +202,7 @@ describe('plan first, then Claude works', () => {
     await majordomoReplied();
     await new Promise((r) => setTimeout(r, 5));
     await personSays("Go with Claude's plan.");
+    await aboutGarden("Go with Claude's plan.");
     await expect(lead.delegate({ agent: moss.id, task: 'Build it' })).rejects.toThrow(
       /Work goes to Claude agents only/,
     );
@@ -228,10 +238,12 @@ describe('plan first, then Claude works', () => {
         room: { id: pip.roomId, name: 'Garden' },
         question: 'Choose a plan for "Add a footer"',
         handOut: expect.any(String),
+        plan: true,
       },
     ]);
     await new Promise((r) => setTimeout(r, 5));
     await personSays("Go with Claude's plan.");
+    await aboutGarden("Go with Claude's plan.");
     await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);
   });
 
@@ -258,10 +270,7 @@ describe('plan first, then Claude works', () => {
     await agents.send(majordomo.id, "Claude's", { answering: plans.id });
     // It waits behind the majordomo's reply to the first, until that ends.
     await until(
-      () =>
-        repos.messages
-          .list(majordomo.id)
-          .some((m) => m.body.type === 'user' && m.body.answering === plans.id),
+      () => repos.messages.list(majordomo.id).some((m) => repos.links.answering(m.id) === plans.id),
       5000,
     );
     await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);
@@ -353,6 +362,7 @@ describe('plan first, then Claude works', () => {
     await majordomoReplied();
     await new Promise((r) => setTimeout(r, 5));
     await personSays("Go with Pip's plan.");
+    await aboutGarden("Go with Pip's plan.");
     // It's in flight already: a follow-up and the work don't say it again.
     const work = await lead.delegate({ agent: worker('claude').id, task: PROMPTS.hello, issue: ISSUE });
     expect(work).toMatch(/^Delegated to Pip/);
@@ -366,6 +376,7 @@ describe('plan first, then Claude works', () => {
     await majordomoReplied();
     await new Promise((r) => setTimeout(r, 5));
     await personSays('Go ahead, for GRN-42.');
+    await aboutGarden('Go ahead, for GRN-42.');
     const work = await lead.delegate({ agent: worker('claude').id, task: PROMPTS.hello, issue: ISSUE });
     expect(work.match(STARTS)).toHaveLength(1);
   });
@@ -413,6 +424,7 @@ describe('plan first, then Claude works', () => {
     );
     await new Promise((r) => setTimeout(r, 5));
     await personSays('Yes, go with Pip.');
+    await aboutGarden('Yes, go with Pip.');
     await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);
   });
 
@@ -481,6 +493,7 @@ describe('plan first, then Claude works', () => {
     );
     await new Promise((r) => setTimeout(r, 5));
     await personSays('Go with Pip.');
+    await aboutGarden('Go with Pip.');
     // It may wait in the majordomo's queue: the majordomo only acts on it once it's in.
     await until(() =>
       repos.messages.list(majordomo.id).some((m) => m.body.type === 'user' && m.body.text === 'Go with Pip.'),
@@ -536,6 +549,7 @@ describe('plan first, then Claude works', () => {
     repos.messages.add(majordomo.id, { type: 'turn_end', result: 'success' });
     await new Promise((r) => setTimeout(r, 5));
     await personSays('Go with Pip.');
+    await aboutGarden('Go with Pip.');
     await until(() =>
       repos.messages.list(majordomo.id).some((m) => m.body.type === 'user' && m.body.text === 'Go with Pip.'),
     );
@@ -551,12 +565,14 @@ describe('plan first, then Claude works', () => {
     await majordomoReplied();
     await new Promise((r) => setTimeout(r, 5));
     await personSays("Go with Claude's plan.");
+    await aboutGarden("Go with Claude's plan.");
     const pip = worker('claude');
     await lead.delegate({ phase: 'plan', agent: pip.id, task: 'Plan the other', issue: other });
     await until(() => fromWorkers().length === 2);
     await majordomoReplied();
     await new Promise((r) => setTimeout(r, 5));
     await personSays('That one too.');
+    await aboutGarden('That one too.');
     // Its latest plan is on GRN-50, but GRN-42's own latest plan was answered.
     await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello, issue: ISSUE })).resolves.toMatch(
       /Delegated to Pip/,
@@ -575,6 +591,7 @@ describe('plan first, then Claude works', () => {
       /seen a plan and replied/,
     );
     await personSays("Go with Claude's plan.");
+    await aboutGarden("Go with Claude's plan.");
     await expect(lead.delegate({ agent: fern.id, task: PROMPTS.hello, issue: ISSUE })).resolves.toMatch(
       /Delegated to Fern/,
     );
@@ -626,6 +643,7 @@ describe('plan first, then Claude works', () => {
     await majordomoReplied();
     await new Promise((r) => setTimeout(r, 5));
     await personSays('Go with it.');
+    await aboutGarden('Go with it.');
     await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);
   });
 
@@ -661,6 +679,7 @@ describe('plan first, then Claude works', () => {
       await majordomoReplied();
       await new Promise((r) => setTimeout(r, 5));
       await personSays("Go with Claude's plan.");
+      await aboutGarden("Go with Claude's plan.");
       await lead.delegate({ agent: worker('claude').id, task: PROMPTS.hello, issue: ISSUE });
       expect(inFlight()).toEqual([{ key: 'GRN-42', worked: true }]);
     });
@@ -679,6 +698,7 @@ describe('plan first, then Claude works', () => {
       await majordomoReplied();
       await new Promise((r) => setTimeout(r, 5));
       await personSays("Go with Claude's plan.");
+      await aboutGarden("Go with Claude's plan.");
       await lead.delegate({ agent: pip.id, task: PROMPTS.hello, issue: ISSUE });
       expect(inFlight()).toEqual([{ key: 'GRN-42', worked: true }]);
       // Every hand-out of that plan is now on the issue: done or released, it all stops counting.
@@ -700,6 +720,7 @@ describe('plan first, then Claude works', () => {
       await majordomoReplied();
       await new Promise((r) => setTimeout(r, 5));
       await personSays('It’s for GRN-42.');
+      await aboutGarden('It’s for GRN-42.');
       const session = repos.agents.get(pip.id)?.sessionId;
       expect(session).toBeTruthy();
       await lead.delegate({ agent: pip.id, task: PROMPTS.hello, phase: 'plan', issue: ISSUE });

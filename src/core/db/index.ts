@@ -26,6 +26,9 @@ import {
   type InFlightIssue,
   type IssueEntry,
   type IssueRef,
+  type LinkRole,
+  type LinkTarget,
+  type MessageLink,
   type NeedsYouItem,
   type NeedsYouKind,
   type NeedsYouPayload,
@@ -449,42 +452,6 @@ export class MessageRepo {
     return row && { ...toMessage(row), seq: row.seq };
   }
 
-  /**
-   * When the person last answered each decision (by id) from Needs-you, among
-   * the agent's messages since `since`: when they wrote it, if it waited in the
-   * queue.
-   */
-  answeredAt(agentId: string, since: number): Map<string, number> {
-    const rows = this.db
-      .prepare(
-        `SELECT json_extract(body_json, '$.answering') AS decision,
-                MAX(COALESCE(json_extract(body_json, '$.queuedAt'), created_at)) AS at
-         FROM messages
-         WHERE agent_id = ? AND created_at >= ? AND json_extract(body_json, '$.answering') IS NOT NULL
-         GROUP BY decision`,
-      )
-      .all(agentId, since) as Array<{ decision: string; at: number }>;
-    return new Map(rows.map((r) => [r.decision, r.at]));
-  }
-
-  /**
-   * The person's latest answer from Needs-you to each decision that never went
-   * (unsent notes), among the agent's messages since `since`.
-   */
-  unsentAnswers(agentId: string, since: number): Map<string, ChatMessage> {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM messages
-         WHERE agent_id = ? AND created_at >= ? AND json_extract(body_json, '$.unsent.answering') IS NOT NULL
-         ORDER BY created_at, rowid`,
-      )
-      .all(agentId, since) as MessageRow[];
-    const out = new Map<string, ChatMessage>();
-    for (const m of rows.map(toMessage))
-      if (m.body.type === 'note' && m.body.unsent?.answering) out.set(m.body.unsent.answering, m);
-    return out;
-  }
-
   add(agentId: string, body: MessageBody): ChatMessage {
     const msg: ChatMessage = {
       id: randomUUID(),
@@ -871,8 +838,7 @@ function toNeedsYou(r: NeedsYouRow): NeedsYouItem {
 export class NeedsYouRepo {
   constructor(private readonly db: Db) {}
 
-  add(agentId: string, payload: NeedsYouPayload): NeedsYouItem {
-    const id = randomUUID();
+  add(agentId: string, payload: NeedsYouPayload, id: string = randomUUID()): NeedsYouItem {
     const { kind, ...rest } = payload;
     this.db
       .prepare('INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?)')
@@ -2014,6 +1980,140 @@ export class ApprovalRepo {
   }
 }
 
+interface MessageLinkRow {
+  seq: number;
+  message_id: string;
+  role: LinkRole;
+  decision_id: string | null;
+  room_id: string | null;
+  at: number;
+}
+
+/** What each message in the majordomo's chat is about, as recorded (see 026_message_links.sql). */
+export class MessageLinkRepo {
+  constructor(private readonly db: Db) {}
+
+  /** Once each: adding the same link again keeps the first. */
+  add(messageId: string, role: LinkRole, to: LinkTarget): void {
+    this.db
+      .prepare(
+        'INSERT OR IGNORE INTO message_links (message_id, role, decision_id, room_id, created_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(messageId, role, to.decisionId ?? null, to.roomId ?? null, Date.now());
+  }
+
+  /** What the message is about now, in place of what was said before. */
+  setAbout(messageId: string, to: LinkTarget[]): void {
+    this.db.transaction(() => {
+      this.db.prepare("DELETE FROM message_links WHERE message_id = ? AND role = 'about'").run(messageId);
+      for (const t of to) this.add(messageId, 'about', t);
+    })();
+  }
+
+  /** The links of every message in the agent's chat, and of its questions' answers, in the order they were made. */
+  forAgent(agentId: string): MessageLink[] {
+    return this.query('COALESCE(m.agent_id, q.agent_id) = ?', agentId);
+  }
+
+  of(messageId: string): MessageLink[] {
+    return this.query('l.message_id = ?', messageId);
+  }
+
+  /**
+   * A decision's room is read from it rather than kept twice. An answer that
+   * never went (its message is an unsent note now) answers nothing.
+   */
+  private query(where: string, param: string): MessageLink[] {
+    const rows = this.db
+      .prepare(
+        `SELECT l.rowid AS seq, l.message_id, l.role, l.decision_id,
+           COALESCE(l.room_id, json_extract(d.payload_json, '$.room.id')) AS room_id,
+           COALESCE(json_extract(m.body_json, '$.queuedAt'), m.created_at, q.resolved_at, l.created_at) AS at
+         FROM message_links l
+         LEFT JOIN messages m ON m.id = l.message_id
+         LEFT JOIN needs_you q ON q.id = l.message_id
+         LEFT JOIN needs_you d ON d.id = l.decision_id
+         WHERE ${where} AND json_extract(m.body_json, '$.unsent') IS NULL
+         ORDER BY l.rowid`,
+      )
+      .all(param) as MessageLinkRow[];
+    return rows.map((r) => ({
+      seq: r.seq,
+      messageId: r.message_id,
+      role: r.role,
+      decisionId: r.decision_id,
+      roomId: r.room_id,
+      at: r.at,
+    }));
+  }
+
+  /** The decision the message answers from its Needs-you card, if it does. */
+  answering(messageId: string): string | undefined {
+    return (
+      this.db
+        .prepare("SELECT decision_id AS id FROM message_links WHERE message_id = ? AND role = 'answers'")
+        .get(messageId) as { id: string } | undefined
+    )?.id;
+  }
+
+  /** The latest message that asked the decision, and when the person could first see it ask. */
+  asked(decisionId: string): { messageId: string; at: number; seq: number } | undefined {
+    return this.db
+      .prepare(
+        `SELECT message_id AS messageId, created_at AS at, rowid AS seq FROM message_links
+         WHERE decision_id = ? AND role IN ('asks', 'updates') ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(decisionId) as { messageId: string; at: number; seq: number } | undefined;
+  }
+
+  /**
+   * When the person last replied to each open decision since it was last asked
+   * (when they wrote it): from its card, or in a message the majordomo said is
+   * about it.
+   */
+  answeredAt(): Map<string, number> {
+    const rows = this.db
+      .prepare(
+        `SELECT l.decision_id AS decision,
+           MAX(COALESCE(json_extract(m.body_json, '$.queuedAt'), m.created_at, q.resolved_at)) AS at
+         FROM message_links l
+         JOIN needs_you d ON d.id = l.decision_id AND d.resolved_at IS NULL
+         LEFT JOIN messages m ON m.id = l.message_id
+         LEFT JOIN needs_you q ON q.id = l.message_id
+         WHERE l.role IN ('answers', 'about') AND json_extract(m.body_json, '$.unsent') IS NULL
+           AND COALESCE(m.id, q.id) IS NOT NULL
+           AND l.rowid > COALESCE((SELECT MAX(a.rowid) FROM message_links a
+             WHERE a.decision_id = l.decision_id AND a.role IN ('asks', 'updates')), 0)
+         GROUP BY l.decision_id`,
+      )
+      .all() as Array<{ decision: string; at: number }>;
+    return new Map(rows.map((r) => [r.decision, r.at]));
+  }
+
+  /** The person's latest answer to each open decision that never went (an unsent note). */
+  unsentAnswers(): Map<string, ChatMessage> {
+    const rows = this.db
+      .prepare(
+        `SELECT m.*, l.decision_id FROM message_links l
+         JOIN messages m ON m.id = l.message_id
+         JOIN needs_you d ON d.id = l.decision_id AND d.resolved_at IS NULL
+         WHERE l.role = 'answers' AND json_extract(m.body_json, '$.unsent') IS NOT NULL
+         ORDER BY m.created_at, m.rowid`,
+      )
+      .all() as Array<MessageRow & { decision_id: string }>;
+    return new Map(rows.map((r) => [r.decision_id, toMessage(r)]));
+  }
+
+  /** When links began to be kept: what an earlier message was about isn't known. */
+  since(): number {
+    return (
+      this.db
+        .prepare("SELECT applied_at AS at FROM schema_migrations WHERE name = '026_message_links.sql'")
+        .get() as { at: number }
+    ).at;
+  }
+}
+
 export interface Repos {
   db: Db;
   approvals: ApprovalRepo;
@@ -2021,6 +2121,7 @@ export interface Repos {
   needsYou: NeedsYouRepo;
   delegations: DelegationRepo;
   issueTime: IssueTimeRepo;
+  links: MessageLinkRepo;
   personTime: PersonTimeRepo;
   workQueue: WorkQueueRepo;
   namePool: NamePoolRepo;
@@ -2038,6 +2139,7 @@ export function createRepos(db: Db): Repos {
     devServers: new DevServerRepo(db),
     delegations: new DelegationRepo(db),
     issueTime: new IssueTimeRepo(db),
+    links: new MessageLinkRepo(db),
     personTime: new PersonTimeRepo(db),
     workQueue: new WorkQueueRepo(db),
     namePool: new NamePoolRepo(db),

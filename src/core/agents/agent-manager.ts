@@ -15,7 +15,7 @@ import { nameKey } from '../../shared/name-key';
 import { hasAnswers, withAnswers } from '../../shared/questions';
 import { toolFile } from '../../shared/tool-input';
 import { turnFailed } from '../../shared/agent-events';
-import { chatEntries, clip, decisionQuestion } from './chat-text';
+import { chatEntries, clip, answeredQuestion } from './chat-text';
 import { NamePool, type NamePoolDeps } from './name-pool';
 import { nameStyle } from './names';
 import { Waits } from './waits';
@@ -24,6 +24,7 @@ import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
 import { APP_MCP_NAME } from '../engines/claude/engine';
 import type { EventHub } from '../events/event-hub';
+import { publishLinks } from '../lead/message-links';
 import { isAttached, isRepoRoot, samePath, type RoomRegistry } from '../rooms/room-registry';
 import {
   addRepoWorktree,
@@ -123,9 +124,9 @@ const TOOL_START_WAIT_MS = 2_000;
 
 export { APP_SENDER };
 
-/** The person's words that never went to the agent, and why, with the decision they answered. */
-function unsentNote(text: string, answering: string | undefined, reason: string): MessageBody {
-  return { type: 'note', text, unsent: { reason, ...(answering ? { answering } : {}) } };
+/** The person's words that never went to the agent, and why. */
+function unsentNote(text: string, reason: string): MessageBody {
+  return { type: 'note', text, unsent: { reason } };
 }
 
 /** Statuses of an agent in the middle of a turn. */
@@ -159,7 +160,7 @@ Short, direct commands from the person (like "rename this file" or "stop the tim
 Linear and Harvest (the person's rules are in their CLAUDE.md):
 - If the goal names a Linear issue (like GRN-42), look it up with the Linear tools and pass it as issue on plan, and on delegate's plans and work. Don't invent an issue; if you can't tell which one, ask.
 - Set an issue's Linear status when a tool result or a message from the app tells you to, and to its team's completed status when it's done. Status names differ between teams (done may be called "Done" or "Completed"): look up the issue's team's statuses with list_issue_statuses and use the one of the right type.
-- The app keeps the time per issue, from the agents' work and the person's (about_issue, issue_done). Start every reply to a message of the person's by saying what it's about with about_issue: the issues, the client when it's about a client but no issue, or none. When you learn an issue's PR merged, set it to its completed status and call issue_done.
+- The app keeps the time per issue, from the agents' work and the person's (about_issue, issue_done). Start every reply to a message of the person's by saying what it's about with about_issue: the issues, the client when it's about a client but no issue, or none; with the open decisions it answers or replies to, and any room it's about besides those. Your chat dims only what that says they replied to, so be exact: never guess which decision a message is about; if it isn't clear, say unclear (not none) and ask. When you learn an issue's PR merged, set it to its completed status and call issue_done.
 - Harvest runs one timer at a time, so time is logged afterwards. When issue_done or a message from the app gives you time to log, log one entry per line with Harvest's log_time, at the hours and on the date given, with the client and notes as the CLAUDE.md says. The project is that client's only active one (if there are several, ask with ask_papa which, suggesting the one used most recently), and the task is the one used most recently on that project. Business Operations time (the person's, on no issue) comes from the app once a day, per client: log each line on that client's active project (again, ask which if there are several), with the Business Operations task, a short description and no link; time for no client goes on the person's own Freelance project the same way. Don't start or stop timers for agents' work. Say briefly what you logged.
 
 Agents and rooms:
@@ -173,7 +174,7 @@ Agents and rooms:
 - Coordinate rather than doing repo work yourself: for a question about a room's code that isn't about a plan (step 3), ask an agent there (delegate, phase: 'ask') rather than reading or searching it yourself. Your own folder is only a scratch space.
 - If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa (with the rooms it's about): it notifies the person and waits for their answer.
 - Messages about a room: tell the person each room's news (a report on its work, plans compared, a question about it) with tell_papa, one call per room, never several rooms in one. It shows in your chat as your own message, labelled with its room, and is the latest message on the room's page. Don't repeat it in your reply. What's about no room (Harvest, a general question) goes in your reply as usual.
-- Decisions: when a message of yours leaves a decision to the person (a question at the end of a report, options, an approval), give its tell_papa call the decision, so it's listed in Needs-you, where the person can answer it, and its room shows it waits on them. One about no room goes in a tell_papa call without a room. Plans you compare and queued work the app asks about are marked already: give those no decision. The person answers however they like. In chat (or an ask_papa answer), one message may settle several open decisions, across rooms, part of one, or none: work out which open decisions it settles (list_decisions shows them), close each with decided, quoting their words (one quote can close several), and leave the rest open. Never take one message as answering exactly one decision. An answer from a Needs-you card comes as their message, with the app's note of the decision it answers before it: it answers that card's decision only, so read it as that and don't use it to close any other. Given an issueId, it also closes once that issue's work is handed out again, done or released; without one, only decided closes it. The app's queued-work asks close once the work starts or is dropped, or the room fills.`;
+- Decisions: when a message of yours leaves a decision to the person (a question at the end of a report, options, an approval), give its tell_papa call the decision, so it's listed in Needs-you, where the person can answer it, and its room shows it waits on them. One about no room goes in a tell_papa call without a room. Plans you compare and queued work the app asks about are marked already: give those no decision. The person answers however they like. In chat (or an ask_papa answer), one message may settle several open decisions, across rooms, part of one, or none: work out which open decisions it settles (list_decisions shows them), close each with decided, quoting their words (one quote can close several), and leave the rest open. Never take one message as answering exactly one decision. Then send each agent only the part about its own issue: one whose decision the person didn't make gets nothing from it, and stays waiting. An answer from a Needs-you card comes as their message, with the app's note of the decision it answers before it: it answers that card's decision only, so read it as that and don't use it to close any other. A decision stays one card: to ask it again (once an agent has answered their question about it, say), give its id as updates; a second, different question on the same issue is separate. Handing out more work on an issue doesn't close its decisions: only decided does, or the issue being done, released or dropped from the queue. A plan's decision closes once you hand out the work they chose on its issue (close one with no issue with decided), and a planner's answer to a follow-up question updates it. The app's queued-work asks close once the work starts or is dropped, or the room fills.`;
 
 export interface SendOptions {
   /** Who sent it when it isn't the person (the majordomo, a worker reporting, the app). */
@@ -188,7 +189,7 @@ export interface SendOptions {
   queuedAt?: number;
   /** Called with it, saved, once the agent's session took it (for the majordomo, maybe after a wait); not if sending fails. */
   onDeliver?: (message: ChatMessage) => void;
-  /** The person's answer to this decision (a Needs-you item's id), from Needs-you: saved with it. */
+  /** The person's answer to this decision (a Needs-you item's id), from Needs-you: linked to it. */
   answering?: string;
   /**
    * Put before the text for the engine only, never saved: what the app tells
@@ -929,7 +930,7 @@ export class AgentManager {
 
   /** The person's message that never went, kept in the chat with the decision it answered. */
   private unsent(agentId: string, h: { text: string; opts: SendOptions }, reason: string): void {
-    this.addMessage(agentId, unsentNote(h.text, h.opts.answering, reason));
+    this.addMessage(agentId, unsentNote(h.text, reason), h.opts.answering);
   }
 
   /** Adds a note from the app to the agent's chat, linking to `linkAgentId` if given. */
@@ -1235,12 +1236,11 @@ export class AgentManager {
       ...(opts.from && opts.fromAgentIds?.length ? { fromAgentIds: opts.fromAgentIds } : {}),
       ...(opts.from && opts.fromRoomIds?.length ? { fromRoomIds: opts.fromRoomIds } : {}),
       ...(opts.queuedAt ? { queuedAt: opts.queuedAt } : {}),
-      ...(!opts.from && opts.answering ? { answering: opts.answering } : {}),
     });
     const save = () =>
       messages.map((m) => {
         if (this.releasing?.opts === m.opts) this.releasing = null;
-        return this.addMessage(agentId, userMsg(m));
+        return this.addMessage(agentId, userMsg(m), m.opts.from ? undefined : m.opts.answering);
       });
     const texts = messages.map((m) => (m.opts.preface ? `${m.opts.preface}\n\n${m.text}` : m.text));
     if (this.inTerminal.has(agentId)) {
@@ -1284,9 +1284,10 @@ export class AgentManager {
       // The person's words become a note that they never went, so nothing counts them as said.
       for (const msg of saved) {
         if (msg.body.type !== 'user' || msg.body.from) continue;
-        const body = unsentNote(msg.body.text, msg.body.answering, `couldn't send it: ${err.message}`);
+        const body = unsentNote(msg.body.text, `couldn't send it: ${err.message}`);
         this.deps.repos.messages.updateBody(msg.id, body);
         this.deps.hub.publish({ type: 'message', message: { ...msg, role: roleForBody(body), body } });
+        if (this.deps.repos.links.answering(msg.id)) publishLinks(this.deps, agentId, msg.id);
       }
       throw Object.assign(err, { kept: true });
     }
@@ -2092,7 +2093,7 @@ export class AgentManager {
       self: 'You',
       tools: 'none',
       roomName: (id) => this.deps.rooms.get(id)?.name,
-      question: (id) => decisionQuestion(this.deps.repos, id),
+      question: (m) => answeredQuestion(this.deps.repos, m.id),
     })
       .filter((e) => e.kind === 'said')
       .slice(-8)
@@ -2100,8 +2101,13 @@ export class AgentManager {
     return `\n\n${heading}\n\n${lines.join('\n\n')}`;
   }
 
-  private addMessage(agentId: string, body: MessageBody): ChatMessage {
+  /** `answering`: the decision it answers from Needs-you, linked before anything hears of the message. */
+  private addMessage(agentId: string, body: MessageBody, answering?: string): ChatMessage {
     const message = this.deps.repos.messages.add(agentId, body);
+    if (answering) {
+      this.deps.repos.links.add(message.id, 'answers', { decisionId: answering });
+      publishLinks(this.deps, agentId, message.id);
+    }
     this.deps.hub.publish({ type: 'message', message });
     return message;
   }

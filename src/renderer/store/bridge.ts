@@ -65,6 +65,9 @@ export function handleEvent(e: AppEvent): void {
     case 'message':
       useChat.getState().upsertMessage(e.message);
       break;
+    case 'links-changed':
+      useChat.getState().setLinks(e.agentId, e.messageId, e.links);
+      break;
     case 'queue-changed':
       useChat.getState().setQueued(e.agentId, e.queued);
       break;
@@ -159,6 +162,11 @@ export function connect(): () => void {
 
 export async function loadTranscript(agentId: string): Promise<void> {
   if (useChat.getState().loaded[agentId]) return;
-  const messages = await attempt(() => estate.invoke('agents.messages', { id: agentId }));
-  if (messages) useChat.getState().setTranscript(agentId, messages);
+  const got = await attempt(() =>
+    Promise.all([
+      estate.invoke('agents.messages', { id: agentId }),
+      estate.invoke('agents.links', { id: agentId }),
+    ]),
+  );
+  if (got) useChat.getState().setTranscript(agentId, ...got);
 }

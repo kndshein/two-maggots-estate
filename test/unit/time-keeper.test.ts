@@ -316,9 +316,9 @@ describe('time kept per issue', () => {
       const message = repos.messages.add(majordomo.id, {
         type: 'user',
         text: 'Plan B',
-        answering: decisionId,
         queuedAt,
       });
+      repos.links.add(message.id, 'answers', { decisionId });
       hub.publish({ type: 'message', message });
     };
     const start = now;
@@ -726,8 +726,9 @@ describe('time kept per issue', () => {
       }
     };
     /** Their message reaches the majordomo now; `at`: when they wrote it, if it waited. */
-    const say = (text: string, at = now, body: { answering?: string } = {}) => {
-      const message = repos.messages.add(majordomo.id, { type: 'user', text, queuedAt: at, ...body });
+    const say = (text: string, at = now, { answering }: { answering?: string } = {}) => {
+      const message = repos.messages.add(majordomo.id, { type: 'user', text, queuedAt: at });
+      if (answering) repos.links.add(message.id, 'answers', { decisionId: answering });
       hub.publish({ type: 'message', message });
       return message.id;
     };

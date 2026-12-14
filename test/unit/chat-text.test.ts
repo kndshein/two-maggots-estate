@@ -33,7 +33,7 @@ describe('an agent’s chat as text', () => {
     msg({
       type: 'note',
       text: 'Ship it.',
-      unsent: { reason: 'the app closed while it was queued', answering: 'd1' },
+      unsent: { reason: 'the app closed while it was queued' },
     }),
     msg({ type: 'error', message: 'Session lost.' }),
     msg({ type: 'turn_end', result: 'interrupted' }),
@@ -63,14 +63,14 @@ describe('an agent’s chat as text', () => {
     const msgs = [
       msg({ type: 'assistant', text: 'Pip is done.', roomId: 'r1' }),
       msg({ type: 'assistant', text: 'Old news.', roomId: 'gone' }),
-      msg({ type: 'user', text: 'Ship it.', answering: 'd1' }),
-      msg({ type: 'user', text: 'Hm.', answering: 'closed-long-ago' }),
+      msg({ type: 'user', text: 'Ship it.' }),
+      msg({ type: 'user', text: 'Hm.' }),
     ];
     const got = chatEntries(msgs, {
       self: 'Majordomo',
       tools: 'none',
       roomName: (id) => ({ r1: 'Garden' })[id],
-      question: (id) => ({ d1: 'Ship the footer?' })[id],
+      question: (m) => (m.id === msgs[2]!.id ? 'Ship the footer?' : undefined),
     });
     expect(got.map((e) => e.who)).toEqual([
       'Majordomo (about Garden)',

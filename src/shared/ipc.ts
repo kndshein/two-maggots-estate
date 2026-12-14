@@ -16,10 +16,12 @@ import {
   PANELS,
   type Agent,
   type AskedDecision,
+  type ChatLinks,
   type ChatMessage,
   type IssueRef,
   type IssueTime,
   type LongRunningWork,
+  type MessageLink,
   type NeedsYouItem,
   type OwnTime,
   type PermissionContext,
@@ -104,6 +106,8 @@ export const schemas = {
     engine: z.enum(AVAILABLE_ENGINES).optional(),
   }),
   'agents.messages': z.object({ id }),
+  /** What the messages in its chat are about: the majordomo's only, none for other agents. */
+  'agents.links': z.object({ id }),
   /** `now`: to the majordomo mid-reply, straight in (steering) instead of queued. */
   'agents.send': z.object({ id, text: z.string().min(1).max(200_000), now: z.boolean().optional() }),
   'agents.queued': z.object({ id }),
@@ -274,6 +278,7 @@ export interface Outputs {
   'issues.release': void;
   'agents.create': Agent;
   'agents.messages': ChatMessage[];
+  'agents.links': ChatLinks;
   'agents.send': void;
   'agents.queued': QueuedMessage[];
   'agents.issue': IssueRef | null;
@@ -346,6 +351,8 @@ export type AppEvent =
   | { type: 'agent-event'; agentId: string; event: AgentEvent }
   /** A transcript entry was added or changed. Upsert by id. */
   | { type: 'message'; message: ChatMessage }
+  /** What a message is about changed: these are all its links now. */
+  | { type: 'links-changed'; agentId: string; messageId: string; links: MessageLink[] }
   | {
       type: 'permission-resolved';
       agentId: string;

@@ -1,5 +1,13 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { Agent, ChatMessage, Decision, IssueRef, QueuedMessage, Room } from '../../shared/models';
+import type {
+  Agent,
+  ChatMessage,
+  Decision,
+  IssueRef,
+  NeedsYouItem,
+  QueuedMessage,
+  Room,
+} from '../../shared/models';
 import { APP_SENDER } from '../../shared/models';
 import { useTimeNow } from '../issue-time';
 import { useAgents } from '../store/agents';
@@ -19,6 +27,7 @@ import { Markdown } from './Markdown';
 import { Report, summaryLine } from './report';
 import { senderLabel } from '../../shared/senders';
 import { noteText } from '../../shared/notes';
+import { repliedInMajordomosChat, repliedInWorkersChat } from '../../shared/replied';
 import { useShallow } from 'zustand/react/shallow';
 import { sendKey } from './composer-keys';
 import { decisionDraftKey, useDrafts } from '../store/drafts';
@@ -31,6 +40,7 @@ import { TranscriptRow, useTranscriptMeta } from './transcript';
 const NO_MESSAGES: ChatMessage[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
 const NO_ROOMS: Room[] = [];
+const NONE_REPLIED: ReadonlySet<string> = new Set();
 
 /** A path's last folder, on either platform's separators. */
 const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
@@ -45,7 +55,7 @@ const FOCUS_MS = 2000;
  * Memoised: while a reply streams the chat re-renders often, and old messages don't change.
  * `about`: the rooms this is the majordomo's latest message about. `asks`: the rooms
  * (null: none) it asks an open decision for. `answers`: for the person's answer from
- * Needs-you, the decision's question and room, open or since closed (until it's looked up, none).
+ * Needs-you, the decision's question and room, open or since closed (until it's looked up, null).
  */
 const Message = memo(function Message({
   m,
@@ -56,12 +66,12 @@ const Message = memo(function Message({
   m: ChatMessage;
   about?: string[];
   asks?: Array<string | null>;
-  answers?: string;
+  answers?: string | null;
 }) {
   // A string or undefined, so the message re-renders only when its report's room changes.
   const fromRoom = useAgents((s) => reportRoom(m.body, s.agents));
   const room = m.body.type === 'assistant' ? m.body.roomId : fromRoom;
-  if (m.body.type === 'user' && !m.body.from && m.body.answering) {
+  if (answers !== undefined) {
     return (
       <div className="msg-answer">
         <div className="msg-answer-to">{answers ? `Answering: ${answers}` : 'Answered from Needs-you'}</div>
@@ -276,16 +286,24 @@ export function ChatView({ agent }: { agent: Agent }) {
         by.set(i.messageId, [...(by.get(i.messageId) ?? []), i.room?.id ?? null]);
     return by;
   }, [allWaiting, agent.id]);
-  // The decisions the person's answers here (sent or queued) were to, open or since closed.
+  const links = useChat((s) => s.links[agent.id]);
+  // The decision each of the person's answers from Needs-you was to.
+  const answersOf = useMemo(
+    () =>
+      new Map(
+        links?.links.flatMap((l) =>
+          l.role === 'answers' && l.decisionId ? [[l.messageId, l.decisionId] as const] : [],
+        ),
+      ),
+    [links],
+  );
+  // All they answered here (sent or queued), open or since closed.
   const answered = useMemo(
-    () => [
-      ...messages.flatMap((m) => (m.body.type === 'user' && m.body.answering ? [m.body.answering] : [])),
-      ...queued.flatMap((q) => (q.answering ? [q.answering] : [])),
-    ],
-    [messages, queued],
+    () => [...answersOf.values(), ...queued.flatMap((q) => (q.answering ? [q.answering] : []))],
+    [answersOf, queued],
   );
   const openDecisions = useMemo(() => {
-    const open = new Map<string, Decision>();
+    const open = new Map<string, NeedsYouItem & { kind: 'decision' }>();
     for (const i of allWaiting) if (i.kind === 'decision') open.set(i.id, i);
     return open;
   }, [allWaiting]);
@@ -302,12 +320,16 @@ export function ChatView({ agent }: { agent: Agent }) {
   useEffect(() => {
     lookUp(answered.filter((id) => !openDecisions.has(id)));
   }, [answered, openDecisions, lookUp]);
-  // The messages that asked the decisions answered here, open or since closed.
-  const answeredMessages = useMemo(
-    () => new Set(answered.flatMap((id) => (openDecisions.get(id) ?? asked[id])?.messageId ?? [])),
-    [answered, openDecisions, asked],
+  const replied = useMemo(
+    () =>
+      !isLead
+        ? repliedInWorkersChat(messages)
+        : links
+          ? repliedInMajordomosChat(messages, links, openDecisions)
+          : NONE_REPLIED,
+    [isLead, messages, links, openDecisions],
   );
-  const rows = useTranscriptMeta(messages, queued, asking, answeredMessages);
+  const rows = useTranscriptMeta(messages, replied);
   const focus = useView((s) => (isLead ? s.focusMessage : null));
   const loaded = useChat((s) => Boolean(s.loaded[agent.id]));
   const scroller = useRef<HTMLDivElement>(null);
@@ -491,9 +513,7 @@ export function ChatView({ agent }: { agent: Agent }) {
                 m={m}
                 about={aboutRooms.get(m.id)}
                 asks={asking.get(m.id)}
-                answers={
-                  m.body.type === 'user' && m.body.answering ? answering.get(m.body.answering) : undefined
-                }
+                answers={answersOf.has(m.id) ? (answering.get(answersOf.get(m.id)!) ?? null) : undefined}
               />
             </TranscriptRow>
           ))}

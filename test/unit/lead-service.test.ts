@@ -945,13 +945,15 @@ describe('LeadService (the majordomo’s tools)', () => {
         .find((t) => t.name === name)!
         .run(args, call);
     /** What Needs-you does at the reply's end: opens what was coming, stored as it stores them. */
-    let coming: Decision[];
+    let coming: Array<Decision & { id: string }>;
+    let askedIn: string[];
     const replyEnds = () => {
       for (const d of coming.splice(0)) {
+        const { id, ...stored } = d;
         const item: Open = {
-          ...d,
+          ...stored,
           kind: 'decision',
-          id: `d${open.length + 1}`,
+          id,
           agentId: majordomo.id,
           createdAt: Date.now(),
           resolvedAt: null,
@@ -961,14 +963,16 @@ describe('LeadService (the majordomo’s tools)', () => {
           .prepare(
             'INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?)',
           )
-          .run(item.id, item.agentId, item.kind, JSON.stringify(d), item.createdAt);
+          .run(item.id, item.agentId, item.kind, JSON.stringify(stored), item.createdAt);
       }
     };
     const said = async (
       text: string,
       extra: { from?: string; queuedAt?: number; answering?: string } = {},
     ) => {
-      repos.messages.add(majordomo.id, { type: 'user', text, ...extra });
+      const { answering, ...body } = extra;
+      const m = repos.messages.add(majordomo.id, { type: 'user', text, ...body });
+      if (answering) repos.links.add(m.id, 'answers', { decisionId: answering });
       await new Promise((r) => setTimeout(r, 5));
     };
 
@@ -983,7 +987,13 @@ describe('LeadService (the majordomo’s tools)', () => {
           return 'B';
         },
         decisions: {
-          coming: (_id, d) => coming.push(d),
+          coming: (_id, d, by) => {
+            const id = `d${open.length + coming.length + 1}`;
+            coming.push({ ...d, id });
+            askedIn.push(by.messageId!);
+            return id;
+          },
+          asking: () => coming,
           open: () => open,
           decided: (ids) => (open = open.filter((i) => !ids.includes(i.id))),
         },
@@ -1009,6 +1019,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       open = [];
       asked = [];
       coming = [];
+      askedIn = [];
       decide = make();
     });
 
@@ -1038,9 +1049,10 @@ describe('LeadService (the majordomo’s tools)', () => {
         { type: 'assistant', text: 'Take a day off?' },
       ]);
       expect(coming).toEqual([
-        { room: { id: garden.id, name: 'Garden' }, question: 'Ship the footer?', messageId: said[0]!.id },
-        { room: null, question: 'Take a day off?', messageId: said[2]!.id },
+        { id: 'd1', room: { id: garden.id, name: 'Garden' }, question: 'Ship the footer?' },
+        { id: 'd2', room: null, question: 'Take a day off?' },
       ]);
+      expect(askedIn).toEqual([said[0]!.id, said[2]!.id]);
       await expect(run('tell_papa', { text: 'x', room: 'Nowhere' })).rejects.toThrow(/Nowhere/);
       replyEnds();
       expect(JSON.parse(await run('list_decisions', {}))).toEqual([
@@ -1229,7 +1241,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(open.map((d) => d.id)).toEqual(['d1']);
     });
 
-    it('ties a decision to an issue in flight in its room, which settles once it’s handed out again or the room goes', async () => {
+    it('ties a decision to an issue in flight in its room, which settles once that’s done or released or the room goes', async () => {
       const issue = { id: 'ME-7', title: 'Footer', url: 'https://linear.app/x/issue/ME-7' };
       await expect(
         run('tell_papa', {
@@ -1237,7 +1249,7 @@ describe('LeadService (the majordomo’s tools)', () => {
           room: 'Garden',
           decision: { question: 'Which plan?', issueId: 'ME-7' },
         }),
-      ).rejects.toThrow(/isn't in flight in Garden/);
+      ).rejects.toThrow(/isn't in flight or queued in Garden/);
       await expect(
         run('tell_papa', { text: 'Plans', decision: { question: 'Which plan?', issueId: 'ME-7' } }),
       ).rejects.toThrow(/give the room/);
@@ -1257,11 +1269,13 @@ describe('LeadService (the majordomo’s tools)', () => {
       const [d] = coming;
       expect(d).toMatchObject({ issue: { id: 'ME-7' }, handOut: delegationId(plan) });
       expect(decide.decisionSettled(d!)).toBe(false);
-      // Its plan chosen: handed out again.
+      // Handing out more isn't the person's answer.
       const pip = agents.list().find((a) => a.name === 'Pip')!;
       const work = await decide.delegate({ direct: true, agent: pip.id, task: PROMPTS.hello, issue });
-      expect(decide.decisionSettled(d!)).toBe(true);
+      expect(decide.decisionSettled(d!)).toBe(false);
       await until(() => decide.check(delegationId(work)).status === 'done');
+      repos.issueTime.release(issue, Date.now());
+      expect(decide.decisionSettled(d!)).toBe(true);
       // One with no issue settles only when its room goes.
       const loose = { room: { id: garden.id, name: 'Garden' }, question: 'Ship?' };
       expect(decide.decisionSettled(loose)).toBe(false);

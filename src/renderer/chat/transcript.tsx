@@ -3,7 +3,8 @@
 
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { midnight, onMidnight } from '../../shared/days';
-import type { ChatMessage, QueuedMessage } from '../../shared/models';
+import type { ChatMessage } from '../../shared/models';
+import { writtenAt } from '../../shared/replied';
 import { resetClock } from '../usage-format';
 
 const DAY = 24 * 60 * 60_000;
@@ -42,58 +43,40 @@ interface RowMeta {
   replied: boolean;
 }
 
-type Kind = 'person' | 'answer' | 'report' | 'agent' | 'other';
+type Kind = 'person' | 'agent' | 'other';
 
 function kindOf(m: ChatMessage): Kind {
   const b = m.body;
   if (b.type === 'assistant') return 'agent';
   if (b.type !== 'user') return 'other';
-  if (b.from) return 'report';
-  return b.answering ? 'answer' : 'person';
+  return b.from ? 'agent' : 'person';
 }
 
-/** When the person wrote it: a queued message counts from when it was written. */
-const writtenAt = (m: ChatMessage) => (m.body.type === 'user' && m.body.queuedAt) || m.createdAt;
-
-/**
- * Each message with what's drawn around it. Replied: the agent's own words followed by
- * a later message of the person's (sent, or queued after it), which greys everything
- * before it, or the one that asked a decision they answered (`answeredMessages`),
- * which greys only that one. One still asking an open decision (`asking`) stays
- * bright, and reports aren't replied to here.
- */
+/** Each message with what's drawn around it; `replied`: those the person has replied to, which are greyed. */
 export function useTranscriptMeta(
   messages: ChatMessage[],
-  queued: QueuedMessage[],
-  asking: ReadonlyMap<string, unknown>,
-  answeredMessages: ReadonlySet<string>,
+  replied: ReadonlySet<string>,
 ): { message: ChatMessage; meta: RowMeta }[] {
   // Day labels count from today, which moves on at midnight while the chat stays open.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => onMidnight(() => setNow(Date.now())), []);
-  return useMemo(() => {
-    const kinds = messages.map(kindOf);
-    const lastPerson = kinds.lastIndexOf('person');
-    const queuedAt = Math.max(
-      -Infinity,
-      ...queued.filter((q) => q.from === null && !q.answering).map((q) => q.queuedAt),
-    );
-    return messages.map((m, i) => {
-      const k = kinds[i] ?? 'other';
-      const at = m.createdAt;
-      const written = writtenAt(m);
-      const meta: RowMeta = {
-        side: k === 'person' || k === 'answer' ? 'user' : k === 'other' ? 'other' : 'agent',
-        title: written !== at ? `Written ${full(written)}, sent ${resetClock(at)}` : full(at),
-        iso: new Date(at).toISOString(),
-        time: k === 'other' ? undefined : whenShort(at, now),
-        replied:
-          k === 'agent' &&
-          (answeredMessages.has(m.id) || (!asking.has(m.id) && (i < lastPerson || at < queuedAt))),
-      };
-      return { message: m, meta };
-    });
-  }, [messages, queued, asking, answeredMessages, now]);
+  return useMemo(
+    () =>
+      messages.map((m) => {
+        const k = kindOf(m);
+        const at = m.createdAt;
+        const written = writtenAt(m);
+        const meta: RowMeta = {
+          side: k === 'person' ? 'user' : k,
+          title: written !== at ? `Written ${full(written)}, sent ${resetClock(at)}` : full(at),
+          iso: new Date(at).toISOString(),
+          time: k === 'other' ? undefined : whenShort(at, now),
+          replied: replied.has(m.id),
+        };
+        return { message: m, meta };
+      }),
+    [messages, replied, now],
+  );
 }
 
 /** A message with its time beside it. */

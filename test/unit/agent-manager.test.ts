@@ -981,7 +981,8 @@ describe('AgentManager', () => {
     await m.send(lead.id, PROMPTS.long);
     await until(() => repos.agents.get(lead.id)?.status === 'thinking');
     await m.send(lead.id, 'Do this next.');
-    await m.send(lead.id, 'Ship it.', { answering: 'd1' });
+    const d = repos.needsYou.add(lead.id, { kind: 'decision', room: null, question: 'Ship?' });
+    await m.send(lead.id, 'Ship it.', { answering: d.id });
     await m.shutdown();
     const notes = repos.messages.list(lead.id).flatMap((x) => (x.body.type === 'note' ? [x.body] : []));
     expect(notes).toContainEqual({
@@ -993,8 +994,9 @@ describe('AgentManager', () => {
     expect(notes).toContainEqual({
       type: 'note',
       text: 'Ship it.',
-      unsent: { reason: 'the app closed while it was queued', answering: 'd1' },
+      unsent: { reason: 'the app closed while it was queued' },
     });
+    expect(repos.links.unsentAnswers().get(d.id)?.body).toMatchObject({ text: 'Ship it.' });
   });
 
   it('turns the person’s saved words into one note that they never went, when sending them fails', async () => {
@@ -1009,7 +1011,8 @@ describe('AgentManager', () => {
     const lead = m.ensureLead();
     await m.send(lead.id, PROMPTS.long);
     await until(() => repos.agents.get(lead.id)?.status === 'thinking');
-    await m.send(lead.id, 'Ship it.', { answering: 'd1' });
+    const d = repos.needsYou.add(lead.id, { kind: 'decision', room: null, question: 'Ship?' });
+    await m.send(lead.id, 'Ship it.', { answering: d.id });
     // A report queued with it: what it would raise needs the majordomo to have had it.
     const delivered: string[] = [];
     void m
@@ -1025,7 +1028,7 @@ describe('AgentManager', () => {
       {
         type: 'note',
         text: 'Ship it.',
-        unsent: { reason: "couldn't send it: This session has ended", answering: 'd1' },
+        unsent: { reason: "couldn't send it: This session has ended" },
       },
     ]);
     const saved = repos.messages.list(lead.id).find((x) => x.body.type === 'note')!;

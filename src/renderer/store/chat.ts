@@ -1,12 +1,14 @@
 import { create } from 'zustand';
 import type { ShownPermission } from '../../shared/agent-events';
-import type { ChatMessage, QueuedMessage } from '../../shared/models';
+import type { ChatLinks, ChatMessage, MessageLink, QueuedMessage } from '../../shared/models';
 
 export type PendingPermission = ShownPermission;
 
 interface ChatState {
   /** Persisted transcript per agent, in order. */
   messages: Record<string, ChatMessage[]>;
+  /** What each message is about, per agent: filled in with its transcript. */
+  links: Record<string, ChatLinks>;
   /** Reply being typed right now (partial text deltas), per agent. */
   streaming: Record<string, string>;
   /** Open permission prompts per agent. */
@@ -15,7 +17,9 @@ interface ChatState {
   /** The majordomo's queue (messages waiting for it to finish its reply). */
   queued: Record<string, QueuedMessage[]>;
 
-  setTranscript(agentId: string, messages: ChatMessage[]): void;
+  setTranscript(agentId: string, messages: ChatMessage[], links: ChatLinks): void;
+  /** Replaces one message's links. */
+  setLinks(agentId: string, messageId: string, links: MessageLink[]): void;
   upsertMessage(message: ChatMessage): void;
   appendStreaming(agentId: string, delta: string): void;
   clearStreaming(agentId: string): void;
@@ -26,19 +30,35 @@ interface ChatState {
 
 export const useChat = create<ChatState>((set) => ({
   messages: {},
+  links: {},
   streaming: {},
   permissions: {},
   loaded: {},
   queued: {},
   setQueued: (agentId, queued) => set((s) => ({ queued: { ...s.queued, [agentId]: queued } })),
 
-  setTranscript: (agentId, messages) =>
+  setTranscript: (agentId, messages, links) =>
     set((s) => {
       // Keep anything that arrived live while the transcript was loading.
       const live = (s.messages[agentId] ?? []).filter((m) => !messages.some((x) => x.id === m.id));
       return {
         messages: { ...s.messages, [agentId]: [...messages, ...live] },
+        links: { ...s.links, [agentId]: links },
         loaded: { ...s.loaded, [agentId]: true },
+      };
+    }),
+
+  setLinks: (agentId, messageId, links) =>
+    set((s) => {
+      const had = s.links[agentId];
+      // Not loaded yet: loading brings these too.
+      if (!had) return s;
+      const others = had.links.filter((l) => l.messageId !== messageId);
+      return {
+        links: {
+          ...s.links,
+          [agentId]: { ...had, links: [...others, ...links].sort((a, b) => a.seq - b.seq) },
+        },
       };
     }),
 
