@@ -1,17 +1,7 @@
-// Needs-you's order and its boxes, one per room.
+// Needs-you's boxes, one per room.
 
 import type { Agent, NeedsYouItem } from '../../shared/models';
 import { waitsIn } from '../../shared/models';
-import { awaitsMajordomo } from '../store/needs-you';
-
-/**
- * Decisions the person answered (greyed, waiting on the majordomo) go to the bottom,
- * oldest first like the rest: by the time they reach them, they may be closed.
- */
-export const needsYouOrder = (items: NeedsYouItem[]): NeedsYouItem[] => [
-  ...items.filter((i) => !awaitsMajordomo(i)),
-  ...items.filter((i) => awaitsMajordomo(i)),
-];
 
 /**
  * The room whose box an item goes in: the rooms a room page lists it under (its agent's,
@@ -20,10 +10,7 @@ export const needsYouOrder = (items: NeedsYouItem[]): NeedsYouItem[] => [
 export const groupRoom = (item: NeedsYouItem, agent: Agent | undefined): string | null =>
   agent?.roomId ?? (item.kind === 'crew' ? item.room.id : waitsIn(item)[0]) ?? null;
 
-/**
- * One box per room, its items as rows inside. Boxes come in the order of their first
- * item, so each box ends with its answered items, and a box of only answered ones comes last.
- */
+/** One box per room, its items as rows inside. Boxes come in the order of their first item. */
 export function groupByRoom(
   items: NeedsYouItem[],
   roomOf: (item: NeedsYouItem) => string | null,

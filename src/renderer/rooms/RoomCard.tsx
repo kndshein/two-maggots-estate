@@ -12,7 +12,7 @@ import { Icon, type IconName } from '../icons';
 import { Menu } from '../Menu';
 import { onRoomCard, useAgents } from '../store/agents';
 import { attempt, useAppState } from '../store/app';
-import { useNeedsYou, waitsOnPerson } from '../store/needs-you';
+import { useWaitsIn } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { useSettings } from '../store/settings';
 import { useView } from '../store/view';
@@ -145,7 +145,7 @@ export function RoomCard({ room }: { room: Room }) {
   const servers = useAppState(useShallow((s) => s.devServers.filter((d) => d.roomId === room.id)));
   const agentIds = new Set(agents.map((a) => a.id));
   const work = useAppState(useShallow((s) => s.longRunning.filter((w) => agentIds.has(w.agentId))));
-  const waits = useNeedsYou((s) => s.items.some((i) => waitsOnPerson(i).includes(room.id)));
+  const waits = useWaitsIn(room.id);
   const load = useRooms((s) => s.load[room.id]);
   const count = load && loadText(load);
   const pageOpen = useView((s) => s.panel === 'room' && s.roomId === room.id);

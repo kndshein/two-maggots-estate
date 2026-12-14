@@ -1,6 +1,6 @@
 // The majordomo's latest message about a room (ME-122): on the room's page, and
 // as the room's label on the message in the majordomo's chat. Whether the room
-// waits on the person is its open questions and unanswered decisions (waitsOnPerson):
+// waits on the person is its questions and decisions in Needs-you (useWaitsIn):
 // its card turns honey in the sidebar, a badge on its page, and a mark on the message that asks.
 
 import { Markdown } from '../chat/Markdown';

@@ -452,6 +452,18 @@ export class MessageRepo {
     return row && { ...toMessage(row), seq: row.seq };
   }
 
+  /** Whether the message was the last its agent had been sent by then, by anyone: what it was on. */
+  lastSentBy(id: string, at: number): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM messages m WHERE m.id = ? AND NOT EXISTS (
+           SELECT 1 FROM messages x WHERE x.agent_id = m.agent_id AND x.rowid > m.rowid
+             AND x.created_at >= m.created_at AND x.created_at <= ? AND json_extract(x.body_json, '$.type') = 'user')`,
+      )
+      .get(id, at);
+    return row !== undefined;
+  }
+
   add(agentId: string, body: MessageBody): ChatMessage {
     const msg: ChatMessage = {
       id: randomUUID(),
@@ -2066,15 +2078,20 @@ export class MessageLinkRepo {
       .get(decisionId) as { messageId: string; at: number; seq: number } | undefined;
   }
 
-  /**
-   * When the person last replied to each open decision since it was last asked
-   * (when they wrote it): from its card, or in a message the majordomo said is
-   * about it.
-   */
+  /** When the person last replied to each open decision since it was last asked (see replies). */
   answeredAt(): Map<string, number> {
+    return new Map([...this.replies()].map(([id, r]) => [id, r.at]));
+  }
+
+  /**
+   * The person's replies to each open decision since it was last asked: from its
+   * card, or in a message the majordomo said is about it. `at`: when they wrote
+   * the last of them; `seq`: the last link that made one.
+   */
+  replies(): Map<string, { at: number; seq: number }> {
     const rows = this.db
       .prepare(
-        `SELECT l.decision_id AS decision,
+        `SELECT l.decision_id AS decision, MAX(l.rowid) AS seq,
            MAX(COALESCE(json_extract(m.body_json, '$.queuedAt'), m.created_at, q.resolved_at)) AS at
          FROM message_links l
          JOIN needs_you d ON d.id = l.decision_id AND d.resolved_at IS NULL
@@ -2086,11 +2103,50 @@ export class MessageLinkRepo {
              WHERE a.decision_id = l.decision_id AND a.role IN ('asks', 'updates')), 0)
          GROUP BY l.decision_id`,
       )
-      .all() as Array<{ decision: string; at: number }>;
-    return new Map(rows.map((r) => [r.decision, r.at]));
+      .all() as Array<{ decision: string; at: number; seq: number }>;
+    return new Map(rows.map((r) => [r.decision, { at: r.at, seq: r.seq }]));
   }
 
-  /** The person's latest answer to each open decision that never went (an unsent note). */
+  /** The seq of the last link made, 0 for none. */
+  lastSeq(): number {
+    return (
+      this.db.prepare('SELECT COALESCE(MAX(rowid), 0) AS seq FROM message_links').get() as { seq: number }
+    ).seq;
+  }
+
+  /** The decisions the person's message replies to: from its card, or as the majordomo said. */
+  repliesTo(messageId: string): string[] {
+    return this.of(messageId).flatMap((l) =>
+      l.decisionId && (l.role === 'answers' || l.role === 'about') ? [l.decisionId] : [],
+    );
+  }
+
+  /**
+   * What was said about the decision, oldest first: each message that asked it,
+   * and the person's replies. An answer of theirs to a question of the
+   * majordomo's (ask_papa) reads as a message they wrote. Not what never went.
+   */
+  thread(decisionId: string): ChatMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT l.message_id AS id, COALESCE(m.agent_id, q.agent_id) AS agent_id, COALESCE(m.role, 'user') AS role,
+           COALESCE(m.body_json, json_object('type', 'user', 'text', json_extract(q.payload_json, '$.answer'))) AS body_json,
+           COALESCE(m.created_at, q.resolved_at) AS created_at
+         FROM (SELECT message_id, MIN(rowid) AS seq FROM message_links WHERE decision_id = ? GROUP BY message_id) l
+         LEFT JOIN messages m ON m.id = l.message_id
+         LEFT JOIN needs_you q ON q.id = l.message_id AND json_extract(q.payload_json, '$.answer') IS NOT NULL
+         WHERE COALESCE(m.id, q.id) IS NOT NULL AND json_extract(m.body_json, '$.unsent') IS NULL
+         ORDER BY created_at, m.rowid, l.seq`,
+      )
+      .all(decisionId) as MessageRow[];
+    return rows.map(toMessage);
+  }
+
+  /**
+   * The person's latest answer from its card to each open decision that never
+   * went (an unsent note), unless a reply of theirs that did go entered the chat
+   * after it. Not by the links' order, as what a message is about may be said much later.
+   */
   unsentAnswers(): Map<string, ChatMessage> {
     const rows = this.db
       .prepare(
@@ -2098,6 +2154,13 @@ export class MessageLinkRepo {
          JOIN messages m ON m.id = l.message_id
          JOIN needs_you d ON d.id = l.decision_id AND d.resolved_at IS NULL
          WHERE l.role = 'answers' AND json_extract(m.body_json, '$.unsent') IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM message_links r
+             LEFT JOIN messages rm ON rm.id = r.message_id
+             LEFT JOIN needs_you q ON q.id = r.message_id
+             WHERE r.decision_id = l.decision_id AND r.role IN ('answers', 'about')
+               AND json_extract(rm.body_json, '$.unsent') IS NULL
+               AND (COALESCE(rm.created_at, q.resolved_at), COALESCE(rm.rowid, 0)) > (m.created_at, m.rowid))
          ORDER BY m.created_at, m.rowid`,
       )
       .all() as Array<MessageRow & { decision_id: string }>;

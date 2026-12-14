@@ -1,16 +1,26 @@
 import { create } from 'zustand';
 import { estate } from '../estate';
 import { useDrafts } from './drafts';
-import { isBlocking, waitsIn, type AskedDecision, type NeedsYouItem } from '../../shared/models';
+import {
+  isBlocking,
+  waitsIn,
+  waitsOnPerson,
+  type AskedDecision,
+  type NeedsYouItem,
+} from '../../shared/models';
 
 export { isBlocking };
 
 type Asked = AskedDecision;
+export type DecisionItem = NeedsYouItem & { kind: 'decision' };
 /** As many as needsYou.decisions takes at once. */
 const LOOKUP_BATCH = 500;
 
 interface NeedsYouState {
+  /** What waits on the person now, oldest first. */
   items: NeedsYouItem[];
+  /** By id, every open decision: an answered one being seen to isn't in `items`. */
+  openDecisions: ReadonlyMap<string, DecisionItem>;
   /** Everything open: answers half-typed to decisions not among them are dropped. */
   setItems(items: NeedsYouItem[]): void;
   /** Decisions looked up by id, open or closed (null: no such decision). */
@@ -21,6 +31,7 @@ interface NeedsYouState {
 
 export const useNeedsYou = create<NeedsYouState>((set, get) => ({
   items: [],
+  openDecisions: new Map(),
   asked: {},
   lookUp: (ids) => {
     const missing = [...new Set(ids)].filter((id) => !(id in get().asked));
@@ -35,14 +46,17 @@ export const useNeedsYou = create<NeedsYouState>((set, get) => ({
       );
   },
   setItems: (items) => {
-    set({ items });
-    useDrafts.getState().keepDecisions(items.flatMap((i) => (i.kind === 'decision' ? [i.id] : [])));
+    const openDecisions = new Map(
+      items.flatMap((i) => (i.kind === 'decision' ? [[i.id, i as DecisionItem] as const] : [])),
+    );
+    set({ items: items.filter(waitsOnPerson), openDecisions });
+    useDrafts.getState().keepDecisions([...openDecisions.keys()]);
   },
 }));
 
-/** Whether anything open waits on the person in the room: a decision they haven't answered, or a question about it. */
+/** Whether a decision or question about the room waits on the person. */
 export function useWaitsIn(roomId: string): boolean {
-  return useNeedsYou((s) => s.items.some((i) => waitsOnPerson(i).includes(roomId)));
+  return useNeedsYou((s) => s.items.some((i) => waitsIn(i).includes(roomId)));
 }
 
 /** Whether the agent waits on the person: a permission prompt of theirs, or an item that blocks it. */
@@ -53,11 +67,3 @@ export function agentNeedsYou(
 ): boolean {
   return (permissions[agentId]?.length ?? 0) > 0 || items.some((i) => i.agentId === agentId && isBlocking(i));
 }
-
-/** A decision the person has answered: it stays open until the majordomo acts on the answer. */
-export function awaitsMajordomo(item: NeedsYouItem): boolean {
-  return item.kind === 'decision' && Boolean(item.answeredAt);
-}
-
-/** The rooms an item waits on the person in: as waitsIn, less decisions they've answered, which wait on the majordomo now. */
-export const waitsOnPerson = (item: NeedsYouItem): string[] => (awaitsMajordomo(item) ? [] : waitsIn(item));

@@ -340,6 +340,12 @@ interface CrewPick {
   helper?: string;
 }
 
+/** A message telling the majordomo how tasks ended (by delegation), and whether it has reached it. */
+interface Telling {
+  ids: string[];
+  read: boolean;
+}
+
 interface Checked {
   phase: Delegation['phase'];
   engine: EngineId;
@@ -440,6 +446,13 @@ export class LeadService {
    */
   private ended = new Map<string, { personSaid: number; status: EndedStatus }>();
   /**
+   * What the majordomo is being told of tasks that ended (by delegation), one for
+   * each message, as a task can end twice (see finished): `read` once it reaches
+   * it, and gone when the turn it started ends. Work on them isn't over for the
+   * person until then (see workingOn): the majordomo may follow it up.
+   */
+  private telling = new Set<Telling>();
+  /**
    * In the majordomo's turn under way, as inFlightKey: what it last said the
    * person's latest message is about (about_issue), what else they said in it
    * is about (an ask_papa answer, a decision it closed), and the words it
@@ -512,7 +525,10 @@ export class LeadService {
       everyMs: () => this.checkEveryMs(),
     });
     deps.agents.onTurnEnd((agentId, result) => {
-      if (agentId === deps.agents.lead()?.id) this.said = nothingSaid();
+      if (agentId === deps.agents.lead()?.id) {
+        this.said = nothingSaid();
+        for (const t of this.telling) if (t.read) this.telling.delete(t);
+      }
       this.keptHelpers.delete(agentId);
       this.turnEnded(agentId, result);
       // Before queued work: a paused task waiting on its agent or its engine's cap goes first.
@@ -1516,6 +1532,40 @@ export class LeadService {
     if (!d.id) return true;
     const latest = delegations.get(f.delegationId);
     return latest?.phase === 'work' && links.answeredAt().has(d.id);
+  }
+
+  /**
+   * Whether work the person's answer to the decision is for is under way, as far
+   * as they're concerned: a task on what it's about, in its room, that's running,
+   * paused (it carries on by itself), still finishing in the background, or whose
+   * end the majordomo hasn't dealt with yet. What isn't on an issue or plan (a
+   * question to an agent, a small command) is for the decisions the message of
+   * theirs it was handed out from replies to, or with none, for the issue its
+   * agent is on. Their latest message isn't what it was handed out from when a
+   * report came in since: then only that issue counts, as a card back too soon
+   * is better than one hidden by work that isn't for it. A decision on no issue
+   * or plan has only that message to go by, even for work that names an issue.
+   */
+  workingOn(d: Decision & { id: string }): boolean {
+    const { agents, delegations, links, messages } = this.deps.repos;
+    const held = [...this.holding.values()].flatMap((h) => (h.reported ? [h.delegationId] : []));
+    const live = [
+      ...delegations.list({ status: 'running' }),
+      ...delegations.list({ status: 'paused' }),
+      ...[...new Set([...held, ...[...this.telling].flatMap((t) => t.ids)])].flatMap(
+        (id) => delegations.get(id) ?? [],
+      ),
+    ];
+    if (!live.length) return false;
+    const key = this.keyOf(d);
+    return live.some((t) => {
+      if (d.room && agents.get(t.workerAgentId)?.roomId !== d.room.id) return false;
+      if (key && (t.issue || t.draft)) return inFlightKey(t) === key;
+      const repliedTo = links.repliesTo(t.goalId);
+      if (repliedTo.length && messages.lastSentBy(t.goalId, t.createdAt)) return repliedTo.includes(d.id);
+      const on = key && this.latestInFlight(t.workerAgentId);
+      return !!on && inFlightKey(on) === key;
+    });
   }
 
   /** For the majordomo: agents' dev servers, each in its agent's worktree, on its room's port. */
@@ -3273,9 +3323,9 @@ export class LeadService {
       // Not running: nothing to interrupt. It just won't carry on.
       this.deps.repos.delegations.endPaused(d.id, 'cancelled');
       this.endedTask(d.workerAgentId, 'cancelled');
-      this.changed();
       // A plan group may have been waiting on it.
       this.report(d.id, { quiet: !d.planGroup });
+      this.changed();
       this.scheduleResume();
       return `Cancelled the paused ${NOUN[d.phase]}: it won't carry on.`;
     }
@@ -3283,10 +3333,10 @@ export class LeadService {
     this.letGo(d.workerAgentId);
     this.deps.repos.delegations.finish(d.id, 'cancelled', null);
     this.endedTask(d.workerAgentId, 'cancelled');
-    this.changed();
     // A plan group may have been waiting on it. Before the interrupt is awaited,
     // so another plan ending meanwhile can't report too.
     this.report(d.id, { quiet: !d.planGroup });
+    this.changed();
     const worker = this.deps.agents.get(d.workerAgentId);
     if (worker) await this.deps.agents.interrupt(worker.id);
     return `Cancelled. ${worker?.name ?? 'The agent'} was interrupted.`;
@@ -3733,12 +3783,14 @@ export class LeadService {
     // Ended meanwhile (cancelled, say), or reported and then stopped or taken over by the person: nothing more to say.
     if (!d || (d.status !== 'running' && (!held.reported || held.stopped || !this.endedFor(agentId)))) {
       this.letGo(agentId);
+      this.changed();
       return;
     }
     // Archived meanwhile: nothing more will come.
     if (!agents.get(agentId)) {
       if (d.status === 'running') this.close(d, 'cancelled');
       else this.letGo(agentId);
+      this.changed();
       return;
     }
     // Servers aren't in it (see backgroundChanged): what's left is work that ended.
@@ -3801,7 +3853,10 @@ export class LeadService {
     const worker = agents.get(agentId);
     const d = held && repos.delegations.get(held.delegationId);
     const lead = d && agents.get(d.leadAgentId);
-    if (!worker || !d || !lead || !this.endedFor(agentId)) return;
+    if (!worker || !d || !lead || !this.endedFor(agentId)) {
+      this.changed();
+      return;
+    }
     const reply = agents.lastReply(agentId);
     // For collect: the answer the report had is out of date.
     if (reply) repos.delegations.setResult(d.id, reply);
@@ -3811,16 +3866,19 @@ export class LeadService {
       reply ? reported(reply, TASK_REPORT_MAX) : '(No reply.)',
       ...(worker.branch ? [`Branch: ${worker.branch}`] : []),
     ].join('\n\n');
+    const telling = this.tell([d.id]);
     agents
       .send(lead.id, text, {
         from: worker.name,
         fromAgentIds: [worker.id],
         // As for a report: the person reads about the issue next.
         onDeliver: () => {
+          telling.read = true;
           if (d.issue) this.deps.time?.waitsOnPerson(d.issue);
         },
       })
       .catch((err: Error) => {
+        this.toldNothing(telling);
         if (agents.isClosing()) return;
         agents.note(
           lead.id,
@@ -3963,7 +4021,10 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
     const e = this.endedFor(agentId);
     if (!worker || worker.role === 'lead' || !e) return;
     // Reported at a check and still being finished: this is how it ends.
-    if (this.holding.get(agentId)?.reported) this.letGo(agentId);
+    if (this.holding.get(agentId)?.reported) {
+      this.letGo(agentId);
+      this.changed();
+    }
     this.tellLead(
       worker,
       `${worker.name}'s session failed after its task ${this.endedAs(e.status)}: ${message}`,
@@ -4036,6 +4097,7 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
       repos.delegations.markReported(ids, Date.now());
       return;
     }
+    const telling = this.tell(ids);
     agents
       .send(lead.id, parts.join('\n\n'), {
         from: sender,
@@ -4044,6 +4106,7 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
         // When it's delivered (not when it's queued): the person reads about these
         // issues next, and the majordomo's reply to it is about them.
         onDeliver: (m) => {
+          telling.read = true;
           for (const e of ended) if (e.issue) this.deps.time?.waitsOnPerson(e.issue);
           // Reports queue, so the reply this starts is the one that shows the plans.
           const plan = this.planDecision(ended);
@@ -4052,6 +4115,7 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
       })
       .then(() => repos.delegations.markReported(ids, Date.now()))
       .catch((err: Error) => {
+        this.toldNothing(telling);
         if (d.planGroup) this.reportedGroups.delete(d.planGroup);
         // Closing: it's sent again on the next start, so there's nothing to say now.
         if (agents.isClosing()) return;
@@ -4063,6 +4127,19 @@ ${reported(agents.lastReply(worker.id) ?? '(No reply.)', PLAN_REPORT_MAX, '; col
           d.workerAgentId,
         );
       });
+  }
+
+  /** The majordomo is being told these tasks ended. */
+  private tell(ids: string[]): Telling {
+    const telling = { ids, read: false };
+    this.telling.add(telling);
+    return telling;
+  }
+
+  /** It couldn't be told: nothing more comes of it. */
+  private toldNothing(telling: Telling): void {
+    this.telling.delete(telling);
+    this.changed();
   }
 
   /**

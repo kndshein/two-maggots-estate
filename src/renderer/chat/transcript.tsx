@@ -43,6 +43,8 @@ interface RowMeta {
   replied: boolean;
 }
 
+const NONE_REPLIED: ReadonlySet<string> = new Set();
+
 type Kind = 'person' | 'agent' | 'other';
 
 function kindOf(m: ChatMessage): Kind {
@@ -55,7 +57,7 @@ function kindOf(m: ChatMessage): Kind {
 /** Each message with what's drawn around it; `replied`: those the person has replied to, which are greyed. */
 export function useTranscriptMeta(
   messages: ChatMessage[],
-  replied: ReadonlySet<string>,
+  replied = NONE_REPLIED,
 ): { message: ChatMessage; meta: RowMeta }[] {
   // Day labels count from today, which moves on at midnight while the chat stays open.
   const [now, setNow] = useState(() => Date.now());

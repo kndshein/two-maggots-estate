@@ -282,6 +282,7 @@ export function createApp(opts: {
     spare: (id) => lead.spareIn(id),
     hears: (id) => lead.hears(id),
     settled: (d) => lead.decisionSettled(d),
+    working: (d) => lead.workingOn(d),
   });
 
   // Older replies get the room their turn was about, once (ME-138), before rooms' latest messages are read.

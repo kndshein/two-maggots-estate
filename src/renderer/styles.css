@@ -523,7 +523,7 @@ code {
   border-radius: var(--radius);
 }
 
-.msg-report .from {
+:is(.msg-report, .ny-thread) .from {
   font-size: 12px;
   font-weight: 600;
   color: var(--ink-soft);
@@ -1180,12 +1180,40 @@ code.branch {
   gap: 14px;
   margin-top: 6px;
 }
-/* A decision's message, folded to FOLD_PX in NeedsYouView until shown in full. */
-.ny-message {
+/* A decision's messages, oldest first. */
+.ny-thread {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
   margin: 6px 0 2px;
-  max-width: 100%;
 }
-.ny-message.folded {
+.ny-earlier {
+  align-self: flex-start;
+}
+.ny-foldable {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.ny-lines {
+  display: grid;
+  /* A report's sender can be several names: those wrap. */
+  grid-template-columns: fit-content(10em) minmax(0, 1fr);
+  gap: var(--space-1) var(--space-3);
+}
+.ny-line {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  align-items: baseline;
+}
+.ny-line:not(:last-child) .msg {
+  color: var(--ink-soft);
+}
+/* FOLD_PX in DecisionThread, until shown in full. */
+.ny-foldable .folded {
   max-height: 260px;
   overflow: hidden;
   mask-image: linear-gradient(to bottom, #000 75%, transparent);
@@ -1343,9 +1371,12 @@ code.branch {
   padding: 0;
   color: inherit;
 }
-.md blockquote {
+.md blockquote,
+.ny-lines {
   border-left: 3px solid var(--paper-dim);
   padding-left: 10px;
+}
+.md blockquote {
   color: var(--ink-soft);
 }
 .md table {
@@ -2133,10 +2164,6 @@ code.branch {
   color: var(--ink-soft);
   background: transparent;
 }
-.ny-item.answered {
-  opacity: 0.6;
-  border-left-color: var(--paper-dim);
-}
 
 /* ---------- Page headers ---------- */
 
@@ -2301,10 +2328,9 @@ code.branch {
 /* ---------- Room page and Needs you ---------- */
 
 /* No box inside the card's box, on Needs you or the room page's Waiting. */
-.ny-item .ny-message,
 .ny-item .permission,
 .ny-item .question,
-.rp-waiting .ny-item :is(.ny-message, .permission, .question) {
+.rp-waiting .ny-item :is(.permission, .question) {
   border: none;
   background: none;
   padding-left: 0;
@@ -2628,7 +2654,7 @@ code.branch {
 
 /* ---------- Chat: bubbles without borders; tool lines in mono, unboxed ---------- */
 
-.msg-assistant:not(.ny-message),
+.msg-assistant,
 .msg-report {
   border: none;
 }
@@ -2652,7 +2678,7 @@ code.branch {
 
 /* ---------- Names: agents teal, the majordomo plum ---------- */
 
-/* Doubled class so these beat `.msg-report .from`'s own colour. */
+/* Doubled class so these beat the colour `.from` has in a report or a decision's thread. */
 .name-lead.name-lead {
   color: var(--lead);
 }
@@ -2908,7 +2934,7 @@ code.branch {
 
 /* Segoe UI sits low in its line: with even padding the lowercase reads about 1.5px
    below centre. A pixel more under than over, and wider sides to match. */
-:is(.msg-user, .msg-assistant:not(.ny-message), .msg-report) {
+:is(.msg-user, .msg-assistant, .msg-report) {
   padding: 9px 14px 11px;
 }
 
@@ -2966,10 +2992,9 @@ code.branch {
   color: var(--ink-soft);
 }
 
-/* ---------- A box that's done (answered, replied) is an outline, its tab too ---------- */
+/* ---------- A bubble they've replied to is an outline, its tab too ---------- */
 
-.replied :is(.msg-assistant, .msg-report),
-.answered .ny-reply textarea {
+.replied :is(.msg-assistant, .msg-report) {
   background: transparent;
   box-shadow: inset 0 0 0 1px var(--paper-dim);
 }

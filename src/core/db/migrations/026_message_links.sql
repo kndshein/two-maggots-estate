@@ -9,7 +9,10 @@
 -- message_id has no foreign key: the person's answer to an ask_papa question is
 -- that question's needs_you row, not a message. Nor has room_id: what a message
 -- was about still holds once the room is gone.
+-- seq (the rowid) orders the links. Never used again, so that one made in place
+-- of the newest (about_issue, said anew) still counts as made later.
 CREATE TABLE message_links (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
   message_id TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('asks', 'updates', 'answers', 'about', 'settles')),
   decision_id TEXT REFERENCES needs_you(id) ON DELETE CASCADE,
