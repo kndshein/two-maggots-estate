@@ -1022,7 +1022,7 @@ export class NeedsYouService {
    * already has (SendOptions.quiet), with nothing from it for them (tell_papa).
    */
   private onlyTookNote(agentId: string): boolean {
-    const turn = this.deps.repos.messages.lastTurn(agentId);
+    const turn = this.deps.repos.messages.thisTurn(agentId);
     const sent = turn.flatMap((m) => (m.body.type === 'user' ? [m.body] : []));
     return (
       sent.length > 0 &&

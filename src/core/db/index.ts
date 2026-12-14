@@ -393,14 +393,14 @@ export class MessageRepo {
     return rows.map(toMessage);
   }
 
-  /** The agent's latest turn that ended, and anything since: all after the end of the one before. */
-  lastTurn(agentId: string): ChatMessage[] {
+  /** Everything since the agent's last turn that ended: the turn it's on, also as that one's turn_end event comes (stored after it). */
+  thisTurn(agentId: string): ChatMessage[] {
     const rows = this.db
       .prepare(
         `SELECT * FROM messages WHERE agent_id = @agentId AND rowid > COALESCE((
            SELECT rowid FROM messages WHERE agent_id = @agentId
              AND json_extract(body_json, '$.type') = 'turn_end'
-           ORDER BY rowid DESC LIMIT 1 OFFSET 1), 0)
+           ORDER BY rowid DESC LIMIT 1), 0)
          ORDER BY rowid`,
       )
       .all({ agentId }) as MessageRow[];
