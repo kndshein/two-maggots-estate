@@ -150,7 +150,11 @@ describe('LinearService', () => {
         : text({
             projects: [
               { id: 'P-1', name: 'Q4', initiatives: [{ name: 'Moonbeam Pickles' }] },
-              { id: 'P-2', name: 'Shared', initiatives: [{ name: 'Moonbeam Pickles' }, { name: 'Snorkelby' }] },
+              {
+                id: 'P-2',
+                name: 'Shared',
+                initiatives: [{ name: 'Moonbeam Pickles' }, { name: 'Snorkelby' }],
+              },
               { id: 'P-3', name: 'Loose' },
             ],
           }),
