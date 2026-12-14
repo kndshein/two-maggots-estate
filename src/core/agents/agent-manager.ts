@@ -129,6 +129,8 @@ function unsentNote(text: string, reason: string): MessageBody {
   return { type: 'note', text, unsent: { reason } };
 }
 
+const CLOSED_WHILE_QUEUED = 'the app closed while it was queued';
+
 /** Statuses of an agent in the middle of a turn. */
 const BUSY = new Set<AgentStatus>([
   'thinking',
@@ -280,7 +282,7 @@ export class AgentManager {
   /** Agents with a turn under way, and its slot (takeSlot): they count toward their engine's cap. */
   private running = new Map<string, symbol>();
   /** Agents waiting for a free slot, oldest first, with what they were sent. */
-  private queue: Array<{ agentId: string; texts: string[] }> = [];
+  private queue: Array<{ agentId: string; texts: string[]; saved: ChatMessage[] }> = [];
   /** Recaps for fresh sessions not started yet, taken when the old session ended. */
   private recaps = new Map<string, string>();
   /** Sessions being ended for a new issue: anything sent meanwhile waits for the fresh one. */
@@ -941,6 +943,39 @@ export class AgentManager {
     this.addMessage(agentId, unsentNote(h.text, reason), h.opts.answering);
   }
 
+  /**
+   * Messages in the chat never reached the agent: the person's become notes that
+   * they never went, so nothing counts them as said, and the Needs-you cards
+   * they had cleared come back.
+   */
+  private markUnsent(agentId: string, saved: ChatMessage[], reason: string): void {
+    const { repos, hub } = this.deps;
+    for (const msg of saved) {
+      if (msg.body.type !== 'user' || msg.body.from) continue;
+      const body = unsentNote(msg.body.text, reason);
+      repos.messages.updateBody(msg.id, body);
+      repos.needsYou.reopen(repos.links.cleared(msg.id));
+      hub.publish({ type: 'message', message: { ...msg, role: roleForBody(body), body } });
+      if (repos.links.answering(msg.id)) publishLinks(this.deps, agentId, msg.id);
+    }
+  }
+
+  /**
+   * App start: no session is live, so every agent is idle until its next
+   * message. What the person wrote to one still queued never went (a quit marks
+   * these itself; a crash can't).
+   */
+  recover(): void {
+    const { agents, messages } = this.deps.repos;
+    for (const agent of agents.list()) {
+      if (agent.status !== 'queued') continue;
+      const chat = messages.list(agent.id);
+      const before = chat.findLastIndex((m) => m.body.type !== 'user');
+      this.markUnsent(agent.id, chat.slice(before + 1), CLOSED_WHILE_QUEUED);
+    }
+    agents.resetStatuses();
+  }
+
   /** Adds a note from the app to the agent's chat, linking to `linkAgentId` if given. */
   note(agentId: string, text: string, linkAgentId?: string): void {
     this.addMessage(
@@ -1292,7 +1327,7 @@ export class AgentManager {
     const queued = this.queue.find((q) => q.agentId === agentId);
     if (queued) {
       queued.texts.push(...texts);
-      save();
+      queued.saved.push(...save());
       return;
     }
     if (
@@ -1300,8 +1335,7 @@ export class AgentManager {
       !this.running.has(agentId) &&
       this.runningCount(agent.engine) >= this.cap(agent.engine)
     ) {
-      this.queue.push({ agentId, texts });
-      save();
+      this.queue.push({ agentId, texts, saved: save() });
       this.setStatus(agentId, 'queued');
       return;
     }
@@ -1324,14 +1358,7 @@ export class AgentManager {
       const err = thrown instanceof Error ? thrown : new Error(String(thrown));
       // It never went out: its turn isn't running, so it mustn't hold a slot.
       if (!steering) this.turnDone(agentId, slot);
-      // The person's words become a note that they never went, so nothing counts them as said.
-      for (const msg of saved) {
-        if (msg.body.type !== 'user' || msg.body.from) continue;
-        const body = unsentNote(msg.body.text, `couldn't send it: ${err.message}`);
-        this.deps.repos.messages.updateBody(msg.id, body);
-        this.deps.hub.publish({ type: 'message', message: { ...msg, role: roleForBody(body), body } });
-        if (this.deps.repos.links.answering(msg.id)) publishLinks(this.deps, agentId, msg.id);
-      }
+      this.markUnsent(agentId, saved, `couldn't send it: ${err.message}`);
       throw Object.assign(err, { kept: true });
     }
     // Only once it went: what it raises (a decision, the person's next read) needs the agent to have it.
@@ -1680,12 +1707,12 @@ export class AgentManager {
   /** Interrupts and closes every live session (app quit). */
   async shutdown(): Promise<void> {
     this.closing = true;
-    this.queue = [];
+    for (const q of this.queue.splice(0)) this.markUnsent(q.agentId, q.saved, CLOSED_WHILE_QUEUED);
     for (const pool of this.pools.values()) pool.close();
     const lead = this.lead();
     for (const h of this.held.splice(0)) {
       // The person's words aren't lost: they stay in the chat, marked unsent.
-      if (!h.opts.from && lead) this.unsent(lead.id, h, 'the app closed while it was queued');
+      if (!h.opts.from && lead) this.unsent(lead.id, h, CLOSED_WHILE_QUEUED);
       h.reject(new Error('Two Maggots Estate is closing.'));
     }
     await Promise.all([...this.live.keys()].map((id) => this.stop(id).catch(() => undefined)));
@@ -1762,10 +1789,12 @@ export class AgentManager {
     return n;
   }
 
+  /** Takes a stopped agent out of the queue, if it waits there: its turn never ran. */
   private dequeue(agentId: string): boolean {
     const i = this.queue.findIndex((q) => q.agentId === agentId);
     if (i < 0) return false;
-    this.queue.splice(i, 1);
+    const [q] = this.queue.splice(i, 1);
+    this.markUnsent(agentId, q!.saved, 'it was stopped before it went');
     return true;
   }
 
@@ -1827,6 +1856,7 @@ export class AgentManager {
       this.ensureSession(agent)
         .then((session) => session.send(next.texts.join('\n\n')))
         .catch((err: Error) => {
+          this.markUnsent(agent.id, next.saved, `couldn't send it: ${err.message}`);
           this.addMessage(agent.id, { type: 'error', message: err.message });
           this.deps.hub.publish({
             type: 'agent-event',

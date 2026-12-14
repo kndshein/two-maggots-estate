@@ -919,6 +919,19 @@ export class NeedsYouRepo {
     ).map(toNeedsYou) as Array<NeedsYouItem & { kind: 'question'; answer: string; resolvedAt: number }>;
   }
 
+  /**
+   * Opens cards again that a message cleared, as it never went. Not a decision
+   * (one stays open until it's settled), nor a finish a later one has replaced.
+   */
+  reopen(ids: string[]): void {
+    const stmt = this.db.prepare(
+      `UPDATE needs_you SET resolved_at = NULL WHERE id = ? AND kind IN ('done', 'error', 'permission')
+         AND NOT (kind = 'done' AND EXISTS (SELECT 1 FROM needs_you n WHERE n.agent_id = needs_you.agent_id
+           AND n.kind = 'done' AND n.resolved_at IS NULL AND n.rowid > needs_you.rowid))`,
+    );
+    for (const id of ids) stmt.run(id);
+  }
+
   /** Resolves items; returns how many were open. */
   resolve(ids: string[]): number {
     const stmt = this.db.prepare('UPDATE needs_you SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL');
@@ -2033,7 +2046,8 @@ export class MessageLinkRepo {
 
   /**
    * A decision's room is read from it rather than kept twice. An answer that
-   * never went (its message is an unsent note now) answers nothing.
+   * never went (its message is an unsent note now) answers nothing. What cleared
+   * any other card isn't about a decision, so it's left out (see cleared).
    */
   private query(where: string, param: string): MessageLink[] {
     const rows = this.db
@@ -2046,6 +2060,7 @@ export class MessageLinkRepo {
          LEFT JOIN needs_you q ON q.id = l.message_id
          LEFT JOIN needs_you d ON d.id = l.decision_id
          WHERE ${where} AND json_extract(m.body_json, '$.unsent') IS NULL
+           AND (l.role <> 'answers' OR d.id IS NULL OR d.kind = 'decision')
          ORDER BY l.rowid`,
       )
       .all(param) as MessageLinkRow[];
@@ -2061,11 +2076,22 @@ export class MessageLinkRepo {
 
   /** The decision the message answers from its Needs-you card, if it does. */
   answering(messageId: string): string | undefined {
-    return (
-      this.db
-        .prepare("SELECT decision_id AS id FROM message_links WHERE message_id = ? AND role = 'answers'")
-        .get(messageId) as { id: string } | undefined
-    )?.id;
+    return this.answered(messageId, "d.kind = 'decision'")[0];
+  }
+
+  /** The other Needs-you cards the person's message cleared: a reply, its errors, a question left unanswered. */
+  cleared(messageId: string): string[] {
+    return this.answered(messageId, "d.kind <> 'decision'");
+  }
+
+  private answered(messageId: string, which: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT l.decision_id AS id FROM message_links l JOIN needs_you d ON d.id = l.decision_id
+         WHERE l.message_id = ? AND l.role = 'answers' AND ${which} ORDER BY l.rowid`,
+      )
+      .all(messageId) as Array<{ id: string }>;
+    return rows.map((r) => r.id);
   }
 
   /** The latest message that asked the decision, and when the person could first see it ask. */
@@ -2143,7 +2169,7 @@ export class MessageLinkRepo {
   }
 
   /**
-   * The person's latest answer from its card to each open decision that never
+   * The person's latest answer to each open card that never
    * went (an unsent note), unless a reply of theirs that did go entered the chat
    * after it. Not by the links' order, as what a message is about may be said much later.
    */
