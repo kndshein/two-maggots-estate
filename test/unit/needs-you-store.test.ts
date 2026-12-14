@@ -26,7 +26,7 @@ describe('the window’s Needs-you list', () => {
 
   it('holds what waits on the person, and keeps every open decision for the chat', () => {
     const { setDraft } = drafts.useDrafts.getState();
-    for (const id of ['merge', 'colour', 'gone']) setDraft(drafts.decisionDraftKey(id), `About ${id}`);
+    for (const id of ['merge', 'colour', 'gone']) setDraft(drafts.cardDraftKey(id), `About ${id}`);
 
     useNeedsYou
       .getState()
@@ -42,8 +42,8 @@ describe('the window’s Needs-you list', () => {
     expect([...openDecisions.keys()]).toEqual(['merge', 'colour', 'sign']);
     // Away for now: what they'd begun to write is still there when it returns.
     expect(Object.keys(drafts.useDrafts.getState().drafts)).toEqual([
-      drafts.decisionDraftKey('merge'),
-      drafts.decisionDraftKey('colour'),
+      drafts.cardDraftKey('merge'),
+      drafts.cardDraftKey('colour'),
     ]);
   });
 });

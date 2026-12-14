@@ -1,9 +1,8 @@
 // The Needs-you panel: everything waiting on the person, in a box per room, oldest first.
 // Permission prompts here work the same as in chat.
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { agentWorktrees, type Agent, type NeedsYouItem } from '../../shared/models';
-import { Markdown } from '../chat/Markdown';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
 import { QuestionForm } from '../chat/QuestionForm';
 import { archiveAgent } from '../chat/agent-actions';
@@ -13,15 +12,14 @@ import { attempt } from '../store/app';
 import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
 import { useView } from '../store/view';
-import { decisionDraftKey, useDrafts } from '../store/drafts';
-import { summaryLine } from '../chat/report';
 import { saveSetting, useSettings } from '../store/settings';
 import { showInChat } from '../rooms/RoomMessage';
 import { NamePill } from '../rooms/AgentPill';
 import { DecisionThread } from './DecisionThread';
+import { Foldable } from './Foldable';
+import { ReplyBox } from './ReplyBox';
 import { groupByRoom, groupRoom } from './grouping';
 import { crewAgents } from './crew';
-import { sendKey } from '../chat/composer-keys';
 
 /** The majordomo's question (ask_papa): its options are plain labels. */
 export function QuestionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'question' }> }) {
@@ -108,73 +106,52 @@ function CrewCard({ item }: { item: Extract<NeedsYouItem, { kind: 'crew' }> }) {
   );
 }
 
-/** Unsent answers (by their note's time) put back in their box already this run, so clearing one keeps it clear. */
-const restored = new Set<string>();
-
 const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-/**
- * What was said about the decision, and a box to answer it here: the answer goes
- * to the majordomo as the person's own message, and the card leaves until it's
- * needed again. Half-typed answers are kept per decision, like the chat's drafts.
- */
+/** What was said about the decision, and a box to answer the majordomo. */
 function DecisionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'decision' }> }) {
-  const key = decisionDraftKey(item.id);
-  const draft = useDrafts((s) => s.drafts[key] ?? '');
-  const setDraft = useDrafts((s) => s.setDraft);
-  const [sending, setSending] = useState(false);
-  // An answer that never went goes back in the box, unless something's typed there.
-  const unsent = item.unsent;
-  useEffect(() => {
-    const mark = unsent && `${item.id}:${unsent.createdAt}`;
-    if (!unsent || !mark || restored.has(mark)) return;
-    restored.add(mark);
-    if (!useDrafts.getState().drafts[key]) setDraft(key, unsent.text);
-  }, [unsent, item.id, key, setDraft]);
-
-  const send = async () => {
-    const answer = draft.trim();
-    if (!answer || sending) return;
-    setSending(true);
-    setDraft(key, '');
-    const sent = await attempt(async () => {
-      await estate.invoke('needsYou.reply', { id: item.id, text: answer });
-      return true;
-    });
-    // It didn't go: put the text back, unless something new was typed meanwhile.
-    if (!sent) setDraft(key, useDrafts.getState().drafts[key] || answer);
-    setSending(false);
-  };
-
   return (
     <div className="ny-body">
       <p className="ny-question">{item.question}</p>
       {item.thread?.length ? <DecisionThread messages={item.thread} /> : null}
-      <div className="ny-reply">
-        <textarea
-          value={draft}
-          aria-label={`Your answer: ${item.question}`}
-          placeholder="Your answer to the majordomo… (Enter to send, Shift+Enter for a new line)"
-          rows={2}
-          onChange={(e) => setDraft(key, e.target.value)}
-          onKeyDown={(e) => {
-            if (sendKey({ key: e.key, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing })) {
-              e.preventDefault();
-              void send();
-            }
-          }}
-        />
-        <button className="btn small primary" onClick={() => void send()} disabled={!draft.trim() || sending}>
-          Send
-        </button>
-      </div>
-      <p className="muted">
-        {unsent
-          ? `Your last answer wasn't sent (${unsent.reason}).${draft.includes(unsent.text) ? " It's back in the box to send again." : ` It was: “${summaryLine(unsent.text)}”`}`
-          : item.answeredAt
+      <ReplyBox
+        item={item}
+        to="the majordomo"
+        label={`Your answer: ${item.question}`}
+        note={
+          item.answeredAt
             ? 'You answered this, but it’s still open and nobody is working on it.'
-            : 'Or reply in the majordomo’s chat.'}
-      </p>
+            : 'Or reply in the majordomo’s chat.'
+        }
+      />
+    </div>
+  );
+}
+
+/** What an agent said as it finished (with what that asks first), or its error, and a box to reply to it. */
+function ReportCard({
+  item,
+  agent,
+}: {
+  item: Extract<NeedsYouItem, { kind: 'done' | 'error' }>;
+  /** None once it's archived: then there's nobody to reply to. */
+  agent: Agent | undefined;
+}) {
+  const to = agent?.role === 'lead' ? 'the majordomo' : agent?.name;
+  return (
+    <div className="ny-body">
+      {item.kind === 'error' ? (
+        // Error messages come from the app and engines, not Markdown: shown as written.
+        <p className="ny-error-text msg-error">{item.message}</p>
+      ) : (
+        <>
+          {item.asks && <p className="ny-question">{item.asks}</p>}
+          <Foldable text={item.summary ?? 'Finished.'} />
+        </>
+      )}
+      {to && (
+        <ReplyBox item={item} to={to} label={`Your reply to ${to}`} note={`Or reply in ${to}’s chat.`} />
+      )}
     </div>
   );
 }
@@ -197,21 +174,17 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
         {agent ? <NamePill agent={agent} /> : <strong>{name}</strong>}
         {room && <span className="ny-room">{room.name}</span>}
         <span className="ny-kind">
-          {item.kind === 'permission' && item.questions ? KIND_LABEL.question : KIND_LABEL[item.kind]}
+          {item.kind === 'permission' && item.questions
+            ? KIND_LABEL.question
+            : item.kind === 'done' && item.asks
+              ? 'Needs an answer'
+              : KIND_LABEL[item.kind]}
         </span>
         <span className="ny-time">{clock(item.createdAt)}</span>
       </div>
-      {item.kind === 'permission' && <PermissionPrompt p={item} />}
+      {item.kind === 'permission' && <PermissionPrompt p={item} lateId={item.late && item.id} />}
       {item.kind === 'question' && <QuestionCard item={item} />}
-      {item.kind === 'error' && (
-        // Error messages come from the app and engines, not Markdown: shown as written.
-        <p className="ny-body ny-error-text msg-error">{item.message}</p>
-      )}
-      {item.kind === 'done' && (
-        <div className="ny-body">
-          <Markdown text={item.summary ?? 'Finished.'} />
-        </div>
-      )}
+      {(item.kind === 'error' || item.kind === 'done') && <ReportCard item={item} agent={agent} />}
       {item.kind === 'crew' && <CrewCard item={item} />}
       {item.kind === 'decision' && <DecisionCard item={item} />}
       <div className="ny-actions">
