@@ -1183,6 +1183,42 @@ describe('time kept per issue', () => {
         await agents.interrupt(majordomo.id);
       });
 
+      it('even if they quit first: what they left there is still no later response’s', async () => {
+        vi.useFakeTimers({ toFake: ['Date'], now });
+        onTestFinished(() => void vi.useRealTimers());
+        await agents.send(majordomo.id, PROMPTS.long);
+        await until(() => repos.agents.get(majordomo.id)?.status === 'thinking');
+        replied();
+        respond(ISSUE, null, 'room', 'a');
+        vi.setSystemTime(now);
+        const queued = agents.send(majordomo.id, 'Hm').catch(() => undefined);
+        await until(() => agents.queued(majordomo.id).length === 1);
+        use(5, null, 'room', 'a');
+        leave();
+        time.close(); // As the app does, before the queue is dropped.
+        agents.unqueue(majordomo.id, agents.queued(majordomo.id)[0]!.id);
+        await queued;
+        time = new TimeKeeper({ repos, agents, hub, now: clock });
+        respond(OTHER, null, 'needs-you');
+        expect([person(ISSUE.id), person(OTHER.id), held()]).toEqual([6, 1, 0]);
+        await agents.interrupt(majordomo.id);
+      });
+
+      it.each([
+        ['while it’s replied to', false],
+        ['once its reply was over', true],
+      ])('nor if it joined a message that never went, found out %s', (_, over) => {
+        respond(ISSUE, null, 'room', 'a');
+        const id = say('Hm');
+        use(5, null, 'room', 'a');
+        leave(); // With the message, as far as is known.
+        if (over) replied();
+        const body = { type: 'note', text: 'Hm', unsent: { reason: 'Not signed in' } } as const;
+        hub.publish({ type: 'message', message: { ...repos.messages.get(id)!, body } });
+        respond(OTHER, null, 'needs-you');
+        expect([person(ISSUE.id), person(OTHER.id), held(), unplaced()]).toEqual([6, 1, 0, []]);
+      });
+
       it('if they take that message back instead, to what they responded to before it', async () => {
         vi.useFakeTimers({ toFake: ['Date'], now });
         onTestFinished(() => void vi.useRealTimers());
@@ -1240,13 +1276,16 @@ describe('time kept per issue', () => {
       });
 
       it('a message that never went, found out only once its reply was over, gives its time back too', () => {
-        use(2);
+        respond(ISSUE, null, 'room', 'a');
+        use(2, null, 'room', 'a');
         const id = say('Hello?');
         replied();
         expect(unplaced()).toEqual([['Hello?', 2]]);
         const body = { type: 'note', text: 'Not sent', unsent: { reason: 'Not signed in' } } as const;
         hub.publish({ type: 'message', message: { ...repos.messages.get(id)!, body } });
         expect([unplaced(), held()]).toEqual([[], 2]);
+        leave(); // Where they read it is still known.
+        expect([person(), held()]).toEqual([3, 0]);
       });
 
       it('one that never went takes the issue it answered with it, off the others being replied to', () => {

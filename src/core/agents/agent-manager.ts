@@ -270,8 +270,8 @@ function callEach<A extends unknown[]>(listeners: Array<(...args: A) => void>, .
 export class AgentManager {
   private live = new Map<string, LiveAgent>();
   private pending = new Map<string, PendingPermission>();
-  /** Agents with a turn under way: they count toward their engine's cap. */
-  private running = new Set<string>();
+  /** Agents with a turn under way, and its slot (takeSlot): they count toward their engine's cap. */
+  private running = new Map<string, symbol>();
   /** Agents waiting for a free slot, oldest first, with what they were sent. */
   private queue: Array<{ agentId: string; texts: string[] }> = [];
   /** Recaps for fresh sessions not started yet, taken when the old session ended. */
@@ -1264,12 +1264,12 @@ export class AgentManager {
     }
     // Take the slot before starting, so two quick sends can't both squeeze under the cap.
     const steering = this.running.has(agentId);
-    this.takeSlot(agentId);
+    const slot = this.takeSlot(agentId);
     let session: AgentSession;
     try {
       session = await this.ensureSession(agent);
     } catch (err) {
-      if (!steering) this.turnDone(agentId);
+      if (!steering) this.turnDone(agentId, slot);
       throw err;
     }
     if (agent.role === 'lead' && !steering) await this.applyLeadConfig(agentId, session);
@@ -1280,7 +1280,7 @@ export class AgentManager {
     } catch (thrown) {
       const err = thrown instanceof Error ? thrown : new Error(String(thrown));
       // It never went out: its turn isn't running, so it mustn't hold a slot.
-      if (!steering) this.turnDone(agentId);
+      if (!steering) this.turnDone(agentId, slot);
       // The person's words become a note that they never went, so nothing counts them as said.
       for (const msg of saved) {
         if (msg.body.type !== 'user' || msg.body.from) continue;
@@ -1708,7 +1708,7 @@ export class AgentManager {
   /** Turns under way for an engine. The majordomo doesn't count: it only hands out work. */
   private runningCount(engine: EngineId): number {
     let n = 0;
-    for (const id of this.running) {
+    for (const id of this.running.keys()) {
       const a = this.deps.repos.agents.get(id);
       if (a?.engine === engine && a.role !== 'lead') n++;
     }
@@ -1722,16 +1722,24 @@ export class AgentManager {
     return true;
   }
 
-  /** A turn starts: it holds one of its engine's slots until turnDone. */
-  private takeSlot(agentId: string): void {
-    if (this.running.has(agentId)) return;
-    this.running.add(agentId);
+  /** A turn starts: it holds one of its engine's slots until turnDone. Returns the slot. */
+  private takeSlot(agentId: string): symbol {
+    const held = this.running.get(agentId);
+    if (held) return held;
+    const slot = Symbol();
+    this.running.set(agentId, slot);
     // This turn hears about the background work that ended before it.
     this.ended.delete(agentId);
+    return slot;
   }
 
-  /** A turn ended: free its slot and start the next queued agent of that engine. */
-  private turnDone(agentId: string): boolean {
+  /**
+   * A turn ended: free its slot and start the next queued agent of that engine.
+   * `slot`: only if the turn still holds that one. Its session may have freed it
+   * as it ended, and the agent's next turn have started.
+   */
+  private turnDone(agentId: string, slot?: symbol): boolean {
+    if (slot && this.running.get(agentId) !== slot) return false;
     if (!this.running.delete(agentId)) return false;
     const engine = this.deps.repos.agents.get(agentId)?.engine;
     if (engine) this.drain(engine);
@@ -1767,7 +1775,7 @@ export class AgentManager {
       if (!next) return;
       const agent = this.deps.repos.agents.get(next.agentId);
       if (!agent || agent.archivedAt) continue;
-      this.takeSlot(agent.id);
+      const slot = this.takeSlot(agent.id);
       // Everything sent while it waited goes as one message; the transcript already has each.
       this.ensureSession(agent)
         .then((session) => session.send(next.texts.join('\n\n')))
@@ -1780,7 +1788,7 @@ export class AgentManager {
           });
           this.setStatus(agent.id, 'error');
           // The session may have freed the slot already; either way this turn is over.
-          this.turnDone(agent.id);
+          this.turnDone(agent.id, slot);
           this.emitTurnEnd(agent.id, 'error');
         });
     }

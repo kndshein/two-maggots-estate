@@ -26,11 +26,14 @@ CREATE TABLE person_time (
   -- unplaced: the majordomo didn't say, and nothing else tells.
   -- business: Business Operations, on no issue.
   place TEXT NOT NULL CHECK (place IN ('held', 'unplaced', 'business')),
-  -- Business Operations for this client; null: the person's own. Held: the
-  -- client of the room they read it in, should it end up as that.
+  -- Business Operations for this client; null: the person's own. Until it's
+  -- placed: the client of the room they read it in, should it end up as that.
   client TEXT,
-  -- Held: what they had in front of them (a View: see person-time.ts).
+  -- Until it's placed: what they had in front of them (a View: see person-time.ts).
   seen_in TEXT,
+  -- Until it's placed: they left without responding after it, so no later
+  -- response takes it (placeLeftover in person-time.ts).
+  was_left INTEGER NOT NULL DEFAULT 0 CHECK (was_left IN (0, 1)),
   -- The person's message (or the question they answered) the time went to.
   message_id TEXT,
   entry_id TEXT REFERENCES business_entries(id), -- null until handed over

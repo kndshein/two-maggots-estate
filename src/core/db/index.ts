@@ -1403,6 +1403,7 @@ interface PersonTimeRow {
   end_at: number;
   client: string | null;
   seen_in: View;
+  was_left: 0 | 1;
   message_id: string | null;
 }
 
@@ -1430,16 +1431,27 @@ function spansBy<R extends PersonTimeRow, K>(
   return out;
 }
 
-/** Where the person read something, and the client of its room, if known. */
+/** Where the person read something, the client of its room, if known, and whether they left without responding. */
 export interface ReadIn {
   seenIn: View;
   client: string | null;
+  left: boolean;
 }
+
+/** A stretch of their reading that's on nothing yet. */
+export type Reading = ReadIn & { span: [number, number] };
+
+const toReading = (r: PersonTimeRow): Reading => ({
+  span: [r.start_at, r.end_at],
+  seenIn: r.seen_in,
+  client: r.client,
+  left: r.was_left === 1,
+});
 
 /** Where the person's time that's on no issue is (see 024_person_time.sql). */
 export type OffIssue =
   | ({ place: 'held'; messageId: string | null } & ReadIn)
-  | { place: 'unplaced'; messageId: string }
+  | ({ place: 'unplaced'; messageId: string } & ReadIn)
   | { place: 'business'; client: string | null };
 
 /** The person's time in the app that isn't on an issue. */
@@ -1452,51 +1464,66 @@ export class PersonTimeRepo {
   }
 
   add(spans: ReadonlyArray<readonly [number, number]>, to: OffIssue): void {
-    const client = to.place === 'unplaced' ? null : to.client;
-    const seenIn = to.place === 'held' ? to.seenIn : null;
-    const messageId = to.place === 'business' ? null : to.messageId;
+    const { client } = to;
+    const { seenIn, left, messageId } =
+      to.place === 'business' ? { seenIn: null, left: false, messageId: null } : to;
+    const wasLeft = left ? 1 : 0;
     const touching = this.db.prepare(
-      'SELECT id, start_at FROM person_time WHERE end_at = ? AND place = ? AND client IS ? AND seen_in IS ? AND message_id IS ? AND entry_id IS NULL ORDER BY id DESC LIMIT 1',
+      'SELECT id, start_at FROM person_time WHERE end_at = ? AND place = ? AND client IS ? AND seen_in IS ? AND was_left = ? AND message_id IS ? AND entry_id IS NULL ORDER BY id DESC LIMIT 1',
     );
     const extend = this.db.prepare('UPDATE person_time SET end_at = ? WHERE id = ?');
     const insert = this.db.prepare(
-      'INSERT INTO person_time (start_at, end_at, place, client, seen_in, message_id) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT INTO person_time (start_at, end_at, place, client, seen_in, was_left, message_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
     );
     this.change(() => {
       for (const [start, end] of spans) {
         for (let s = start; s < end;) {
           // Each day's is handed over on its own, so a row never crosses midnight.
           const e = Math.min(end, midnight(s, 1));
-          const last = touching.get(s, to.place, client, seenIn, messageId) as
+          const last = touching.get(s, to.place, client, seenIn, wasLeft, messageId) as
             { id: number; start_at: number } | undefined;
           if (last && midnight(last.start_at) === midnight(s)) extend.run(e, last.id);
-          else insert.run(s, e, to.place, client, seenIn, messageId);
+          else insert.run(s, e, to.place, client, seenIn, wasLeft, messageId);
           s = e;
         }
       }
     });
   }
 
-  /** Takes out the time no message or response has claimed yet, from `after` up to `upTo`. */
-  takeHeld(after: number, upTo: number): Array<ReadIn & { span: [number, number] }> {
-    return this.change(() => {
-      const rows = this.take("place = 'held' AND message_id IS NULL AND start_at < ? AND end_at > ?", [
+  /** Takes out the time waiting for a response (none has claimed it, nor did they leave), from `after` up to `upTo`. */
+  takeHeld(after: number, upTo: number): Reading[] {
+    return this.change(() =>
+      this.take("place = 'held' AND message_id IS NULL AND was_left = 0 AND start_at < ? AND end_at > ?", [
         upTo,
         after,
-      ]);
-      return rows.map((r) => {
-        const [s, e] = [Math.max(r.start_at, after), Math.min(r.end_at, upTo)];
-        const readIn = { seenIn: r.seen_in, client: r.client };
+      ]).map((row) => {
+        const { span, ...readIn } = toReading(row);
+        const [s, e] = [Math.max(span[0], after), Math.min(span[1], upTo)];
         this.add(
           [
-            [r.start_at, s],
-            [e, r.end_at],
+            [span[0], s],
+            [e, span[1]],
           ],
           { place: 'held', messageId: null, ...readIn },
         );
         return { span: [s, e], ...readIn };
-      });
+      }),
+    );
+  }
+
+  /** They left without responding: what they've read since `after` is for no response to come. */
+  leave(after: number): void {
+    this.change(() => {
+      for (const { span, ...readIn } of this.takeHeld(after, Infinity))
+        this.add([span], { place: 'held', messageId: null, ...readIn, left: true });
     });
+  }
+
+  /** Takes out the time they left without responding after, up to `upTo`. */
+  takeLeft(upTo: number): Reading[] {
+    return this.take("place = 'held' AND message_id IS NULL AND was_left = 1 AND end_at <= ?", [upTo]).map(
+      toReading,
+    );
   }
 
   /** The message never went: its time not on anything yet is claimed by nothing again, and it was no response. */
@@ -1551,10 +1578,10 @@ export class PersonTimeRepo {
   }
 
   /** Takes out the time these messages claimed that's on nothing yet. */
-  takeMessages(messageIds: readonly string[]): Array<[number, number]> {
+  takeMessages(messageIds: readonly string[]): Reading[] {
     return this.take("place IN ('held', 'unplaced') AND message_id IN (SELECT value FROM json_each(?))", [
       JSON.stringify(messageIds),
-    ]).map((r) => [r.start_at, r.end_at]);
+    ]).map(toReading);
   }
 
   private take(where: string, params: unknown[]): PersonTimeRow[] {

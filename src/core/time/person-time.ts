@@ -16,7 +16,7 @@
 //   majordomo can still place it.
 // - Time with the UAT timer running is the timer's.
 
-import type { ReadIn, Repos } from '../db';
+import type { Reading, Repos } from '../db';
 import type { ChatMessage, IssueRef } from '../../shared/models';
 import { IDLE_MS, shares, subtract, type Span } from './spans';
 
@@ -59,8 +59,6 @@ export class PersonTime {
    */
   private views: Array<{ view: View; from: number }> = [{ view: null, from: 0 }];
   private batch: Batch | null = null;
-  /** Stretches they left without a response whose reading isn't placed yet (see placeLeftover). */
-  private left: Span[] = [];
 
   constructor(
     private readonly deps: {
@@ -92,7 +90,7 @@ export class PersonTime {
     const away: Span | null = seen !== null && at - seen > IDLE_MS ? [seen, at] : null;
     const from = this.last;
     personTime.change(() => {
-      if (away) this.left.push([this.lastQueued(at), at]);
+      if (away) personTime.leave(this.lastQueued(at));
       else if (from !== null) this.count(from, at);
       this.placeLeftover();
     });
@@ -114,7 +112,6 @@ export class PersonTime {
   /** The app is closing: that's the last they do in it, and a reply under way won't end. */
   close(now: number): void {
     if (this.last !== null && now - this.last <= IDLE_MS) this.input(now);
-    this.placeLeftover();
     this.settle();
   }
 
@@ -230,7 +227,7 @@ export class PersonTime {
     const on = opts.rework || !m ? targets : targets.filter((t) => !this.doneSince(t, writtenAt(m)));
     if (!on.length) return false;
     return personTime.change(() => {
-      const spans = personTime.takeMessages([messageId]);
+      const spans = personTime.takeMessages([messageId]).map((r) => r.span);
       personTime.messagesWereAbout([messageId], on);
       if (!spans.length) return false;
       this.place(spans, on, null);
@@ -260,10 +257,12 @@ export class PersonTime {
     personTime.change(() => {
       if (targets.length) {
         personTime.messagesWereAbout(ids, targets);
-        return this.place(personTime.takeMessages(ids), targets, null);
+        const spans = personTime.takeMessages(ids).map((r) => r.span);
+        return this.place(spans, targets, null);
       }
-      for (const id of ids)
-        personTime.add(personTime.takeMessages([id]), { place: 'unplaced', messageId: id });
+      for (const messageId of ids)
+        for (const { span, ...readIn } of personTime.takeMessages([messageId]))
+          personTime.add([span], { place: 'unplaced', messageId, ...readIn });
     });
   }
 
@@ -286,13 +285,11 @@ export class PersonTime {
 
   /**
    * Time waiting for a response, up to `at`. What they spent up to writing a
-   * message that's still in the majordomo's queue is left for that message, and
-   * what they left without a response for placeLeftover.
+   * message that's still in the majordomo's queue is left for that message.
    */
-  private takeHeld(at: number): Array<ReadIn & { span: Span }> {
+  private takeHeld(at: number): Reading[] {
     this.placeLeftover();
-    const left = this.left.map(([, to]) => to).filter((to) => to <= at);
-    return this.deps.repos.personTime.takeHeld(Math.max(this.lastQueued(at), ...left), at);
+    return this.deps.repos.personTime.takeHeld(this.lastQueued(at), at);
   }
 
   /** When they wrote the last message up to `at` that's still in the majordomo's queue; 0 if none is. */
@@ -309,28 +306,25 @@ export class PersonTime {
    * still in the majordomo's queue, it waits for that: it may be the last.
    */
   private placeLeftover(): void {
-    const ready = this.left.filter(([, to]) => !this.lastQueued(to));
-    if (!ready.length) return;
-    this.left = this.left.filter((l) => !ready.includes(l));
-    this.deps.repos.personTime.change(() => {
-      for (const [from, to] of ready) this.placeLeftIn(from, to);
+    const { personTime } = this.deps.repos;
+    personTime.change(() => {
+      for (const reading of personTime.takeLeft(Math.min(...this.deps.queuedAt()))) this.placeLeft(reading);
     });
   }
 
-  private placeLeftIn(from: number, to: number): void {
+  private placeLeft({ span, ...readIn }: Reading): void {
     const { personTime } = this.deps.repos;
-    for (const { span, seenIn, client } of personTime.takeHeld(from, to)) {
-      const last = personTime.lastResponse(seenIn, span[1]);
-      if (last?.messageId && !last.on) {
-        const { messageId } = last;
-        // With the message's own time, which settle (or placing it) takes.
-        if (this.replying(messageId)) personTime.add([span], { place: 'held', messageId, seenIn, client });
-        else personTime.add([span], { place: 'unplaced', messageId });
-        continue;
-      }
-      const on = (last?.on ?? []).filter((t) => !('issueId' in t) || this.isOpen(t.issueId));
-      this.place([span], on.length ? on : [{ client: client ?? this.deps.clientOf(seenIn) }], null);
+    const { seenIn, client } = readIn;
+    const last = personTime.lastResponse(seenIn, span[1]);
+    if (last?.messageId && !last.on) {
+      const { messageId } = last;
+      // With the message's own time, which settle (or placing it) takes.
+      if (this.replying(messageId)) personTime.add([span], { place: 'held', messageId, ...readIn });
+      else personTime.add([span], { place: 'unplaced', messageId, ...readIn });
+      return;
     }
+    const on = (last?.on ?? []).filter((t) => !('issueId' in t) || this.isOpen(t.issueId));
+    this.place([span], on.length ? on : [{ client: client ?? this.deps.clientOf(seenIn) }], null);
   }
 
   /** Counts the time from `from` to `to` on what they had in front of them, but for UAT. */
@@ -351,6 +345,7 @@ export class PersonTime {
           messageId: null,
           seenIn: view,
           client: this.deps.clientOf(view),
+          left: false,
         });
     });
   }

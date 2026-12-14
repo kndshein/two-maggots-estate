@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentManager } from '../../src/core/agents/agent-manager';
 import { AGENT_NAMES } from '../../src/core/agents/names';
 import { fakeNameModel, madeUpName } from '../fakes/fake-names';
@@ -1032,6 +1032,32 @@ describe('AgentManager', () => {
     expect(saved.role).toBe(roleForBody(saved.body));
     expect(delivered).toEqual([]);
     await m.shutdown();
+  });
+
+  it("a session that can't start frees its turn once: the next message doesn't lose its own", async () => {
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    let fail!: (err: Error) => void;
+    const starts = vi.spyOn(engine, 'start');
+    starts.mockImplementationOnce(() => new Promise((_, reject) => (fail = reject)));
+    const first = m.send(lead.id, 'One.').catch((err: Error) => err.message);
+    await until(() => starts.mock.calls.length === 1);
+    starts.mockImplementationOnce(() => new Promise(() => {})); // The second's is slow.
+    await m.send(lead.id, 'Two.');
+    await m.send(lead.id, 'Three.');
+    fail(new Error('No luck.'));
+    expect(await first).toBe('No luck.');
+    await until(() => starts.mock.calls.length === 2);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(m.queued(lead.id).map((q) => q.text)).toEqual(['Three.']);
+    expect(m.unsavedSince()).toHaveLength(2);
   });
 
   it("doesn't strand held messages when the majordomo's session can't start", async () => {
