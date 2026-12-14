@@ -18,6 +18,7 @@ import {
   type AskedDecision,
   type ChatLinks,
   type ChatMessage,
+  type Hold,
   type IssueRef,
   type IssueTime,
   type LongRunningWork,
@@ -45,6 +46,10 @@ const cols = z.number().int().min(2).max(1000);
 const rows = z.number().int().min(2).max(500);
 
 export const schemas = {
+  /** Why the data folder is on hold; null when it's the app's own, as usual. */
+  'hold.status': z.object({}),
+  /** "Use this copy as my real data": restarts into it. */
+  'hold.use': z.object({}),
   'rooms.list': z.object({}),
   'rooms.create': z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('repo'), path, name: name.optional() }),
@@ -257,6 +262,8 @@ export interface EngineLogin extends EngineUsage {
 }
 
 export interface Outputs {
+  'hold.status': Hold | null;
+  'hold.use': void;
   'rooms.list': Room[];
   'agents.list': Agent[];
   'rooms.create': Room;

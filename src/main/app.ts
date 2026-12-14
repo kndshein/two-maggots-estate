@@ -26,14 +26,31 @@ import { SettingsService } from '../core/settings/settings-service';
 import { TerminalService, type SpawnPty, type TerminalEvents } from '../core/terminal/terminal-service';
 import { sharedScanner, systemProcesses, type ProcessScanner } from '../core/util/processes';
 import type { EngineLogin } from '../shared/ipc';
+import type { Hold } from '../shared/models';
 import { AVAILABLE_ENGINES } from '../shared/agent-events';
 import { engineCapKey } from '../shared/settings';
+import { checkFolder, type FolderFacts } from './data-folder';
 import { DB_FILE } from './legacy-data';
 import { Logins } from './logins';
 
 const CLOSED_MID_TASK = 'The app was closed before this task finished.';
 
+/** What only runs on the app's own data folder: there's none of it on hold. */
+export interface Live {
+  /** Checks sign-ins, then carries on what the last quit left. */
+  carryOn(): Promise<void>;
+  /** The computer is going to sleep. */
+  suspend(): void;
+  /** Records where everything was, so the next start carries on from it, and stops it. */
+  stop(): void;
+}
+
 export interface App {
+  /** The data folder, by its full real path. */
+  dataDir: string;
+  /** Why the folder is on hold: then `live` is null, and the database can't be written to. */
+  hold: Hold | null;
+  live: Live | null;
   repos: Repos;
   hub: EventHub;
   rooms: RoomRegistry;
@@ -51,8 +68,15 @@ export interface App {
   close(): Promise<void>;
 }
 
+/**
+ * Builds the app on a data folder. On one that isn't its own (data-folder.ts)
+ * it comes up on hold: services are there to read from, and goLive(), the only
+ * place anything is started, changed or stopped, isn't run.
+ */
 export function createApp(opts: {
   dataDir: string;
+  /** Default: not the installed app, so an unmarked folder that's been used is taken for a copy. */
+  folder?: FolderFacts;
   engines?: Partial<Record<EngineId, EngineInfo>>;
   /** Starts a pseudo-terminal (node-pty in the app). Without it, terminals can't open. */
   spawnPty?: SpawnPty;
@@ -77,9 +101,9 @@ export function createApp(opts: {
   mkdirSync(opts.dataDir, { recursive: true });
   const dataDir = realFolder(opts.dataDir);
   const repos = createRepos(openDatabase(join(dataDir, DB_FILE)));
-  // Tasks the majordomo handed out before a quit can't still be running.
-  // Only left running by a crash: a normal quit closes them.
-  repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK);
+  const hold = checkFolder(repos, dataDir, opts.folder ?? { installed: false, usual: dataDir });
+  // Behind the hold's other guards: whatever tried to change a copy would fail instead.
+  if (hold) repos.db.pragma('query_only = ON');
 
   const hub = new EventHub();
   const settings = new SettingsService({ store: repos.settings, hub });
@@ -87,10 +111,13 @@ export function createApp(opts: {
   // One scan shared by whoever asks at once (every session stopping at quit, say).
   const processes = sharedScanner(opts.processes ?? systemProcesses);
   const worktreesDir = join(dataDir, 'worktrees');
-  const engines: Partial<Record<EngineId, EngineInfo>> = opts.engines ?? {
-    claude: new ClaudeEngine({ processes }),
-    antigravity: new AntigravityEngine(),
-  };
+  // On hold there are none, so no session can start whatever asks for one.
+  const engines: Partial<Record<EngineId, EngineInfo>> = hold
+    ? {}
+    : (opts.engines ?? {
+        claude: new ClaudeEngine({ processes }),
+        antigravity: new AntigravityEngine(),
+      });
   const loginBoard = new Logins({
     engines,
     settings: repos.settings,
@@ -131,12 +158,6 @@ export function createApp(opts: {
         ...(effort === 'default' ? {} : { effort }),
       };
     },
-  });
-  // Nothing is live after a restart; agents resume their session on the next message.
-  agents.recover();
-  hub.subscribe((e) => {
-    if (e.type !== 'settings-changed') return;
-    for (const engine of AVAILABLE_ENGINES) if (e.key === engineCapKey(engine)) agents.capChanged(engine);
   });
 
   // The majordomo is always there, and it alone gets the app's tools.
@@ -232,18 +253,6 @@ export function createApp(opts: {
     // A helper's issue may be done or released, or the helper free now.
     lead.retireHelpers();
   }
-  hub.subscribe((e) => {
-    // A limit (or whether urgent work may bring in a helper), a room, an agent (archived, say), an engine's sign-in (checked after startup) or a terminal (its agent can't take work while open) changed.
-    if (
-      (e.type === 'settings-changed' && (e.key === 'rooms.issueLimit' || e.key === 'rooms.urgentHelpers')) ||
-      e.type === 'rooms-changed' ||
-      e.type === 'agents-changed' ||
-      e.type === 'login-changed' ||
-      e.type === 'terminals-changed'
-    )
-      roomsChanged();
-    if (e.type === 'settings-changed' && e.key === 'rooms.autoStartQueued') lead.autoStartChanged();
-  });
   agents.setWorkerHooks({
     session: (agent) => workerSession(devServers, agent, () => agents.roomOf(agent)),
     leftovers: report,
@@ -259,41 +268,100 @@ export function createApp(opts: {
     },
     ended: sweep,
   });
-  // Left by a crash, or by sessions that ended while the app was closed: stopped now, and said.
-  void devServers
-    .cleanUpAfterCrash()
-    .catch((err) => console.error('[estate] dev server cleanup failed', err))
-    .then(sweep);
   agents.setLeadTools(() => lead.tools());
   agents.setLeadBriefing(() => lead.briefing());
-  agents.ensureLead();
-  // Standby names are made on Claude's login: filled once it's ready, and at once whenever it becomes ready again.
-  let claudeReady = false;
-  hub.subscribe((e) => {
-    if (e.type !== 'login-changed') return;
-    const ready = loginBoard.get('claude')?.ok === true;
-    if (ready && !claudeReady) agents.warmNames();
-    claudeReady = ready;
-  });
-  // Queued work survives a restart: tell the majordomo about any that could start now.
-  roomsChanged();
-  void needsYou.watchLead({
-    rooms: () => rooms.list(),
-    spare: (id) => lead.spareIn(id),
-    hears: (id) => lead.hears(id),
-    settled: (d) => lead.decisionSettled(d),
-    working: (d) => lead.workingOn(d),
-    decisionsOn: (id) => lead.decisionsOn(id),
-    answered: (id, questions, answers) => lead.personAnswered(id, questions, answers),
-  });
 
-  // Older replies get the room their turn was about, once (ME-138), before rooms' latest messages are read.
-  // A failure leaves the stored data as it was (one transaction), and tries again next start.
-  try {
-    backfillRoomMessages(repos);
-  } catch (err) {
-    console.error('[estate] giving older replies their rooms failed', err);
+  /** Everything that starting the app runs, changes or stops, in order. */
+  function goLive(): Live {
+    // Tasks the majordomo handed out before a quit can't still be running.
+    // Only left running by a crash: a normal quit closes them.
+    repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK);
+    // Nothing is live after a restart; agents resume their session on the next message.
+    agents.recover();
+    hub.subscribe((e) => {
+      if (e.type !== 'settings-changed') return;
+      for (const engine of AVAILABLE_ENGINES) if (e.key === engineCapKey(engine)) agents.capChanged(engine);
+    });
+    needsYou.start();
+    time.start();
+    hub.subscribe((e) => {
+      // A limit (or whether urgent work may bring in a helper), a room, an agent (archived, say), an engine's sign-in (checked after startup) or a terminal (its agent can't take work while open) changed.
+      if (
+        (e.type === 'settings-changed' &&
+          (e.key === 'rooms.issueLimit' || e.key === 'rooms.urgentHelpers')) ||
+        e.type === 'rooms-changed' ||
+        e.type === 'agents-changed' ||
+        e.type === 'login-changed' ||
+        e.type === 'terminals-changed'
+      )
+        roomsChanged();
+      if (e.type === 'settings-changed' && e.key === 'rooms.autoStartQueued') lead.autoStartChanged();
+    });
+    // Left by a crash, or by sessions that ended while the app was closed: stopped now, and said.
+    void devServers
+      .cleanUpAfterCrash()
+      .catch((err) => console.error('[estate] dev server cleanup failed', err))
+      .then(sweep);
+    agents.ensureLead();
+    // Standby names are made on Claude's login: filled once it's ready, and at once whenever it becomes ready again.
+    let claudeReady = false;
+    hub.subscribe((e) => {
+      if (e.type !== 'login-changed') return;
+      const ready = loginBoard.get('claude')?.ok === true;
+      if (ready && !claudeReady) agents.warmNames();
+      claudeReady = ready;
+    });
+    // Queued work survives a restart: tell the majordomo about any that could start now.
+    roomsChanged();
+    void needsYou.watchLead({
+      rooms: () => rooms.list(),
+      spare: (id) => lead.spareIn(id),
+      hears: (id) => lead.hears(id),
+      settled: (d) => lead.decisionSettled(d),
+      working: (d) => lead.workingOn(d),
+      decisionsOn: (id) => lead.decisionsOn(id),
+      answered: (id, questions, answers) => lead.personAnswered(id, questions, answers),
+    });
+    // Older replies get the room their turn was about, once (ME-138).
+    // A failure leaves the stored data as it was (one transaction), and tries again next start.
+    try {
+      backfillRoomMessages(repos);
+    } catch (err) {
+      console.error('[estate] giving older replies their rooms failed', err);
+    }
+
+    return {
+      async carryOn() {
+        try {
+          await loginBoard.refreshAll();
+        } catch (err) {
+          console.error('[estate] login check failed', err);
+        }
+        // Once logins are known the majordomo can start: hand it what didn't reach it before the last quit.
+        lead.resendLost();
+        // Once sign-ins and limits are known: a task paused before the quit carries on now, or when due.
+        lead.start();
+        time.resendUnsent();
+      },
+      suspend: () => time.suspend(),
+      stop() {
+        // First, so a turn ending from here on carries no paused task on: they stay
+        // paused and carry on after the next start (resumePaused).
+        lead.stop();
+        // With their real end time, so the time worked is logged on the next start.
+        repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK);
+        // Before the sessions stop: agents at work count up to now.
+        time.close();
+        terminals.closeAll();
+        // First, and at once: a server left running would hold its port and lock its worktree.
+        devServers.stopAll();
+        needsYou.close();
+      },
+    };
   }
+  // Before rooms' latest messages are read (RoomMessages), as it may change them.
+  const live = hold ? null : goLive();
+
   const roomMessages = new RoomMessages({
     repos,
     hub,
@@ -316,7 +384,8 @@ export function createApp(opts: {
 
   let linearSecret: string | null = null;
   const linear = new LinearService({
-    secrets: opts.linearSecrets ?? {
+    // A copy's sign-in is the original's, so on hold it isn't used.
+    secrets: (!hold && opts.linearSecrets) || {
       read: () => linearSecret,
       write: (v) => {
         linearSecret = v;
@@ -336,6 +405,9 @@ export function createApp(opts: {
   });
 
   return {
+    dataDir,
+    hold,
+    live,
     repos,
     hub,
     rooms,
@@ -351,20 +423,10 @@ export function createApp(opts: {
     logins: () => loginBoard.list(),
     refreshLogins: () => loginBoard.refreshAll(),
     async close() {
-      // First, so a turn ending from here on carries no paused task on: they stay
-      // paused and carry on after the next start (resumePaused).
-      lead.stop();
-      // With their real end time, so the time worked is logged on the next start.
-      repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK);
-      // Before the sessions stop: agents at work count up to now.
-      time.close();
-      terminals.closeAll();
-      // First, and at once: a server left running would hold its port and lock its worktree.
-      devServers.stopAll();
-      needsYou.close();
+      live?.stop();
       roomMessages.close();
       await linear.close();
-      await agents.shutdown();
+      if (live) await agents.shutdown();
       repos.db.close();
     },
   };

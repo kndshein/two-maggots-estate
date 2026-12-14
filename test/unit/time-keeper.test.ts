@@ -22,6 +22,13 @@ import {
 import { FAKE_PROMPTS, FAKE_REVIEWER, FAKE_SERVER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
+/** Made and started, as on the app's own data folder (app.ts). */
+function startTime(deps: ConstructorParameters<typeof TimeKeeper>[0]): TimeKeeper {
+  const made = new TimeKeeper(deps);
+  made.start();
+  return made;
+}
+
 const MIN = 60_000;
 const ISSUE: IssueRef = { id: 'GRN-42', title: 'Build header', url: 'https://linear.app/x/issue/GRN-42' };
 const OTHER: IssueRef = { id: 'GRN-43', title: 'Footer', url: 'https://linear.app/x/issue/GRN-43' };
@@ -107,7 +114,7 @@ describe('time kept per issue', () => {
       turnEnd.push(listener);
       onTurnEnd(listener);
     };
-    time = new TimeKeeper({ repos, agents, hub, now: clock });
+    time = startTime({ repos, agents, hub, now: clock });
   });
 
   afterEach(async () => {
@@ -658,7 +665,7 @@ describe('time kept per issue', () => {
 
   it('says when an issue is done, so its agents can be tidied away', async () => {
     const done: string[] = [];
-    const t2 = new TimeKeeper({ repos, agents, hub, now: () => now, onDone: (i) => done.push(i.id) });
+    const t2 = startTime({ repos, agents, hub, now: () => now, onDone: (i) => done.push(i.id) });
     task(pip, ISSUE);
     status(pip, 'thinking');
     tick(5 * MIN);
@@ -1199,7 +1206,7 @@ describe('time kept per issue', () => {
         time.close(); // As the app does, before the queue is dropped.
         agents.unqueue(majordomo.id, agents.queued(majordomo.id)[0]!.id);
         await queued;
-        time = new TimeKeeper({ repos, agents, hub, now: clock });
+        time = startTime({ repos, agents, hub, now: clock });
         respond(OTHER, null, 'needs-you');
         expect([person(ISSUE.id), person(OTHER.id), held()]).toEqual([6, 1, 0]);
         await agents.interrupt(majordomo.id);
@@ -1269,7 +1276,7 @@ describe('time kept per issue', () => {
         time.about(ISSUE);
         say('GRN-42: go ahead'); // Straight away.
         const crashed = time;
-        time = new TimeKeeper({ repos, agents, hub, now: clock });
+        time = startTime({ repos, agents, hub, now: clock });
         crashed.close();
         use(5);
         leave();
@@ -1320,7 +1327,7 @@ describe('time kept per issue', () => {
         let client: string | null = 'Moonbeam Pickles';
         time.close();
         const start = () =>
-          new TimeKeeper({
+          startTime({
             repos,
             agents,
             hub,
@@ -1346,7 +1353,7 @@ describe('time kept per issue', () => {
         respond(ISSUE, null, 'needs-you');
         use(5, null, 'needs-you');
         time.close();
-        time = new TimeKeeper({ repos, agents, hub, now: clock });
+        time = startTime({ repos, agents, hub, now: clock });
         time.setViewing(majordomo.id, true);
         leave();
         expect([person(), business()]).toEqual([6, 0]);
@@ -1395,7 +1402,7 @@ describe('time kept per issue', () => {
       say('GRN-42 again');
       use(2);
       // The app dies without closing.
-      const again = new TimeKeeper({ repos, agents, hub, now: () => now });
+      const again = startTime({ repos, agents, hub, now: () => now });
       expect(person()).toBe(5);
       expect(again.own()).toMatchObject({ unplaced: [], heldMs: 2 * MIN });
       again.close();
@@ -1428,7 +1435,7 @@ describe('time kept per issue', () => {
         await until(() => repos.personTime.entries()[0]?.sentAt !== null);
         // Once a day, however often they come back, or the app restarts.
         use(20, null, 'settings');
-        const again = new TimeKeeper({ repos, agents, hub, now: () => now });
+        const again = startTime({ repos, agents, hub, now: () => now });
         again.setViewing(null, true, 'time');
         again.personActive();
         again.close();
@@ -1578,7 +1585,7 @@ describe('time kept per issue', () => {
       tick((40 * SAVE_EVERY_MS) / 60); // Part of a minute more, never saved.
       // The app dies without closing; it starts again an hour later.
       tick(60 * MIN);
-      const again = new TimeKeeper({ repos, agents, hub, now: () => now });
+      const again = startTime({ repos, agents, hub, now: () => now });
       expect(again.uat()).toBeNull();
       expect(again.list().find((x) => x.issue.id === ISSUE.id)).toMatchObject({
         trackedMs: 7 * MIN,
@@ -1594,7 +1601,7 @@ describe('time kept per issue', () => {
       time.close();
       expect(repos.issueTime.uatTimer()).toBeNull();
       expect(repos.issueTime.open(ISSUE.id).uatSpans).toEqual([[now - 4.5 * MIN, now]]);
-      time = new TimeKeeper({ repos, agents, hub, now: () => now }); // For afterEach.
+      time = startTime({ repos, agents, hub, now: () => now }); // For afterEach.
     });
 
     it('on a done issue, starts its rework; marking the issue done stops it and logs its time', async () => {
@@ -1913,11 +1920,11 @@ describe('time kept per issue', () => {
       back(20 * MIN);
       expect(time.aways().map((a) => a.id)[0]).toBe(first.id); // Oldest first.
       time.close();
-      time = new TimeKeeper({ repos, agents, hub, now: () => now });
+      time = startTime({ repos, agents, hub, now: () => now });
       expect(time.aways()).toHaveLength(2);
       time.dismissAway(first.id);
       time.close();
-      time = new TimeKeeper({ repos, agents, hub, now: () => now });
+      time = startTime({ repos, agents, hub, now: () => now });
       expect(time.aways()).toHaveLength(1);
       expect(time.aways()[0]?.id).not.toBe(first.id);
     });

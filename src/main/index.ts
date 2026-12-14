@@ -1,9 +1,11 @@
-import { app, BrowserWindow, powerMonitor, shell } from 'electron';
+import { app, BrowserWindow, dialog, powerMonitor, shell } from 'electron';
 import path from 'node:path';
 import started from 'electron-squirrel-startup';
 import { spawnPty } from './pty';
 import { EVENT_CHANNEL, PTY_CHANNEL_PREFIX } from '../shared/channels';
 import { createApp, type App } from './app';
+import { chooseFolder, type FolderChoice } from './data-folder';
+import { fillSample } from './sample-data';
 import { registerIpc } from './ipc';
 import { showNotice } from './notifier';
 import { carryOverLegacyData, LEGACY_DIR_NAME } from './legacy-data';
@@ -14,9 +16,16 @@ import { externalLink } from '../shared/links';
 
 app.setAppUserModelId(appUserModelId(app.isPackaged));
 
-// Tests and trial runs can point the app at a throwaway data folder. Set it
-// first: the single-instance lock below is per data folder.
-if (process.env.ESTATE_USER_DATA) app.setPath('userData', process.env.ESTATE_USER_DATA);
+// Electron's own choice, so the installed app's usual folder.
+const usual = app.getPath('userData');
+const choice = chooseFolder({
+  installed: app.isPackaged,
+  usual,
+  appData: app.getPath('appData'),
+  env: process.env,
+});
+// Set first: the single-instance lock below is per data folder.
+if (!('refused' in choice)) app.setPath('userData', choice.folder);
 
 // Run only as the one copy for this data folder, and not when Squirrel starts
 // the app just to make or remove shortcuts (install, update, uninstall).
@@ -24,9 +33,16 @@ if (process.env.ESTATE_USER_DATA) app.setPath('userData', process.env.ESTATE_USE
 // Menu, or a clicked notification) hands over to the running copy instead.
 let core: App | undefined;
 
-const shouldRun = !started && app.requestSingleInstanceLock();
-if (shouldRun) run();
+if ('refused' in choice) refuse(choice.refused);
+else if (!started && app.requestSingleInstanceLock()) run(choice);
 else app.quit();
+
+/** Says why it won't open, and ends without touching any data. */
+function refuse(why: string): void {
+  console.error('[estate]', why);
+  dialog.showErrorBox('Two Maggots Estate can’t open this data folder', why);
+  app.exit(1);
+}
 
 /** Flexoki's page colours (styles.css): what shows before the page paints, or while it resizes. */
 const pageColour = (dark: boolean) => (dark ? '#100f0f' : '#f2f0e5');
@@ -75,11 +91,16 @@ function createWindow(dark: boolean): BrowserWindow {
   return win;
 }
 
-function run(): void {
-  // Bring the database over from the app's old name, once.
-  if (!process.env.ESTATE_USER_DATA) {
-    carryOverLegacyData(path.join(app.getPath('appData'), LEGACY_DIR_NAME), app.getPath('userData'));
+function run({ folder, sample, legacy }: Extract<FolderChoice, { folder: string }>): void {
+  if (sample) {
+    try {
+      fillSample(folder);
+    } catch (err) {
+      return refuse(err instanceof Error ? err.message : String(err));
+    }
   }
+  // Bring the database over from the app's old name, once.
+  if (legacy) carryOverLegacyData(path.join(app.getPath('appData'), LEGACY_DIR_NAME), folder);
 
   // Launched again: come forward, and show what's waiting, if anything.
   app.on('second-instance', () => {
@@ -93,8 +114,9 @@ function run(): void {
 
   app.whenReady().then(() => {
     core = createApp({
-      dataDir: app.getPath('userData'),
-      linearSecrets: linearSecrets(app.getPath('userData')),
+      dataDir: folder,
+      folder: { installed: app.isPackaged, usual },
+      linearSecrets: linearSecrets(folder),
       openBrowser: (url) => shell.openExternal(url),
       // Only an unpackaged dev build may be pointed at a fake Linear: a packaged one always uses the real one.
       linearUrl: app.isPackaged ? undefined : process.env.ESTATE_LINEAR_MCP_URL,
@@ -106,7 +128,7 @@ function run(): void {
     });
     registerIpc(core);
     // Sleep isn't testing: a UAT timer stops (the save ticks stopping would catch it later too).
-    powerMonitor.on('suspend', () => core?.time.suspend());
+    powerMonitor.on('suspend', () => core?.live?.suspend());
     core.hub.subscribe((event) => {
       for (const win of BrowserWindow.getAllWindows()) {
         win.webContents.send(EVENT_CHANNEL, event);
@@ -115,16 +137,8 @@ function run(): void {
           win.setBackgroundColor(pageColour(event.settings['appearance.dark']));
       }
     });
-    // Once logins are known the majordomo can start: hand it what didn't reach it before the last quit.
-    void core
-      .refreshLogins()
-      .catch((err) => console.error('[estate] login check failed', err))
-      .then(() => {
-        core?.lead.resendLost();
-        // Once sign-ins and limits are known: a task paused before the quit carries on now, or when due.
-        core?.lead.start();
-        core?.time.resendUnsent();
-      })
+    void core.live
+      ?.carryOn()
       .catch((err) => console.error('[estate] could not resend to the majordomo', err));
 
     const dark = () => core?.settings.get('appearance.dark') ?? false;

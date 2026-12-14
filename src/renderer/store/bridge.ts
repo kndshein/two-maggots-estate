@@ -95,6 +95,8 @@ let timeChanged = false;
 export function connect(): () => void {
   timeChanged = false;
   const off = estate.onEvent(handleEvent);
+  // On its own, so the bar that says so shows whatever the rest does. It never changes while the app runs.
+  void attempt(async () => useAppState.getState().setHold(await estate.invoke('hold.status', {})));
   void attempt(async () => {
     const [
       rooms,

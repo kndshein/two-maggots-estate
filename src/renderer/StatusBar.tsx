@@ -13,6 +13,7 @@ export function StatusBar() {
   const logins = useAppState((s) => s.logins);
   const setLogins = useAppState((s) => s.setLogins);
   const updateReady = useAppState((s) => s.update?.state === 'ready');
+  const hold = useAppState((s) => s.hold);
   const [checking, setChecking] = useState(false);
   const { restarting, restart } = useRestartToUpdate();
   // Main leaves out limits that had already reset when it sent them; this
@@ -36,7 +37,7 @@ export function StatusBar() {
 
   return (
     <footer className="statusbar">
-      {logins.length === 0 && <span className="login">Checking…</span>}
+      {!hold && logins.length === 0 && <span className="login">Checking…</span>}
       {logins.map((l) => (
         <span
           key={l.engine}
@@ -50,16 +51,18 @@ export function StatusBar() {
         </span>
       ))}
       {/* aria-disabled, not disabled: a disabled button drops keyboard focus, and its new label wouldn't be read. */}
-      <button
-        className="icon recheck"
-        title={checking ? 'Checking…' : 'Recheck'}
-        aria-label={checking ? 'Checking sign-in and usage…' : 'Recheck sign-in and usage'}
-        aria-busy={checking}
-        aria-disabled={checking}
-        onClick={() => void refresh()}
-      >
-        <Icon name="refresh" />
-      </button>
+      {!hold && (
+        <button
+          className="icon recheck"
+          title={checking ? 'Checking…' : 'Recheck'}
+          aria-label={checking ? 'Checking sign-in and usage…' : 'Recheck sign-in and usage'}
+          aria-busy={checking}
+          aria-disabled={checking}
+          onClick={() => void refresh()}
+        >
+          <Icon name="refresh" />
+        </button>
+      )}
       <UatEntry />
       {updateReady && (
         <button

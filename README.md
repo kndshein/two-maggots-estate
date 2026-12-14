@@ -78,13 +78,24 @@ Download `TwoMaggotsEstateSetup.exe` from the [latest release](https://github.co
 15. **Settings** (the ⚙ next to **+ Room**, or **Ctrl+,**) holds each engine's cap (1–20), the limit on issues in flight per room (1–20 for every room, and each room's own: blank for the default, 0 for none), whether queued work starts automatically, the permission mode new agents start in (the ones you add and the ones the Majordomo adds), the Majordomo's model (Default, Opus, Fable, Sonnet or Haiku, each the family's latest) and effort (Default or Low to Max; it applies from its next reply, without a new session), and do-not-disturb hours. Changes save as you make them: raising a cap starts queued turns straight away, and lowering it doesn't stop work under way.
 16. Edits and new files in tool cards show as a diff with syntax colours.
 
-App data (one SQLite file) lives in `%APPDATA%\Two Maggots Estate`. Set `ESTATE_USER_DATA` to use a different folder.
+## Your data
+
+App data (one SQLite file, and the agents' worktrees) lives in `%APPDATA%\Two Maggots Estate`. Set `ESTATE_USER_DATA` to use a different folder.
+
+The data says which folder it belongs to. If the app opens it from any other folder, it's a copy, and comes up **on hold**: you can read everything, but no agent, queued work, dev server or timer runs, and nothing in it changes (the app only brings an older version's file up to its own format, so look at a copy of a backup, not the backup itself). A bar above the status bar says so. Otherwise the copy would carry on the original's agents and stop its dev servers.
+
+- **Moving to another folder or PC:** the moved data opens on hold. Close the app on the original for good, then click **Use this copy as my real data** in the bar and confirm. The app restarts with everything running. Agents' worktrees are stored by full path, so ones in repo rooms still point at the original folder.
+- **Already using `ESTATE_USER_DATA` with 0.24.0 or older:** the first start after updating can't tell your folder from a copy, so it opens on hold once. The same button gets you out.
+- **Putting back a backup:** put back in the same folder, it opens as usual, without asking. Close the app first.
+- **If your real data ever comes up on hold:** nothing is lost. The same button gets you out.
+
+A folder is told apart only by its path, so a copy put at the same path on another PC opens as usual there.
 
 ## Scripts
 
 | Script                               | Does                                                                                                                        |
 | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `npm start`                          | Runs the app with hot reload                                                                                                |
+| `npm start`                          | Runs a dev build with hot reload, on its own data (see Development)                                                         |
 | `npm test`                           | Unit tests, including the adapter contract suite against fakes                                                              |
 | `npm run test:live`                  | Contract suite against the real `claude` and `agy`. Uses a little of your plans (`ESTATE_LIVE_ENGINES=antigravity` for one) |
 | `npm run check:native`               | Loads better-sqlite3 and node-pty inside Electron                                                                           |
@@ -109,6 +120,16 @@ App data (one SQLite file) lives in `%APPDATA%\Two Maggots Estate`. Set `ESTATE_
 ## Development
 
 The code is at [github.com/kndshein/two-maggots-estate](https://github.com/kndshein/two-maggots-estate). CI (GitHub Actions) runs on Windows and Ubuntu: it installs, checks the native modules load in Electron, then runs the typecheck, lint and tests, and packages the app. It runs on every pull request (when it's opened and on each push to it) and when a change lands on `main`. Changes that only touch Markdown or `docs/` don't run it.
+
+### Dev builds and data
+
+A dev build (`npm start`) never uses your real data:
+
+- It keeps its own in `%APPDATA%\Two Maggots Estate Dev`, and runs agents from there like the installed app does.
+- `ESTATE_USER_DATA` points it at another folder. It won't open the installed app's, however the path is written. Any other folder with data that isn't marked as its own opens on hold, and only the installed app can take it off.
+- `ESTATE_SAMPLE=1` opens it on made-up rooms, agents, chats, cards and time, to look at a page with something on it. They're made afresh at each start in `%APPDATA%\Two Maggots Estate Sample` (or the folder `ESTATE_USER_DATA` names, unless other data is in it), and are on hold, so nothing runs. In PowerShell: `$env:ESTATE_SAMPLE = '1'; npm start`.
+
+Only one copy runs per data folder, so a second dev build needs its own `ESTATE_USER_DATA`.
 
 ## Known issues
 

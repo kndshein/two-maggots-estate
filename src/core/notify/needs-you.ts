@@ -148,7 +148,7 @@ export class NeedsYouService {
   private doneUpTo = new Map<string, number>();
   /** When each agent last failed, to tell one error that arrives twice from the next. */
   private erredAt = new Map<string, number>();
-  private readonly linksAtStart: number;
+  private linksAtStart: number;
   /**
    * Decisions that opened in hand, as the person had written to the agent whose
    * question it is, perhaps without seeing it: they're notified once it waits on them.
@@ -160,7 +160,7 @@ export class NeedsYouService {
   private lead: LeadWatch | undefined;
   /** Closed (the app is quitting): what agents do as they stop isn't kept. */
   private closed = false;
-  private readonly unsubscribe: () => void;
+  private unsubscribe: (() => void) | undefined;
   /** Per room, the latest crew review: an earlier one still checking worktrees gives way to it. */
   private crewReviews = new Map<string, number>();
   /** Rooms whose crew review may open an offer: kept until a review gets to the end. */
@@ -170,6 +170,7 @@ export class NeedsYouService {
   /** Each room's own limit, to tell when one changes. */
   private roomLimits = new Map<string, number | null>();
 
+  /** Reads only: nothing is changed, watched or timed until start(). */
   constructor(
     private readonly deps: {
       repos: Repos;
@@ -181,15 +182,8 @@ export class NeedsYouService {
       now?: () => Date;
     },
   ) {
-    // Nothing is live after a restart: what a tool prompt asked to do can't be allowed any more.
-    const open = deps.repos.needsYou.open();
-    deps.repos.needsYou.resolve(
-      open.filter((i) => i.kind === 'permission' && !isAgentQuestions(i)).map((i) => i.id),
-    );
-    for (const i of open) this.keepQuestion(i);
-    this.convertPlans();
     this.linksAtStart = deps.repos.links.lastSeq();
-    this.unsubscribe = deps.hub.subscribe((e) => this.handle(e));
+    // Here, not in start(): what listens for a turn's end hears it in the order the services are made.
     deps.agents.onTurnEnd((agentId) => {
       if (this.closed) return;
       // A reply that ended without a turn_end event (its session crashed or stopped):
@@ -201,6 +195,20 @@ export class NeedsYouService {
       // and that reviews it again.
       this.reviewCrewOf(agentId, true);
     });
+  }
+
+  /** Tidies what the last run left, then keeps the list up to date. Not on a folder on hold (app.ts). */
+  start(): void {
+    const { repos, hub } = this.deps;
+    // Nothing is live after a restart: what a tool prompt asked to do can't be allowed any more.
+    const open = repos.needsYou.open();
+    repos.needsYou.resolve(
+      open.filter((i) => i.kind === 'permission' && !isAgentQuestions(i)).map((i) => i.id),
+    );
+    for (const i of open) this.keepQuestion(i);
+    this.convertPlans();
+    this.linksAtStart = repos.links.lastSeq();
+    this.unsubscribe = hub.subscribe((e) => this.handle(e));
     this.timer = setInterval(() => this.flushHeld(), 60_000);
     this.timer.unref?.();
   }
@@ -466,7 +474,7 @@ export class NeedsYouService {
     this.closed = true;
     // Cut off by the quit, as by a crash: what its reply was to ask still waits on the person.
     for (const agentId of [...this.coming.keys()]) this.endTurn(agentId);
-    this.unsubscribe();
+    this.unsubscribe?.();
     if (this.timer) clearInterval(this.timer);
   }
 

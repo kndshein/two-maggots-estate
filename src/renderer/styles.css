@@ -754,7 +754,7 @@ code {
   border-radius: 4px;
 }
 
-/* Time away (ME-152): the bar above the status bar, and the Time page's list */
+/* Time away (ME-152): the bar above the status bar (the on-hold one's too), and the Time page's list */
 
 .away-bar {
   grid-column: 1 / -1;
@@ -778,6 +778,21 @@ code {
 .away-more {
   font-size: var(--text-2);
   white-space: nowrap;
+}
+
+.hold-bar {
+  align-items: center;
+}
+
+.hold-bar p {
+  flex: 1;
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.hold-bar > .btn {
+  flex: none;
 }
 
 .away-list {
@@ -948,6 +963,12 @@ code {
 
 .dialog .hint {
   margin: -4px 0 0;
+}
+
+/* Drawn up to the line that introduces it, past the dialog's gap. */
+.dialog > ul {
+  margin: -6px 0 0;
+  padding-left: 1.4em;
 }
 
 .segmented {
@@ -2853,7 +2874,7 @@ code.branch {
 
 .app {
   grid-template-columns: 260px 1fr;
-  /* The page, the time-away bar (when there's one), the status bar. */
+  /* The page, the time-away bar or the on-hold one (when there's one), the status bar. */
   grid-template-rows: 1fr auto auto;
   transition: grid-template-columns 0.2s ease;
 }
