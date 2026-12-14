@@ -1543,7 +1543,8 @@ export class LeadService {
    * theirs it was handed out from replies to, or with none, for the issue its
    * agent is on. Their latest message isn't what it was handed out from when a
    * report came in since: then only that issue counts, as a card back too soon
-   * is better than one hidden by work that isn't for it.
+   * is better than one hidden by work that isn't for it. A decision on no issue
+   * or plan has only that message to go by, even for work that names an issue.
    */
   workingOn(d: Decision & { id: string }): boolean {
     const { agents, delegations, links, messages } = this.deps.repos;
