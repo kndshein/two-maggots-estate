@@ -459,7 +459,8 @@ export class LeadService {
   /**
    * Workers with no task open whose last turn left work running in the
    * background: the majordomo hears what they said once that ends, from the turn
-   * they start about it, or if they start none, when the timer runs out.
+   * they start about it, or if they start none, when the timer runs out, or before their
+   * next task (passOwed) or on the next start (passOwedBefore).
    */
   private owing = new Map<string, NodeJS.Timeout | undefined>();
   /**
@@ -1181,7 +1182,7 @@ export class LeadService {
       {
         name: 'decided',
         description:
-          "Closes decisions (list_decisions) the person has made, in chat or from Needs-you. Never from your own judgment. However the person answers is up to them: work out which open decisions their words settle. One message may settle several (across rooms), part of one, or none: close only those it settles, all with one call if one quote settles them, and leave the rest open. quote: the person's own words, word for word, from one message they wrote you (or one ask_papa answer, after the reply that asked it ended, or one they wrote to the agent on the decision's issue, as its message to you quotes it, after the agent asked) that make the decision (not the app's note of which decision an answer is to). An answer from a Needs-you card answers that card's decision only: it can't close another. approves: the later steps of each decision's issue the person approved ahead with these words (like \"merge it when CI passes\"), each named in the quote or the decision's question; each decision needs an issue in flight (tell_papa's issueId). list_rooms shows them until the issue is done or released: go ahead with those steps without asking again.",
+          "Closes decisions (list_decisions) the person has made, in chat or from Needs-you. Never from your own judgment. However the person answers is up to them: work out which open decisions their words settle. One message may settle several (across rooms), part of one, or none: close only those it settles, all with one call if one quote settles them, and leave the rest open. quote: the person's own words, word for word, from one message they wrote you (or one ask_papa answer) after the reply that asked it ended, or one they wrote to the agent on the decision's issue after it asked (as its message to you quotes it), that make the decision (not the app's note of which decision an answer is to). An answer from a Needs-you card answers that card's decision only: it can't close another. approves: the later steps of each decision's issue the person approved ahead with these words (like \"merge it when CI passes\"), each named in the quote or the decision's question; each decision needs an issue in flight (tell_papa's issueId). list_rooms shows them until the issue is done or released: go ahead with those steps without asking again.",
         input: {
           decisionIds: z.array(z.string().min(1).max(100)).min(1).max(20),
           quote: z.string().min(1).max(2_000).describe("The person's words that decide them, word for word."),
