@@ -941,6 +941,33 @@ describe('AgentManager', () => {
     await m.shutdown();
   });
 
+  it("a queued message counts as on its way until it's in the chat, with no gap as its reply starts", async () => {
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    await m.send(lead.id, PROMPTS.long);
+    await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+    await m.send(lead.id, 'Next.');
+    const { queuedAt } = m.queued(lead.id)[0]!;
+    let released: number[] | undefined;
+    let saved: number[] | undefined;
+    hub.subscribe((e) => {
+      if (e.type === 'queue-changed') queueMicrotask(() => (released ??= m.unsavedSince()));
+      if (e.type === 'message' && e.message.body.type === 'user') saved = m.unsavedSince();
+    });
+    expect(m.unsavedSince()).toEqual([queuedAt]);
+    await m.interrupt(lead.id);
+    await until(() => saved !== undefined);
+    expect([released, saved]).toEqual([[queuedAt], []]);
+    await m.shutdown();
+  });
+
   it("keeps the person's queued words in the chat if the app closes first", async () => {
     const m = new AgentManager({
       repos,

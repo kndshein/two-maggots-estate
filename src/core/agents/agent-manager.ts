@@ -295,6 +295,8 @@ export class AgentManager {
     resolve: () => void;
     reject: (err: Error) => void;
   }> = [];
+  /** The person's message that has left `held` and isn't in the transcript yet. */
+  private releasing: { opts: SendOptions; queuedAt: number } | null = null;
   /** Agents whose session is open in the terminal: chat can't drive it meanwhile. */
   private inTerminal = new Set<string>();
   /** Branches being switched to, to the agent switching: held from the check until the switch is saved. */
@@ -1174,6 +1176,13 @@ export class AgentManager {
     }));
   }
 
+  /** When the person wrote each message that waited in the majordomo's queue and isn't in the chat yet. */
+  unsavedSince(): number[] {
+    return [...this.held.filter((h) => !h.opts.from), ...(this.releasing ? [this.releasing] : [])].map(
+      (h) => h.queuedAt,
+    );
+  }
+
   /** Takes one of the person's queued messages back (to edit it, say). Returns its text. */
   unqueue(agentId: string, id: string): string {
     if (this.deps.repos.agents.get(agentId)?.role !== 'lead')
@@ -1228,6 +1237,11 @@ export class AgentManager {
       ...(opts.queuedAt ? { queuedAt: opts.queuedAt } : {}),
       ...(!opts.from && opts.answering ? { answering: opts.answering } : {}),
     });
+    const save = () =>
+      messages.map((m) => {
+        if (this.releasing?.opts === m.opts) this.releasing = null;
+        return this.addMessage(agentId, userMsg(m));
+      });
     const texts = messages.map((m) => (m.opts.preface ? `${m.opts.preface}\n\n${m.text}` : m.text));
     if (this.inTerminal.has(agentId)) {
       throw new Error(`${agent.name} is open in the terminal. Close the terminal to chat here again.`);
@@ -1235,7 +1249,7 @@ export class AgentManager {
     const queued = this.queue.find((q) => q.agentId === agentId);
     if (queued) {
       queued.texts.push(...texts);
-      for (const m of messages) this.addMessage(agentId, userMsg(m));
+      save();
       return;
     }
     if (
@@ -1244,7 +1258,7 @@ export class AgentManager {
       this.runningCount(agent.engine) >= this.cap(agent.engine)
     ) {
       this.queue.push({ agentId, texts });
-      for (const m of messages) this.addMessage(agentId, userMsg(m));
+      save();
       this.setStatus(agentId, 'queued');
       return;
     }
@@ -1260,7 +1274,7 @@ export class AgentManager {
     }
     if (agent.role === 'lead' && !steering) await this.applyLeadConfig(agentId, session);
     // Saved first, so the chat shows it at once (and before anything said back).
-    const saved = messages.map((m) => this.addMessage(agentId, userMsg(m)));
+    const saved = save();
     try {
       await session.send(texts.join(TOGETHER));
     } catch (thrown) {
@@ -1666,9 +1680,11 @@ export class AgentManager {
       text: h.text,
       opts: h.opts.from ? h.opts : { ...h.opts, queuedAt: h.queuedAt },
     }));
+    if (fromPerson) this.releasing = { opts: messages[0]!.opts, queuedAt: first.queuedAt };
     this.deliver(agent, messages).then(
       () => batch.forEach((h) => h.resolve()),
       (err: Error) => {
+        if (this.releasing?.opts === messages[0]!.opts) this.releasing = null;
         // Unless it was saved before it failed: then deliver made that its note.
         if (fromPerson && !(err as { kept?: boolean }).kept)
           this.unsent(agentId, first, `couldn't send it: ${err.message}`);

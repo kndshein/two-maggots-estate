@@ -113,11 +113,7 @@ export class TimeKeeper {
         const t = deps.repos.issueTime.uatTimer();
         return t ? this.liveUat(t.issueId, this.now()) : [];
       },
-      queuedAt: () => {
-        const lead = deps.agents.lead();
-        const queued = lead ? deps.agents.queued(lead.id) : [];
-        return queued.filter((q) => !q.from).map((q) => q.queuedAt);
-      },
+      queuedAt: () => deps.agents.unsavedSince(),
       clientOf: (view) => {
         const [kind, id] = view?.split(':') ?? [];
         const roomId = kind === 'agent' ? deps.agents.get(id!)?.roomId : kind === 'room' ? id : null;

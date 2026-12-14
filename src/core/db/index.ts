@@ -1499,11 +1499,13 @@ export class PersonTimeRepo {
     });
   }
 
-  /** The message never went: the time it claimed is claimed by nothing again, and it was no response. */
+  /** The message never went: its time not on anything yet is claimed by nothing again, and it was no response. */
   unsent(messageId: string): void {
     this.change(() => {
       this.db
-        .prepare("UPDATE person_time SET message_id = NULL WHERE place = 'held' AND message_id = ?")
+        .prepare(
+          "UPDATE person_time SET place = 'held', message_id = NULL, asked_in = NULL WHERE place IN ('held', 'unplaced') AND message_id = ?",
+        )
         .run(messageId);
       this.db.prepare('DELETE FROM person_responses WHERE message_id = ?').run(messageId);
     });
@@ -1511,7 +1513,6 @@ export class PersonTimeRepo {
 
   /** The person responded, with this in front of them: about these, or with a message that will tell. */
   responded(givenIn: View, at: number, what: { on: readonly Target[] } | { messageId: string }): void {
-    if (givenIn === null) return;
     this.db
       .prepare('INSERT INTO person_responses (given_in, at, message_id, targets_json) VALUES (?, ?, ?, ?)')
       .run(
@@ -1531,13 +1532,17 @@ export class PersonTimeRepo {
       .run(JSON.stringify(on), JSON.stringify(messageIds));
   }
 
-  /** The last response they gave there. `on` null: a message (`messageId`) nothing is known about yet. */
-  lastResponse(givenIn: View): { messageId: string | null; on: Target[] | null } | null {
+  /**
+   * The last response they gave there, up to `at`. A message to the majordomo
+   * is in its chat too, wherever they wrote it. `on` null: one (`messageId`)
+   * nothing is known about yet.
+   */
+  lastResponse(givenIn: View, at: number): { messageId: string | null; on: Target[] | null } | null {
     const row = this.db
       .prepare(
-        'SELECT message_id, targets_json FROM person_responses WHERE given_in = ? ORDER BY at DESC, id DESC LIMIT 1',
+        "SELECT message_id, targets_json FROM person_responses WHERE at <= @at AND (given_in = @givenIn OR (@givenIn = 'majordomo' AND message_id IS NOT NULL)) ORDER BY at DESC, id DESC LIMIT 1",
       )
-      .get(givenIn) as { message_id: string | null; targets_json: string | null } | undefined;
+      .get({ at, givenIn }) as { message_id: string | null; targets_json: string | null } | undefined;
     if (!row) return null;
     return {
       messageId: row.message_id,
@@ -1563,12 +1568,22 @@ export class PersonTimeRepo {
     });
   }
 
-  /** Messages whose time waited on the majordomo's reply when the app last quit, oldest first. */
+  /**
+   * Messages that waited on the majordomo's reply when the app last quit,
+   * oldest first: their time did, or (with none of their own) nothing is known
+   * about them, which time to come may go by (lastResponse).
+   */
   waitingMessages(): string[] {
     return (
       this.db
         .prepare(
-          "SELECT message_id FROM person_time WHERE place = 'held' AND message_id IS NOT NULL GROUP BY message_id ORDER BY MIN(start_at)",
+          `SELECT message_id FROM (
+             SELECT message_id, start_at AS at FROM person_time WHERE place = 'held' AND message_id IS NOT NULL
+             UNION ALL
+             SELECT message_id, at FROM person_responses AS r
+             WHERE message_id IS NOT NULL AND targets_json IS NULL
+               AND NOT EXISTS (SELECT 1 FROM person_time WHERE message_id = r.message_id)
+           ) GROUP BY message_id ORDER BY MIN(at)`,
         )
         .all() as Array<{ message_id: string }>
     ).map((r) => r.message_id);
@@ -1588,7 +1603,8 @@ export class PersonTimeRepo {
     const rows = this.db
       .prepare("SELECT * FROM person_time WHERE place = 'unplaced' ORDER BY start_at")
       .all() as Array<PersonTimeRow & { message_id: string; asked_in: string | null }>;
-    const asked = new Map(rows.map((r) => [r.message_id, r.asked_in]));
+    // Time added to it since it was asked about doesn't ask again.
+    const asked = new Map(rows.flatMap((r) => (r.asked_in ? [[r.message_id, r.asked_in]] : [])));
     return [...spansBy(rows, (r) => r.message_id)].map(([messageId, spans]) => ({
       messageId,
       spans,

@@ -1,5 +1,5 @@
 import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { LinearService, toIssue } from '../../src/core/linear/linear-service';
 import { upNextOrder, type LinearIssue } from '../../src/shared/linear';
 
@@ -164,6 +164,33 @@ describe('LinearService', () => {
     expect(svc.knownClient(null)).toBeNull();
     await svc.signOut();
     expect(svc.knownClient({ kind: 'initiative', id: 'i1' })).toBeNull();
+  });
+
+  it('asked for a client Linear never told, asks in the background, now and then', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => void vi.useRealTimers());
+    let down = true;
+    let asked = 0;
+    const { svc } = withClient(async (name) => {
+      if (name !== 'list_initiatives') return text({ projects: [{ id: 'P-1', name: 'Loose' }] });
+      asked++;
+      if (down) return { isError: true, content: [{ type: 'text', text: 'Linear is down' }] };
+      return text({ initiatives: [{ id: 'i1', name: 'Moonbeam Pickles' }] });
+    });
+    const room = { kind: 'initiative', id: 'i1' } as const;
+    expect(svc.knownClient(room)).toBeNull();
+    await vi.waitFor(() => expect(asked).toBe(1));
+    down = false;
+    expect(svc.knownClient(room)).toBeNull();
+    expect(asked).toBe(1); // Not each time.
+    vi.setSystemTime(Date.now() + 11 * 60_000);
+    svc.knownClient(room);
+    await vi.waitFor(() => expect(svc.knownClient(room)).toBe('Moonbeam Pickles'));
+    // Told it's under no initiative: nothing more to ask.
+    vi.setSystemTime(Date.now() + 11 * 60_000);
+    expect(svc.knownClient({ kind: 'project', id: 'P-1' })).toBeNull();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(asked).toBe(2);
   });
 
   it("tells an issue's priority as told in the last minute, else asks Linear, else as last told", async () => {

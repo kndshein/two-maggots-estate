@@ -1153,6 +1153,57 @@ describe('time kept per issue', () => {
         await agents.interrupt(majordomo.id);
       });
 
+      it('after a message still in the queue as they leave, to what that turns out to be about', async () => {
+        vi.useFakeTimers({ toFake: ['Date'], now });
+        onTestFinished(() => void vi.useRealTimers());
+        respond(OTHER, null, 'room', 'a');
+        respond(OTHER, null, 'needs-you');
+        await agents.send(majordomo.id, PROMPTS.long);
+        await until(() => repos.agents.get(majordomo.id)?.status === 'thinking');
+        replied(); // To the first, for the time kept.
+        use(1, null, 'room', 'a');
+        vi.setSystemTime(now);
+        const wrote = now;
+        const queued = agents.send(majordomo.id, 'About the header').catch(() => undefined);
+        await until(() => agents.queued(majordomo.id).length === 1);
+        use(5, null, 'room', 'a');
+        use(2); // The majordomo's chat.
+        use(3, null, 'needs-you');
+        leave();
+        expect([person(OTHER.id), held()]).toEqual([2, 11]); // Nothing's placed on a guess.
+        use(4, null, 'room', 'a');
+        time.respondTo([OTHER.id]); // Doesn't take what they left, either.
+        expect([person(OTHER.id), held()]).toEqual([6, 11]);
+        agents.unqueue(majordomo.id, agents.queued(majordomo.id)[0]!.id);
+        await queued;
+        say('About the header', wrote);
+        about({ issues: [ISSUE] });
+        replied();
+        expect([person(ISSUE.id), person(OTHER.id), held(), business()]).toEqual([8, 9, 0, 0]);
+        await agents.interrupt(majordomo.id);
+      });
+
+      it('if they take that message back instead, to what they responded to before it', async () => {
+        vi.useFakeTimers({ toFake: ['Date'], now });
+        onTestFinished(() => void vi.useRealTimers());
+        await agents.send(majordomo.id, PROMPTS.long);
+        await until(() => repos.agents.get(majordomo.id)?.status === 'thinking');
+        replied();
+        respond(ISSUE, null, 'room', 'a');
+        use(1, null, 'room', 'a');
+        vi.setSystemTime(now);
+        const queued = agents.send(majordomo.id, 'Hm').catch(() => undefined);
+        await until(() => agents.queued(majordomo.id).length === 1);
+        use(5, null, 'room', 'a');
+        leave();
+        expect([person(), held()]).toEqual([1, 6]);
+        agents.unqueue(majordomo.id, agents.queued(majordomo.id)[0]!.id);
+        await queued;
+        use(1, null, 'room', 'a');
+        expect([person(), held()]).toEqual([6, 2]); // What led to the message waits for its next version.
+        await agents.interrupt(majordomo.id);
+      });
+
       it('after a message nothing is known about yet, with that message', () => {
         use(2);
         const id = say('Hm?');
@@ -1175,6 +1226,44 @@ describe('time kept per issue', () => {
         use(4);
         leave();
         expect([person(), unplaced()]).toEqual([4, []]);
+      });
+
+      it('a message with no time of its own, its reply cut off by a crash, still tells what they responded to', () => {
+        time.about(ISSUE);
+        say('GRN-42: go ahead'); // Straight away.
+        const crashed = time;
+        time = new TimeKeeper({ repos, agents, hub, now: clock });
+        crashed.close();
+        use(5);
+        leave();
+        expect([person(), unplaced(), business()]).toEqual([5, [], 0]);
+      });
+
+      it('a message that never went, found out only once its reply was over, gives its time back too', () => {
+        use(2);
+        const id = say('Hello?');
+        replied();
+        expect(unplaced()).toEqual([['Hello?', 2]]);
+        const body = { type: 'note', text: 'Not sent', unsent: { reason: 'Not signed in' } } as const;
+        hub.publish({ type: 'message', message: { ...repos.messages.get(id)!, body } });
+        expect([unplaced(), held()]).toEqual([[], 2]);
+      });
+
+      it('one that never went takes the issue it answered with it, off the others being replied to', () => {
+        time.about(ISSUE);
+        const d = repos.needsYou.add(majordomo.id, {
+          kind: 'decision',
+          room: null,
+          question: 'Which plan?',
+          issue: ISSUE,
+        });
+        use(2);
+        say('Hm?');
+        const id = say('Yes', now, { answering: d.id });
+        const body = { type: 'note', text: 'Yes', unsent: { reason: 'Not signed in' } } as const;
+        hub.publish({ type: 'message', message: { ...repos.messages.get(id)!, body } });
+        replied();
+        expect([person(), unplaced()]).toEqual([0, [['Hm?', 2]]]);
       });
 
       it('a message that never went was no response', () => {
@@ -1333,7 +1422,9 @@ describe('time kept per issue', () => {
         expect(asks()).toEqual([1, 1]);
         expect(toMajordomo()[1]?.text).toContain(late);
         await until(() => repos.personTime.entries()[0]?.sentAt !== null);
+        use(3); // Left there, it joins the last of them, which doesn't ask again.
         tick(24 * 60 * MIN);
+        time.personActive();
         repos.db.exec("DELETE FROM person_time WHERE place = 'business' OR place = 'held'");
         time.personActive(); // Both still unplaced, and nothing else to hand over.
         expect(repos.personTime.entries()).toHaveLength(2);

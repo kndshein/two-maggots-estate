@@ -43,11 +43,11 @@ CREATE INDEX person_time_open ON person_time(entry_id, place);
 -- place, goes with it if they leave without another.
 CREATE TABLE person_responses (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  given_in TEXT NOT NULL, -- a View, as in seen_in
+  given_in TEXT, -- a View, as in seen_in
   at INTEGER NOT NULL,
-  -- The message to the majordomo it was, if so.
+  -- The message to the majordomo it was, if so: given in its chat too.
   message_id TEXT,
   targets_json TEXT -- [{issueId}|{client}]; null: a message nothing is known about yet
 );
-CREATE INDEX person_responses_last ON person_responses(given_in, at);
+CREATE INDEX person_responses_last ON person_responses(at);
 CREATE INDEX person_responses_message ON person_responses(message_id);

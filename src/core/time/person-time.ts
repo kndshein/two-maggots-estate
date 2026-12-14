@@ -32,14 +32,18 @@ export type Target = { issueId: string } | { client: string | null };
 
 /** The person's messages the majordomo is replying to, and what's known of their subject so far. */
 interface Batch {
-  messages: string[];
+  /** Each with the issue it answers, if any. */
+  messages: Map<string, Set<string>>;
   /** When they wrote the latest. */
   at: number;
   /** What the majordomo says they're about: only this counts, if it does. */
   said: Target[];
-  /** Issues of what they answer, or of what the majordomo did with them. */
+  /** Issues of what the majordomo did with them. */
   known: Set<string>;
 }
+
+/** Issues the app knows the replied-to messages led to or answer. */
+const knownIn = (b: Batch) => new Set([...[...b.messages.values()].flatMap((on) => [...on]), ...b.known]);
 
 const sameTarget = (a: Target, b: Target) =>
   'issueId' in a
@@ -55,6 +59,8 @@ export class PersonTime {
    */
   private views: Array<{ view: View; from: number }> = [{ view: null, from: 0 }];
   private batch: Batch | null = null;
+  /** Stretches they left without a response whose reading isn't placed yet (see placeLeftover). */
+  private left: Span[] = [];
 
   constructor(
     private readonly deps: {
@@ -86,8 +92,9 @@ export class PersonTime {
     const away: Span | null = seen !== null && at - seen > IDLE_MS ? [seen, at] : null;
     const from = this.last;
     personTime.change(() => {
-      if (away) this.placeLeftover();
+      if (away) this.left.push([this.lastQueued(at), at]);
       else if (from !== null) this.count(from, at);
+      this.placeLeftover();
     });
     this.last = at;
     const since = Math.min(at, ...this.deps.queuedAt());
@@ -107,6 +114,7 @@ export class PersonTime {
   /** The app is closing: that's the last they do in it, and a reply under way won't end. */
   close(now: number): void {
     if (this.last !== null && now - this.last <= IDLE_MS) this.input(now);
+    this.placeLeftover();
     this.settle();
   }
 
@@ -140,16 +148,13 @@ export class PersonTime {
    */
   toMajordomo(messageId: string | null, at: number, known: readonly string[]): void {
     const { personTime } = this.deps.repos;
-    const id = messageId ?? this.batch?.messages.at(-1);
+    const id = messageId ?? [...(this.batch?.messages.keys() ?? [])].at(-1);
     if (!id) return;
-    this.batch ??= { messages: [], at, said: [], known: new Set() };
-    if (!this.batch.messages.includes(id)) this.batch.messages.push(id);
+    this.batch ??= { messages: new Map(), at, said: [], known: new Set() };
+    this.batch.messages.set(id, new Set([...(this.batch.messages.get(id) ?? []), ...known]));
     this.batch.at = Math.max(this.batch.at, at);
-    for (const i of known) this.batch.known.add(i);
     personTime.change(() => {
-      // Sent from Needs-you or a room's page, it's in the majordomo's chat too.
-      for (const view of new Set<View>(['majordomo', this.viewAt(at)]))
-        personTime.responded(view, at, { messageId: id });
+      personTime.responded(this.viewAt(at), at, { messageId: id });
       for (const { span, ...readIn } of this.takeHeld(at))
         personTime.add([span], { place: 'held', messageId: id, ...readIn });
     });
@@ -157,16 +162,13 @@ export class PersonTime {
 
   /** Their message never went after all: its time waits for what they do next. */
   unsent(messageId: string): void {
-    const { personTime } = this.deps.repos;
-    if (!this.batch?.messages.includes(messageId)) return;
-    personTime.unsent(messageId);
-    this.batch.messages = this.batch.messages.filter((id) => id !== messageId);
-    if (!this.batch.messages.length) this.batch = null;
+    this.deps.repos.personTime.unsent(messageId);
+    if (this.batch?.messages.delete(messageId) && !this.batch.messages.size) this.batch = null;
   }
 
   /** Whether the majordomo is replying to them now (to this message of theirs, if given). */
   replying(messageId?: string): boolean {
-    return this.batch !== null && (messageId === undefined || this.batch.messages.includes(messageId));
+    return this.batch !== null && (messageId === undefined || this.batch.messages.has(messageId));
   }
 
   /** When they wrote what the majordomo is replying to. */
@@ -195,7 +197,7 @@ export class PersonTime {
     if (!b) return;
     const on = b.said.length
       ? b.said.some((t) => 'issueId' in t && t.issueId === issueId)
-      : b.known.has(issueId) || assume;
+      : knownIn(b).has(issueId) || assume;
     if (!on) return;
     b.known.add(issueId);
     this.settle();
@@ -206,13 +208,13 @@ export class PersonTime {
     const b = this.batch;
     if (!b) return;
     this.batch = null;
-    this.placeMessages(b.messages, b.said, [...b.known], b.at);
+    this.placeMessages([...b.messages.keys()], b.said, [...knownIn(b)], b.at);
   }
 
   /** The app quit in the middle of a reply: its messages' time goes by what they say themselves. */
   settleLeft(known: (messageId: string) => string[]): void {
     for (const id of this.deps.repos.personTime.waitingMessages()) {
-      if (this.batch?.messages.includes(id)) continue;
+      if (this.replying(id)) continue;
       const m = this.deps.repos.messages.get(id);
       this.placeMessages([id], [], known(id), m ? writtenAt(m) : Infinity);
     }
@@ -284,11 +286,18 @@ export class PersonTime {
 
   /**
    * Time waiting for a response, up to `at`. What they spent up to writing a
-   * message that's still in the majordomo's queue is left for that message.
+   * message that's still in the majordomo's queue is left for that message, and
+   * what they left without a response for placeLeftover.
    */
   private takeHeld(at: number): Array<ReadIn & { span: Span }> {
-    const queued = this.deps.queuedAt().filter((q) => q <= at);
-    return this.deps.repos.personTime.takeHeld(Math.max(0, ...queued), at);
+    this.placeLeftover();
+    const left = this.left.map(([, to]) => to).filter((to) => to <= at);
+    return this.deps.repos.personTime.takeHeld(Math.max(this.lastQueued(at), ...left), at);
+  }
+
+  /** When they wrote the last message up to `at` that's still in the majordomo's queue; 0 if none is. */
+  private lastQueued(at: number): number {
+    return Math.max(0, ...this.deps.queuedAt().filter((q) => q <= at));
   }
 
   /**
@@ -296,12 +305,22 @@ export class PersonTime {
    * each place's goes to what they last responded to there, if it's still
    * open (with a message nothing is known about yet, if that's what it was).
    * Else it's Business Operations: of the client whose room it is, if known.
-   * The one place this rule is.
+   * The one place this rule is. If a message they wrote before leaving is
+   * still in the majordomo's queue, it waits for that: it may be the last.
    */
   private placeLeftover(): void {
+    const ready = this.left.filter(([, to]) => !this.lastQueued(to));
+    if (!ready.length) return;
+    this.left = this.left.filter((l) => !ready.includes(l));
+    this.deps.repos.personTime.change(() => {
+      for (const [from, to] of ready) this.placeLeftIn(from, to);
+    });
+  }
+
+  private placeLeftIn(from: number, to: number): void {
     const { personTime } = this.deps.repos;
-    for (const { span, seenIn, client } of this.takeHeld(Infinity)) {
-      const last = personTime.lastResponse(seenIn);
+    for (const { span, seenIn, client } of personTime.takeHeld(from, to)) {
+      const last = personTime.lastResponse(seenIn, span[1]);
       if (last?.messageId && !last.on) {
         const { messageId } = last;
         // With the message's own time, which settle (or placing it) takes.
