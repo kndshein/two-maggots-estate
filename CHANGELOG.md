@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.23.0 — Your time counts on the issue you respond to, and an agent's time stops while it waits on a server
+
+- **Each minute of yours counts in one place.** In the chat of an agent on an open issue, it's that issue's. Anywhere else (the Majordomo's chat, a room's page, **Needs you**), it waits until you respond to something, and counts on the issue that's about, wherever you read up on it. It no longer counts on every issue that's waiting on you.
+  - The Majordomo says what each of your messages was about, with its new `about_issue` tool. A message about several issues shares its time between them evenly.
+  - If you stop using the app before you respond, what you read last goes to the issue you last responded to in that same place: that chat, that room's page or **Needs you**. If there's none, or it's done, the time goes to Business Operations.
+- **Business Operations.** Your time on no issue has a section of its own on the **Time** page, per client. It's your time on the **Time** page and in **Settings**, and your messages about no issue: one about a client counts as that client's, even if it has no room, and one about neither as your own. Once a day, when you start the next one, the Majordomo gets it to log to Harvest, and the **Logged** table shows it.
+- **Unplaced messages.** When nothing tells what a message was about, its time isn't counted on a guess. The **Time** page lists the message, and you pick an issue or a client. The Majordomo is asked about it once too.
+- **More servers are left out of issue time.** The app now looks for a server every few minutes for as long as a Claude agent's command runs, including a command that holds its reply open and one a subagent of its runs.
+  - Only the time from when the server started listening comes off, even if it was already counted, but not once it's been logged. A build or install before it still counts.
+  - Servers that Antigravity agents run still count as work.
+- **Queued messages after a failed start.** When the Majordomo's session failed to start, the next two queued messages could go out at once. They go one at a time again.
+- **Time from before this update** stays as it was counted.
+
 ## 0.22.0 — Urgent work starts at once, issue time leaves out dev servers, and a UAT timer and time away you can count
 
 - **Urgent issues skip the room limit.** A plan or work on an issue that's Urgent in Linear starts at once, even when its room is full, and the Majordomo tells you it went over the limit. It never goes over an engine's cap on tasks out: the reply says it's waiting on that. When Linear can't say (signed out, failing or slow), the app uses the last priority it saw, or treats the issue as not urgent.
