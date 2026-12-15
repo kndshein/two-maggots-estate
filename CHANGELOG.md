@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.25.0 — Copied data opens on hold, the app stops only its own processes, Antigravity agents only read, and every issue in flight is there to put time on
+
+- **A copy of the data opens on hold.** The data now names the folder it belongs to. Opened from another folder, you can look at everything, but nothing runs and nothing changes, and a bar above the status bar says so. In the installed app, **Use this copy as my real data** on the bar takes the copy on, after a confirmation, and restarts.
+  - Updating never puts the installed app's usual folder on hold, and a backup put back in the same folder opens as usual.
+  - A folder is told apart by its path only, so a copy at the same path on another PC opens as usual. If you've run the installed app with `ESTATE_USER_DATA`, that folder opens on hold once after updating.
+- **Dev builds stay off real data.** They use their own folder, `%APPDATA%\Two Maggots Estate Dev`, and refuse the installed app's, also through `ESTATE_USER_DATA`. `ESTATE_SAMPLE=1` opens made-up sample data, always on hold.
+- **The app stops only its own processes.** Windows gives an ended program's process ID to new programs, so stopping a leftover process could reach a stranger. Now the app stops one only when the program, command line and start time all match what it saw.
+  - After a crash, it stops a dev server left running only if its program and command line still match. Servers left from before this update can't be checked, so they're forgotten, not stopped.
+  - If a program the app didn't start holds a dev server's port, it's left running, and the message names a free port to give the room.
+  - Quitting no longer waits for a check per open terminal.
+- **Antigravity agents only read.** Windows enforces it: they run at low integrity, so writes outside their own scratch folders are refused. The app answers their prompts itself: reads and commands go ahead, `gh` and `git push` are refused, and nothing waits on you. It fetches the repo before each turn, since the agent can't.
+  - They use their own settings in the app's data folder, not `~/.gemini`. So an existing Antigravity agent starts a fresh conversation once, with the end of its chat as a recap.
+  - Their chat header says **Read-only**, with no Terminal tab or permission menu. They run on Windows only.
+  - The README says what this doesn't stop, like the network or a script that gets past the `gh` refusal.
+- **One card per question.** The Majordomo can't open a second **Needs you** card for a question that may already be open in the same room. It asks again on the open card, or says the new question is a separate one. **Dismiss** on a decision card says it closes the card without sending an answer.
+- **Every issue in flight to put time on.** Wherever you pick an issue for your time (the time-away bar, the **Time** page's time away and unplaced messages, and Ctrl+K's **Time UAT on…**), the list has every issue in flight in any room, with time open or recently logged, grouped by client code. It ends with **Look up in Linear…** for any other open issue.
+  - Logged issues say when ("logged today"), since time on them is rework. Issues that agents' time already covers are greyed out at the end of their group, and can't be picked.
+  - The time-away bar now shows even when agents' time covers every issue it knows, and offers the Linear lookup.
+  - Ctrl+K asks Linear only for an issue ID or words no command matches.
+  - Each time-away check reads the database the same number of times however many issues it offers, so it stays quick with many.
+
 ## 0.24.0 — Each answer counts only for what it's about, decisions show the whole exchange, and you can reply to finished work and errors from Needs you
 
 - **Each answer counts only for what it's about.** The Majordomo now records which decisions and rooms each of your messages is about. One message can answer several decisions: each one it settles closes, and what you didn't mention stays open.
