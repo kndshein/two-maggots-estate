@@ -51,8 +51,9 @@ import {
   type TimeAway,
   type TimeHistory,
   type UatRun,
+  type UatTimer,
 } from '../../shared/models';
-import type { AwayRecord, KnownIssue } from '../db';
+import type { AllActivity, AwayRecord, KnownIssue, OpenTime } from '../db';
 import { JOIN_MS, byDay, dayOf, firstOf, lengthMs, stretches, subtract, totalMs, type Span } from './spans';
 import { PersonTime, messageText, refOf, type Target, type View } from './person-time';
 import { writtenAt } from '../../shared/replied';
@@ -114,10 +115,7 @@ export class TimeKeeper {
     this.person = new PersonTime({
       repos: deps.repos,
       issueOf: (agentId) => this.issueOf(agentId),
-      liveUat: () => {
-        const t = deps.repos.issueTime.uatTimer();
-        return t ? this.liveUat(t.issueId, this.now()) : [];
-      },
+      liveUat: () => this.timerSpans(deps.repos.issueTime.uatTimer(), this.now()),
       queuedAt: () => deps.agents.unsavedSince(),
       clientOf: (view) => {
         const [kind, id] = view?.split(':') ?? [];
@@ -271,10 +269,14 @@ export class TimeKeeper {
 
   /** Open issues and their time so far, for the Time tab and the chat header. */
   list(): IssueTime[] {
+    const { issueTime } = this.deps.repos;
     const now = this.now();
-    return this.deps.repos.issueTime.openIssues().map((issue) => {
-      const open = this.deps.repos.issueTime.open(issue.id);
-      const { agents, uat } = this.live(issue.id, now);
+    const issues = issueTime.openIssues();
+    const opens = issueTime.openOf(issues.map((i) => i.id));
+    const live = this.lives(now);
+    return issues.map((issue) => {
+      const open = opens.get(issue.id)!;
+      const { agents, uat } = live(issue.id);
       return {
         issue: refOf(issue),
         trackedMs: totalMs([...open.spans, ...agents], [...open.exactSpans, ...uat]),
@@ -298,14 +300,19 @@ export class TimeKeeper {
     const now = this.now();
     const date = dayOf(now);
     let hours = 0;
-    for (const issue of issueTime.openIssues()) {
-      const open = issueTime.open(issue.id);
-      const { agents, uat } = this.live(issue.id, now);
+    const issues = issueTime.openIssues();
+    const opens = issueTime.openOf(issues.map((i) => i.id));
+    const live = this.lives(now);
+    for (const issue of issues) {
+      const open = opens.get(issue.id)!;
+      const { agents, uat } = live(issue.id);
       const days = byDay([...open.spans, ...agents], open.adjustMs, now, [...open.exactSpans, ...uat]);
       hours += days.find((d) => d.date === date)?.hours ?? 0;
     }
-    const entries = issueTime.entries().flatMap((e) => {
-      const issue = issueTime.issue(e.issueId);
+    const all = issueTime.entries();
+    const known = issueTime.issues(all.map((e) => e.issueId));
+    const entries = all.flatMap((e) => {
+      const issue = known.get(e.issueId);
       return issue ? [{ ...e, issue: refOf(issue) }] : [];
     });
     // Time on no issue, not handed over yet (what is, is from before today).
@@ -548,8 +555,13 @@ export class TimeKeeper {
     // The issues the person left from and came back to: what they were on within a moment of
     // either end (JOIN_MS, as activity that close is stored as one span).
     const suggested = issueTime.issuesAround(a.startAt, a.endAt, JOIN_MS);
-    const offers = this.pickable(suggested).map(
-      (p) => this.offer(p, a, free, suggested.includes(p.issue.id), now).offer,
+    const picks = this.pickable(suggested);
+    const facts = this.offerFacts(
+      picks.map((p) => p.issue.id),
+      now,
+    );
+    const offers = picks.map(
+      (p) => this.offer(p, a, free, suggested.includes(p.issue.id), now, facts(p.issue.id)).offer,
     );
     return { leftMs: lengthMs(free), offers };
   }
@@ -569,11 +581,12 @@ export class TimeKeeper {
       if (had) had.roomId ??= roomId;
       else picks.set(i.id, { issue: refOf(i), project: i.project, roomId });
     };
-    for (const id of also) add(issueTime.issue(id));
-    for (const f of delegations.issuesInFlight()) {
+    const inFlight = delegations.issuesInFlight();
+    const known = issueTime.issues([...also, ...inFlight.flatMap((f) => (f.issue ? [f.issue.id] : []))]);
+    for (const id of also) add(known.get(id));
+    for (const f of inFlight) {
       // Kept since its hand-out (about); its title, as Linear last told it, is the app's.
-      if (f.issue)
-        add(issueTime.issue(f.issue.id) ?? { ...f.issue, waitingSince: null, project: null }, f.roomId);
+      if (f.issue) add(known.get(f.issue.id) ?? { ...f.issue, waitingSince: null, project: null }, f.roomId);
     }
     const open = issueTime.openIssues();
     for (const i of open) add(i);
@@ -671,8 +684,7 @@ export class TimeKeeper {
    */
   private free(a: Pick<AwayRecord, 'startAt' | 'endAt'>, now: number): Span[] {
     const [start, end] = [a.startAt, countEnd(a)];
-    const t = this.deps.repos.issueTime.uatTimer();
-    const uat = t ? this.liveUat(t.issueId, now) : [];
+    const uat = this.timerSpans(this.deps.repos.issueTime.uatTimer(), now);
     return subtract([[start, end]], [...this.deps.repos.issueTime.personTimeIn(start, end), ...uat]);
   }
 
@@ -689,15 +701,11 @@ export class TimeKeeper {
     free: readonly Span[],
     suggested: boolean,
     now: number,
+    { all, open, agents, uat }: OfferFacts = this.offerFacts([pick.issue.id], now)(pick.issue.id),
   ): { offer: AwayOffer; can: Span[] } {
-    const { issueTime } = this.deps.repos;
-    const issueId = pick.issue.id;
-    const { agents, uat } = this.live(issueId, now);
-    const all = issueTime.allActivity(issueId);
     const counts = stretches([...all.spans, ...agents], [...all.exactSpans, ...uat]);
     const can = subtract(free, counts);
     const maxMs = lengthMs(can);
-    const open = issueTime.open(issueId);
     const countedMs = lengthMs(open.awaySpans.filter(([s, e]) => s >= a.startAt && e <= a.endAt));
     // A step leaves at least AWAY_MIN_MS, else it's "Count all" again under another label.
     const minutes = AWAY_STEPS.filter((m) => m * 60_000 + AWAY_MIN_MS <= maxMs);
@@ -712,6 +720,15 @@ export class TimeKeeper {
       },
       can,
     };
+  }
+
+  /** What `offer` reads about each of these issues: a query per table, not per issue, as a time away offers many. */
+  private offerFacts(ids: readonly string[], now: number): (issueId: string) => OfferFacts {
+    const { issueTime } = this.deps.repos;
+    const all = issueTime.allActivityOf(ids);
+    const open = issueTime.openOf(ids);
+    const live = this.lives(now);
+    return (id) => ({ all: all.get(id)!, open: open.get(id)!, ...live(id) });
   }
 
   /**
@@ -805,7 +822,7 @@ export class TimeKeeper {
     if (!issueTime.issue(issueId)) throw new Error(`No issue ${issueId}.`);
     const now = this.now();
     const open = issueTime.open(issueId);
-    const { agents, uat } = this.live(issueId, now);
+    const { agents, uat } = this.lives(now)(issueId);
     const total = totalMs([...open.spans, ...agents], [...open.exactSpans, ...uat]) + open.adjustMs;
     // Taking off more than there is would hide time added later.
     const ms = Math.max(minutes * 60_000, -total);
@@ -1022,9 +1039,14 @@ export class TimeKeeper {
     return d.issue.id;
   }
 
-  /** Work under way on the issue, up to now: agents' joins across gaps, the UAT timer's doesn't (see spans.ts). */
-  private live(issueId: string, now: number): { agents: Span[]; uat: Span[] } {
-    return { agents: this.agentSpans(issueId, now), uat: this.liveUat(issueId, now) };
+  /**
+   * Work under way on each issue, up to now: agents' joins across gaps, the UAT
+   * timer's doesn't (see spans.ts). Reads the timer once, for all the issues asked about.
+   */
+  private lives(now: number): (issueId: string) => { agents: Span[]; uat: Span[] } {
+    const t = this.deps.repos.issueTime.uatTimer();
+    const uat = this.timerSpans(t, now);
+    return (issueId) => ({ agents: this.agentSpans(issueId, now), uat: t?.issueId === issueId ? uat : [] });
   }
 
   /** What agents working on it now have done since their last save. */
@@ -1035,10 +1057,9 @@ export class TimeKeeper {
     });
   }
 
-  /** The UAT timer's time on the issue not saved yet, as `saveUat` will count it. */
-  private liveUat(issueId: string, now: number): Span[] {
-    const t = this.deps.repos.issueTime.uatTimer();
-    if (t?.issueId !== issueId) return [];
+  /** The UAT timer's time not saved yet, as `saveUat` will count it. */
+  private timerSpans(t: UatTimer | null, now: number): Span[] {
+    if (!t) return [];
     const end = uatEnd(t, now);
     // Still running (not cut off by sleep or the cap): live even just after a save, so the time keeps growing.
     return end === now || end > t.lastSeenAt ? [[t.lastSeenAt, end]] : [];
@@ -1057,6 +1078,14 @@ export class TimeKeeper {
   private now(): number {
     return (this.deps.now ?? Date.now)();
   }
+}
+
+/** What a time away's offer on an issue is worked out from. */
+interface OfferFacts {
+  all: AllActivity;
+  open: OpenTime;
+  agents: Span[];
+  uat: Span[];
 }
 
 /** Where what can count of a time away ends: when the person came back, or AWAY_MAX_MS after they left. */

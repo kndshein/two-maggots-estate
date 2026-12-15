@@ -1989,6 +1989,47 @@ describe('time kept per issue', () => {
       off();
       expect(seen).toEqual([1, 0]);
     });
+
+    it('asks the database as often whatever the number of issues a time away offers', () => {
+      /** Statements run (not just prepared) while `fn` runs. */
+      const queries = (fn: () => void) => {
+        const proto = Object.getPrototypeOf(repos.db.prepare('SELECT 1')) as Record<string, unknown>;
+        const kinds = ['run', 'get', 'all', 'iterate'] as const;
+        const was = kinds.map((k) => proto[k] as (...a: unknown[]) => unknown);
+        let n = 0;
+        kinds.forEach((k, i) => {
+          proto[k] = function (this: unknown, ...a: unknown[]) {
+            n++;
+            return was[i]!.apply(this, a);
+          };
+        });
+        try {
+          fn();
+        } finally {
+          kinds.forEach((k, i) => (proto[k] = was[i]));
+        }
+        return n;
+      };
+      /** `count` more issues with agents' time not logged, every tenth in flight. */
+      const more = (count: number, from: number) => {
+        for (let i = from; i < from + count; i++) {
+          const issue = { id: `ZZ-${i}`, title: `Shed ${i}`, url: `https://linear.app/x/issue/ZZ-${i}` };
+          repos.issueTime.upsertIssue(issue);
+          repos.issueTime.addAgentTime(issue.id, now - 3 * 60 * MIN, now - 2 * 60 * MIN);
+          if (i % 10 === 0) task(pip, issue);
+        }
+      };
+      onIssue();
+      time.startUat(ISSUE); // Read once a tick, not once an issue.
+      more(20, 0);
+      back(25 * MIN);
+      expect(only().offers).toHaveLength(21);
+      const few = queries(() => time.personActive());
+      more(29, 20);
+      expect(only().offers).toHaveLength(50);
+      expect(time.list()).toHaveLength(50);
+      expect(queries(() => time.personActive())).toBe(few);
+    });
   });
 
   describe('issues the person can pick (ME-205)', () => {

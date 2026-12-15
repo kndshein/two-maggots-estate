@@ -531,6 +531,38 @@ describe('database', () => {
     old.close();
   });
 
+  it("reads many issues' time at once, each as on its own", () => {
+    const { issueTime } = repos;
+    for (const id of ['ZZ-1', 'ZZ-2', 'ZZ-3']) issueTime.upsertIssue({ id, title: id, url: 'u' });
+    issueTime.addAgentTime('ZZ-1', 0, 60_000);
+    issueTime.addPersonTime('ZZ-1', [[120_000, 180_000]]);
+    issueTime.addPersonTime('ZZ-1', [[200_000, 260_000]], 'uat');
+    issueTime.addAwayTime('ZZ-1', [[300_000, 360_000]]);
+    issueTime.addManual('ZZ-1', 400_000, 30_000);
+    issueTime.addAgentTime('ZZ-2', 0, 90_000);
+    issueTime.complete('ZZ-2', 100_000, [{ date: '1970-01-01', hours: 0.03 }]);
+    issueTime.addAgentTime('ZZ-2', 500_000, 560_000);
+    const ids = ['ZZ-1', 'ZZ-2', 'ZZ-3', 'ZZ-9'];
+    const open = issueTime.openOf(ids);
+    const all = issueTime.allActivityOf(ids);
+    for (const id of ids) {
+      expect(open.get(id)).toEqual(issueTime.open(id));
+      expect(all.get(id)).toEqual(issueTime.allActivity(id));
+    }
+    expect(open.get('ZZ-1')).toMatchObject({
+      uatSpans: [[200_000, 260_000]],
+      awaySpans: [[300_000, 360_000]],
+      adjustMs: 30_000,
+    });
+    // Logged time is open no more, but it's still activity the issue had.
+    expect(open.get('ZZ-2')?.spans).toEqual([[500_000, 560_000]]);
+    expect(all.get('ZZ-2')?.spans).toHaveLength(2);
+    expect(open.get('ZZ-9')).toEqual({ spans: [], exactSpans: [], uatSpans: [], awaySpans: [], adjustMs: 0 });
+    expect([...issueTime.issues(ids).keys()].sort()).toEqual(['ZZ-1', 'ZZ-2', 'ZZ-3']);
+    expect(issueTime.issues(ids).get('ZZ-2')).toEqual(issueTime.issue('ZZ-2'));
+    expect(issueTime.issues([]).size).toBe(0);
+  });
+
   it("keeps issues' Linear projects, and says whose are due to be asked again (ME-205)", () => {
     const { issueTime } = repos;
     for (const id of ['ZZ-1', 'ZZ-2', 'ZZ-3']) issueTime.upsertIssue({ id, title: id, url: 'u' });

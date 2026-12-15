@@ -1051,6 +1051,29 @@ interface AwayRow {
 
 type ActivityRow = { source: TimeSource | null; start_at: number; end_at: number; exact: 0 | 1 };
 
+export interface OpenTime {
+  spans: Array<[number, number]>;
+  exactSpans: Array<[number, number]>;
+  uatSpans: Span[];
+  awaySpans: Array<[number, number]>;
+  adjustMs: number;
+}
+
+export interface AllActivity {
+  spans: Array<[number, number]>;
+  exactSpans: Array<[number, number]>;
+}
+
+function byIssue<R extends { issue_id: string }>(rows: readonly R[]): Map<string, R[]> {
+  const of = new Map<string, R[]>();
+  for (const r of rows) {
+    const list = of.get(r.issue_id);
+    if (list) list.push(r);
+    else of.set(r.issue_id, [r]);
+  }
+  return of;
+}
+
 /**
  * Activity rows as the time rules take them: `spans`, which join across short
  * gaps, and `exactSpans`, which join nothing (the person's own time: in the
@@ -1106,8 +1129,16 @@ export class IssueTimeRepo {
   }
 
   issue(id: string): KnownIssue | undefined {
-    const r = this.db.prepare('SELECT * FROM issues WHERE id = ?').get(id) as IssueRow | undefined;
-    return r && toIssue(r);
+    return this.issues([id]).get(id);
+  }
+
+  /** Those of these issues the app keeps, in one query. */
+  issues(ids: readonly string[]): Map<string, KnownIssue> {
+    if (!ids.length) return new Map();
+    const rows = this.db
+      .prepare('SELECT * FROM issues WHERE id IN (SELECT value FROM json_each(?))')
+      .all(JSON.stringify(ids)) as IssueRow[];
+    return new Map(rows.map((r) => [r.id, toIssue(r)]));
   }
 
   /** Issues with time not yet logged, or waiting on the person. */
@@ -1260,33 +1291,52 @@ export class IssueTimeRepo {
    * those that join nothing (see spans.ts), the UAT timer's and time away counted
    * on their own too, and the net manual adjustment.
    */
-  open(issueId: string): {
-    spans: Array<[number, number]>;
-    exactSpans: Array<[number, number]>;
-    uatSpans: Span[];
-    awaySpans: Array<[number, number]>;
-    adjustMs: number;
-  } {
-    const rows = this.db
-      .prepare(
-        'SELECT kind, source, start_at, end_at, exact, adjust_ms FROM issue_time WHERE issue_id = ? AND entry_id IS NULL',
-      )
-      .all(issueId) as Array<ActivityRow & { kind: string; adjust_ms: number }>;
-    return {
-      ...bySource(rows.filter((r) => r.kind === 'activity')),
-      adjustMs: rows.reduce((t, r) => t + (r.kind === 'manual' ? r.adjust_ms : 0), 0),
-    };
+  open(issueId: string): OpenTime {
+    return this.openOf([issueId]).get(issueId)!;
+  }
+
+  /** `open` for each of these issues, in one query: the window asks for many at once. */
+  openOf(ids: readonly string[]): Map<string, OpenTime> {
+    const rows = ids.length
+      ? (this.db
+          .prepare(
+            'SELECT issue_id, kind, source, start_at, end_at, exact, adjust_ms FROM issue_time WHERE issue_id IN (SELECT value FROM json_each(?)) AND entry_id IS NULL',
+          )
+          .all(JSON.stringify(ids)) as Array<
+          ActivityRow & { issue_id: string; kind: string; adjust_ms: number }
+        >)
+      : [];
+    const of = byIssue(rows);
+    return new Map(
+      ids.map((id) => {
+        const r = of.get(id) ?? [];
+        return [
+          id,
+          {
+            ...bySource(r.filter((x) => x.kind === 'activity')),
+            adjustMs: r.reduce((t, x) => t + (x.kind === 'manual' ? x.adjust_ms : 0), 0),
+          },
+        ];
+      }),
+    );
   }
 
   /** All the issue's activity, logged or not: what it has counted at any point. */
-  allActivity(issueId: string): { spans: Array<[number, number]>; exactSpans: Array<[number, number]> } {
-    return bySource(
-      this.db
-        .prepare(
-          "SELECT source, start_at, end_at, exact FROM issue_time WHERE issue_id = ? AND kind = 'activity'",
-        )
-        .all(issueId) as ActivityRow[],
-    );
+  allActivity(issueId: string): AllActivity {
+    return this.allActivityOf([issueId]).get(issueId)!;
+  }
+
+  /** `allActivity` for each of these issues, in one query. */
+  allActivityOf(ids: readonly string[]): Map<string, AllActivity> {
+    const rows = ids.length
+      ? (this.db
+          .prepare(
+            "SELECT issue_id, source, start_at, end_at, exact FROM issue_time WHERE issue_id IN (SELECT value FROM json_each(?)) AND kind = 'activity'",
+          )
+          .all(JSON.stringify(ids)) as Array<ActivityRow & { issue_id: string }>)
+      : [];
+    const of = byIssue(rows);
+    return new Map(ids.map((id) => [id, bySource(of.get(id) ?? [])]));
   }
 
   /**
