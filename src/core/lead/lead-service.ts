@@ -1080,7 +1080,7 @@ export class LeadService {
       {
         name: 'tell_papa',
         description:
-          "Tells the person something, as your own message in the chat: each room's news (a report on its work, plans compared, a question about it) in its own call, one room per call, labelled with that room and shown on its page as its latest message. Don't repeat it in your reply. decision: what it leaves the person to decide (a question at the end of a report, options, an approval), so it's listed in Needs-you, where they can answer it, and the room shows it waits on them, until they decide (close it with decided once their words settle it; an answer in chat may settle several at once). Asking again about one still open (an answer to their question about it, say) updates it: give its id as updates, and its card stays one. Plans you compare, and queued work the app asks about, are marked already: give those no decision. Not for ask_papa's questions.",
+          "Tells the person something, as your own message in the chat: each room's news (a report on its work, plans compared, a question about it) in its own call, one room per call, labelled with that room and shown on its page as its latest message. Don't repeat it in your reply. decision: what it leaves the person to decide (a question at the end of a report, options, an approval), so it's listed in Needs-you, where they can answer it, and the room shows it waits on them, until they decide (close it with decided once their words settle it; an answer in chat may settle several at once). Asking again about one still open, or adding to it (an answer to their question about it, another choice on it, the links you promised), updates it: give its id as updates, with the question as it now stands, and its card stays one. Plans you compare, and queued work the app asks about, are marked already: give those no decision. Not for ask_papa's questions.",
         input: {
           text: z
             .string()
@@ -1122,7 +1122,7 @@ export class LeadService {
                 .boolean()
                 .optional()
                 .describe(
-                  'It is another question than the open ones on the same issue, for the person to answer apart from them.',
+                  'It is another question than the open ones in its room that may be the same (on its issue, or either on none): the person could answer it fully without them, and it repeats no part of them. Not with updates.',
                 ),
             })
             .optional(),
@@ -1340,12 +1340,18 @@ export class LeadService {
   }
 
   /**
-   * The decision a tell_papa call asks. One already open on its issue there is
-   * asked again only if the majordomo says so: a second question on an issue
-   * may be another one, and mustn't take the first one's place unanswered.
+   * The decision a tell_papa call asks. A new one is refused while one open in
+   * its room may be the same question (see sameQuestionOpen), unless the
+   * majordomo says which: asked again (updates), or another question
+   * (separate). A second question mustn't take the first one's place
+   * unanswered, nor sit on a second card beside it.
    */
   private decisionToAsk(leadId: string, asked: AskedInChat, room: Room | undefined): Decision {
     const { decisions, repos } = this.deps;
+    if (asked.updates && asked.separate)
+      throw new Error(
+        `Give updates (this asks decision ${asked.updates} again, on its card) or separate: true (another question, on a card of its own), not both. Nothing was shown.`,
+      );
     const asking = decisions?.asking(leadId) ?? [];
     const waiting = [
       ...asking,
@@ -1368,13 +1374,16 @@ export class LeadService {
         `"${clip(updated.question, 120)}" is about ${updated.room ? updated.room.name : 'no room'}: ask it again there.`,
       );
     let about: Pick<Decision, 'issue' | 'handOut'> = {};
-    if (asked.issueId) {
+    const issueId = asked.issueId?.trim();
+    if (issueId) {
       if (!room) throw new Error('An issue is in flight in a room: give the room too.');
-      const f = repos.delegations.issuesInFlight(room.id).find((x) => x.issue?.id === asked.issueId);
-      const queued = repos.workQueue.list(room.id).find((q) => q.args.issue?.id === asked.issueId);
+      // As Linear writes it, whatever case the majordomo typed: the checks below compare that.
+      const named = (ref: IssueRef | null | undefined) => ref?.id.toUpperCase() === issueId.toUpperCase();
+      const f = repos.delegations.issuesInFlight(room.id).find((x) => named(x.issue));
+      const queued = repos.workQueue.list(room.id).find((q) => named(q.args.issue));
       if (f?.issue) about = { issue: f.issue, handOut: f.delegationId };
       else if (queued) about = { issue: queued.args.issue };
-      else throw new Error(`${asked.issueId} isn't in flight or queued in ${room.name}: leave issueId out.`);
+      else throw new Error(`${issueId} isn't in flight or queued in ${room.name}: leave issueId out.`);
     }
     if (updated) {
       const { room: where, issue, handOut, plan } = updated;
@@ -1389,14 +1398,31 @@ export class LeadService {
         ...about,
       };
     }
-    const same = asked.issueId
-      ? waiting.filter((d) => d.room?.id === room?.id && this.keyOf(d) === asked.issueId)
-      : [];
-    if (same.length && !asked.separate)
+    const key = about.issue?.id;
+    const same = waiting.filter((d) => this.sameQuestionOpen(d, room, key));
+    if (same.length && !asked.separate) {
+      const where = key
+        ? `about ${key}${room ? ` in ${room.name}` : ''}`
+        : room
+          ? `in ${room.name}`
+          : 'about no room';
+      const those = same.length > 1 ? 'one of those' : 'that';
       throw new Error(
-        `Already waiting on the person about ${asked.issueId}: ${same.map((d) => `decision ${d.id} ("${clip(d.question, 120)}")`).join(', ')}. If this asks ${same.length > 1 ? 'one of those' : 'that'} again, give its id as updates (or no decision, if nothing about it changed); if it's another question, separate: true. Nothing was shown.`,
+        `Already waiting on the person ${where}: ${same.map((d) => `decision ${d.id} ("${clip(d.question, 120)}")`).join(', ')}. If this asks ${those} again or adds to it (another choice on it, a follow-up, its links), give its id as updates, with the question as it now stands (or no decision, if nothing about it changed). Only if the person could answer this fully without ${those}, and it repeats no part of ${those}, give separate: true. Nothing was shown.`,
       );
+    }
     return { room: room ? tagOf(room) : null, question: asked.question, ...about };
+  }
+
+  /**
+   * Whether an open decision may ask what a new one in `room` about issue `key`
+   * would: one in the same room (or both in none) on the same issue, or where
+   * either is on none, as a question about the room may be about any of its work.
+   */
+  private sameQuestionOpen(d: Decision, room: Room | undefined, key: string | undefined): boolean {
+    if ((d.room?.id ?? null) !== (room?.id ?? null)) return false;
+    const theirs = this.keyOf(d);
+    return theirs === undefined || key === undefined || theirs === key;
   }
 
   /** A message of the person's by id (or the one an ask_papa question's card stands for), else their latest. */

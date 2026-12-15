@@ -112,6 +112,14 @@ describe('a Needs-you card', () => {
     expect(html).toContain('Green');
   });
 
+  it('says a decision’s Dismiss sends no answer, as its box would (ME-203)', () => {
+    const tip = 'title="Closes this card without sending an answer"';
+    const decision = card({ kind: 'decision', room: null, question: 'Blue or green?' });
+    expect(decision).toMatch(new RegExp(`<button[^>]*${tip}[^>]*>Dismiss</button>`));
+    // Finished work has no answer to hold back.
+    expect(card({ kind: 'done', summary: 'Swept.' })).not.toContain(tip);
+  });
+
   it('says when the answer to questions goes as a message, as nothing waits on them', () => {
     const asks = {
       kind: 'permission',

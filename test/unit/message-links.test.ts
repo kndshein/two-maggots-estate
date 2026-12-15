@@ -460,6 +460,132 @@ describe('what the person’s messages are about', () => {
     expect(open()).toEqual([MERGE]);
   });
 
+  describe('a question on no issue (ME-203)', () => {
+    const HAT = 'Which hat for the scarecrow?';
+    const SCARF = 'Which scarf for the scarecrow?';
+
+    it('is refused while one about its room is open, and taken as that one asked again or as another', async () => {
+      await tool('tell_papa', { text: HAT, room: 'Garden', decision: { question: HAT } });
+      await replyEnds();
+      const { id } = asked(HAT);
+      const before = app.repos.messages.list(lead.id).length;
+      await expect(
+        tool('tell_papa', { text: SCARF, room: 'Garden', decision: { question: SCARF } }),
+      ).rejects.toThrow(
+        new RegExp(
+          `Already waiting on the person in Garden: decision ${id} \\("${HAT.replace('?', '\\?')}"\\).*updates.*separate: true.*Nothing was shown`,
+        ),
+      );
+      expect(app.repos.messages.list(lead.id)).toHaveLength(before);
+
+      const both = 'Which hat and scarf for the scarecrow?';
+      await tool('tell_papa', { text: both, room: 'Garden', decision: { question: both, updates: id } });
+      await replyEnds();
+      expect(decisions().map((d) => [d.id, d.question])).toEqual([[id, both]]);
+
+      await tool('tell_papa', { text: SCARF, room: 'Garden', decision: { question: SCARF, separate: true } });
+      await replyEnds();
+      expect(open()).toEqual([both, SCARF]);
+    });
+
+    it('is compared with one on an issue in its room, either way round, and not with another room’s', async () => {
+      await asks(['Garden', 1, MERGE]);
+      await expect(
+        tool('tell_papa', { text: HAT, room: 'Garden', decision: { question: HAT } }),
+      ).rejects.toThrow(new RegExp(`in Garden: decision ${asked(MERGE).id} `));
+      await tool('tell_papa', { text: HAT, room: 'Shed', decision: { question: HAT } });
+      await replyEnds();
+      await expect(
+        tool('tell_papa', { text: SIGN, room: 'Shed', decision: { question: SIGN, issueId: 'ME-3' } }),
+      ).rejects.toThrow(new RegExp(`about ME-3 in Shed: decision ${asked(HAT).id} `));
+      expect(open()).toEqual([MERGE, HAT]);
+    });
+
+    it('about no room is refused while another about no room is open', async () => {
+      await tool('tell_papa', { text: HAT, decision: { question: HAT } });
+      await replyEnds();
+      await expect(tool('tell_papa', { text: SCARF, decision: { question: SCARF } })).rejects.toThrow(
+        new RegExp(`about no room: decision ${asked(HAT).id} `),
+      );
+      // One about a room isn't one about none.
+      await tool('tell_papa', { text: SCARF, room: 'Garden', decision: { question: SCARF } });
+      await replyEnds();
+      await tool('tell_papa', { text: 'Gloves?', decision: { question: 'Gloves?', separate: true } });
+      await replyEnds();
+      expect(open()).toEqual([HAT, SCARF, 'Gloves?']);
+    });
+
+    it('is refused beside one this same reply already asks about the room', async () => {
+      await tool('tell_papa', { text: HAT, room: 'Garden', decision: { question: HAT } });
+      await expect(
+        tool('tell_papa', { text: SCARF, room: 'Garden', decision: { question: SCARF } }),
+      ).rejects.toThrow(/Already waiting on the person in Garden/);
+      await replyEnds();
+      expect(open()).toEqual([HAT]);
+    });
+  });
+
+  it('matches issueId to the issue whatever its case or the spaces around it', async () => {
+    await tool('tell_papa', {
+      text: MERGE,
+      room: 'Garden',
+      decision: { question: MERGE, issueId: ' me-1 ' },
+    });
+    await replyEnds();
+    expect(asked(MERGE).issue?.id).toBe('ME-1');
+    await expect(
+      tool('tell_papa', { text: COLOUR, room: 'Garden', decision: { question: COLOUR, issueId: 'Me-1' } }),
+    ).rejects.toThrow(new RegExp(`about ME-1 in Garden: decision ${asked(MERGE).id} `));
+  });
+
+  it('refuses updates and separate together, as they say opposite things', async () => {
+    await asks(['Garden', 1, MERGE]);
+    const { id } = asked(MERGE);
+    const before = app.repos.messages.list(lead.id).length;
+    await expect(
+      tool('tell_papa', {
+        text: COLOUR,
+        room: 'Garden',
+        decision: { question: COLOUR, issueId: 'ME-1', updates: id, separate: true },
+      }),
+    ).rejects.toThrow(/updates .* or separate: true .*not both\. Nothing was shown/);
+    expect(app.repos.messages.list(lead.id)).toHaveLength(before);
+    await replyEnds();
+    expect(decisions().map((d) => [d.id, d.question])).toEqual([[id, MERGE]]);
+  });
+
+  it('lets the person dismiss a duplicate card without it counting as an answer', async () => {
+    await asks(['Garden', 1, MERGE]);
+    await tool('tell_papa', {
+      text: 'Merge it?',
+      room: 'Garden',
+      decision: { question: 'Merge the footer, or wait?', issueId: 'ME-1', separate: true },
+    });
+    await replyEnds();
+    const { id } = asked('Merge the footer, or wait?');
+    const before = app.repos.messages.list(lead.id).length;
+    app.needsYou.dismiss(id);
+    await settled();
+    expect(open()).toEqual([MERGE]);
+    // Nothing goes to the majordomo, and nothing is kept as their answer to it.
+    expect(app.repos.messages.list(lead.id)).toHaveLength(before);
+    expect(app.repos.needsYou.get(id)).not.toHaveProperty('answer');
+    expect(
+      app.repos.links
+        .forAgent(lead.id)
+        .filter((l) => l.decisionId === id && l.role !== 'asks')
+        .map((l) => l.role),
+    ).toEqual([]);
+    expect(await tool('list_decisions')).not.toContain(id);
+    await expect(
+      tool('tell_papa', {
+        text: 'Merge it?',
+        room: 'Garden',
+        decision: { question: 'Merge the footer, or wait?', updates: id },
+      }),
+    ).rejects.toThrow(/isn't open/);
+  });
+
   it('keeps one card for queued work, whether the app or the majordomo asks about it', async () => {
     app.settings.set('rooms.issueLimit', 2);
     const queued = await app.lead.delegate({
@@ -483,6 +609,10 @@ describe('what the person’s messages are about', () => {
         decision: { question: 'Go?', issueId: 'ME-4' },
       }),
     ).rejects.toThrow(new RegExp(`decision ${id} `));
+    // Nor can it slip a second card past it by naming no issue.
+    await expect(
+      tool('tell_papa', { text: 'Start it?', room: 'Garden', decision: { question: 'Go?' } }),
+    ).rejects.toThrow(new RegExp(`in Garden: decision ${id} `));
     await tool('tell_papa', {
       text: 'Start it?',
       room: 'Garden',
@@ -784,7 +914,13 @@ describe('what the person’s messages are about', () => {
 
       // Nor one on an issue, by an agent that's on none.
       const fern = await app.agents.create({ roomId: garden, name: 'Fern' });
-      await asks(['Garden', 1, MERGE]);
+      // separate: the hat card, on no issue in Garden, is still open, and may be the same question (ME-203).
+      await tool('tell_papa', {
+        text: MERGE,
+        room: 'Garden',
+        decision: { question: MERGE, issueId: 'ME-1', separate: true },
+      });
+      await replyEnds();
       await answer(MERGE, 'Let me think');
       await settled();
       await app.agents.send(lead.id, 'The paint is dry.', { from: 'Moss' });
