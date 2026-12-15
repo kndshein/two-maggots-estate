@@ -67,7 +67,10 @@ describe('plan first, then Claude works', () => {
       hub: new EventHub(),
       engines: {
         claude: (claude = new FakeEngine()),
-        antigravity: new AntigravityEngine({ transport: fakeAcpAgent(), unsafeSettings: () => undefined }),
+        antigravity: new AntigravityEngine({
+          platform: 'win32',
+          transport: fakeAcpAgent(),
+        }),
       },
       loginStatus: (engine) =>
         engine === 'antigravity' && !agyReady

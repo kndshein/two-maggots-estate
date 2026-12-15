@@ -1,8 +1,9 @@
 // A chat's header, in one row: the agent's name, its room and branch, then the
-// Chat | Terminal toggle, its permission mode and a ⋯ menu for the rest. The issue
-// it's on, with the time kept for it, is a row of its own under it.
+// Chat | Terminal toggle (not for the lead, nor read-only agents), its
+// permission mode and a ⋯ menu for the rest. The issue it's on, with the time
+// kept for it, is a row of its own under it.
 
-import type { PermissionMode } from '../../shared/agent-events';
+import { READ_ONLY_ENGINES, type PermissionMode } from '../../shared/agent-events';
 import {
   MAX_FAILURES_IN_A_ROW,
   type Agent,
@@ -56,6 +57,16 @@ function RoomName({ room }: { room: Room | undefined }) {
  * over an invisible select that still takes the clicks and keys.
  */
 function ModeSelect({ agent }: { agent: Agent }) {
+  if (READ_ONLY_ENGINES.has(agent.engine)) {
+    return (
+      <span
+        className="fit-select-face"
+        title={`${ENGINE_LABEL[agent.engine]} agents only read: files, git and the web. They can't change anything.`}
+      >
+        Read-only
+      </span>
+    );
+  }
   const mode = agent.permissionMode;
   const select = (
     <select
@@ -129,7 +140,7 @@ export function ChatHeader(p: ChatHeaderProps) {
           )}
         </div>
         <div className="chat-actions">
-          {!isLead && (
+          {!isLead && !READ_ONLY_ENGINES.has(agent.engine) && (
             <div className="seg" role="tablist">
               <button
                 role="tab"

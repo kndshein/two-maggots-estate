@@ -10,10 +10,19 @@ export const STRIPPED_ENV_KEYS = [
   'GOOGLE_API_KEY',
 ] as const;
 
+/** GitHub sign-ins, which `gh`, git and plain HTTP read from the env: kept from agents that only read. */
+export const GITHUB_TOKEN_KEYS = [
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'GH_ENTERPRISE_TOKEN',
+  'GITHUB_ENTERPRISE_TOKEN',
+] as const;
+
 export type AgentEnv = Record<string, string>;
 
 /**
- * A copy of `source` (default `process.env`) with API keys removed. Starts
+ * A copy of `source` (default `process.env`) with API keys removed, and any
+ * `alsoStrip` keys. Starts
  * from the full env so PATH and friends survive: the Agent SDK replaces the
  * child's env rather than merging into it.
  *
@@ -22,8 +31,9 @@ export type AgentEnv = Record<string, string>;
 export function buildAgentEnv(
   source: NodeJS.ProcessEnv = process.env,
   extra: Record<string, string> = {},
+  alsoStrip: readonly string[] = [],
 ): AgentEnv {
-  const stripped = new Set<string>(STRIPPED_ENV_KEYS.map((k) => k.toUpperCase()));
+  const stripped = new Set<string>([...STRIPPED_ENV_KEYS, ...alsoStrip].map((k) => k.toUpperCase()));
   const env: AgentEnv = {};
   for (const [key, value] of Object.entries({ ...source, ...extra })) {
     if (value === undefined) continue;

@@ -172,6 +172,32 @@ function makeWorktree(
   });
 }
 
+/** Fetches under way, by repo: agents starting at once share one. */
+const fetching = new Map<string, Promise<string | undefined>>();
+
+/**
+ * Fetches the repo's remote (origin, else its first), for agents that can't
+ * fetch themselves. Outside `exclusive`, like switchWorktreeBranch's fetch: it
+ * changes only remote-tracking refs. Says why, if it couldn't.
+ */
+export function fetchRepo(repo: string): Promise<string | undefined> {
+  let p = fetching.get(repo);
+  if (!p) {
+    p = (async () => {
+      try {
+        const remotes = (await git(repo, ['remote'])).split(/\r?\n/).filter(Boolean);
+        const remote = remotes.includes('origin') ? 'origin' : remotes[0];
+        if (remote) await git(repo, ['fetch', remote]);
+        return undefined;
+      } catch (err) {
+        return reasonOf(err);
+      }
+    })().finally(() => fetching.delete(repo));
+    fetching.set(repo, p);
+  }
+  return p;
+}
+
 /** What fetching an issue's branch found: unreachable says why. */
 type Fetched = { found: 'fetched' } | { found: 'missing' } | { found: 'unreachable'; reason: string };
 

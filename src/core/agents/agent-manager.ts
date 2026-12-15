@@ -15,7 +15,7 @@ import { nameKey } from '../../shared/name-key';
 import { NEEDS_ANSWER } from '../../shared/needs-answer';
 import { hasAnswers, withAnswers } from '../../shared/questions';
 import { toolFile } from '../../shared/tool-input';
-import { turnFailed } from '../../shared/agent-events';
+import { READ_ONLY_ENGINES, turnFailed } from '../../shared/agent-events';
 import { chatEntries, clip, answeredQuestion } from './chat-text';
 import { NamePool, type NamePoolDeps } from './name-pool';
 import { nameStyle } from './names';
@@ -32,6 +32,7 @@ import {
   addWorktree,
   agentUncommitted,
   currentBranch,
+  fetchRepo,
   ignoredFiles,
   removeEmptyParents,
   repoLabel,
@@ -69,8 +70,18 @@ import {
   APP_SENDER,
 } from '../../shared/models';
 
+/**
+ * Tells an agent of a read-only engine what it can do. Windows enforces it
+ * (Antigravity's low integrity); this only saves the agent trying.
+ */
+const READ_ONLY_PROMPT = `\n\nYou only read: files, git and the web. You can't change anything: not the files here, nor the room's repo, its other worktrees or anything else on this computer, nor git's commits, branches or tags. Windows stops any change, so a write that fails is meant to: don't look for another way around it, and say so in your reply if the task needs a change. You can write only in the scratch folder agy gives this conversation (in its \`brain\` folder): for notes, or to try something on a copy (say, \`git archive\` of a branch, unpacked there). You can't fetch either: the app fetches the room's repos before each of your turns, so the remote's branches (like origin/main) are up to date then. \`gh\` and \`git push\` are refused.`;
+
 /** Tells a workspace agent about its worktrees of the room's attached repos, and how to use them. */
-async function repoWorktreesPrompt(worktrees: RepoWorktree[], room: Pick<Room, 'repos'>): Promise<string> {
+async function repoWorktreesPrompt(
+  worktrees: RepoWorktree[],
+  room: Pick<Room, 'repos'>,
+  readOnly: boolean,
+): Promise<string> {
   if (!worktrees.length) return '';
   const line = async (w: RepoWorktree) => {
     const branch = await currentBranch(w.path);
@@ -79,11 +90,18 @@ async function repoWorktreesPrompt(worktrees: RepoWorktree[], room: Pick<Room, '
   const attached = worktrees.filter((w) => isAttached(room, w.repo));
   const kept = worktrees.filter((w) => !isAttached(room, w.repo));
   // Kept only for its uncommitted changes (syncRepoWorktrees): not for new work.
+  const keptWhy = readOnly
+    ? ''
+    : ': leave them as they are unless the person asks you to finish or discard that work';
   const keptText = kept.length
-    ? `\n\nThese worktrees are of repos no longer attached to the room, and stay for now (removing them would delete uncommitted changes or files git ignores, or they couldn't be removed): leave them as they are unless the person asks you to finish or discard that work.${(await Promise.all(kept.map(line))).join('')}`
+    ? `\n\nThese worktrees are of repos no longer attached to the room, and stay for now (removing them would delete uncommitted changes or files git ignores, or they couldn't be removed)${keptWhy}.${(await Promise.all(kept.map(line))).join('')}`
     : '';
   if (!attached.length) return keptText;
-  return `\n\nThe room has git repos attached. You have your own worktree of each, which you can work in besides this folder:${(await Promise.all(attached.map(line))).join('')}\nChange a repo only in your worktree of it, never in the repo's own folder: that's the person's checkout, and other agents may work in the same repo. For a task on a Linear issue, switch to the issue's branch in each of these worktrees you change, before changing anything: fetch it from the remote if it's there, else make it from the remote's default branch. If git says the branch is already checked out in another worktree (another agent's, or the person's), don't force it or work around it: say so in your reply.${keptText}`;
+  const list = (await Promise.all(attached.map(line))).join('');
+  if (readOnly) {
+    return `\n\nThe room has git repos attached. You have your own worktree of each, which you can read besides this folder:${list}${keptText}`;
+  }
+  return `\n\nThe room has git repos attached. You have your own worktree of each, which you can work in besides this folder:${list}\nChange a repo only in your worktree of it, never in the repo's own folder: that's the person's checkout, and other agents may work in the same repo. For a task on a Linear issue, switch to the issue's branch in each of these worktrees you change, before changing anything: fetch it from the remote if it's there, else make it from the remote's default branch. If git says the branch is already checked out in another worktree (another agent's, or the person's), don't force it or work around it: say so in your reply.${keptText}`;
 }
 
 interface PendingPermission extends PermissionRequest {
@@ -268,6 +286,8 @@ export interface AgentManagerDeps {
   names?: Pick<NamePoolDeps, 'ask' | 'size' | 'retryMs'>;
   /** The clock what agents wait on is timed by: the time keeper's, whose time it comes off. */
   now?: () => number;
+  /** Fetches a repo for agents that can't (read-only engines'). Says why, if it couldn't. Default: git fetch. */
+  fetchRepo?: (repo: string) => Promise<string | undefined>;
 }
 
 function callEach<A extends unknown[]>(listeners: Array<(...args: A) => void>, ...args: A): void {
@@ -285,6 +305,8 @@ export class AgentManager {
   private pending = new Map<string, PendingPermission>();
   /** Agents with a turn under way, and its slot (takeSlot): they count toward their engine's cap. */
   private running = new Map<string, symbol>();
+  /** A turn's first message on its way (openTurn), settled once it's sent or failed. */
+  private opening = new Map<string, Promise<void>>();
   /** Agents waiting for a free slot, oldest first, with what they were sent. */
   private queue: Array<{ agentId: string; texts: string[]; saved: ChatMessage[] }> = [];
   /** Recaps for fresh sessions not started yet, taken when the old session ended. */
@@ -1362,7 +1384,13 @@ export class AgentManager {
     // Saved first, so the chat shows it at once (and before anything said back).
     const saved = save();
     try {
-      await session.send(texts.join(TOGETHER));
+      const text = texts.join(TOGETHER);
+      if (!steering) await this.openTurn(agent, session, text);
+      else {
+        const opening = this.opening.get(agentId);
+        if (opening) await opening;
+        await session.send(text);
+      }
     } catch (thrown) {
       const err = thrown instanceof Error ? thrown : new Error(String(thrown));
       // It never went out: its turn isn't running, so it mustn't hold a slot.
@@ -1449,6 +1477,12 @@ export class AgentManager {
       this.emitTurnEnd(agentId, 'interrupted');
       return;
     }
+    const opening = this.opening.get(agentId);
+    if (opening) {
+      // Its first message (and any lined up behind it) waits on a fetch: interrupted once they go.
+      void opening.then(() => session.interrupt().then(() => this.cancelPermissions(agentId)));
+      return;
+    }
     // A turn is under way (one it started by itself as the work ended, perhaps).
     await session.interrupt();
     // An interrupt answers open permission prompts; don't leave their cards up
@@ -1490,7 +1524,10 @@ export class AgentManager {
    * The live session switches first: if the engine refuses the mode, nothing is saved.
    */
   async setPermissionMode(agentId: string, mode: PermissionMode): Promise<void> {
-    this.requireAgent(agentId);
+    const agent = this.requireAgent(agentId);
+    if (READ_ONLY_ENGINES.has(agent.engine)) {
+      throw new Error(`${agent.name} only reads, in one mode: its permission mode doesn't apply.`);
+    }
     const live = this.live.get(agentId);
     if (live) await (await live.session).setPermissionMode(mode);
     this.deps.repos.agents.setPermissionMode(agentId, mode);
@@ -1863,7 +1900,7 @@ export class AgentManager {
       const slot = this.takeSlot(agent.id);
       // Everything sent while it waited goes as one message; the transcript already has each.
       this.ensureSession(agent)
-        .then((session) => session.send(next.texts.join('\n\n')))
+        .then((session) => this.openTurn(agent, session, next.texts.join('\n\n')))
         .catch((err: Error) => {
           this.markUnsent(agent.id, next.saved, `couldn't send it: ${err.message}`);
           this.addMessage(agent.id, { type: 'error', message: err.message });
@@ -1889,6 +1926,54 @@ export class AgentManager {
     const agent = this.deps.repos.agents.get(agentId);
     if (!agent || agent.archivedAt) throw new Error('That agent no longer exists.');
     return agent;
+  }
+
+  /**
+   * Agents of read-only engines can't fetch: the app fetches the room's repos
+   * before each of their turns (openTurn). Says what couldn't be fetched, for the chat
+   * and the agent's message; '' when all went well.
+   */
+  private async fetchForTurn(agent: Agent): Promise<string> {
+    const room = this.roomOf(agent);
+    if (!room) return '';
+    const repos = room.kind === 'repo' ? [room.path] : room.repos;
+    const fetch = this.deps.fetchRepo ?? fetchRepo;
+    const failed = (await Promise.all(repos.map(async (repo) => ({ repo, why: await fetch(repo) })))).filter(
+      (f): f is { repo: string; why: string } => !!f.why,
+    );
+    return failed
+      .map((f) => `Couldn't fetch ${f.repo} (${f.why}), so its remote branches are as last fetched.`)
+      .join(' ');
+  }
+
+  /**
+   * Sends a turn's first message, after the fetch a read-only agent's turn
+   * starts with. Messages sent meanwhile steer that turn: they wait for it in
+   * `opening`, so they can't reach the agent ahead of the message that starts it.
+   */
+  private openTurn(agent: Agent, session: AgentSession, text: string): Promise<void> {
+    // Other agents' messages go straight out, with no wait to reorder them by.
+    if (!READ_ONLY_ENGINES.has(agent.engine)) return session.send(text);
+    const sent = (async () => {
+      const unfetched = await this.fetchForTurn(agent);
+      await session.send(text + this.unfetchedNote(agent.id, unfetched));
+    })();
+    const settled = sent.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.opening.set(agent.id, settled);
+    void settled.then(() => {
+      if (this.opening.get(agent.id) === settled) this.opening.delete(agent.id);
+    });
+    return sent;
+  }
+
+  /** What the agent is told of a failed fetch, after its message. */
+  private unfetchedNote(agentId: string, unfetched: string): string {
+    if (!unfetched) return '';
+    this.note(agentId, unfetched);
+    return `\n\n(${unfetched})`;
   }
 
   private ensureSession(agent: Agent): Promise<AgentSession> {
@@ -1925,6 +2010,7 @@ export class AgentManager {
       cwd = agent.worktreePath ?? room.path;
       const where = agent.branch ? ` on the git branch "${agent.branch}" (its own worktree)` : '';
       prompt = `You are "${agent.name}", one of several agents working in Two Maggots Estate, in the room "${room.name}"${where}. Tasks may come from the person or from the majordomo, which coordinates the agents. ${NEEDS_ANSWER}`;
+      if (READ_ONLY_ENGINES.has(agent.engine)) prompt += READ_ONLY_PROMPT;
       repoWorktrees = () => this.prepareRepoWorktrees(agent);
       // Engines without app tools have no dev_server to be sent to.
       if (this.hooks && engine.capabilities.mcpTools) {
@@ -1955,7 +2041,12 @@ export class AgentManager {
         permissionMode: agent.permissionMode,
         // The room as now: prepareRepoWorktrees kept the worktrees against it.
         systemPromptAppend:
-          prompt + (await repoWorktreesPrompt(worktrees, this.roomOf(agent) ?? { repos: [] })),
+          prompt +
+          (await repoWorktreesPrompt(
+            worktrees,
+            this.roomOf(agent) ?? { repos: [] },
+            READ_ONLY_ENGINES.has(agent.engine),
+          )),
         recapIfFresh,
         appTools,
         shellGuard,

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AntigravityEngine } from '../../../src/core/engines/antigravity/engine';
+import { lowIntegrity } from '../../../src/core/engines/antigravity/low-integrity';
 import { ClaudeEngine } from '../../../src/core/engines/claude/engine';
 import type {
   AgentEvent,
@@ -32,6 +33,8 @@ interface Harness {
   live?: boolean;
   /** Model for live runs: the cheapest that can do the job. */
   model?: string;
+  /** It answers its own prompts, by the read-only rule: none reaches the person. */
+  readOnly?: boolean;
 }
 
 const harnesses: Harness[] = [
@@ -42,15 +45,21 @@ const harnesses: Harness[] = [
   },
   {
     name: 'Antigravity (fake transport)',
-    make: () => new AntigravityEngine({ transport: fakeAcpAgent(), unsafeSettings: () => undefined }),
+    make: () =>
+      new AntigravityEngine({
+        platform: 'win32',
+        transport: fakeAcpAgent(),
+      }),
+    readOnly: true,
   },
 ];
 if (LIVE && LIVE_ENGINES.includes('antigravity')) {
   harnesses.push({
     name: 'Antigravity (live CLI)',
     live: true,
-    make: () => new AntigravityEngine(),
+    make: () => new AntigravityEngine({ lowIntegrity: lowIntegrity(join(tmpdir(), 'estate-contract-low')) }),
     model: 'gemini-4-hydrogen',
+    readOnly: true,
   });
 }
 if (LIVE && LIVE_ENGINES.includes('claude')) {
@@ -216,29 +225,48 @@ for (const h of harnesses) {
       await log.waitFor(from, 'status', (e) => e.status === 'idle');
     });
 
-    it('round-trips a permission request: allow', async () => {
-      const from = log.events.length;
-      await session.send(PROMPTS.toolAllow);
-      const { req, resolve } = await approver.next();
-      expect(req.agentId).toBe('contract-agent');
-      const ev = await log.waitFor(from, 'permission_request', (e) => e.requestId === req.requestId);
-      expect(ev.tool).toBe(req.tool);
-      await log.waitFor(from, 'status', (e) => e.status === 'waiting_permission');
-      resolve({ behavior: 'allow' });
-      const end = await log.waitFor(from, 'tool_end');
-      expect(end.ok).toBe(true);
-      expect((await log.waitFor(from, 'turn_end')).result).toBe('success');
-    });
+    if (h.readOnly) {
+      it('runs a command its rule allows, without asking anyone', async () => {
+        const from = log.events.length;
+        await session.send(PROMPTS.toolRead);
+        expect((await log.waitFor(from, 'tool_end')).ok).toBe(true);
+        expect((await log.waitFor(from, 'turn_end')).result).toBe('success');
+        expect(log.events.slice(from).some((e) => e.kind === 'permission_request')).toBe(false);
+      });
 
-    it('round-trips a permission request: deny', async () => {
-      const from = log.events.length;
-      await session.send(PROMPTS.toolDeny);
-      const { resolve } = await approver.next();
-      resolve({ behavior: 'deny', message: 'Denied by the contract test.' });
-      const end = await log.waitFor(from, 'tool_end');
-      expect(end.ok).toBe(false);
-      await log.waitFor(from, 'turn_end');
-    });
+      it('refuses a command its rule refuses, saying so, without asking anyone', async () => {
+        const from = log.events.length;
+        await session.send(PROMPTS.toolRefused);
+        expect((await log.waitFor(from, 'tool_end')).ok).toBe(false);
+        await log.waitFor(from, 'notice', (e) => /^Refused /.test(e.text));
+        await log.waitFor(from, 'turn_end');
+        expect(log.events.slice(from).some((e) => e.kind === 'permission_request')).toBe(false);
+      });
+    } else {
+      it('round-trips a permission request: allow', async () => {
+        const from = log.events.length;
+        await session.send(PROMPTS.toolAllow);
+        const { req, resolve } = await approver.next();
+        expect(req.agentId).toBe('contract-agent');
+        const ev = await log.waitFor(from, 'permission_request', (e) => e.requestId === req.requestId);
+        expect(ev.tool).toBe(req.tool);
+        await log.waitFor(from, 'status', (e) => e.status === 'waiting_permission');
+        resolve({ behavior: 'allow' });
+        const end = await log.waitFor(from, 'tool_end');
+        expect(end.ok).toBe(true);
+        expect((await log.waitFor(from, 'turn_end')).result).toBe('success');
+      });
+
+      it('round-trips a permission request: deny', async () => {
+        const from = log.events.length;
+        await session.send(PROMPTS.toolDeny);
+        const { resolve } = await approver.next();
+        resolve({ behavior: 'deny', message: 'Denied by the contract test.' });
+        const end = await log.waitFor(from, 'tool_end');
+        expect(end.ok).toBe(false);
+        await log.waitFor(from, 'turn_end');
+      });
+    }
 
     it('interrupts mid-turn', async () => {
       const from = log.events.length;

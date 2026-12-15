@@ -542,6 +542,97 @@ describe('AgentManager', () => {
     expect(engine.sessions[0]?.modes).toEqual(['acceptEdits']);
   });
 
+  describe('agents of a read-only engine', () => {
+    let readOnly: FakeEngine;
+    let fetched: string[];
+    let fetchFails: string | undefined;
+    let fetchGate: Promise<void> | undefined;
+    let m2: AgentManager;
+
+    beforeEach(() => {
+      readOnly = new FakeEngine();
+      fetched = [];
+      fetchFails = undefined;
+      fetchGate = undefined;
+      m2 = new AgentManager({
+        repos,
+        rooms: new RoomRegistry(repos.rooms),
+        hub,
+        engines: { claude: engine, antigravity: readOnly },
+        loginStatus: () => login,
+        fetchRepo: async (repo) => {
+          fetched.push(repo);
+          await fetchGate;
+          return fetchFails;
+        },
+      });
+    });
+
+    afterEach(() => m2.shutdown());
+
+    it('are told they only read, and keep their one mode', async () => {
+      const agent = await m2.create({ roomId, name: 'Pip', engine: 'antigravity' });
+      await m2.send(agent.id, PROMPTS.hello);
+      await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+      expect(readOnly.started[0]?.systemPromptAppend).toContain('You only read: files, git and the web.');
+      await expect(m2.setPermissionMode(agent.id, 'auto')).rejects.toThrow(/Pip only reads/);
+      expect(repos.agents.get(agent.id)?.permissionMode).toBe(agent.permissionMode);
+    });
+
+    it('get the room’s repo fetched before each turn, and hear when it couldn’t be', async () => {
+      const agent = await m2.create({ roomId, name: 'Pip', engine: 'antigravity' });
+      await m2.send(agent.id, PROMPTS.hello);
+      await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+      expect(fetched).toEqual([join(dir, 'repo')]);
+      fetchFails = 'no network';
+      await m2.send(agent.id, 'again');
+      await until(() => transcript(agent.id).filter((b) => b.type === 'turn_end').length === 2);
+      expect(fetched).toHaveLength(2);
+      const why = `Couldn't fetch ${join(dir, 'repo')} (no network), so its remote branches are as last fetched.`;
+      expect(transcript(agent.id)).toContainEqual({ type: 'note', text: why });
+      // The person's words are kept as they were; the agent hears of the failure after them.
+      expect(transcript(agent.id)).toContainEqual({ type: 'user', text: 'again' });
+      expect(transcript(agent.id)).toContainEqual({ type: 'assistant', text: `echo: again\n\n(${why})` });
+    });
+
+    it('get what’s sent during the fetch after the message that starts the turn', async () => {
+      const agent = await m2.create({ roomId, name: 'Pip', engine: 'antigravity' });
+      let release!: () => void;
+      fetchGate = new Promise((r) => (release = r));
+      const first = m2.send(agent.id, 'first');
+      await until(() => fetched.length === 1);
+      const second = m2.send(agent.id, 'second');
+      release();
+      await Promise.all([first, second]);
+      await until(() => transcript(agent.id).filter((b) => b.type === 'assistant').length === 2);
+      const said = transcript(agent.id).flatMap((b) => (b.type === 'assistant' ? [b.text] : []));
+      expect(said).toEqual(['echo: first', 'echo: second']);
+    });
+
+    it('stop when interrupted during the fetch', async () => {
+      const agent = await m2.create({ roomId, name: 'Pip', engine: 'antigravity' });
+      let release!: () => void;
+      fetchGate = new Promise((r) => (release = r));
+      const first = m2.send(agent.id, PROMPTS.long);
+      await until(() => fetched.length === 1);
+      await m2.interrupt(agent.id);
+      release();
+      await first;
+      await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+      expect(transcript(agent.id).find((b) => b.type === 'turn_end')).toMatchObject({
+        result: 'interrupted',
+      });
+    });
+
+    it('are the only ones the app fetches for, or tells they only read', async () => {
+      const agent = await m2.create({ roomId, name: 'Moss' });
+      await m2.send(agent.id, PROMPTS.hello);
+      await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+      expect(fetched).toEqual([]);
+      expect(engine.started[0]?.systemPromptAppend).not.toContain('You only read');
+    });
+  });
+
   it('keeps the old mode when the live session refuses a new one', async () => {
     const refusing = new FakeEngine({ refuseModes: ['auto'] });
     const rooms = new RoomRegistry(repos.rooms);

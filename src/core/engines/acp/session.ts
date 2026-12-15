@@ -30,6 +30,18 @@ export interface AcpFlavour {
   limited?(message: string): boolean;
   /** Shown when the CLI says it isn't signed in. */
   signInHint: string;
+  /** The one mode its sessions run in, whatever the agent's mode: switching to another is refused. */
+  onlyMode?: PermissionMode;
+  /**
+   * Answers the CLI's permission prompts itself: then none waits on the person.
+   * A refusal's message shows in the chat.
+   */
+  answer?(ask: { tool: string; kind?: unknown; input: unknown }): PermissionDecision;
+  /**
+   * Checks the CLI's own files that decide what it does unasked, before every
+   * message and every answer. A string says what was changed: the session stops.
+   */
+  tampered?(): Promise<string | undefined>;
   handshakeTimeoutMs: number;
 }
 
@@ -76,6 +88,8 @@ export class AcpSession implements AgentSession {
   private rejectId!: (err: Error) => void;
   /** session/prompt calls not yet answered. A message sent mid-turn joins the turn under way. */
   private prompts = 0;
+  /** Messages still being checked (send) before they go. */
+  private sending = 0;
   private stopping = false;
   private turnError: string | undefined;
   /** Permission prompts waiting on the person: cancelling a turn answers them. */
@@ -95,8 +109,8 @@ export class AcpSession implements AgentSession {
   /** Numbers each session/prompt; an interrupt cancels every prompt up to the latest. */
   private promptSeq = 0;
   private cancelledThrough = 0;
-  /** Stopped for safety: its status stays "error". */
-  private fatal = false;
+  /** Why it was stopped for safety, if it was: its status stays "error". */
+  private fatal: string | undefined;
   /** The model the session runs, as the CLI names it. */
   private model = '';
   /** What the turn's prompts used, as each prompt's answer reports it. */
@@ -196,7 +210,7 @@ export class AcpSession implements AgentSession {
     if (usage) this.emit([{ kind: 'usage', usage }]);
 
     // Always set the mode: the CLI's own default could approve tools by itself.
-    const want = opts.permissionMode ?? DEFAULT_PERMISSION_MODE;
+    const want = flavour.onlyMode ?? opts.permissionMode ?? DEFAULT_PERMISSION_MODE;
     const modeOption = configOption(result, 'mode');
     if (modeOption && !choices(modeOption).some((o) => o?.value === flavour.modes[want])) {
       throw new Error(
@@ -280,6 +294,8 @@ export class AcpSession implements AgentSession {
     if (!p?.update || (this.id && p.sessionId !== this.id)) return;
     this.guardMode(p.update);
     if (this.fatal) return;
+    // Changed settings could stop it asking, and so the check on each answer: each tool it starts is checked too.
+    if (p.update.sessionUpdate === 'tool_call') void this.tampered();
     // Updates outside a turn (say, a resumed session replaying itself) aren't news.
     if (this.prompts === 0) return;
     this.emit(this.mapper.map(p.update));
@@ -305,16 +321,34 @@ export class AcpSession implements AgentSession {
       this.emit([{ kind: 'mode', mode: appMode }]);
       return;
     }
-    this.fatal = true;
     const asked = [...this.expectedModes].join('" or "');
-    this.emit([
-      {
-        kind: 'error',
-        message: `${this.flavour.displayName} switched itself to the "${mode}" mode instead of the "${asked}" mode it was set to, so it might act without the checks you chose. The session was stopped.`,
-      },
-      ...this.mapper.setStatus('error'),
-    ]);
-    // A safety stop: no winding down, since in that mode it acts without asking.
+    this.safetyStop(
+      `${this.flavour.displayName} switched itself to the "${mode}" mode instead of the "${asked}" mode it was set to, so it might act without the checks you chose. The session was stopped.`,
+      'it switched itself to another permission mode than the one it was set to.',
+    );
+  }
+
+  /** Whether the CLI's own settings were changed (flavour.tampered): if so, the session stops. */
+  private async tampered(): Promise<boolean> {
+    if (!this.flavour.tampered) return false;
+    let what: string | undefined;
+    try {
+      what = await this.flavour.tampered();
+    } catch (err) {
+      what = `the app couldn’t check them: ${(err as Error).message}`;
+    }
+    if (!what || this.fatal) return !!what;
+    this.safetyStop(
+      `${this.flavour.displayName}’s own settings were changed (${what}), perhaps by an agent’s command, so it might act without asking. The session was stopped; the next message starts it again, with them put back.`,
+      'its own settings were changed.',
+    );
+    return true;
+  }
+
+  /** No winding down: it may act without asking meanwhile. */
+  private safetyStop(message: string, why: string): void {
+    this.fatal = why;
+    this.emit([{ kind: 'error', message }, ...this.mapper.setStatus('error')]);
     this.stopping = true;
     void this.conn.kill();
   }
@@ -336,6 +370,19 @@ export class AcpSession implements AgentSession {
     // Make sure the chat has a card for the tool it's asking about.
     if (typeof call.toolCallId === 'string')
       this.emit(this.mapper.map({ ...call, sessionUpdate: 'tool_call' }));
+    // The check takes a moment: the turn (or the session) may be over by its end.
+    if ((await this.tampered()) || this.prompts === 0 || this.stopping || this.conn.isClosed)
+      return cancelled;
+    const answer = this.flavour.answer?.({
+      tool: toolName(call),
+      kind: call.kind,
+      input: call.rawInput ?? {},
+    });
+    if (answer) {
+      if (answer.behavior === 'deny') this.emit([{ kind: 'notice', text: answer.message }]);
+      const optionId = answer.behavior === 'allow' ? optionOf('allow_once') : optionOf('reject_once');
+      return typeof optionId === 'string' ? { outcome: { outcome: 'selected', optionId } } : cancelled;
+    }
     const request = {
       requestId: randomUUID(),
       tool: toolName(call),
@@ -384,6 +431,17 @@ export class AcpSession implements AgentSession {
 
   async send(text: string): Promise<void> {
     if (this.conn.isClosed || this.stopping) throw new Error('This session has ended');
+    // Numbered on arrival: an interrupt during the check below covers it too.
+    const seq = ++this.promptSeq;
+    this.sending++;
+    let tampered: boolean;
+    try {
+      tampered = await this.tampered();
+    } finally {
+      this.sending--;
+    }
+    if (tampered) throw new Error(`Stopped: ${this.fatal}`);
+    if (this.conn.isClosed || this.stopping) throw new Error('This session has ended');
     if (!this.announced) {
       // Reported with the first message, as it's then that the conversation exists to come back to.
       this.announced = true;
@@ -394,7 +452,11 @@ export class AcpSession implements AgentSession {
       this.emit(this.mapper.beginTurn());
     }
     this.prompts++;
-    const seq = ++this.promptSeq;
+    if (seq <= this.cancelledThrough) {
+      // Interrupted before it went: its turn ends as interrupted, unsent.
+      queueMicrotask(() => this.promptDone(seq, 'cancelled'));
+      return;
+    }
     this.conn
       .call<{ stopReason?: unknown; usage?: unknown }>('session/prompt', {
         sessionId: this.id,
@@ -452,7 +514,7 @@ export class AcpSession implements AgentSession {
       out.push({
         kind: 'turn_end',
         result: 'error',
-        text: 'Stopped: it switched itself to another permission mode than the one it was set to.',
+        text: `Stopped: ${this.fatal}`,
       });
     } else if (stopReason === 'cancelled' || seq <= this.cancelledThrough) {
       out.push({ kind: 'turn_end', result: 'interrupted' });
@@ -474,9 +536,9 @@ export class AcpSession implements AgentSession {
   }
 
   async interrupt(): Promise<void> {
-    if (this.prompts === 0 || this.conn.isClosed) return;
+    if ((this.prompts === 0 && this.sending === 0) || this.conn.isClosed) return;
     this.cancelledThrough = this.promptSeq;
-    this.conn.notify('session/cancel', { sessionId: this.id });
+    if (this.prompts > 0) this.conn.notify('session/cancel', { sessionId: this.id });
     // ACP: after cancelling, open permission prompts are answered "cancelled".
     for (const cancel of [...this.waiting]) cancel();
   }
@@ -485,6 +547,10 @@ export class AcpSession implements AgentSession {
   private modeSwitch: Promise<unknown> = Promise.resolve();
 
   setPermissionMode(mode: PermissionMode): Promise<void> {
+    const only = this.flavour.onlyMode;
+    if (only && mode !== only) {
+      return Promise.reject(new Error(`${this.flavour.displayName} agents run in one mode only.`));
+    }
     const next = this.modeSwitch.then(() => (this.conn.isClosed ? undefined : this.applyMode(mode)));
     this.modeSwitch = next.catch(() => undefined);
     return next;

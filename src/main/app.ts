@@ -10,6 +10,7 @@ import { Janitor } from '../core/dev/janitor';
 import { systemNode, type NodeFinder } from '../core/dev/node-versions';
 import { workerSession } from '../core/dev/worker-tools';
 import { AntigravityEngine } from '../core/engines/antigravity/engine';
+import { lowIntegrity } from '../core/engines/antigravity/low-integrity';
 import { ClaudeEngine } from '../core/engines/claude/engine';
 import type { AskModel } from '../core/agents/name-pool';
 import type { EngineId, EngineInfo, LoginStatus } from '../core/engines/types';
@@ -116,7 +117,7 @@ export function createApp(opts: {
     ? {}
     : (opts.engines ?? {
         claude: new ClaudeEngine({ processes }),
-        antigravity: new AntigravityEngine(),
+        antigravity: new AntigravityEngine({ lowIntegrity: lowIntegrity(join(dataDir, 'antigravity')) }),
       });
   const loginBoard = new Logins({
     engines,
