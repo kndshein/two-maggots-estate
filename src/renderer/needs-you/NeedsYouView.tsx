@@ -206,6 +206,7 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
           <button
             className="link"
             data-intent="danger"
+            title={item.kind === 'decision' ? 'Closes this card without sending an answer' : undefined}
             onClick={() => void attempt(() => estate.invoke('needsYou.dismiss', { id: item.id }))}
           >
             Dismiss
