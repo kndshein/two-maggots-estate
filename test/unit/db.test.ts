@@ -105,6 +105,7 @@ describe('database', () => {
       { name: '025_waiting_time.sql' },
       { name: '026_message_links.sql' },
       { name: '027_lead_news.sql' },
+      { name: '028_dev_server_identity.sql' },
     ]);
   });
 

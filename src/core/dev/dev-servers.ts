@@ -14,8 +14,12 @@ import { killTree, killTreeSync } from '../util/kill-tree';
 import {
   describeProcess,
   descendants,
+  MAY_STILL_HOLD,
+  namesInside,
   orphansUnder,
+  runsFrom,
   runsFromAgent,
+  sameExecutable,
   startsMatch,
   stopTrees,
   STOP_IT_YOURSELF,
@@ -33,7 +37,7 @@ const PROBE_EVERY_MS = 500;
 const OUTPUT_LINES = 300;
 /** How far past the room's port a side-by-side server looks for a free one. */
 const PORT_SEARCH = 50;
-/** A row's process started within this of the row: it's the same one, not a reused pid. */
+/** A row's process started within this of the row (and runs its program and command): it's the same one, not a reused pid. */
 const SAME_START_MS = 15_000;
 /** How long a stop waits for the server to exit (off Windows, SIGKILL follows SIGTERM after 2 s). */
 const EXIT_WAIT_MS = 5_000;
@@ -41,7 +45,7 @@ const EXIT_WAIT_MS = 5_000;
 export type SpawnServer = (
   command: string,
   opts: { cwd: string; env: Record<string, string> },
-) => Pick<ChildProcess, 'pid' | 'stdout' | 'stderr' | 'once'>;
+) => Pick<ChildProcess, 'pid' | 'stdout' | 'stderr' | 'once' | 'spawnfile' | 'spawnargs'>;
 
 export interface DevServerDeps {
   agents: {
@@ -249,18 +253,33 @@ export class DevServerService {
     this.deps.repo.clear();
   }
 
-  /** At start: stops servers a crash left running (named by the rows they left), then forgets them. */
+  /**
+   * At start: stops servers a crash left running (named by the rows they
+   * left), then forgets them. A row's pid is stopped only if it's still the
+   * process the app started: same program and command, started then, and
+   * not running from another folder (elsewhere). A row from before the app
+   * kept the program and command can't be told from a reused pid, so it's
+   * only forgotten.
+   */
   async cleanUpAfterCrash(): Promise<void> {
     const rows = this.deps.repo.list();
     if (rows.length === 0) return;
     // Forgotten now, not after the scans: a server started meanwhile writes a row that must stay.
     for (const row of rows) this.deps.repo.remove(row.agentId, row.pid);
+    const known = rows.filter((r) => r.executable && r.commandLine);
+    if (known.length === 0) return;
     const list = await this.deps.scanner.list();
     const byPid = new Map(list.map((p) => [p.pid, p]));
-    for (const row of rows) {
+    for (const row of known) {
       const p = byPid.get(row.pid);
-      // Only the process it started, not one that was given its pid since.
-      if (!p || p.startedAt === undefined || !startsMatch(p.startedAt, row.startedAt, SAME_START_MS))
+      if (
+        !p ||
+        !sameExecutable(p.executable, row.executable!) ||
+        p.commandLine !== row.commandLine ||
+        p.startedAt === undefined ||
+        !startsMatch(p.startedAt, row.startedAt, SAME_START_MS) ||
+        this.elsewhere([p, ...descendants(p.pid, list)], row.cwd)
+      )
         continue;
       const res = await stopTrees(this.deps.scanner, [p], this.kill);
       const name = this.deps.agents.get(row.agentId)?.name ?? 'An agent';
@@ -302,6 +321,9 @@ export class DevServerService {
     const env = withNode(buildAgentEnv(process.env, { PORT: String(port) }), node.install);
     const child = (this.deps.spawn ?? defaultSpawn)(command, { cwd, env });
     if (child.pid === undefined) throw new Error(`Couldn't start "${command}" in ${cwd}.`);
+    // Node starts it with these, which is how a scan shows it on Windows, where cmd.exe stays (see learnIdentity).
+    const executable = child.spawnfile;
+    const commandLine = child.spawnargs.join(' ');
     const exited = new Promise<number | null>((resolve) => child.once('exit', (code) => resolve(code)));
     const server: Server = {
       agentId: agent.id,
@@ -326,6 +348,8 @@ export class DevServerService {
       port,
       cwd,
       startedAt: server.startedAt,
+      executable,
+      commandLine,
     });
     const keep = (chunk: Buffer | string) => {
       const lines = String(chunk).replace(ANSI, '').split(/\r?\n/).filter(Boolean);
@@ -342,6 +366,28 @@ export class DevServerService {
     return server;
   }
 
+  /**
+   * Keeps the server's program and command as a scan shows them. Off Windows,
+   * sh runs a simple command by replacing itself in the same pid, so what
+   * Node started (`/bin/sh -c …`) is gone from the scan by the time it answers.
+   */
+  private async learnIdentity(s: Server): Promise<void> {
+    const p = (await this.deps.scanner.list().catch(() => [])).find((x) => x.pid === s.pid);
+    // Stopped or exited meanwhile: its row is gone and mustn't come back.
+    if (!p || this.servers.get(s.agentId) !== s || s.stopping || s.status !== 'running') return;
+    const { agentId, roomId, pid, port, cwd, startedAt } = s;
+    this.deps.repo.put({
+      agentId,
+      roomId,
+      pid,
+      port,
+      cwd,
+      startedAt,
+      executable: p.executable,
+      commandLine: p.commandLine,
+    });
+  }
+
   private async waitReady(s: Server, exited: Promise<number | null>): Promise<void> {
     const probe = this.deps.probe ?? defaultProbe;
     const timeout = this.deps.readyTimeoutMs ?? READY_TIMEOUT_MS;
@@ -355,6 +401,7 @@ export class DevServerService {
         s.status = 'running';
         s.answered = true;
         this.deps.changed();
+        void this.learnIdentity(s);
         return;
       }
       if (Date.now() > deadline) {
@@ -409,16 +456,16 @@ export class DevServerService {
 
   /**
    * Makes sure `port` is free. A process left behind in an agent's worktree
-   * is stopped (and that's said); anything else holding it is named in the error.
+   * is stopped (and that's said); anything else holding it is named in the
+   * error and left alone: the app didn't start it, so it's not the app's to stop.
    */
   private async clearPort(port: number, agent: Agent): Promise<void> {
     const probe = this.deps.probe ?? defaultProbe;
     const owners = await this.deps.scanner.portOwners(port);
+    const another = () => this.anotherPort(this.roomOf(agent), port);
     if (owners.length === 0) {
       if (await probe(port))
-        throw new Error(
-          `Port ${port} is in use by a program the app can't see. Free it, or give the room another port in Settings.`,
-        );
+        throw new Error(`Port ${port} is in use by a program the app can't see. ${await another()}`);
       return;
     }
     const list = await this.deps.scanner.list();
@@ -440,15 +487,15 @@ export class DevServerService {
         const owner = byPid.get(pid);
         const from = owner && this.agentRunning(owner);
         throw new Error(
-          `Port ${port} is in use by ${owner ? describeProcess(owner) : `PID ${pid}`}${from ? `, started from ${from.name}'s worktree outside the app's dev servers` : ''}. Stop it, or give the room another port in Settings.`,
+          `Port ${port} is in use by ${owner ? describeProcess(owner) : `PID ${pid}`}, ${from ? `running from ${from.name}'s worktree but not as one of the app's dev servers` : "which the app didn't start"}, so it was left alone. ${await another()}`,
         );
       }
       const res = await stopTrees(this.deps.scanner, [root], this.kill);
       const from = this.agentRunning(root) ?? this.agentRunning(byPid.get(pid) ?? root);
       const what = `${describeProcess(root)}, left running from ${from ? `${from.name}'s worktree` : 'an agent worktree'}, which held port ${port}`;
       if (res.failed.length) {
-        this.deps.report(from?.id ?? agent.id, `Couldn't stop ${what}. ${STOP_IT_YOURSELF}`);
-        throw new Error(`Port ${port} is held by ${what}, and it wouldn't stop.`);
+        this.deps.report(from?.id ?? agent.id, `Couldn't stop ${what}. ${MAY_STILL_HOLD}`);
+        throw new Error(`Port ${port} is held by ${what}, and it wouldn't stop. ${await another()}`);
       }
       this.deps.report(from?.id ?? agent.id, `Stopped ${what}.`);
     }
@@ -467,6 +514,26 @@ export class DevServerService {
         .filter((r) => r.id !== room.id)
         .map((r) => r.dev.port),
     );
+  }
+
+  /**
+   * Whether the tree names another of the app's folders (an agent's worktree
+   * or a room's) and not `cwd`: the same command run elsewhere. The system
+   * doesn't say what folder a process runs in, and a script like `node
+   * server.js` names none, so only a folder its tree names counts.
+   */
+  private elsewhere(tree: ProcessInfo[], cwd: string): boolean {
+    if (tree.some((d) => runsFrom(d, cwd))) return false;
+    const rooms = this.deps.rooms.list();
+    return tree.some(
+      (d) => namesInside(d.commandLine, this.deps.worktreesDir) || rooms.some((r) => runsFrom(d, r.path)),
+    );
+  }
+
+  /** Where the person can move the room's server to, naming a free port if there is one. */
+  private async anotherPort(room: Room, taken: number): Promise<string> {
+    const free = await this.nextFreePort(room, taken).catch(() => null);
+    return `Give the room another port in Settings${free === null ? '.' : `: ${free} is free.`}`;
   }
 
   private async nextFreePort(room: Room, from: number): Promise<number> {

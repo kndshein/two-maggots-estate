@@ -3,7 +3,16 @@
 // they keep the worktree's files locked.
 
 import { execFile, execFileSync } from 'node:child_process';
-import { descendants, parsePs, PS_ARGS, sameProcess, windowsProcess, type ProcessInfo } from './processes';
+import {
+  byParentId,
+  descendants,
+  parsePs,
+  PS_ARGS,
+  sameProcess,
+  windowsProcesses,
+  windowsProcessesSync,
+  type ProcessInfo,
+} from './processes';
 
 /** How long a tree gets after SIGTERM before SIGKILL, off Windows. */
 const TERM_GRACE_MS = 2_000;
@@ -43,7 +52,7 @@ function stillRunning(tree: ProcessInfo[], list: ProcessInfo[]): ProcessInfo[] {
  */
 function treeOf(pid: number, list: ProcessInfo[], expected?: ProcessInfo): ProcessInfo[] {
   // ps failed: still signal a pid the caller vouches for (its own child), group and all.
-  if (list.length === 0) return expected ? [] : [{ pid, ppid: 0, commandLine: '' }];
+  if (list.length === 0) return expected ? [] : [{ pid, ppid: 0, commandLine: '', executable: '' }];
   const root = list.find((p) => p.pid === pid);
   if (expected && !sameProcess(expected, root)) return [];
   return [...(root ? [root] : []), ...descendants(pid, list)];
@@ -73,8 +82,35 @@ function signal(roots: number[], procs: ProcessInfo[], sig: NodeJS.Signals): voi
   }
 }
 
-function taskkillArgs(pids: number[]): string[] {
-  return [...pids.flatMap((pid) => ['/pid', String(pid)]), '/T', '/F'];
+const pidArgs = (pids: number[]) => pids.flatMap((pid) => ['/pid', String(pid)]);
+
+/**
+ * The taskkill runs that end these trees on Windows, given a scan. taskkill
+ * /T follows parent ids, so it would also end a stranger whose parent id is a
+ * pid Windows reused for the root or one under it: when the scan shows one,
+ * only the processes really under the root are ended, each by pid. Otherwise
+ * /T, which also reaches what started since the scan.
+ */
+export function taskkillRuns(pids: number[], list: ProcessInfo[], expected?: ProcessInfo): string[][] {
+  const whole: number[] = [];
+  const each: number[] = [];
+  for (const pid of pids) {
+    if (list.length === 0) {
+      // The scan failed: still end a pid the caller vouches for (its own running child), tree and all.
+      if (!expected) whole.push(pid);
+      continue;
+    }
+    const root = list.find((p) => p.pid === pid);
+    // Gone (taskkill /T can't follow a root that's gone either), or now another process.
+    if (!root || (expected && !sameProcess(expected, root))) continue;
+    const tree = descendants(pid, list).map((p) => p.pid);
+    if (tree.length === byParentId(pid, list).length) whole.push(pid);
+    else each.push(pid, ...tree);
+  }
+  return [
+    ...(whole.length ? [[...pidArgs(whole), '/T', '/F']] : []),
+    ...(each.length ? [[...pidArgs(each), '/F']] : []),
+  ];
 }
 
 /**
@@ -82,13 +118,32 @@ function taskkillArgs(pids: number[]): string[] {
  * quitting, when nothing async will run. The trees are signalled together, so
  * they share one grace period.
  */
+let tickScan: ProcessInfo[] | undefined;
+
+/**
+ * One blocking scan for every killTreeSync in the same run of code (closing
+ * each terminal, then the dev servers, at quit): each takes most of a second.
+ * The trees are apart, so ending one doesn't change what the scan says of the
+ * next. One started after the scan would be missing from it and left running,
+ * but nothing starts a process and ends it in the same run of code.
+ */
+function scanThisTick(): ProcessInfo[] {
+  if (!tickScan) {
+    tickScan = windowsProcessesSync();
+    setImmediate(() => (tickScan = undefined));
+  }
+  return tickScan;
+}
+
 export function killTreeSync(...pids: number[]): void {
   if (pids.length === 0) return;
   if (process.platform === 'win32') {
-    try {
-      execFileSync('taskkill', taskkillArgs(pids), { windowsHide: true, stdio: 'ignore' });
-    } catch {
-      // Some or all already gone; taskkill still ends the rest.
+    for (const args of taskkillRuns(pids, scanThisTick())) {
+      try {
+        execFileSync('taskkill', args, { windowsHide: true, stdio: 'ignore' });
+      } catch {
+        // Some or all already gone; taskkill still ends the rest.
+      }
     }
     return;
   }
@@ -117,10 +172,12 @@ export function killTreeSync(...pids: number[]): void {
  */
 export async function killTree(pid: number, expected?: ProcessInfo): Promise<void> {
   if (process.platform === 'win32') {
-    if (expected && !sameProcess(expected, await windowsProcess(pid))) return;
-    return new Promise((resolve) => {
-      execFile('taskkill', taskkillArgs([pid]), { windowsHide: true }, () => resolve());
-    });
+    for (const args of taskkillRuns([pid], await windowsProcesses(), expected)) {
+      await new Promise<void>((resolve) => {
+        execFile('taskkill', args, { windowsHide: true }, () => resolve());
+      });
+    }
+    return;
   }
   const waitGone = async (procs: ProcessInfo[], ms: number) => {
     const deadline = Date.now() + ms;

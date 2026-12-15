@@ -7,6 +7,7 @@ import type { Agent } from '../../shared/models';
 import {
   descendants,
   leftoversText,
+  MAY_STILL_HOLD,
   orphansUnder,
   runsFromAgent,
   stopTrees,
@@ -67,6 +68,7 @@ export class Janitor {
         agent
           ? `from ${agent.name}'s worktree after what started it ended`
           : 'from an agent worktree after what started it ended',
+        MAY_STILL_HOLD,
       );
       if (text) this.deps.report(agent && !agent.archivedAt ? agent.id : null, text);
     }

@@ -23,7 +23,9 @@ import {
   descendants,
   leftoversText,
   servingTasks,
+  startedWhileRunning,
   stopLeftovers,
+  STOP_IT_YOURSELF,
   systemProcesses,
   type ProcessInfo,
   type KillTree,
@@ -499,8 +501,15 @@ class ClaudeSession implements AgentSession {
         }),
       // Its own spawn, to know the CLI's pid: what it starts is stopped with it (stop()).
       spawnClaudeCodeProcess: (o) => {
+        const from = Date.now();
         const child = cfg.spawn(o);
-        this.cliPid = child.pid;
+        if (child.pid !== undefined) {
+          const cli: { pid: number; from: number; endedAt?: number } = { pid: child.pid, from };
+          this.cli = cli;
+          child.on('exit', () => {
+            cli.endedAt ??= Date.now();
+          });
+        }
         const stderr = (child as { stderr?: NodeJS.ReadableStream | null }).stderr;
         stderr?.setEncoding?.('utf8');
         stderr?.on('data', (d: string) => {
@@ -554,8 +563,12 @@ class ClaudeSession implements AgentSession {
   /** What the app's tool calls noted (AppMcp.abouts), for their tool_end. */
   private readonly abouts?: Map<string, ToolAbout>;
   private readonly kill: KillTree;
-  /** The Claude Code CLI's process, once started. */
-  private cliPid: number | undefined;
+  /**
+   * The Claude Code CLI's process, once started: its pid, when it was started
+   * and, once it has, when it ended (epoch ms). Until Node sees it end, its pid
+   * can't be given to another process.
+   */
+  private cli: { pid: number; from: number; endedAt?: number } | undefined;
   /** The end of what the CLI wrote to stderr: with a custom spawn, the SDK's errors leave it out. */
   private stderrTail = '';
   /** Linear and Harvest tools outside the allow list ask the person, not the classifier. */
@@ -679,12 +692,12 @@ class ClaudeSession implements AgentSession {
     await Promise.all(this.mapper.background.map((t) => this.query.stopTask(t.id).catch(() => undefined)));
     await this.stopLeft(before, 'after its background work was stopped', {
       graceMs: this.leftoverGraceMs,
-      keepUnder: this.cliPid,
+      keepUnder: this.cli?.pid,
     });
   }
 
   async serving(): Promise<Map<string, number>> {
-    const pid = this.cliPid;
+    const pid = this.cli?.endedAt === undefined ? this.cli?.pid : undefined;
     const { background, holding } = this.mapper;
     const tasks = [...background, ...background.flatMap((t) => t.waitsOn ?? []), ...holding].filter(
       (t) => t.command,
@@ -696,14 +709,20 @@ class ClaudeSession implements AgentSession {
     return servingTasks(tasks, pid, list, listening);
   }
 
-  /** What runs under the CLI (and the CLI itself, if asked); nothing if its pid isn't known. */
+  /**
+   * What runs under the CLI (and the CLI itself, if asked and it still runs);
+   * nothing if its pid isn't known.
+   */
   private async tree(withCli: boolean): Promise<ProcessInfo[]> {
-    const pid = this.cliPid;
-    if (pid === undefined) return [];
+    const cli = this.cli;
+    if (!cli) return [];
     try {
       const list = await this.processes.list();
-      const cli = withCli ? list.filter((p) => p.pid === pid) : [];
-      return [...cli, ...descendants(pid, list)];
+      const { pid, from, endedAt } = cli;
+      // Ended, before or during the scan: its pid may be another process's by now.
+      if (endedAt !== undefined) return startedWhileRunning(pid, from, endedAt, list);
+      const self = withCli ? list.filter((p) => p.pid === pid) : [];
+      return [...self, ...descendants(pid, list)];
     } catch {
       return [];
     }
@@ -721,6 +740,7 @@ class ClaudeSession implements AgentSession {
       const text = leftoversText(
         await stopLeftovers(this.processes, before, { keepUnder: o.keepUnder, kill: this.kill }),
         when,
+        STOP_IT_YOURSELF,
       );
       if (text) this.opts.onLeftovers?.(text);
     } catch (err) {

@@ -5,8 +5,11 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DevServerService, type DevServerDeps, type SpawnServer } from '../../src/core/dev/dev-servers';
 import type { DevServerRow } from '../../src/core/db';
-import { descendants, STOP_IT_YOURSELF, type ProcessInfo } from '../../src/core/util/processes';
+import { descendants, MAY_STILL_HOLD, type ProcessInfo } from '../../src/core/util/processes';
+
+const CMD = 'C:\\WINDOWS\\system32\\cmd.exe';
 import type { Agent, Room, RoomDevConfig } from '../../src/shared/models';
+import { proc } from '../fakes/fake-processes';
 
 /** A fake machine: spawned servers, who listens on which port, and other processes. */
 class Machine {
@@ -25,10 +28,13 @@ class Machine {
 
   spawn = (command: string, opts: { cwd: string; env: Record<string, string> }) => {
     const pid = this.nextPid++;
+    // As Node's spawn with a shell on Windows.
     const child = Object.assign(new EventEmitter(), {
       pid,
       stdout: new EventEmitter(),
       stderr: new EventEmitter(),
+      spawnfile: CMD,
+      spawnargs: [CMD, '/d', '/s', '/c', `"${command}"`],
     });
     this.children.set(pid, child);
     this.spawned.push({ command, cwd: opts.cwd, env: opts.env, pid });
@@ -171,7 +177,22 @@ describe('DevServerService', () => {
       cwd: agents[0]!.worktreePath,
     });
     expect(m.spawned[0]!.env.PORT).toBe('5173');
-    expect(rows.get('a')).toMatchObject({ port: 5173, pid: m.spawned[0]!.pid });
+    expect(rows.get('a')).toMatchObject({
+      port: 5173,
+      pid: m.spawned[0]!.pid,
+      executable: CMD,
+      commandLine: `${CMD} /d /s /c "npm run dev -- --port 5173 --strictPort"`,
+    });
+  });
+
+  it('keeps the server as a scan shows it once it answers, where the shell has replaced itself', async () => {
+    // Off Windows sh runs the command in its own pid, so a scan shows npm, not `/bin/sh -c …`.
+    const npm = { ...proc(m.nextPid, 1, 'npm run dev -- --port 5173 --strictPort'), executable: 'npm' };
+    m.others = [npm];
+    await svc.start('a', 'switch');
+    await vi.waitFor(() =>
+      expect(rows.get('a')).toMatchObject({ pid: npm.pid, executable: 'npm', commandLine: npm.commandLine }),
+    );
   });
 
   it('skips a port another room has when giving one out', async () => {
@@ -192,7 +213,7 @@ describe('DevServerService', () => {
     rooms[1] = room('r2', { port: 5175 });
     agents.push(agent('d', 'Fern', 'r2'));
     const mossPid = m.spawned[1]!.pid;
-    m.others.push({ pid: mossPid, ppid: 1, commandLine: 'cmd /c npm run dev' });
+    m.others.push(proc(mossPid, 1, 'cmd /c npm run dev'));
     await expect(svc.start('d', 'switch')).rejects.toThrow(
       "Port 5175 is in use by Moss's dev server in Garden. Stop it, or give the room another port in Settings.",
     );
@@ -248,9 +269,7 @@ describe('DevServerService', () => {
 
   it('stops a server left running from an agent worktree that holds the port, and says so', async () => {
     rooms = [room('r1', { port: 5173 })];
-    m.others = [
-      { pid: 77, ppid: 3, commandLine: `node ${agents[1]!.worktreePath}\\node_modules\\vite\\bin\\vite.js` },
-    ];
+    m.others = [proc(77, 3, `node ${agents[1]!.worktreePath}\\node_modules\\vite\\bin\\vite.js`)];
     m.listening.set(5173, 77);
     const info = await svc.start('a', 'switch');
     expect(info.port).toBe(5173);
@@ -263,31 +282,58 @@ describe('DevServerService', () => {
     ]);
   });
 
-  it('fails, naming it, when an unrelated program holds the port, and stops nothing', async () => {
+  /** Whether a message asks the person to stop or free something. */
+  const asksToStop = (text: string) => /Stop it|Free it|Task Manager|Activity Monitor|with kill/.test(text);
+
+  it('fails, naming it, when an unrelated program holds the port, stops nothing and asks nobody to', async () => {
     rooms = [room('r1', { port: 4321 })];
-    m.others = [{ pid: 9152, ppid: 1, commandLine: 'node C:\\elsewhere\\astro.js dev' }];
+    m.others = [proc(9152, 1, 'node C:\\elsewhere\\astro.js dev')];
     m.listening.set(4321, 9152);
-    await expect(svc.start('a', 'switch')).rejects.toThrow(
-      /Port 4321 is in use by PID 9152 \(node C:\\elsewhere\\astro\.js dev\)\. Stop it, or give the room another port/,
+    const err = await svc.start('a', 'switch').catch((e: Error) => e);
+    expect((err as Error).message).toBe(
+      "Port 4321 is in use by PID 9152 (node C:\\elsewhere\\astro.js dev), which the app didn't start, so it was left alone. Give the room another port in Settings: 4322 is free.",
     );
+    expect(asksToStop((err as Error).message)).toBe(false);
     expect(m.kill).not.toHaveBeenCalled();
     expect(m.spawned).toHaveLength(0);
   });
 
-  it('fails when something it can’t see answers on the port', async () => {
-    rooms = [room('r1', { port: 5173 })];
-    m.hidden.add(5173);
-    await expect(svc.start('a', 'switch')).rejects.toThrow(/in use by a program the app can't see/);
+  it('leaves a program run from an agent’s worktree that something still runs, saying whose worktree', async () => {
+    rooms = [room('r1', { port: 5173 }), room('r2', { port: 5174 })];
+    // Its parent, a Claude Code session, still runs.
+    m.others = [proc(3, 1, 'C:\\Tools\\claude.exe'), proc(77, 3, `node ${agents[1]!.worktreePath}\\vite.js`)];
+    m.listening.set(5173, 77);
+    await expect(svc.start('a', 'switch')).rejects.toThrow(
+      new RegExp(
+        "^Port 5173 is in use by PID 77 \\(.*\\), running from Moss's worktree but not as one of the app's dev servers, so it was left alone\\. Give the room another port in Settings: 5175 is free\\.$",
+      ),
+    );
+    expect(m.kill).not.toHaveBeenCalled();
   });
 
-  it('says when a left-behind server on the port won’t stop', async () => {
+  it('fails when something it can’t see answers on the port, naming a free port only if there is one', async () => {
+    rooms = [room('r1', { port: 5173 }), room('r2', { port: 5174 })];
+    m.hidden.add(5173);
+    await expect(svc.start('a', 'switch')).rejects.toThrow(
+      "Port 5173 is in use by a program the app can't see. Give the room another port in Settings: 5175 is free.",
+    );
+    for (let port = 5175; port <= 5223; port++) m.hidden.add(port);
+    await expect(svc.start('a', 'switch')).rejects.toThrow(
+      /^Port 5173 is in use by a program the app can't see\. Give the room another port in Settings\.$/,
+    );
+  });
+
+  it('says when a left-behind server on the port won’t stop, without asking anyone to stop it', async () => {
     rooms = [room('r1', { port: 5173 })];
-    m.others = [{ pid: 77, ppid: 3, commandLine: `node ${agents[1]!.worktreePath}\\vite.js` }];
+    m.others = [proc(77, 3, `node ${agents[1]!.worktreePath}\\vite.js`)];
     m.listening.set(5173, 77);
     m.stubborn.add(77);
-    await expect(svc.start('a', 'switch')).rejects.toThrow(/held by .* and it wouldn't stop/);
+    await expect(svc.start('a', 'switch')).rejects.toThrow(
+      /held by .* and it wouldn't stop\. Give the room another port in Settings: 5174 is free\.$/,
+    );
     expect(reports[0]![1]).toMatch(/^Couldn't stop /);
-    expect(reports[0]![1].endsWith(STOP_IT_YOURSELF)).toBe(true);
+    expect(reports[0]![1].endsWith(MAY_STILL_HOLD)).toBe(true);
+    expect(asksToStop(reports[0]![1])).toBe(false);
   });
 
   it('refuses rooms that get no server, saying why', async () => {
@@ -398,28 +444,73 @@ describe('DevServerService', () => {
 
   it('after a crash, stops only the servers its rows name that still run as the same process', async () => {
     const at = Date.now() - 60_000;
-    rows.set('a', { agentId: 'a', roomId: 'r1', pid: 50, port: 5173, cwd: 'x', startedAt: at });
-    rows.set('b', { agentId: 'b', roomId: 'r1', pid: 51, port: 5175, cwd: 'x', startedAt: at });
-    rows.set('z', { agentId: 'z', roomId: 'r1', pid: 52, port: 5176, cwd: 'x', startedAt: at });
+    const wt = agents[0]!.worktreePath!;
+    const command = `${CMD} /d /s /c "npm run dev -- --port 5173"`;
+    const row = (agentId: string, pid: number, over: Partial<DevServerRow> = {}): DevServerRow => ({
+      agentId,
+      roomId: 'r1',
+      pid,
+      port: 5173,
+      cwd: wt,
+      startedAt: at,
+      executable: CMD,
+      commandLine: command,
+      ...over,
+    });
+    /** The server's shell, started just after the row, and its node, run from `folder` (or naming none). */
+    const tree = (pid: number, folder: string | null, exe = CMD) => [
+      { ...proc(pid, 1, command, at + 200), executable: exe },
+      proc(
+        pid + 100,
+        pid,
+        folder ? `node ${folder}\\node_modules\\vite\\bin\\vite.js` : 'node  server.js',
+        at + 300,
+      ),
+    ];
+    agents.push(agent('f', 'Fern'));
+    rows.set('a', row('a', 50));
+    // Its pid went to another program since.
+    rows.set('b', row('b', 51));
+    // The same command started at the same moment, but from another agent's worktree.
+    rows.set('c', row('c', 53));
+    // The same command, moment and folder, but another program.
+    rows.set('d', row('d', 54));
+    // From before the app kept what it started: it can't tell, so only forgets it.
+    rows.set('e', row('e', 55, { executable: null, commandLine: null }));
+    // A script that names no folder: nothing says it runs elsewhere.
+    rows.set('f', row('f', 56, { cwd: agents[2]!.worktreePath! }));
+    rows.set('z', row('z', 52));
     m.others = [
-      { pid: 50, ppid: 1, commandLine: 'cmd /c npm run dev', startedAt: at + 200 },
-      // Its pid went to another program since.
-      { pid: 51, ppid: 1, commandLine: 'notepad.exe', startedAt: at + 50_000 },
+      ...tree(50, wt),
+      proc(51, 1, 'notepad.exe', at + 50_000),
+      ...tree(53, agents[1]!.worktreePath!),
+      ...tree(54, wt, 'C:\\Tools\\other-shell.exe'),
+      ...tree(55, wt),
+      ...tree(56, null),
     ];
     await svc.cleanUpAfterCrash();
-    expect(m.kill.mock.calls.map((c) => c[0])).toEqual([50]);
+    expect(m.kill.mock.calls.map((c) => c[0])).toEqual([50, 56]);
     expect(reports).toEqual([
       ['a', "Stopped Pip's dev server on port 5173, left running when the app last closed."],
+      ['f', "Stopped Fern's dev server on port 5173, left running when the app last closed."],
     ]);
     expect(rows.size).toBe(0);
   });
 
   it('after a crash, keeps the row of a server started while it was looking', async () => {
     const at = Date.now() - 60_000;
-    rows.set('a', { agentId: 'a', roomId: 'r1', pid: 50, port: 5173, cwd: 'x', startedAt: at });
+    const row = {
+      agentId: 'a',
+      roomId: 'r1',
+      port: 5173,
+      cwd: 'x',
+      executable: CMD,
+      commandLine: `${CMD} /c x`,
+    };
+    rows.set('a', { ...row, pid: 50, startedAt: at });
     const scan = m.scanner.list;
     m.scanner.list = () => {
-      rows.set('a', { agentId: 'a', roomId: 'r1', pid: 1234, port: 5173, cwd: 'x', startedAt: Date.now() });
+      rows.set('a', { ...row, pid: 1234, startedAt: Date.now() });
       return scan();
     };
     await svc.cleanUpAfterCrash();

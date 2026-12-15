@@ -208,7 +208,9 @@ export function createApp(opts: {
     agents: () => repos.agents.list({ includeArchived: true }),
     report,
   });
-  const sweep = () => void janitor.sweep().catch((err) => console.error('[estate] sweep failed', err));
+  // A sweep that can't scan stops nothing; what waits on it (an archive, say) goes ahead.
+  const sweepNow = () => janitor.sweep().catch((err) => console.error('[estate] sweep failed', err));
+  const sweep = () => void sweepNow();
   const lead = new LeadService({
     agents,
     repos,
@@ -260,11 +262,11 @@ export function createApp(opts: {
     releaseWorktree: async (agentId, path) => {
       // Dev servers run from its own worktree or the room's folder, never from one of an attached repo's (path).
       if (!path) await devServers.stop(agentId);
-      await janitor.sweep();
+      await sweepNow();
     },
     roomRemoved: async (roomId) => {
       await devServers.stopRoom(roomId);
-      await janitor.sweep();
+      await sweepNow();
     },
     ended: sweep,
   });

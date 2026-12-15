@@ -1962,6 +1962,9 @@ export interface DevServerRow {
   port: number;
   cwd: string;
   startedAt: number;
+  /** What it was started as, as a scan shows it: null in rows from before they were kept. */
+  executable: string | null;
+  commandLine: string | null;
 }
 
 /** Servers running now: what a crash would leave behind for the next start to stop. */
@@ -1971,7 +1974,7 @@ export class DevServerRepo {
   list(): DevServerRow[] {
     return this.db
       .prepare(
-        'SELECT agent_id AS agentId, room_id AS roomId, pid, port, cwd, started_at AS startedAt FROM dev_servers',
+        'SELECT agent_id AS agentId, room_id AS roomId, pid, port, cwd, started_at AS startedAt, executable, command_line AS commandLine FROM dev_servers',
       )
       .all() as DevServerRow[];
   }
@@ -1979,9 +1982,9 @@ export class DevServerRepo {
   put(r: DevServerRow): void {
     this.db
       .prepare(
-        'INSERT OR REPLACE INTO dev_servers (agent_id, room_id, pid, port, cwd, started_at) VALUES (?, ?, ?, ?, ?, ?)',
+        'INSERT OR REPLACE INTO dev_servers (agent_id, room_id, pid, port, cwd, started_at, executable, command_line) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(r.agentId, r.roomId, r.pid, r.port, r.cwd, r.startedAt);
+      .run(r.agentId, r.roomId, r.pid, r.port, r.cwd, r.startedAt, r.executable, r.commandLine);
   }
 
   /** The agent's row; with `pid`, only if it's still that process's. */

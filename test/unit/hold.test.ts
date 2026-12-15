@@ -86,9 +86,14 @@ describe('a data folder', () => {
 
   const exited = () => !standIn || standIn.exitCode !== null || standIn.signalCode !== null;
 
-  /** Before oldData(), for the tests that mind it. The others list a process that has gone. */
+  /**
+   * Before oldData(), for the tests that mind it. The others list a process that has gone.
+   * It names a file in the usual folder, as a dev server names its worktree, so crash cleanup knows it.
+   */
   async function startStandIn(): Promise<void> {
-    standIn = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    standIn = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', join(usual, 'server.js')], {
+      stdio: 'ignore',
+    });
     const pid = standIn.pid!;
     const found = windows
       ? await windowsProcess(pid)
@@ -128,8 +133,10 @@ describe('a data folder', () => {
         roomId: agent!.roomId!,
         pid: info?.pid ?? 999_999,
         port: 4321,
-        cwd: folder,
+        cwd: usual,
         startedAt: info?.startedAt ?? Date.now(),
+        executable: info?.executable ?? null,
+        commandLine: info?.commandLine ?? null,
       });
       // Stopped at a usage limit that has reset since: it carries on at the next start.
       const basil = repos.agents.list().find((a) => a.name === 'Basil')!;
