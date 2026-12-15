@@ -9,20 +9,18 @@ import {
   servingTasks,
   sameProcess,
   sharedScanner,
+  startedWhileRunning,
   stopLeftovers,
+  stopTrees,
   STOP_IT_YOURSELF,
   treeRoots,
   type ProcessInfo,
   type ProcessScanner,
 } from '../../src/core/util/processes';
+import { proc as p } from '../fakes/fake-processes';
 
 const WT = 'C:\\data\\worktrees';
-const p = (pid: number, ppid: number, commandLine: string, startedAt = 1_000 + pid): ProcessInfo => ({
-  pid,
-  ppid,
-  commandLine,
-  startedAt,
-});
+/** A process, its program the first word of its command line, as ps shows it. */
 
 /** A machine whose processes the test changes; kill drops a pid and its tree. */
 function machine(initial: ProcessInfo[]) {
@@ -55,16 +53,23 @@ describe('process lists', () => {
       parseWindowsProcesses(
         JSON.stringify({ ProcessId: 5, ParentProcessId: 1, CommandLine: null, Started: null }),
       ),
-    ).toEqual([{ pid: 5, ppid: 1, commandLine: '' }]);
+    ).toEqual([{ pid: 5, ppid: 1, commandLine: '', executable: '' }]);
     const [one] = parseWindowsProcesses(
       JSON.stringify([
-        { ProcessId: 7, ParentProcessId: 5, CommandLine: 'node x', Started: '2026-12-01T10:00:00.0000000Z' },
+        {
+          ProcessId: 7,
+          ParentProcessId: 5,
+          CommandLine: 'node x',
+          ExecutablePath: 'C:\\nodejs\\node.exe',
+          Started: '2026-12-01T10:00:00.0000000Z',
+        },
       ]),
     );
     expect(one).toEqual({
       pid: 7,
       ppid: 5,
       commandLine: 'node x',
+      executable: 'C:\\nodejs\\node.exe',
       startedAt: Date.parse('2026-12-01T10:00:00Z'),
     });
   });
@@ -76,8 +81,14 @@ describe('process lists', () => {
       now,
     );
     expect(list).toEqual([
-      { pid: 12, ppid: 1, startedAt: now - 303_000, commandLine: 'node a.js' },
-      { pid: 13, ppid: 12, startedAt: now - (86_400 + 7_201) * 1000, commandLine: '/bin/sh -c x' },
+      { pid: 12, ppid: 1, startedAt: now - 303_000, commandLine: 'node a.js', executable: 'node' },
+      {
+        pid: 13,
+        ppid: 12,
+        startedAt: now - (86_400 + 7_201) * 1000,
+        commandLine: '/bin/sh -c x',
+        executable: '/bin/sh',
+      },
     ]);
   });
 
@@ -90,6 +101,34 @@ describe('process lists', () => {
   it('keeps only the top of each tree', () => {
     const list = [p(1, 0, 'a'), p(2, 1, 'b'), p(3, 2, 'c'), p(9, 0, 'd')];
     expect(treeRoots([list[1]!, list[2]!, list[3]!], list).map((x) => x.pid)).toEqual([2, 9]);
+  });
+
+  it('never takes a stranger for a child because Windows gave its ended parent’s pid to a later process', () => {
+    // 20's parent ended; Windows gave its pid, 10, to the app's server, which started later.
+    const server = p(10, 1, 'cmd.exe /c npm run dev', 5_000);
+    const stranger = p(20, 10, 'C:\\Tools\\editor.exe', 2_000);
+    const own = p(30, 10, 'node vite.js', 5_100);
+    const list = [server, stranger, own, p(40, 20, 'helper.exe', 2_500)];
+    expect(descendants(10, list).map((x) => x.pid)).toEqual([30]);
+    expect(treeRoots([server, stranger], list).map((x) => x.pid)).toEqual([10, 20]);
+  });
+
+  it('can’t tell a child from a stranger with a start time unknown, nor walk from a pid not in the list', () => {
+    const list = [p(10, 1, 'a'), { ...p(20, 10, 'b'), startedAt: undefined }];
+    expect(descendants(10, list)).toEqual([]);
+    expect(descendants(99, [p(5, 99, 'orphan')])).toEqual([]);
+  });
+
+  it('finds what an ended process started while it ran, though its pid now names another', () => {
+    // Claude Code ran from 10 s to 20 s; pid 50 now names a program started at 30 s.
+    const list = [
+      p(50, 1, 'notepad.exe', 30_000),
+      p(60, 50, 'node server.js', 15_000),
+      p(61, 60, 'esbuild', 16_000),
+      p(70, 50, 'notepad-helper.exe', 31_000),
+      p(80, 50, 'too-early.exe', 5_000),
+    ];
+    expect(startedWhileRunning(50, 10_000, 20_000, list).map((x) => x.pid)).toEqual([60, 61]);
   });
 });
 
@@ -122,6 +161,13 @@ describe('orphans under the worktrees', () => {
   it('counts a parent Windows gave a reused pid as gone', () => {
     const list = [p(10, 0, 'C:\\Estate\\Two Maggots Estate.exe', 5_000), vite(12, 10, 1_000)];
     expect(orphansUnder(WT, list).map((x) => x.pid)).toEqual([12]);
+  });
+
+  it('keeps a parent whose start it can’t tell as running the child, and doesn’t name a top it can’t identify', () => {
+    const app = { ...p(10, 0, 'C:\\Estate\\Two Maggots Estate.exe'), startedAt: undefined };
+    expect(orphansUnder(WT, [app, vite(12, 10)])).toEqual([]);
+    expect(orphansUnder(WT, [{ ...vite(12, 3), startedAt: undefined }])).toEqual([]);
+    expect(orphansUnder(WT, [{ ...vite(12, 3), executable: '' }])).toEqual([]);
   });
 
   it('ignores processes outside the worktrees, and a folder that only starts the same', () => {
@@ -212,7 +258,29 @@ describe('stopping what was left', () => {
     expect(sameProcess(before, p(5, 1, 'notepad.exe', 100))).toBe(false);
     expect(sameProcess(before, p(5, 1, 'node a.js', 10_000))).toBe(false);
     expect(sameProcess(before, undefined)).toBe(false);
-    expect(sameProcess({ pid: 5, ppid: 1, commandLine: 'node a.js' }, p(5, 1, 'node a.js', 200))).toBe(true);
+  });
+
+  it('knows a pid reused within the same moment is another process when its program differs', () => {
+    const before = p(5, 1, 'node a.js', 100);
+    expect(sameProcess(before, { ...before, executable: 'C:\\Elsewhere\\node.exe' })).toBe(false);
+  });
+
+  it('says no when it can’t tell: a start time, program or command line unknown', () => {
+    const before = p(5, 1, 'node a.js', 100);
+    expect(sameProcess({ ...before, startedAt: undefined }, before)).toBe(false);
+    expect(sameProcess(before, { ...before, startedAt: undefined })).toBe(false);
+    expect(sameProcess({ ...before, executable: '' }, { ...before, executable: '' })).toBe(false);
+    expect(sameProcess({ ...before, commandLine: '' }, { ...before, commandLine: '' })).toBe(false);
+  });
+
+  it('leaves alone a tree it couldn’t know again, and counts all as still running when it can’t look', async () => {
+    const unknown = { ...p(3, 1, 'node vite.js'), startedAt: undefined };
+    const m = machine([unknown]);
+    expect(await stopTrees(m.scanner, [unknown], m.kill)).toEqual({ stopped: [], failed: [] });
+    expect(m.kill).not.toHaveBeenCalled();
+    const server = p(4, 1, 'node vite.js');
+    const blind: ProcessScanner = { ...m.scanner, list: () => Promise.reject(new Error('no scan')) };
+    expect(await stopTrees(blind, [server], m.kill)).toEqual({ stopped: [], failed: [server] });
   });
 
   it('knows one process across two ps scans, though its start time is worked out from whole seconds', () => {
@@ -242,10 +310,10 @@ describe('stopping what was left', () => {
     const m = machine([stuck]);
     const res = await stopLeftovers(m.scanner, [stuck], { kill: () => Promise.resolve() });
     expect(res).toEqual({ stopped: [], failed: [stuck] });
-    expect(leftoversText(res, 'after its session ended')).toBe(
+    expect(leftoversText(res, 'after its session ended', STOP_IT_YOURSELF)).toBe(
       `Couldn't stop PID 3 (node vite.js), left running after its session ended. ${STOP_IT_YOURSELF}`,
     );
-    expect(leftoversText({ stopped: [], failed: [] }, 'x')).toBeNull();
+    expect(leftoversText({ stopped: [], failed: [] }, 'x', STOP_IT_YOURSELF)).toBeNull();
   });
 
   it('doesn’t scan when there was nothing to begin with', async () => {

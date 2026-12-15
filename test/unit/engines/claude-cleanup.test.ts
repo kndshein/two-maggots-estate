@@ -1,17 +1,24 @@
+import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import type { Options, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ClaudeEngine, type QueryFn } from '../../../src/core/engines/claude/engine';
 import type { AgentEvent } from '../../../src/core/engines/types';
 import type { ProcessInfo, ProcessScanner } from '../../../src/core/util/processes';
 import { fakeClaudeQuery } from '../../fakes/fake-claude-query';
+import { proc } from '../../fakes/fake-processes';
 
 const CLI = 500;
+/** The clock when the CLI is spawned, and when it ends: processes start at 1,000 + pid, so in between. */
+const SPAWNED_AT = 1_000;
+const ENDED_AT = 5_000;
 
 /** A process table: kill ends a process and everything under it, unless it's stubborn. */
 function machine(initial: ProcessInfo[], stubborn: number[] = []) {
   let table = [...initial];
   const killed: number[] = [];
+  /** The spawned CLI, which says when it exits. */
+  const cli = new EventEmitter();
   const under = (pid: number): number[] => {
     const kids = table.filter((p) => p.ppid === pid).map((p) => p.pid);
     return [pid, ...kids.flatMap(under)];
@@ -24,8 +31,15 @@ function machine(initial: ProcessInfo[], stubborn: number[] = []) {
   return {
     scanner,
     killed,
+    cli,
     add: (p: ProcessInfo) => table.push(p),
-    end: (pid: number) => (table = table.filter((p) => p.pid !== pid)),
+    end: (pid: number) => {
+      table = table.filter((p) => p.pid !== pid);
+      if (pid === CLI) {
+        vi.setSystemTime(ENDED_AT);
+        cli.emit('exit', 0, null);
+      }
+    },
     kill: async (pid: number) => {
       killed.push(pid);
       const gone = new Set(under(pid).filter((p) => !stubborn.includes(p)));
@@ -33,13 +47,6 @@ function machine(initial: ProcessInfo[], stubborn: number[] = []) {
     },
   };
 }
-
-const proc = (pid: number, ppid: number, commandLine: string): ProcessInfo => ({
-  pid,
-  ppid,
-  startedAt: 1_000 + pid,
-  commandLine,
-});
 
 /** Starts a session and has the SDK "spawn" the CLI as pid CLI, as the real one would. */
 async function started(
@@ -54,7 +61,7 @@ async function started(
     kill: m.kill,
     leftoverGraceMs: 0,
     stopTimeoutMs: 50,
-    spawn: () => ({ pid: CLI, stderr: extra.stderr ?? null }) as never,
+    spawn: () => Object.assign(m.cli, { pid: CLI, stderr: extra.stderr ?? null }) as never,
   }).start({
     agentId: 'a1',
     cwd: process.cwd(),
@@ -75,6 +82,10 @@ function spawnCli(opts: Options): void {
 }
 
 describe('Claude session cleanup', () => {
+  // Only the clock: the session's own timers run as usual.
+  beforeEach(() => void vi.useFakeTimers({ toFake: ['Date'], now: SPAWNED_AT }));
+  afterEach(() => void vi.useRealTimers());
+
   it('stops what the session left running when it ends, and says so', async () => {
     const m = machine([
       proc(CLI, 1, 'claude'),
@@ -108,6 +119,19 @@ describe('Claude session cleanup', () => {
     await session.stop();
     expect(m.killed).toEqual([]);
     expect(leftovers).toEqual([]);
+  });
+
+  it('stops nothing run by a process given the CLI’s pid after it ended, only what the CLI started', async () => {
+    const m = machine([proc(CLI, 1, 'claude'), proc(600, CLI, 'node server.js')]);
+    const { query, session, leftovers } = await started(m);
+    spawnCli(query.calls[0]!);
+    m.end(CLI);
+    // Windows gives the pid to a program started after the CLI ended, which starts one of its own.
+    m.add(proc(CLI, 1, 'C:\\Tools\\notepad.exe', 6_000));
+    m.add(proc(800, CLI, 'C:\\Tools\\notepad-helper.exe', 6_100));
+    await session.stop();
+    expect(m.killed).toEqual([600]);
+    expect(leftovers.join('\n')).not.toMatch(/notepad/);
   });
 
   it('stops nothing when it never learned the CLI’s pid', async () => {

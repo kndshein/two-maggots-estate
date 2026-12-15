@@ -1,7 +1,14 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { killTree, killTreeSync } from '../../src/core/util/kill-tree';
-import { descendants, parsePs, PS_ARGS, sameProcess, type ProcessInfo } from '../../src/core/util/processes';
+import { killTree, killTreeSync, taskkillRuns } from '../../src/core/util/kill-tree';
+import {
+  descendants,
+  parsePs,
+  PS_ARGS,
+  sameProcess,
+  windowsProcesses,
+  type ProcessInfo,
+} from '../../src/core/util/processes';
 
 const ps = () => parsePs(execFileSync('ps', PS_ARGS, { encoding: 'utf8' }));
 
@@ -57,4 +64,81 @@ describe.skipIf(process.platform === 'win32')('killTree off Windows', () => {
     await killTree(s.pid);
     await s.exited;
   });
+});
+
+describe('taskkill runs on Windows', () => {
+  const p = (pid: number, ppid: number, startedAt: number): ProcessInfo => ({
+    pid,
+    ppid,
+    startedAt,
+    commandLine: `prog${pid}.exe`,
+    executable: `C:\\prog${pid}.exe`,
+  });
+  const server = p(10, 1, 5_000);
+  const own = p(11, 10, 5_100);
+
+  it('ends a tree with /T when everything under the root by parent id is really its', () => {
+    expect(taskkillRuns([10], [server, own, p(12, 11, 5_200)])).toEqual([['/pid', '10', '/T', '/F']]);
+  });
+
+  it('ends only the root and its own children, by pid, when a stranger has the root’s pid as its parent id', () => {
+    // 20 started before the server: its parent was an earlier process Windows gave pid 10 to.
+    const list = [server, own, p(20, 10, 2_000), p(21, 20, 2_100)];
+    expect(taskkillRuns([10], list)).toEqual([['/pid', '10', '/pid', '11', '/F']]);
+  });
+
+  it('ends nothing for a root that has gone, or that is now another process', () => {
+    expect(taskkillRuns([10], [own])).toEqual([]);
+    expect(taskkillRuns([10], [server, own], { ...server, commandLine: 'other.exe' })).toEqual([]);
+    expect(taskkillRuns([10], [server, own], server)).toEqual([['/pid', '10', '/T', '/F']]);
+  });
+
+  it('with no scan, still ends a pid the caller vouches for, but not one it only expects', () => {
+    expect(taskkillRuns([10, 30], [])).toEqual([['/pid', '10', '/pid', '30', '/T', '/F']]);
+    expect(taskkillRuns([10], [], server)).toEqual([]);
+  });
+});
+
+/** Real processes, started here, so only on Windows (CI's Windows runner). */
+describe.runIf(process.platform === 'win32')('killTree on Windows', () => {
+  const pidsOf = async (...pids: number[]) =>
+    (await windowsProcesses(pids.map((pid) => `ProcessId=${pid}`).join(' OR '))).map((p) => p.pid);
+
+  /** A node process with a node child; returns once the child shows. */
+  const start = async () => {
+    const script = `require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); setInterval(() => {}, 1000);`;
+    const parent = spawn(process.execPath, ['-e', script], { stdio: 'ignore', windowsHide: true });
+    const exited = new Promise<void>((resolve) => parent.once('exit', () => resolve()));
+    let child: number | undefined;
+    for (let i = 0; i < 60 && child === undefined; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      child = (await windowsProcesses(`ParentProcessId=${parent.pid}`))[0]?.pid;
+    }
+    expect(child).toBeDefined();
+    return { pid: parent.pid!, child: child!, exited };
+  };
+
+  it('ends the process and what it started', async () => {
+    const s = await start();
+    await killTree(s.pid);
+    await s.exited;
+    expect(await pidsOf(s.pid, s.child)).toEqual([]);
+  }, 30_000);
+
+  it('blocks until the tree has gone when quitting', async () => {
+    const s = await start();
+    killTreeSync(s.pid);
+    await s.exited;
+    expect(await pidsOf(s.pid, s.child)).toEqual([]);
+  }, 30_000);
+
+  it('leaves alone a process given the pid since the scan', async () => {
+    const s = await start();
+    const [root] = await windowsProcesses(`ProcessId=${s.pid}`);
+    await killTree(s.pid, { ...root!, commandLine: 'something else' });
+    expect((await pidsOf(s.pid, s.child)).sort()).toEqual([s.pid, s.child].sort());
+    await killTree(s.pid, root);
+    await s.exited;
+    expect(await pidsOf(s.pid, s.child)).toEqual([]);
+  }, 30_000);
 });

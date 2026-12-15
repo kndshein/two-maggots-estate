@@ -3,7 +3,7 @@
 // work it waits on: see agents/waits.ts). A scan is costly on Windows, so
 // nothing else does it on a repeating timer.
 
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { agentWorktrees, type Agent } from '../../shared/models';
 
 export interface ProcessInfo {
@@ -12,6 +12,8 @@ export interface ProcessInfo {
   /** Epoch ms: exact on Windows; off Windows, worked out from ps's elapsed seconds. */
   startedAt?: number;
   commandLine: string;
+  /** The program's path: Windows' own record of it; off Windows, the command line's first word. '' if unknown. */
+  executable: string;
 }
 
 /** Ends a process tree; given the process as scanned, only if its pid still names it. */
@@ -53,6 +55,7 @@ interface CimProcess {
   ProcessId: number;
   ParentProcessId: number;
   CommandLine: string | null;
+  ExecutablePath?: string | null;
   Started: string | null;
 }
 
@@ -66,6 +69,7 @@ export function parseWindowsProcesses(json: string): ProcessInfo[] {
       ppid: p.ParentProcessId,
       ...(Number.isFinite(started) ? { startedAt: started } : {}),
       commandLine: p.CommandLine ?? '',
+      executable: p.ExecutablePath ?? '',
     };
   });
 }
@@ -82,7 +86,10 @@ function etimeSeconds(etime: string): number {
 /** Linux and macOS both have etime. -ww: with no terminal, macOS's ps cuts command lines at 79 columns. */
 export const PS_ARGS = ['-A', '-ww', '-o', 'pid=,ppid=,etime=,args='];
 
-/** What to tell the person when a process won't stop. */
+/**
+ * What to say when a process the app started (and has checked is still that
+ * one) won't stop.
+ */
 export const STOP_IT_YOURSELF =
   process.platform === 'win32'
     ? 'Stop it in Task Manager.'
@@ -90,28 +97,58 @@ export const STOP_IT_YOURSELF =
       ? 'Stop it in Activity Monitor.'
       : 'Stop it with kill.';
 
+/**
+ * What to say when a process the app only took for one left behind won't
+ * stop: the person isn't asked to stop what may not be the app's.
+ */
+export const MAY_STILL_HOLD = 'It may still hold files or a port.';
+
 /** Output of `ps` with PS_ARGS. */
 export function parsePs(out: string, now = Date.now()): ProcessInfo[] {
   const list: ProcessInfo[] = [];
   for (const line of out.split('\n')) {
     const m = /^\s*(\d+)\s+(\d+)\s+([\d:-]+)\s+(.*)$/.exec(line);
-    if (m)
+    if (m) {
+      const commandLine = m[4]!.trim();
       list.push({
         pid: Number(m[1]),
         ppid: Number(m[2]),
         startedAt: now - etimeSeconds(m[3]!) * 1000,
-        commandLine: m[4]!.trim(),
+        commandLine,
+        executable: programOf(commandLine).exe,
       });
+    }
   }
   return list;
 }
 
-async function windowsProcesses(filter?: string): Promise<ProcessInfo[]> {
-  const out = await powershell(
-    `Get-CimInstance Win32_Process${filter ? ` -Filter "${filter}"` : ''} | Select-Object ProcessId,ParentProcessId,CommandLine,@{n='Started';e={if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') }}} | ConvertTo-Json -Compress`,
-  );
+const windowsScan = (filter?: string) =>
+  `Get-CimInstance Win32_Process${filter ? ` -Filter "${filter}"` : ''} | Select-Object ProcessId,ParentProcessId,CommandLine,ExecutablePath,@{n='Started';e={if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') }}} | ConvertTo-Json -Compress`;
+
+function parseOrNone(json: string): ProcessInfo[] {
   try {
-    return parseWindowsProcesses(out);
+    return parseWindowsProcesses(json);
+  } catch {
+    return [];
+  }
+}
+
+/** Processes on Windows, all or those `filter` (a WQL condition) picks. Empty if the scan failed. */
+export async function windowsProcesses(filter?: string): Promise<ProcessInfo[]> {
+  return parseOrNone(await powershell(windowsScan(filter)));
+}
+
+/** Every process on Windows, blocking: for quitting, when nothing async will run. Empty if the scan failed. */
+export function windowsProcessesSync(): ProcessInfo[] {
+  try {
+    return parseOrNone(
+      execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsScan()], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: SCAN_TIMEOUT_MS,
+        maxBuffer: 64 * 1024 * 1024,
+      }),
+    );
   } catch {
     return [];
   }
@@ -124,8 +161,10 @@ export async function windowsProcess(pid: number): Promise<ProcessInfo | undefin
 
 export const systemProcesses: ProcessScanner = {
   async list() {
-    if (process.platform === 'win32') return windowsProcesses();
-    return parsePs(await run('ps', PS_ARGS));
+    const found = process.platform === 'win32' ? await windowsProcesses() : parsePs(await run('ps', PS_ARGS));
+    // This app is always among them: none means the scan failed, not that nothing runs.
+    if (!found.length) throw new Error('Could not list the processes on this machine.');
+    return found;
   },
   portOwners: async (port) => [...new Set((await listeners(port)).map((l) => l.pid))],
   async listening() {
@@ -219,25 +258,83 @@ export function servingTasks(
   return found;
 }
 
-/** Every process started under `pid`, at any depth. */
-export function descendants(pid: number, list: ProcessInfo[]): ProcessInfo[] {
+/**
+ * Off Windows a start time is now minus ps's whole elapsed seconds; a child
+ * can't really start before its parent there (orphans move to a reaper), so
+ * the slack only allows for that rounding.
+ */
+const PARENT_START_SLACK_MS = process.platform === 'win32' ? 0 : 1_000;
+
+/**
+ * Whether `child` was started by `parent`. Windows keeps the pid of a parent
+ * that has ended as the child's parent id, and may give that pid to a new
+ * process: one that started after the child isn't its parent. With either
+ * start unknown, nothing says the pid wasn't reused.
+ */
+export function isChildOf(child: ProcessInfo, parent: ProcessInfo): boolean {
+  return (
+    child.ppid === parent.pid &&
+    child.pid !== parent.pid &&
+    child.startedAt !== undefined &&
+    parent.startedAt !== undefined &&
+    child.startedAt >= parent.startedAt - PARENT_START_SLACK_MS
+  );
+}
+
+/** Every process started by `p`, at any depth (isChildOf). */
+function under(p: ProcessInfo, list: ProcessInfo[]): ProcessInfo[] {
   const byParent = new Map<number, ProcessInfo[]>();
-  for (const p of list) {
-    if (p.pid === p.ppid) continue;
-    byParent.set(p.ppid, [...(byParent.get(p.ppid) ?? []), p]);
-  }
+  for (const c of list) byParent.set(c.ppid, [...(byParent.get(c.ppid) ?? []), c]);
   const found: ProcessInfo[] = [];
-  const seen = new Set<number>([pid]);
-  const walk = (parent: number) => {
-    for (const child of byParent.get(parent) ?? []) {
-      if (seen.has(child.pid)) continue;
+  const seen = new Set<number>([p.pid]);
+  const walk = (parent: ProcessInfo) => {
+    for (const child of byParent.get(parent.pid) ?? []) {
+      if (seen.has(child.pid) || !isChildOf(child, parent)) continue;
       seen.add(child.pid);
       found.push(child);
-      walk(child.pid);
+      walk(child);
     }
   };
-  walk(pid);
+  walk(p);
   return found;
+}
+
+/** Every process started under `pid`, at any depth; none if `pid` isn't in the list. */
+export function descendants(pid: number, list: ProcessInfo[]): ProcessInfo[] {
+  const root = list.find((p) => p.pid === pid);
+  return root ? under(root, list) : [];
+}
+
+/**
+ * What a process that has ended started, at any depth: those whose parent id
+ * is its pid and that started while it ran (`from` to `to`, epoch ms), and
+ * everything under them. Its pid may name another process by now.
+ */
+export function startedWhileRunning(
+  pid: number,
+  from: number,
+  to: number,
+  list: ProcessInfo[],
+): ProcessInfo[] {
+  const ended = { pid, ppid: 0, startedAt: from, commandLine: '', executable: '' };
+  return list
+    .filter((c) => isChildOf(c, ended) && c.startedAt! <= to + PARENT_START_SLACK_MS)
+    .flatMap((c) => [c, ...under(c, list)]);
+}
+
+/** Every process whose parent id leads to `pid`, whether or not the parent is really its parent: what taskkill /T ends. */
+export function byParentId(pid: number, list: ProcessInfo[]): number[] {
+  const found = new Set<number>([pid]);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const p of list)
+      if (!found.has(p.pid) && found.has(p.ppid)) {
+        found.add(p.pid);
+        grew = true;
+      }
+  }
+  found.delete(pid);
+  return [...found];
 }
 
 const norm = (s: string) => s.replace(/\\+/g, '/').toLowerCase();
@@ -258,7 +355,7 @@ export function runsFromAgent(p: ProcessInfo, agent: Pick<Agent, 'worktreePath' 
  * `worktreesDir` (both slugs), not just that folder: a file in a repo room
  * agent's worktree, or a workspace agent's worktree of an attached repo.
  */
-function namesInside(text: string, worktreesDir: string): boolean {
+export function namesInside(text: string, worktreesDir: string): boolean {
   const d = `${norm(worktreesDir).replace(/\/$/, '')}/`;
   const t = norm(text);
   for (let i = t.indexOf(d); i !== -1; i = t.indexOf(d, i + 1)) {
@@ -267,14 +364,14 @@ function namesInside(text: string, worktreesDir: string): boolean {
   return false;
 }
 
-/** The program's path and file name (lower-cased), and the rest of its command line. */
-function programOf(p: ProcessInfo): { path: string; name: string; args: string } {
-  const cmd = p.commandLine.trim();
+/** The program as the command line names it, its path with forward slashes, its file name (lower-cased), and the rest. */
+function programOf(commandLine: string): { exe: string; path: string; name: string; args: string } {
+  const cmd = commandLine.trim();
   const quoted = /^"([^"]+)"/.exec(cmd);
   const exe = quoted?.[1] ?? cmd.split(/\s+/)[0] ?? '';
   const args = cmd.slice(quoted ? quoted[0].length : exe.length);
   const path = exe.replace(/\\/g, '/');
-  return { path, name: path.slice(path.lastIndexOf('/') + 1).toLowerCase(), args };
+  return { exe, path, name: path.slice(path.lastIndexOf('/') + 1).toLowerCase(), args };
 }
 
 /** Programs that run the script they're given. */
@@ -287,7 +384,7 @@ const RUNTIME = /^(node|nodejs|bun|deno|python[\d.]*w?|py|ruby|php)(\.exe)?$/;
  */
 function runsInside(p: ProcessInfo, worktreesDir: string): boolean {
   if (!namesInside(p.commandLine, worktreesDir)) return false;
-  const { path, name } = programOf(p);
+  const { path, name } = programOf(p.commandLine);
   return RUNTIME.test(name) || namesInside(path, worktreesDir);
 }
 
@@ -297,7 +394,7 @@ function runsInside(p: ProcessInfo, worktreesDir: string): boolean {
  * so the walk never climbs into it and kills the person's other work.
  */
 function isLauncher(p: ProcessInfo): boolean {
-  const { name, args } = programOf(p);
+  const { name, args } = programOf(p.commandLine);
   if (/^cmd(\.exe)?$/.test(name)) return /(^|\s)\/c(\s|"|$)/i.test(args);
   if (/^(powershell|pwsh)(\.exe)?$/.test(name))
     // -NoExit keeps it open for a person after the command (VS Code's terminal, say).
@@ -317,24 +414,25 @@ function isLauncher(p: ProcessInfo): boolean {
  * --user subreaper. Having one of those as its parent says nothing still runs it.
  */
 function isReaper(p: ProcessInfo): boolean {
-  return p.pid === 1 || /^(launchd|systemd|init)$/.test(programOf(p).name);
+  return p.pid === 1 || /^(launchd|systemd|init)$/.test(programOf(p.commandLine).name);
 }
 
 /**
  * Processes run from an agent's worktree that nothing of the app (or the
  * person) still runs: walking up through the shells and npm that started
  * them, the chain ends at a parent that's gone. Returns the top of each such
- * chain, so killing its tree stops the whole thing. A pid Windows reused for
- * the parent counts as gone when it started after the child did.
+ * chain, so killing its tree stops the whole thing. A parent id that names
+ * a process started later counts as gone; with either start unknown, nothing
+ * says the parent has gone, so it still runs the child. A top the app can't
+ * tell from a process given its pid later (sameProcess) isn't returned.
  */
 export function orphansUnder(worktreesDir: string, list: ProcessInfo[]): ProcessInfo[] {
   const byPid = new Map(list.map((p) => [p.pid, p]));
   const parentOf = (p: ProcessInfo): ProcessInfo | undefined => {
     const parent = byPid.get(p.ppid);
-    if (!parent || parent.pid === p.pid || isReaper(parent)) return undefined;
-    if (parent.startedAt !== undefined && p.startedAt !== undefined && parent.startedAt > p.startedAt)
-      return undefined;
-    return parent;
+    if (!parent || isReaper(parent)) return undefined;
+    const known = p.startedAt !== undefined && parent.startedAt !== undefined;
+    return known && !isChildOf(p, parent) ? undefined : parent;
   };
   const roots = new Map<number, ProcessInfo>();
   for (const p of list) {
@@ -353,7 +451,7 @@ export function orphansUnder(worktreesDir: string, list: ProcessInfo[]): Process
       top = parent;
     }
   }
-  return treeRoots([...roots.values()], list);
+  return treeRoots([...roots.values()], list).filter((r) => sameProcess(r, r));
 }
 
 /**
@@ -367,12 +465,28 @@ export function startsMatch(a: number, b: number, slackMs: number): boolean {
   return Math.abs(a - b) <= slackMs;
 }
 
-/** The same process as before, not another that was given its pid. */
+/** Windows' file names ignore case and take either slash. */
+export function sameExecutable(a: string, b: string): boolean {
+  return process.platform === 'win32'
+    ? a.replace(/\//g, '\\').toLowerCase() === b.replace(/\//g, '\\').toLowerCase()
+    : a === b;
+}
+
+/**
+ * The same process as before, not another that was given its pid: same
+ * program, command line and start. With any of them unknown (a process the
+ * app may not read, say) it can't tell, so it says no.
+ */
 export function sameProcess(before: ProcessInfo, now: ProcessInfo | undefined): boolean {
-  if (!now || now.commandLine !== before.commandLine) return false;
   return (
-    before.startedAt === undefined ||
-    now.startedAt === undefined ||
+    now !== undefined &&
+    now.pid === before.pid &&
+    before.executable !== '' &&
+    sameExecutable(now.executable, before.executable) &&
+    before.commandLine !== '' &&
+    now.commandLine === before.commandLine &&
+    before.startedAt !== undefined &&
+    now.startedAt !== undefined &&
     startsMatch(before.startedAt, now.startedAt, SCAN_START_SLACK_MS)
   );
 }
@@ -412,12 +526,20 @@ export async function stopTrees(
   roots: ProcessInfo[],
   kill: KillTree,
 ): Promise<Leftovers> {
-  if (roots.length === 0) return { stopped: [], failed: [] };
+  // One that can't be told apart from a process given its pid later is left alone.
+  const known = roots.filter((p) => sameProcess(p, p));
+  if (known.length === 0) return { stopped: [], failed: [] };
   // Each kill can come seconds after the scan, by when the pid may be another process's.
-  for (const p of roots) await kill(p.pid, p);
-  const after = new Map((await scanner.list()).map((p) => [p.pid, p]));
-  const failed = roots.filter((p) => sameProcess(p, after.get(p.pid)));
-  return { stopped: roots.filter((p) => !failed.includes(p)), failed };
+  for (const p of known) await kill(p.pid, p);
+  let after: Map<number, ProcessInfo>;
+  try {
+    after = new Map((await scanner.list()).map((p) => [p.pid, p]));
+  } catch {
+    // Nothing shows they've gone.
+    return { stopped: [], failed: known };
+  }
+  const failed = known.filter((p) => sameProcess(p, after.get(p.pid)));
+  return { stopped: known.filter((p) => !failed.includes(p)), failed };
 }
 
 /**
@@ -457,10 +579,12 @@ export function treeRoots(procs: ProcessInfo[], list: ProcessInfo[]): ProcessInf
   const byPid = new Map(list.map((p) => [p.pid, p]));
   return procs.filter((p) => {
     const seen = new Set<number>();
+    let child = p;
     let cur = byPid.get(p.ppid);
-    while (cur && !seen.has(cur.pid)) {
+    while (cur && isChildOf(child, cur) && !seen.has(cur.pid)) {
       if (pids.has(cur.pid)) return false;
       seen.add(cur.pid);
+      child = cur;
       cur = byPid.get(cur.ppid);
     }
     return true;
@@ -474,11 +598,15 @@ export function describeProcess(p: ProcessInfo): string {
   return `PID ${p.pid}${short ? ` (${short})` : ''}`;
 }
 
-/** What to say about processes stopped (or not): one line each, or null when there were none. */
-export function leftoversText(l: Leftovers, where: string): string | null {
+/**
+ * What to say about processes stopped (or not): one line each, or null when
+ * there were none. `ifFailed` follows each that won't stop: STOP_IT_YOURSELF
+ * or MAY_STILL_HOLD.
+ */
+export function leftoversText(l: Leftovers, where: string, ifFailed: string): string | null {
   const lines = [
     ...l.stopped.map((p) => `Stopped ${describeProcess(p)}, left running ${where}.`),
-    ...l.failed.map((p) => `Couldn't stop ${describeProcess(p)}, left running ${where}. ${STOP_IT_YOURSELF}`),
+    ...l.failed.map((p) => `Couldn't stop ${describeProcess(p)}, left running ${where}. ${ifFailed}`),
   ];
   return lines.length ? lines.join('\n') : null;
 }

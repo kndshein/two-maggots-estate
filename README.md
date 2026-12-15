@@ -91,6 +91,8 @@ The data says which folder it belongs to. If the app opens it from any other fol
 
 A folder is told apart only by its path, so a copy put at the same path on another PC opens as usual there.
 
+**Processes left running.** The app stops what it started once it's done with it: agents' background commands, dev servers, terminals, and what those started in turn, including ones left running when it last closed. Windows hands the process ID of one that has ended to new programs, so the app stops only processes it can be sure are its own: ones it still holds, or ones with the same program, command line and start time as when it saw them, and below them only what started after them. Whatever it can't be sure of, it leaves alone. If a dev server's port is held by a program the app didn't start, it's left running, and the app names a free port to give the room in Settings.
+
 ## Scripts
 
 | Script                               | Does                                                                                                                        |
