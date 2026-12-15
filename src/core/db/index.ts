@@ -1014,6 +1014,8 @@ interface IssueRow {
   title: string;
   url: string;
   waiting_since: number | null;
+  project: string | null;
+  project_at: number | null;
 }
 
 interface EntryRow {
@@ -1024,7 +1026,13 @@ interface EntryRow {
   sent_at: number | null;
 }
 
-const toIssue = (r: IssueRow) => ({ id: r.id, title: r.title, url: r.url, waitingSince: r.waiting_since });
+const toIssue = (r: IssueRow) => ({
+  id: r.id,
+  title: r.title,
+  url: r.url,
+  waitingSince: r.waiting_since,
+  project: r.project,
+});
 
 const toEntry = (r: EntryRow): IssueEntry => ({
   id: r.id,
@@ -1077,6 +1085,9 @@ const toAway = (r: AwayRow): AwayRecord => ({
   answeredAt: r.answered_at,
 });
 
+/** An issue the app keeps time for. */
+export type KnownIssue = IssueRef & { waitingSince: number | null; project: string | null };
+
 /** An issue with time not logged yet, or waiting on the person. */
 const OPEN_ISSUE =
   'waiting_since IS NOT NULL OR EXISTS (SELECT 1 FROM issue_time t WHERE t.issue_id = issues.id AND t.entry_id IS NULL)';
@@ -1094,13 +1105,13 @@ export class IssueTimeRepo {
       .run(issue.id, issue.title, issue.url);
   }
 
-  issue(id: string): (IssueRef & { waitingSince: number | null }) | undefined {
+  issue(id: string): KnownIssue | undefined {
     const r = this.db.prepare('SELECT * FROM issues WHERE id = ?').get(id) as IssueRow | undefined;
     return r && toIssue(r);
   }
 
   /** Issues with time not yet logged, or waiting on the person. */
-  openIssues(): Array<IssueRef & { waitingSince: number | null }> {
+  openIssues(): KnownIssue[] {
     return (this.db.prepare(`SELECT * FROM issues WHERE ${OPEN_ISSUE} ORDER BY id`).all() as IssueRow[]).map(
       toIssue,
     );
@@ -1108,6 +1119,41 @@ export class IssueTimeRepo {
 
   isOpen(id: string): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM issues WHERE id = ? AND (${OPEN_ISSUE})`).get(id));
+  }
+
+  /**
+   * Linear told these issues' projects at `at` (null: it's in none). Only issues
+   * the app keeps are saved; the window's word is never taken for one.
+   */
+  setProjects(list: ReadonlyArray<{ id: string; project: string | null }>, at: number): void {
+    const stmt = this.db.prepare('UPDATE issues SET project = ?, project_at = ? WHERE id = ?');
+    this.db.transaction(() => {
+      for (const i of list) stmt.run(i.project, at, i.id);
+    })();
+  }
+
+  /** Of these issues the app keeps, those whose project Linear hasn't told since `before` (or ever), oldest told first. */
+  projectsDue(ids: readonly string[], before: number): string[] {
+    if (!ids.length) return [];
+    return (
+      this.db
+        .prepare(
+          `SELECT id FROM issues WHERE id IN (SELECT value FROM json_each(?)) AND (project_at IS NULL OR project_at < ?)
+           ORDER BY project_at NULLS FIRST, id`,
+        )
+        .all(JSON.stringify(ids), before) as Array<{ id: string }>
+    ).map((r) => r.id);
+  }
+
+  /** When each of these issues' time was last logged: of those with an entry. */
+  loggedAt(ids: readonly string[]): Map<string, number> {
+    if (!ids.length) return new Map();
+    const rows = this.db
+      .prepare(
+        'SELECT issue_id, MAX(completed_at) AS at FROM issue_entries WHERE issue_id IN (SELECT value FROM json_each(?)) GROUP BY issue_id',
+      )
+      .all(JSON.stringify(ids)) as Array<{ issue_id: string; at: number }>;
+    return new Map(rows.map((r) => [r.issue_id, r.at]));
   }
 
   setWaiting(id: string, since: number | null): void {
@@ -1353,14 +1399,14 @@ export class IssueTimeRepo {
   }
 
   /** Issues the app knows, latest worked on first (rowid: newest known first, among ones with no time). */
-  recentIssues(limit = 50): IssueRef[] {
+  recentIssues(limit = 50): KnownIssue[] {
     return (
       this.db
         .prepare(
           'SELECT i.* FROM issues i LEFT JOIN issue_time t ON t.issue_id = i.id GROUP BY i.id ORDER BY MAX(t.end_at) DESC NULLS LAST, i.rowid DESC LIMIT ?',
         )
         .all(limit) as IssueRow[]
-    ).map((r) => ({ id: r.id, title: r.title, url: r.url }));
+    ).map(toIssue);
   }
 
   /** The UAT timer running, if any. */
@@ -1438,10 +1484,7 @@ export class IssueTimeRepo {
   }
 
   lastCompletedAt(issueId: string): number | null {
-    const r = this.db
-      .prepare('SELECT MAX(completed_at) AS at FROM issue_entries WHERE issue_id = ?')
-      .get(issueId) as { at: number | null };
-    return r.at;
+    return this.loggedAt([issueId]).get(issueId) ?? null;
   }
 
   markSent(id: string, at: number): void {

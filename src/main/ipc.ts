@@ -97,6 +97,7 @@ function handlers(app: App): Handlers {
         }),
       );
     },
+    'linear.search': (input: { query: string }) => app.linear.searchIssues(input.query),
     'rooms.planIssue': async (input: { roomId: string; issueId: string; title: string }) => {
       const room = roomOf(input.roomId);
       const lead = agents.lead();
@@ -221,8 +222,10 @@ function handlers(app: App): Handlers {
     'time.uatStart': (input: { issueId: string } | { needsYouId: string }) =>
       'issueId' in input ? app.time.startUatOn(input.issueId) : app.time.startUatFor(input.needsYouId),
     'time.uatStop': () => app.time.stopUat(),
-    'time.issues': () => repos.issueTime.recentIssues(),
+    'time.issues': () => app.time.pickable(),
     'time.away': () => app.time.aways(),
+    'time.awayOffer': (input: { awayId: string; issueId: string }) =>
+      app.time.awayOffer(input.awayId, input.issueId),
     'time.countAway': (input: { awayId: string; issueId: string; minutes?: number }) =>
       app.time.countAway(input.awayId, input.issueId, input.minutes),
     'time.uncountAway': (input: { awayId: string; issueId: string }) =>

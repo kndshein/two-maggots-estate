@@ -80,6 +80,15 @@ function fill(repos: Repos, dir: string): void {
   const jars = issue(3, 'Label the spice jars');
   const shelf = issue(4, 'Sort the top shelf');
   for (const i of [gate, path, jars, shelf]) repos.issueTime.upsertIssue(i);
+  // Made-up clients' quarters: their codes group the issues to pick from (ME-205). The shelf's isn't told yet.
+  repos.issueTime.setProjects(
+    [
+      { id: gate.id, project: 'SG: 2026-Q4' },
+      { id: path.id, project: 'SG: 2026-Q4' },
+      { id: jars.id, project: 'SK: 2026-Q4' },
+    ],
+    now,
+  );
 
   // The majordomo's chat, and what it handed out.
   const goal = say(lead.id, {
@@ -162,6 +171,19 @@ function fill(repos: Repos, dir: string): void {
 
   repos.issueTime.addAgentTime(gate.id, now - 50 * MINUTE, now - 12 * MINUTE);
   repos.issueTime.addAgentTime(jars.id, now - 90 * MINUTE, now - 60 * MINUTE);
+  // The jars are logged: time on them now is rework.
+  repos.issueTime.complete(jars.id, now - 55 * MINUTE, []);
+  // A time away to count, while Fern's time on the gate covers it there.
+  repos.issueTime.addAway(now - 45 * MINUTE, now - 25 * MINUTE);
+  // A message whose subject the app couldn't tell.
+  const unsure = say(lead.id, { type: 'user', text: 'Is the hose long enough for the back beds?' });
+  repos.personTime.add([[now - 20 * MINUTE, now - 14 * MINUTE]], {
+    place: 'unplaced',
+    messageId: unsure.id,
+    seenIn: null,
+    client: null,
+    left: false,
+  });
   for (const [agent, output] of [
     [lead, 9_000],
     [fern, 24_000],

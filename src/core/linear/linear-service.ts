@@ -19,14 +19,17 @@ import type {
   OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { OAuthError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import type {
-  LinearIssue,
-  LinearSignIn,
-  LinearSource,
-  LinearSourceOption,
-  LinearStatusType,
-  PrLink,
-  RoomIssues,
+import {
+  ISSUE_ID,
+  isOpen,
+  type IssueSearch,
+  type LinearIssue,
+  type LinearSignIn,
+  type LinearSource,
+  type LinearSourceOption,
+  type LinearStatusType,
+  type PrLink,
+  type RoomIssues,
 } from '../../shared/linear';
 
 export const LINEAR_MCP_URL = 'https://mcp.linear.app/mcp';
@@ -40,6 +43,21 @@ const CLIENTS_RETRY_MS = 10 * 60_000;
 const PRIORITY_TIMEOUT_MS = 5_000;
 /** Pages of issues per project, at most: plenty for a quarter's work. */
 const MAX_PAGES = 8;
+/** Issues a lookup by words lists, at most. */
+const SEARCH_LIMIT = 25;
+/** Issues found by the person's lookups kept, so main takes a picked one's title and link from Linear, not the window. */
+const FOUND_MAX = 200;
+const ISSUE_FIELDS = [
+  'id',
+  'title',
+  'url',
+  'gitBranchName',
+  'project',
+  'status',
+  'statusType',
+  'priority',
+  'dueDate',
+];
 
 /** Where the sign-in is kept between runs (encrypted by the OS, in the app). */
 export interface SecretStore {
@@ -62,6 +80,8 @@ export interface LinearDeps {
   changed(state: LinearSignIn): void;
   /** Linear's MCP server. Default: LINEAR_MCP_URL; a dev build may point at a fake one. */
   serverUrl?: string;
+  /** Linear told these issues' projects (null: in none), at `at`. */
+  projects?(list: Array<{ id: string; project: string | null }>, at: number): void;
 }
 
 type ToolArgs = Record<string, unknown>;
@@ -88,6 +108,8 @@ export class LinearService {
   private clients = new Map<string, string | null>();
   /** When knownClient last had to ask. */
   private clientsAskedAt = 0;
+  /** Issues the person's lookups found, latest last (searchIssues). */
+  private found = new Map<string, LinearIssue>();
 
   private readonly serverUrl: string;
 
@@ -125,6 +147,7 @@ export class LinearService {
     this.sources = null;
     this.clients.clear();
     this.clientsAskedAt = 0;
+    this.found.clear();
     this.setState({ state: 'signed-out' });
   }
 
@@ -185,6 +208,7 @@ export class LinearService {
         hit = { at: Date.now(), issues: await this.fetchIssues(source) };
         this.issues.set(key, hit);
         for (const i of hit.issues) this.priorities.set(i.id, { at: hit.at, priority: i.priority });
+        this.told(hit.issues, hit.at);
       }
       // A refresh also picks up a renamed or new source.
       if (refresh) this.sources = null;
@@ -213,18 +237,82 @@ export class LinearService {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const res = await Promise.race([
-        this.call('get_issue', { id: issueId, fields: ['id', 'priority'] }),
+        this.call('get_issue', { id: issueId, fields: ['id', 'priority', 'project'] }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error('Linear took too long.')), PRIORITY_TIMEOUT_MS);
         }),
       ]);
-      const { priority } = toIssue(res);
-      this.priorities.set(issueId, { at: Date.now(), priority });
-      return priority;
+      const issue = toIssue(res);
+      this.priorities.set(issueId, { at: Date.now(), priority: issue.priority });
+      this.told([issue], Date.now());
+      return issue.priority;
     } catch {
       return known?.priority ?? null;
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  /**
+   * The person's lookup: an issue by its ID (whatever its status: time on a
+   * done one is rework), else open issues with these words. What it finds is
+   * kept (lookedUp), as main takes a picked issue from there.
+   */
+  async searchIssues(query: string): Promise<IssueSearch> {
+    if (this.state.state !== 'signed-in') return { state: 'signed-out' };
+    const q = query.trim();
+    try {
+      let issues: LinearIssue[];
+      if (ISSUE_ID.test(q)) {
+        try {
+          issues = [toIssue(await this.call('get_issue', { id: q.toUpperCase(), fields: ISSUE_FIELDS }))];
+        } catch (err) {
+          // Linear answered: there's no such issue.
+          if (err instanceof LinearToolError) issues = [];
+          else throw err;
+        }
+      } else {
+        const res = await this.call('list_issues', { query: q, limit: SEARCH_LIMIT, fields: ISSUE_FIELDS });
+        issues = (Array.isArray(res.issues) ? (res.issues as Record<string, unknown>[]) : [])
+          .map(toIssue)
+          .filter(isOpen);
+      }
+      for (const i of issues) {
+        this.found.delete(i.id);
+        this.found.set(i.id, i);
+      }
+      for (const id of [...this.found.keys()].slice(0, Math.max(0, this.found.size - FOUND_MAX)))
+        this.found.delete(id);
+      this.told(issues, Date.now());
+      return { state: 'ok', issues };
+    } catch (err) {
+      if (this.state.state !== 'signed-in') return { state: 'signed-out' };
+      return { state: 'error', error: message(err) };
+    }
+  }
+
+  /** An issue a lookup of the person's found, as Linear told it. */
+  lookedUp(issueId: string): LinearIssue | null {
+    return this.found.get(issueId) ?? null;
+  }
+
+  /**
+   * Asks Linear these issues' projects, one at a time, telling each as it
+   * comes (deps.projects). One Linear won't give (deleted, or its team out of
+   * reach) is told as having none, or it would stay first in line and block
+   * the rest on every run. Stops at the first other failure, throwing.
+   */
+  async fetchProjects(ids: readonly string[]): Promise<void> {
+    for (const id of ids) {
+      let project: string | null;
+      try {
+        project = toIssue(await this.call('get_issue', { id, fields: ['id', 'project'] })).project;
+      } catch (err) {
+        if (!(err instanceof LinearToolError)) throw err;
+        project = null;
+      }
+      // Under the ID asked about, the one the app keeps it by, whatever ID Linear answers with.
+      this.told([{ id, project }], Date.now());
     }
   }
 
@@ -271,6 +359,14 @@ export class LinearService {
       .map((a) => ({ url: str(a.url), title: str(a.title) || str(a.url) }));
   }
 
+  private told(issues: ReadonlyArray<Pick<LinearIssue, 'id' | 'project'>>, at: number): void {
+    if (issues.length)
+      this.deps.projects?.(
+        issues.map(({ id, project }) => ({ id, project })),
+        at,
+      );
+  }
+
   private async fetchIssues(source: LinearSource): Promise<LinearIssue[]> {
     const projects =
       source.kind === 'project'
@@ -291,17 +387,7 @@ export class LinearService {
           {
             project,
             limit: 250,
-            fields: [
-              'id',
-              'title',
-              'url',
-              'gitBranchName',
-              'project',
-              'status',
-              'statusType',
-              'priority',
-              'dueDate',
-            ],
+            fields: ISSUE_FIELDS,
           },
           'issues',
         ),
@@ -349,7 +435,7 @@ export class LinearService {
       .map((c) => c.text ?? '')
       .join('');
     // The tool's own error (an issue that isn't there, say): the connection and sign-in are fine.
-    if (res.isError) throw new Error(`Linear: ${text || 'the request failed'}`);
+    if (res.isError) throw new LinearToolError(`Linear: ${text || 'the request failed'}`);
     return JSON.parse(text || '{}') as Record<string, unknown>;
   }
 
@@ -565,12 +651,22 @@ export function toIssue(r: Record<string, unknown>): LinearIssue {
     title: str(r.title),
     url: str(r.url),
     branch: str(r.gitBranchName) || null,
-    project: typeof r.project === 'string' ? r.project : null,
+    project: projectName(r.project),
     status: str(r.status),
     statusType: STATUS_TYPES.includes(type) ? type : 'backlog',
     priority: Number(typeof priority === 'object' && priority ? priority.value : priority) || 0,
     dueDate: typeof r.dueDate === 'string' ? r.dueDate : null,
   };
+}
+
+/** Linear's tool answered with an error of its own (no such issue, say), not a failed connection or sign-in. */
+class LinearToolError extends Error {}
+
+/** A project's name, as list_issues gives it (a string), or as an object with one (a guess for get_issue, which isn't documented). */
+function projectName(v: unknown): string | null {
+  if (typeof v === 'string') return v || null;
+  const name = (v as { name?: unknown } | null | undefined)?.name;
+  return typeof name === 'string' && name ? name : null;
 }
 
 function closedProject(p: Record<string, unknown>): boolean {

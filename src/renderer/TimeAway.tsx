@@ -3,20 +3,13 @@
 
 import { useEffect, useState } from 'react';
 import { AWAY_MIN_MS, type AwayOffer, type TimeAway } from '../shared/models';
-import { midnight } from '../shared/days';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
-import { IssueLink, formatMs } from './issue-time';
+import { IssueLink, dayWords, formatMs } from './issue-time';
+import { IssuePicker, loggedWords } from './IssuePicker';
 import { countAllPrimary, stepLabel } from './away-offer';
 import { useView } from './store/view';
 import { resetClock } from './usage-format';
-
-/** The day of `at` in words, or nothing for today. */
-function dayWords(at: number, now: number): string {
-  if (at >= midnight(now)) return '';
-  if (at >= midnight(now, -1)) return ' yesterday';
-  return ` on ${new Date(at).toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
-}
 
 /** "from 9:42am to 10:32am yesterday": the day once when both ends share it. */
 export function awayWhen(start: number, end: number, now: number): string {
@@ -31,19 +24,27 @@ function OfferRow({
   offer,
   busy,
   run,
+  now,
 }: {
   away: TimeAway;
   offer: AwayOffer;
   busy: boolean;
   run: (fn: () => Promise<unknown>) => void;
+  now: number;
 }) {
   const count = (minutes?: number) =>
     run(() => estate.invoke('time.countAway', { awayId: away.id, issueId: offer.issue.id, minutes }));
   const canCount = offer.maxMs >= AWAY_MIN_MS;
+  const note = offer.covered
+    ? "An agent's time on it already covers this, so it can't count twice."
+    : offer.loggedAt !== null && offer.countedMs === 0
+      ? `Its time was ${loggedWords(offer.loggedAt, now)}: counting it is rework.`
+      : null;
   return (
-    <div className="away-offer">
-      <IssueLink issue={offer.issue} />
+    <div className={offer.covered ? 'away-offer covered' : 'away-offer'}>
+      <IssueLink issue={offer.issue} project={offer.project} />
       <div className="away-offer-btns">
+        {note && <span className="muted">{note}</span>}
         {canCount && (
           <button
             className={countAllPrimary(offer.maxMs) ? 'btn small primary' : 'btn small'}
@@ -82,6 +83,8 @@ function OfferRow({
 export function AwayPrompt({ away }: { away: TimeAway }) {
   const [busy, setBusy] = useState(false);
   const [picked, setPicked] = useState<string[]>([]);
+  /** Issues the person's Linear lookup found that the time away doesn't offer, as main says it could count on them. */
+  const [found, setFound] = useState<AwayOffer[]>([]);
   const run = (fn: () => Promise<unknown>) => {
     setBusy(true);
     void attempt(fn).finally(() => setBusy(false));
@@ -92,16 +95,47 @@ export function AwayPrompt({ away }: { away: TimeAway }) {
     const t = setInterval(() => setNow(Date.now()), 60_000);
     return () => clearInterval(t);
   }, []);
-  const shown = away.offers.filter((o) => o.suggested || o.countedMs > 0 || picked.includes(o.issue.id));
+  // What they can take changes as the time away is counted: asked again each time it does.
+  const foundIds = found.map((o) => o.issue.id).join(' ');
+  useEffect(() => {
+    if (!foundIds) return;
+    let current = true;
+    void Promise.all(
+      foundIds
+        .split(' ')
+        .map((issueId) => estate.invoke('time.awayOffer', { awayId: away.id, issueId }).catch(() => null)),
+    ).then((list) => current && setFound(list.filter((o): o is AwayOffer => o !== null)));
+    return () => {
+      current = false;
+    };
+  }, [away, foundIds]);
+  const shown = [
+    ...away.offers.filter((o) => o.suggested || o.countedMs > 0 || picked.includes(o.issue.id)),
+    // Once counted on, it's one the time away offers.
+    ...found.filter((f) => !away.offers.some((o) => o.issue.id === f.issue.id)),
+  ];
   const others = away.offers.filter((o) => !shown.includes(o));
+  const pickFound = (issueId: string) => {
+    if (away.offers.some((o) => o.issue.id === issueId)) setPicked((p) => [...p, issueId]);
+    else
+      void attempt(() => estate.invoke('time.awayOffer', { awayId: away.id, issueId })).then(
+        (o) => o && setFound((f) => [...f.filter((x) => x.issue.id !== issueId), o]),
+      );
+  };
   // Away longer than AWAY_MAX_MS, only that much of it, from when they left, can count.
   const capped = away.countEndAt < away.endAt;
   const cap = formatMs(away.countEndAt - away.startAt);
   const counted = away.countEndAt - away.startAt - away.leftMs >= AWAY_MIN_MS;
   const left = away.leftMs >= AWAY_MIN_MS;
-  const ask = capped
-    ? `Up to ${cap} of it can count, from when you left${counted ? `, and ${formatMs(away.leftMs)} of that isn't counted yet` : ''}. Count it on an issue?`
-    : `${counted ? `${formatMs(away.leftMs)} of it isn't counted yet. ` : ''}Count it on an issue? Part of it counts from when you left.`;
+  // leftMs is what an issue no agent worked on could take: maybe none the app knows.
+  const noneKnown = shown.every((o) => o.covered) && others.every((o) => o.covered);
+  const ask = noneKnown
+    ? away.offers.length
+      ? "Agents' time already covers it on every issue the app knows. Count it on another issue from Linear?"
+      : 'Count it on an issue from Linear?'
+    : capped
+      ? `Up to ${cap} of it can count, from when you left${counted ? `, and ${formatMs(away.leftMs)} of that isn't counted yet` : ''}. Count it on an issue?`
+      : `${counted ? `${formatMs(away.leftMs)} of it isn't counted yet. ` : ''}Count it on an issue? Part of it counts from when you left.`;
 
   return (
     <div className="away-prompt">
@@ -112,24 +146,17 @@ export function AwayPrompt({ away }: { away: TimeAway }) {
         {left ? ask : capped ? `All ${cap} of it that can count is counted.` : 'All of it is counted.'}
       </p>
       {shown.map((o) => (
-        <OfferRow key={o.issue.id} away={away} offer={o} busy={busy} run={run} />
+        <OfferRow key={o.issue.id} away={away} offer={o} busy={busy} run={run} now={now} />
       ))}
       <div className="away-foot">
-        {others.length > 0 && (
-          <select
-            className="away-pick"
-            aria-label="Count on another issue"
-            value=""
+        {left && (
+          <IssuePicker
+            items={others}
+            label={shown.length ? 'Another issue…' : 'Pick an issue…'}
             disabled={busy}
-            onChange={(e) => e.target.value && setPicked((p) => [...p, e.target.value])}
-          >
-            <option value="">{shown.length ? 'Another issue…' : 'Pick an issue…'}</option>
-            {others.map((o) => (
-              <option key={o.issue.id} value={o.issue.id}>
-                {o.issue.id} {o.issue.title}
-              </option>
-            ))}
-          </select>
+            onPick={(id) => setPicked((p) => [...p, id])}
+            onFound={(i) => pickFound(i.id)}
+          />
         )}
         <button
           className="btn small"

@@ -49,12 +49,36 @@ export type RoomIssues =
   | { state: 'error'; error: string }
   | { state: 'ok'; sourceName: string; issues: LinearIssue[]; fetchedAt: number };
 
+/** Issues Linear found for the person's lookup (an issue's ID, or words from its title). */
+export type IssueSearch =
+  { state: 'signed-out' } | { state: 'error'; error: string } | { state: 'ok'; issues: LinearIssue[] };
+
+/** What the person typed reads as an issue's ID ("FL-41"): it's looked up as that, whatever its status. */
+export const ISSUE_ID = /^[a-z][a-z0-9]*-\d+$/i;
+
 /** A pull request for an issue in flight: from its Linear attachments, or `gh` on its agent's branch. */
 export interface PrLink {
   url: string;
   title: string;
   /** From gh: OPEN, MERGED or CLOSED. */
   state?: string;
+}
+
+/** The client's code in a Linear project's name: what comes before its first ":" ("MB: 2026-Q4" is MB). */
+export function projectCode(project: string | null | undefined): string | null {
+  const colon = project?.indexOf(':') ?? -1;
+  return (colon > 0 && project!.slice(0, colon).trim()) || null;
+}
+
+/**
+ * The client's code to show next to an issue's ID: its project's code, unless
+ * that's the issue's own team prefix (an ME issue under "ME: 2026-Q4"), which
+ * the ID already shows.
+ */
+export function clientCode(project: string | null | undefined, issueId: string): string | null {
+  const code = projectCode(project);
+  const team = issueId.split('-')[0] ?? '';
+  return code && code.toLowerCase() !== team.toLowerCase() ? code : null;
 }
 
 const STATUS_RANK: Record<LinearStatusType, number> = {

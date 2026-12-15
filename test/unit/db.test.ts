@@ -106,6 +106,7 @@ describe('database', () => {
       { name: '026_message_links.sql' },
       { name: '027_lead_news.sql' },
       { name: '028_dev_server_identity.sql' },
+      { name: '029_issue_project.sql' },
     ]);
   });
 
@@ -528,6 +529,37 @@ describe('database', () => {
       uatSpans: [[120_000, 330_000]],
     });
     old.close();
+  });
+
+  it("keeps issues' Linear projects, and says whose are due to be asked again (ME-205)", () => {
+    const { issueTime } = repos;
+    for (const id of ['ZZ-1', 'ZZ-2', 'ZZ-3']) issueTime.upsertIssue({ id, title: id, url: 'u' });
+    issueTime.setProjects(
+      [
+        { id: 'ZZ-1', project: 'MB: 2026-Q4' },
+        { id: 'ZZ-2', project: null },
+        { id: 'ZZ-9', project: 'X' },
+      ],
+      100,
+    );
+    issueTime.setProjects([{ id: 'ZZ-2', project: 'WT: 2026-Q4' }], 200);
+    expect(issueTime.issue('ZZ-1')).toMatchObject({ project: 'MB: 2026-Q4' });
+    expect(issueTime.issue('ZZ-3')).toMatchObject({ project: null });
+    expect(issueTime.issue('ZZ-9')).toBeUndefined(); // Only of issues it keeps.
+    // Never told first, then the oldest told; ones told since `before` aren't due; nor ones it doesn't keep.
+    expect(issueTime.projectsDue(['ZZ-2', 'ZZ-1', 'ZZ-3', 'ZZ-9'], 300)).toEqual(['ZZ-3', 'ZZ-1', 'ZZ-2']);
+    expect(issueTime.projectsDue(['ZZ-2', 'ZZ-1', 'ZZ-3'], 150)).toEqual(['ZZ-3', 'ZZ-1']);
+    expect(issueTime.projectsDue([], 300)).toEqual([]);
+  });
+
+  it("says when issues' time was last logged", () => {
+    const { issueTime } = repos;
+    for (const id of ['ZZ-1', 'ZZ-2']) issueTime.upsertIssue({ id, title: id, url: 'u' });
+    issueTime.complete('ZZ-1', 100, []);
+    issueTime.complete('ZZ-1', 300, []);
+    expect(issueTime.loggedAt(['ZZ-1', 'ZZ-2'])).toEqual(new Map([['ZZ-1', 300]]));
+    expect(issueTime.lastCompletedAt('ZZ-1')).toBe(300);
+    expect(issueTime.lastCompletedAt('ZZ-2')).toBeNull();
   });
 
   it('keeps one UAT timer at most', () => {

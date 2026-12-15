@@ -304,9 +304,19 @@ export const AWAY_MIN_MS = 60_000;
  */
 export const AWAY_STEPS = [5, 10, 15, 30, 60, 120, 180, 240];
 
-/** What a time away can still count on one issue. */
-export interface AwayOffer {
+/** An issue the person can put time on (a time away, a UAT timer, an unplaced message), and what's known of it. */
+export interface PickIssue {
   issue: IssueRef;
+  /** Its Linear project's name, as Linear last told it ("MB: 2026-Q4"): its client's code comes from it. Null: none, or not told yet. */
+  project: string | null;
+  /** The room it's in flight in, if it is. */
+  roomId: string | null;
+  /** When its time was last logged, if it has none open now: time on it is rework. */
+  loggedAt: number | null;
+}
+
+/** What a time away can still count on one issue. */
+export interface AwayOffer extends PickIssue {
   /** The person was on it just before leaving or just after coming back. */
   suggested: boolean;
   /** All it can count: what of the time away can count and the person hasn't spent yet, less what the issue counted anyway. */
@@ -315,6 +325,11 @@ export interface AwayOffer {
   minutes: number[];
   /** Already counted on it from this time away, and not logged yet: Undo takes it off. */
   countedMs: number;
+  /**
+   * Agents' time on it covers what's left of the time away, so it can't count
+   * twice. Not when the person has counted it all elsewhere: then nothing can.
+   */
+  covered: boolean;
 }
 
 /** A time the person was away from the app, still asked about (ME-152). */
@@ -325,9 +340,12 @@ export interface TimeAway {
   endAt: number;
   /** What of it can count ends here: endAt, or AWAY_MAX_MS after startAt if they were away longer. */
   countEndAt: number;
-  /** Still to count: the most any offer can take (maxMs), so it never says more than an issue can count. */
+  /**
+   * Still to count: what of it the person hasn't spent yet, which an issue no
+   * agent worked on then (one looked up in Linear, say) can take all of.
+   */
   leftMs: number;
-  /** Suggested issues first, then the other open ones. */
+  /** Suggested issues first, then the others the person can pick (PickIssue), covered ones too. */
   offers: AwayOffer[];
 }
 
