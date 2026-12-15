@@ -455,7 +455,7 @@ describe('what the person’s messages are about', () => {
         room: 'Garden',
         decision: { question: 'And the font?', issueId: 'ME-1' },
       }),
-    ).rejects.toThrow(/Already waiting on the person about ME-1/);
+    ).rejects.toThrow(/Already waiting on the person in Garden: decision \S+ \(ME-1, /);
     await replyEnds();
     expect(open()).toEqual([MERGE]);
   });
@@ -473,7 +473,7 @@ describe('what the person’s messages are about', () => {
         tool('tell_papa', { text: SCARF, room: 'Garden', decision: { question: SCARF } }),
       ).rejects.toThrow(
         new RegExp(
-          `Already waiting on the person in Garden: decision ${id} \\("${HAT.replace('?', '\\?')}"\\).*updates.*separate: true.*Nothing was shown`,
+          `Already waiting on the person in Garden: decision ${id} \\(on no issue, "${HAT.replace('?', '\\?')}"\\).*updates.*separate: true.*Nothing was shown`,
         ),
       );
       expect(app.repos.messages.list(lead.id)).toHaveLength(before);
@@ -497,7 +497,7 @@ describe('what the person’s messages are about', () => {
       await replyEnds();
       await expect(
         tool('tell_papa', { text: SIGN, room: 'Shed', decision: { question: SIGN, issueId: 'ME-3' } }),
-      ).rejects.toThrow(new RegExp(`about ME-3 in Shed: decision ${asked(HAT).id} `));
+      ).rejects.toThrow(new RegExp(`in Shed: decision ${asked(HAT).id} \\(on no issue, `));
       expect(open()).toEqual([MERGE, HAT]);
     });
 
@@ -523,6 +523,37 @@ describe('what the person’s messages are about', () => {
       await replyEnds();
       expect(open()).toEqual([HAT]);
     });
+
+    it('is compared with plans on no issue in its room, which aren’t on another issue', async () => {
+      app.settings.set('rooms.issueLimit', 3);
+      await app.lead.plan({ room: 'Garden', task: PROMPTS.hello });
+      await until(() => decisions().some((d) => d.plan));
+      await settled();
+      const plan = decisions().find((d) => d.plan)!;
+      expect(plan.issue).toBeUndefined();
+      await expect(
+        tool('tell_papa', { text: HAT, room: 'Garden', decision: { question: HAT } }),
+      ).rejects.toThrow(new RegExp(`in Garden: decision ${plan.id} \\(on no issue, `));
+      await tool('tell_papa', {
+        text: MERGE,
+        room: 'Garden',
+        decision: { question: MERGE, issueId: 'ME-1' },
+      });
+      await replyEnds();
+      expect(open()).toContain(MERGE);
+    });
+  });
+
+  it('refuses a blank issueId, rather than taking it as no issue', async () => {
+    await expect(
+      tool('tell_papa', {
+        text: 'Which rake?',
+        room: 'Garden',
+        decision: { question: 'Which rake?', issueId: '  ' },
+      }),
+    ).rejects.toThrow(/issueId is blank.*Nothing was shown/);
+    await replyEnds();
+    expect(open()).toEqual([]);
   });
 
   it('matches issueId to the issue whatever its case or the spaces around it', async () => {
@@ -535,7 +566,7 @@ describe('what the person’s messages are about', () => {
     expect(asked(MERGE).issue?.id).toBe('ME-1');
     await expect(
       tool('tell_papa', { text: COLOUR, room: 'Garden', decision: { question: COLOUR, issueId: 'Me-1' } }),
-    ).rejects.toThrow(new RegExp(`about ME-1 in Garden: decision ${asked(MERGE).id} `));
+    ).rejects.toThrow(new RegExp(`in Garden: decision ${asked(MERGE).id} \\(ME-1, `));
   });
 
   it('refuses updates and separate together, as they say opposite things', async () => {

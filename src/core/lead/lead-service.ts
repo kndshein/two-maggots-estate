@@ -1375,6 +1375,8 @@ export class LeadService {
       );
     let about: Pick<Decision, 'issue' | 'handOut'> = {};
     const issueId = asked.issueId?.trim();
+    if (asked.issueId !== undefined && !issueId)
+      throw new Error('issueId is blank: give the issue, or leave issueId out. Nothing was shown.');
     if (issueId) {
       if (!room) throw new Error('An issue is in flight in a room: give the room too.');
       // As Linear writes it, whatever case the majordomo typed: the checks below compare that.
@@ -1401,14 +1403,11 @@ export class LeadService {
     const key = about.issue?.id;
     const same = waiting.filter((d) => this.sameQuestionOpen(d, room, key));
     if (same.length && !asked.separate) {
-      const where = key
-        ? `about ${key}${room ? ` in ${room.name}` : ''}`
-        : room
-          ? `in ${room.name}`
-          : 'about no room';
+      // Each open one with its own issue: one on none may be what's refused, whatever this one names.
+      const where = room ? `in ${room.name}` : 'about no room';
       const those = same.length > 1 ? 'one of those' : 'that';
       throw new Error(
-        `Already waiting on the person ${where}: ${same.map((d) => `decision ${d.id} ("${clip(d.question, 120)}")`).join(', ')}. If this asks ${those} again or adds to it (another choice on it, a follow-up, its links), give its id as updates, with the question as it now stands (or no decision, if nothing about it changed). Only if the person could answer this fully without ${those}, and it repeats no part of ${those}, give separate: true. Nothing was shown.`,
+        `Already waiting on the person ${where}: ${same.map((d) => `decision ${d.id} (${d.issue ? d.issue.id : 'on no issue'}, "${clip(d.question, 120)}")`).join(', ')}. If this asks ${those} again or adds to it (another choice on it, a follow-up, its links), give its id as updates, with the question as it now stands (or no decision, if nothing about it changed). Only if the person could answer this fully without ${those}, and it repeats no part of ${those}, give separate: true. Nothing was shown.`,
       );
     }
     return { room: room ? tagOf(room) : null, question: asked.question, ...about };
