@@ -2020,11 +2020,12 @@ describe('time kept per issue', () => {
         }
       };
       onIssue();
-      time.startUat(ISSUE); // Read once a tick, not once an issue.
+      time.startUat(ISSUE); // So the timer's time is live on one issue, as `lives` hands it out.
       more(20, 0);
       back(25 * MIN);
       expect(only().offers).toHaveLength(21);
       const few = queries(() => time.personActive());
+      expect(few).toBeGreaterThan(0);
       more(29, 20);
       expect(only().offers).toHaveLength(50);
       expect(time.list()).toHaveLength(50);

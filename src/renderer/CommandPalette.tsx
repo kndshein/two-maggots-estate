@@ -52,9 +52,9 @@ function Palette({ onClose }: { onClose: () => void }) {
   const uat = useAppState((s) => s.uat);
   const { show, showRoom, add } = useView.getState();
   const [query, setQuery] = useState(() => useView.getState().paletteQuery);
-  const [issues, setIssues] = useState<PickIssue[]>([]);
+  const [issues, setIssues] = useState<PickIssue[] | null>(null);
   useEffect(() => {
-    void attempt(() => estate.invoke('time.issues', {})).then((list) => list && setIssues(list));
+    void attempt(() => estate.invoke('time.issues', {})).then((list) => setIssues(list ?? []));
   }, []);
   const [at, setAt] = useState(0);
   const list = useRef<HTMLUListElement>(null);
@@ -97,7 +97,7 @@ function Palette({ onClose }: { onClose: () => void }) {
         ? [{ label: 'Restart to update', hint: 'Action', run: () => void restartToUpdate() }]
         : []),
       // Before Stop: a card that opens this on "Time UAT" means to time an issue, so Enter shouldn't stop the timer.
-      ...issues
+      ...(issues ?? [])
         .filter((p) => p.issue.id !== uat?.issue.id)
         .map((p) => uatCommand(p.issue, p.project, 'Action')),
       ...(uat
@@ -124,12 +124,12 @@ function Palette({ onClose }: { onClose: () => void }) {
 
   const matched = commands.filter((c) => matches(`${c.label} ${c.hint ?? ''}`, query));
   // Any other open issue, from Linear, to time UAT on.
-  const { result: search } = useIssueSearch(linearQuery(query, matched.length));
+  const { result: search } = useIssueSearch(linearQuery(query, issues && matched.length));
   // Linear matched them itself, by words its own way.
   const fromLinear =
     search !== null && search !== 'busy' && search.state === 'ok'
       ? search.issues
-          .filter((i) => i.id !== uat?.issue.id && !issues.some((p) => p.issue.id === i.id))
+          .filter((i) => i.id !== uat?.issue.id && !issues?.some((p) => p.issue.id === i.id))
           .map((i) => uatCommand(i, i.project, 'From Linear'))
       : [];
   const shown = [...matched, ...fromLinear];

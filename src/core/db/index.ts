@@ -1295,7 +1295,7 @@ export class IssueTimeRepo {
     return this.openOf([issueId]).get(issueId)!;
   }
 
-  /** `open` for each of these issues, in one query: the window asks for many at once. */
+  /** `open` for each of these issues, in one query: the Time tab and each time away's offers need many at once. */
   openOf(ids: readonly string[]): Map<string, OpenTime> {
     const rows = ids.length
       ? (this.db

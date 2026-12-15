@@ -14,10 +14,14 @@ export function matches(label: string, query: string): boolean {
 
 /**
  * What to ask Linear for, if anything: only an issue ID, or words no command
- * matches. A command's name (or the start of one) asks nothing, so it costs no
- * Linear call while the person types it.
+ * matches (as `matches` does: all found in one command's label and hint). So
+ * typing a command's name costs no Linear call, though a word that's in some
+ * command (like "add") doesn't search Linear either.
+ * `commandsMatched` is null while the commands aren't all known yet (the
+ * issues' are loading): words one of those will match would look unmatched.
  */
-export function linearQuery(query: string, commandsMatched: number): string {
+export function linearQuery(query: string, commandsMatched: number | null): string {
   const q = query.trim();
+  if (commandsMatched === null) return '';
   return ISSUE_ID.test(q) || commandsMatched === 0 ? q : '';
 }

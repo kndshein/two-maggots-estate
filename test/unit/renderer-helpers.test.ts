@@ -20,6 +20,9 @@ describe('command palette matching', () => {
     expect(linearQuery(' shed door ', 0)).toBe('shed door');
     expect(linearQuery('zz-41', 2)).toBe('zz-41'); // An ID, even with a "Time UAT on ZZ-41" command.
     expect(linearQuery('zz-', 0)).toBe('zz-'); // Under an ID, still words nothing matches.
+    // Opened on "Time UAT" before the issues' commands load: nothing yet, not a search for those words.
+    expect(linearQuery('Time UAT', null)).toBe('');
+    expect(linearQuery('zz-41', null)).toBe('');
   });
 });
 
