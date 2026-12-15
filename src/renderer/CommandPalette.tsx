@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { freshSession } from './chat/agent-actions';
-import { matches } from './palette-match';
+import { linearQuery, matches } from './palette-match';
 import { useAgents } from './store/agents';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
@@ -56,8 +56,6 @@ function Palette({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     void attempt(() => estate.invoke('time.issues', {})).then((list) => list && setIssues(list));
   }, []);
-  // Any other open issue, from Linear, to time UAT on.
-  const { result: search } = useIssueSearch(query.trim());
   const [at, setAt] = useState(0);
   const list = useRef<HTMLUListElement>(null);
 
@@ -124,6 +122,9 @@ function Palette({ onClose }: { onClose: () => void }) {
     ];
   }, [agents, rooms, updateReady, updateCheckable, uat, issues, select, show, showRoom, add]);
 
+  const matched = commands.filter((c) => matches(`${c.label} ${c.hint ?? ''}`, query));
+  // Any other open issue, from Linear, to time UAT on.
+  const { result: search } = useIssueSearch(linearQuery(query, matched.length));
   // Linear matched them itself, by words its own way.
   const fromLinear =
     search !== null && search !== 'busy' && search.state === 'ok'
@@ -131,7 +132,7 @@ function Palette({ onClose }: { onClose: () => void }) {
           .filter((i) => i.id !== uat?.issue.id && !issues.some((p) => p.issue.id === i.id))
           .map((i) => uatCommand(i, i.project, 'From Linear'))
       : [];
-  const shown = [...commands.filter((c) => matches(`${c.label} ${c.hint ?? ''}`, query)), ...fromLinear];
+  const shown = [...matched, ...fromLinear];
   const current = Math.min(at, Math.max(0, shown.length - 1));
 
   useEffect(() => {
