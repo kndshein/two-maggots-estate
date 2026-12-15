@@ -107,7 +107,10 @@ describe('LinearService', () => {
   /** A signed-in service whose MCP client is a fake: `tool` answers each call. */
   function withClient(tool: (name: string, args: Record<string, unknown>) => Promise<unknown>) {
     const states: string[] = [];
+    /** What it told of issues' projects. */
+    const told: Array<{ id: string; project: string | null }> = [];
     const svc = new LinearService({
+      projects: (list) => told.push(...list),
       secrets: {
         read: () => JSON.stringify({ tokens: { access_token: 'a', token_type: 'Bearer' } }),
         write: () => {},
@@ -121,7 +124,7 @@ describe('LinearService', () => {
       close: async () => {},
     };
     Object.assign(svc, { connect: async () => client });
-    return { svc, states };
+    return { svc, states, told };
   }
   const text = (v: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(v) }] });
 
@@ -246,5 +249,73 @@ describe('LinearService', () => {
       state: 'signed-out',
     });
     expect(states).toEqual(['expired']);
+  });
+  it('looks up an issue by its ID, whatever its status, and keeps what it found', async () => {
+    const asked: Array<[string, Record<string, unknown>]> = [];
+    const { svc, told } = withClient(async (name, args) => {
+      asked.push([name, args]);
+      if (args.id === 'ZZ-9')
+        return { isError: true, content: [{ type: 'text', text: 'Issue ZZ-9 not found' }] };
+      return text({
+        id: 'ZZ-7',
+        title: 'Jar labels',
+        status: 'Done',
+        statusType: 'completed',
+        project: 'MB: 2026-Q4',
+      });
+    });
+    await expect(svc.searchIssues(' zz-7 ')).resolves.toMatchObject({
+      state: 'ok',
+      issues: [{ id: 'ZZ-7', statusType: 'completed', project: 'MB: 2026-Q4' }],
+    });
+    expect(asked[0]).toEqual(['get_issue', expect.objectContaining({ id: 'ZZ-7' })]);
+    expect(svc.lookedUp('ZZ-7')).toMatchObject({ title: 'Jar labels' });
+    expect(told).toEqual([{ id: 'ZZ-7', project: 'MB: 2026-Q4' }]);
+    // Linear answered that there's none: not a failure.
+    await expect(svc.searchIssues('ZZ-9')).resolves.toEqual({ state: 'ok', issues: [] });
+  });
+
+  it('looks up open issues by words, leaving out closed ones', async () => {
+    const { svc } = withClient(async (name, args) => {
+      expect([name, args.query]).toEqual(['list_issues', 'jar']);
+      return text({
+        issues: [
+          { id: 'ZZ-1', title: 'Jar lids', statusType: 'started' },
+          { id: 'ZZ-2', title: 'Jar labels', statusType: 'completed' },
+        ],
+      });
+    });
+    const res = await svc.searchIssues('jar');
+    expect(res.state === 'ok' && res.issues.map((i) => i.id)).toEqual(['ZZ-1']);
+    expect(svc.lookedUp('ZZ-2')).toBeNull();
+  });
+
+  it('says why a lookup found nothing: signed out, or Linear failing', async () => {
+    await expect(service(null).searchIssues('ZZ-1')).resolves.toEqual({ state: 'signed-out' });
+    const { svc } = withClient(async () => {
+      throw new Error('offline');
+    });
+    await expect(svc.searchIssues('jar')).resolves.toEqual({
+      state: 'error',
+      error: expect.stringContaining('offline'),
+    });
+    await svc.signOut();
+    expect(svc.lookedUp('ZZ-1')).toBeNull();
+  });
+
+  it("asks issues' projects one at a time, telling each under the ID asked about", async () => {
+    const { svc, told } = withClient(async (_name, args) =>
+      args.id === 'ZZ-3'
+        ? Promise.reject(new Error('offline'))
+        : args.id === 'ZZ-2'
+          ? { isError: true, content: [{ type: 'text', text: 'Issue ZZ-2 not found' }] }
+          : text({ id: String(args.id), project: `${String(args.id)}: Q4` }),
+    );
+    await expect(svc.fetchProjects(['ZZ-1', 'ZZ-2', 'ZZ-3', 'ZZ-4'])).rejects.toThrow(/offline/);
+    // One Linear has no such issue for is told as having no project, so it can't block the rest.
+    expect(told).toEqual([
+      { id: 'ZZ-1', project: 'ZZ-1: Q4' },
+      { id: 'ZZ-2', project: null },
+    ]);
   });
 });

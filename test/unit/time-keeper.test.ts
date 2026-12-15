@@ -1699,7 +1699,17 @@ describe('time kept per issue', () => {
         leftMs: 25 * MIN,
       });
       expect(only().offers).toEqual([
-        { issue: ISSUE, suggested: true, maxMs: 25 * MIN, minutes: [5, 10, 15], countedMs: 0 },
+        {
+          issue: ISSUE,
+          project: null,
+          roomId: pip.roomId,
+          loggedAt: null,
+          suggested: true,
+          maxMs: 25 * MIN,
+          minutes: [5, 10, 15],
+          countedMs: 0,
+          covered: false,
+        },
       ]);
     });
 
@@ -1747,26 +1757,43 @@ describe('time kept per issue', () => {
       });
     });
 
-    it("doesn't ask when no issue can count any of it", () => {
-      look(null); // No issue at all.
+    it('asks with no issue known: one from Linear can take it', () => {
+      look(null);
       back(15 * MIN);
-      expect(time.aways()).toEqual([]);
+      expect(only()).toMatchObject({ leftMs: 15 * MIN, offers: [] });
+    });
+
+    it("asks when agents' time covers every issue it knows, listing them as covered", () => {
       onIssue();
       status(pip, 'thinking'); // Pip works on GRN-42, the only issue, all the time the person is away.
       back(20 * MIN);
       status(pip, 'idle');
-      expect(time.aways()).toEqual([]);
+      expect(only()).toMatchObject({
+        leftMs: 20 * MIN,
+        offers: [{ issue: ISSUE, suggested: true, maxMs: 0, minutes: [], countedMs: 0, covered: true }],
+      });
+      expect(() => time.countAway(only().id, ISSUE.id)).toThrow(/none of that time away left/);
     });
 
-    it("says what's left as the most an issue can take, not time an agent counted on it", () => {
+    it("doesn't call an issue covered when the person counted all of it on another", () => {
+      onIssue();
+      time.waitsOnPerson(OTHER);
+      back(20 * MIN);
+      time.countAway(only().id, OTHER.id);
+      // GRN-42 can take none now, but because the person used it, not because an agent did.
+      expect(offer()).toMatchObject({ maxMs: 0, countedMs: 0, covered: false });
+      expect(offer(OTHER.id)).toMatchObject({ countedMs: 20 * MIN, covered: false });
+    });
+
+    it("says what's left as what an issue no agent worked on could take", () => {
       onIssue();
       status(pip, 'thinking'); // Pip works on GRN-42, the only issue, for the first 15 minutes away.
       tick(15 * MIN);
       status(pip, 'idle');
       back(15 * MIN);
-      expect(only()).toMatchObject({ leftMs: 15 * MIN, offers: [{ issue: ISSUE, maxMs: 15 * MIN }] });
+      expect(only()).toMatchObject({ leftMs: 30 * MIN, offers: [{ issue: ISSUE, maxMs: 15 * MIN }] });
       time.waitsOnPerson(OTHER); // GRN-43 can take all of it.
-      expect(only().leftMs).toBe(30 * MIN);
+      expect(offer(OTHER.id)).toMatchObject({ maxMs: 30 * MIN });
     });
 
     it('once all of it counted is logged, with none left, it closes: nothing to undo', async () => {
@@ -1793,16 +1820,14 @@ describe('time kept per issue', () => {
       expect(offer(OTHER.id)).toMatchObject({ maxMs: 15 * MIN, countedMs: 0 });
     });
 
-    it('with none of it counted, it stays open, unshown, while no issue can take it', () => {
+    it('still offers an issue that stopped being open before the answer: one of the latest', () => {
       time.waitsOnPerson(OTHER);
       look(null);
       back(15 * MIN);
-      const away = only(); // Offered on GRN-43 only because it's open (waiting on the person).
+      const away = only(); // Offered on GRN-43 as it's open (waiting on the person).
       repos.issueTime.setWaiting(OTHER.id, null); // It no longer is, before any answer.
-      expect(time.aways()).toEqual([]);
-      expect(repos.issueTime.away(away.id)?.answeredAt).toBeNull();
-      onIssue(); // An issue that can take it opens: asked about again.
       expect(only()).toMatchObject({ id: away.id, leftMs: 15 * MIN });
+      expect(offer(OTHER.id)).toMatchObject({ maxMs: 15 * MIN, loggedAt: null });
     });
 
     it('offers only steps that leave at least a minute, so none reads like "Count all"', () => {
@@ -1868,9 +1893,10 @@ describe('time kept per issue', () => {
       tick(15 * MIN);
       status(pip, 'idle');
       back(15 * MIN);
+      const known = { project: null, loggedAt: null, countedMs: 0, covered: false };
       expect(only().offers).toEqual([
-        { issue: ISSUE, suggested: true, maxMs: 15 * MIN, minutes: [5, 10], countedMs: 0 },
-        { issue: OTHER, suggested: false, maxMs: 30 * MIN, minutes: [5, 10, 15], countedMs: 0 },
+        { ...known, issue: ISSUE, roomId: pip.roomId, suggested: true, maxMs: 15 * MIN, minutes: [5, 10] },
+        { ...known, issue: OTHER, roomId: null, suggested: false, maxMs: 30 * MIN, minutes: [5, 10, 15] },
       ]);
     });
 
@@ -1962,6 +1988,107 @@ describe('time kept per issue', () => {
       time.dismissAway(time.aways()[0]!.id);
       off();
       expect(seen).toEqual([1, 0]);
+    });
+
+    it('asks the database as often whatever the number of issues a time away offers', () => {
+      /** Statements run (not just prepared) while `fn` runs. */
+      const queries = (fn: () => void) => {
+        const proto = Object.getPrototypeOf(repos.db.prepare('SELECT 1')) as Record<string, unknown>;
+        const kinds = ['run', 'get', 'all', 'iterate'] as const;
+        const was = kinds.map((k) => proto[k] as (...a: unknown[]) => unknown);
+        let n = 0;
+        kinds.forEach((k, i) => {
+          proto[k] = function (this: unknown, ...a: unknown[]) {
+            n++;
+            return was[i]!.apply(this, a);
+          };
+        });
+        try {
+          fn();
+        } finally {
+          kinds.forEach((k, i) => (proto[k] = was[i]));
+        }
+        return n;
+      };
+      /** `count` more issues with agents' time not logged, every tenth in flight. */
+      const more = (count: number, from: number) => {
+        for (let i = from; i < from + count; i++) {
+          const issue = { id: `ZZ-${i}`, title: `Shed ${i}`, url: `https://linear.app/x/issue/ZZ-${i}` };
+          repos.issueTime.upsertIssue(issue);
+          repos.issueTime.addAgentTime(issue.id, now - 3 * 60 * MIN, now - 2 * 60 * MIN);
+          if (i % 10 === 0) task(pip, issue);
+        }
+      };
+      onIssue();
+      time.startUat(ISSUE); // So the timer's time is live on one issue, as `lives` hands it out.
+      more(20, 0);
+      back(25 * MIN);
+      expect(only().offers).toHaveLength(21);
+      const few = queries(() => time.personActive());
+      expect(few).toBeGreaterThan(0);
+      more(29, 20);
+      expect(only().offers).toHaveLength(50);
+      expect(time.list()).toHaveLength(50);
+      expect(queries(() => time.personActive())).toBe(few);
+    });
+  });
+
+  describe('issues the person can pick (ME-205)', () => {
+    const FOUND: IssueRef = {
+      id: 'ZZ-7',
+      title: 'Fix the jar labels',
+      url: 'https://linear.app/x/issue/ZZ-7',
+    };
+    const pick = (id: string) => time.pickable().find((p) => p.issue.id === id);
+
+    it('lists issues in flight with their room and project, and ones just logged as such', async () => {
+      task(pip, ISSUE);
+      time.about(ISSUE);
+      repos.issueTime.setProjects([{ id: ISSUE.id, project: 'MB: 2026-Q4' }], now);
+      expect(pick(ISSUE.id)).toEqual({
+        issue: ISSUE,
+        project: 'MB: 2026-Q4',
+        roomId: pip.roomId,
+        loggedAt: null,
+      });
+      tick(MIN);
+      await time.done(ISSUE.id, 'majordomo');
+      repos.delegations.finishAllRunning('done', 'Built it');
+      // Time on it now is rework, but it's still one to pick: Linear may not be there to find it.
+      expect(pick(ISSUE.id)).toMatchObject({ roomId: null, loggedAt: now });
+    });
+
+    it('counts a time away on an issue only Linear found, keeping it with its project', () => {
+      time.close();
+      time = startTime({
+        repos,
+        agents,
+        hub,
+        now: clock,
+        lookedUp: (id) => (id === FOUND.id ? { issue: FOUND, project: 'MB: 2026-Q4' } : null),
+      });
+      time.setViewing(null, true);
+      time.personActive();
+      tick(20 * MIN);
+      time.personActive();
+      const away = time.aways()[0]!;
+      expect(away.offers).toEqual([]);
+      expect(time.awayOffer(away.id, FOUND.id)).toMatchObject({
+        issue: FOUND,
+        maxMs: 20 * MIN,
+        countedMs: 0,
+      });
+      expect(repos.issueTime.issue(FOUND.id)).toBeUndefined(); // Asking isn't counting.
+      // Nor is placing time that can't be placed.
+      expect(() => time.place('no-such-message', { issueId: FOUND.id })).toThrow(/placed already/);
+      expect(repos.issueTime.issue(FOUND.id)).toBeUndefined();
+      time.countAway(away.id, FOUND.id, 5);
+      expect(repos.issueTime.issue(FOUND.id)).toMatchObject({ id: FOUND.id, project: 'MB: 2026-Q4' });
+      expect(time.aways()[0]?.offers).toEqual([
+        expect.objectContaining({ issue: FOUND, project: 'MB: 2026-Q4', countedMs: 5 * MIN }),
+      ]);
+      expect(() => time.awayOffer(away.id, 'ZZ-8')).toThrow(/look it up in Linear again/);
+      expect(() => time.countAway(away.id, 'ZZ-8')).toThrow(/look it up in Linear again/);
     });
   });
 });

@@ -20,6 +20,7 @@ import { publishLinks } from '../core/lead/message-links';
 import { RoomMessages } from '../core/lead/room-messages';
 import { backfillRoomMessages } from '../core/lead/room-messages-backfill';
 import { LinearService, type SecretStore } from '../core/linear/linear-service';
+import { keepProjectNames } from '../core/linear/project-names';
 import { NeedsYouService, type Notice } from '../core/notify/needs-you';
 import { TimeKeeper } from '../core/time/time-keeper';
 import { realFolder, RoomRegistry } from '../core/rooms/room-registry';
@@ -180,6 +181,15 @@ export function createApp(opts: {
     },
     // Made further down: only called once the window is open.
     clientOf: (roomId) => linear.knownClient(repos.rooms.get(roomId)?.linear ?? null),
+    lookedUp: (issueId) => {
+      const i = linear.lookedUp(issueId);
+      return (
+        i && {
+          issue: { id: i.id, title: i.title, url: i.url, branch: i.branch ?? undefined },
+          project: i.project,
+        }
+      );
+    },
   });
   /** What the app stopped (or couldn't) of an agent's: in its chat, and to the majordomo. */
   function report(agentId: string | null, text: string): void {
@@ -276,6 +286,8 @@ export function createApp(opts: {
 
   /** Everything that starting the app runs, changes or stops, in order. */
   function goLive(): Live {
+    // Started once the window is open (carryOn), like the rest of the background work.
+    let stopProjectNames = (): void => undefined;
     // Tasks the majordomo handed out before a quit can't still be running.
     // Only left running by a crash: a normal quit closes them.
     repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK);
@@ -345,12 +357,22 @@ export function createApp(opts: {
         // Once sign-ins and limits are known: a task paused before the quit carries on now, or when due.
         lead.start();
         time.resendUnsent();
+        stopProjectNames = keepProjectNames({
+          signedIn: () => linear.status().state === 'signed-in',
+          due: (before) =>
+            repos.issueTime.projectsDue(
+              time.pickable().map((p) => p.issue.id),
+              before,
+            ),
+          fetch: (ids) => linear.fetchProjects(ids),
+        });
       },
       suspend: () => time.suspend(),
       stop() {
         // First, so a turn ending from here on carries no paused task on: they stay
         // paused and carry on after the next start (resumePaused).
         lead.stop();
+        stopProjectNames();
         // With their real end time, so the time worked is logged on the next start.
         repos.delegations.finishAllRunning('cancelled', CLOSED_MID_TASK);
         // Before the sessions stop: agents at work count up to now.
@@ -399,6 +421,10 @@ export function createApp(opts: {
       (() => Promise.reject(new Error('Signing in to Linear needs a browser, which isn’t available here.'))),
     changed: (state) => hub.publish({ type: 'linear-changed', linear: state }),
     serverUrl: opts.linearUrl,
+    // Only of issues the app keeps: a project is for their client's code.
+    projects: (list, at) => {
+      if (!hold) repos.issueTime.setProjects(list, at);
+    },
   });
 
   agents.onUsage((engine, usage) => loginBoard.reported(engine, usage));

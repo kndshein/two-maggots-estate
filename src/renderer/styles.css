@@ -849,6 +849,70 @@ code {
   max-width: 320px;
 }
 
+/* Agents' time already covers it: listed so the person sees why it can't count. */
+.away-offer.covered {
+  opacity: 0.6;
+}
+
+/* The client's code from an issue's Linear project (ME-205) */
+
+.client-code {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border: 1px solid var(--ink-soft);
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--ink-soft);
+  vertical-align: 1px;
+}
+
+/* "Look up in Linear…" (IssuePicker) */
+
+.issue-lookup {
+  display: grid;
+  gap: var(--space-1);
+  flex: 1 1 280px;
+  min-width: 0;
+  max-width: 440px;
+}
+
+/* Its results grow it downwards: what sits beside it lines up with the input, not its middle. */
+.away-foot:has(> .issue-lookup),
+.unplaced-foot:has(> .issue-lookup) {
+  align-items: baseline;
+}
+
+.issue-lookup-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.issue-lookup-row input {
+  font: inherit;
+  flex: 1;
+  min-width: 0;
+}
+
+.issue-lookup-result {
+  text-align: left;
+  font: inherit;
+  padding: 3px 8px;
+  background: var(--cream);
+  color: var(--ink);
+  border: 1px solid var(--paper-dim);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.issue-lookup-id {
+  font-variant-numeric: tabular-nums;
+  color: var(--sky);
+}
+
 /* Status bar */
 
 .statusbar {

@@ -106,6 +106,7 @@ describe('database', () => {
       { name: '026_message_links.sql' },
       { name: '027_lead_news.sql' },
       { name: '028_dev_server_identity.sql' },
+      { name: '029_issue_project.sql' },
     ]);
   });
 
@@ -528,6 +529,69 @@ describe('database', () => {
       uatSpans: [[120_000, 330_000]],
     });
     old.close();
+  });
+
+  it("reads many issues' time at once, each as on its own", () => {
+    const { issueTime } = repos;
+    for (const id of ['ZZ-1', 'ZZ-2', 'ZZ-3']) issueTime.upsertIssue({ id, title: id, url: 'u' });
+    issueTime.addAgentTime('ZZ-1', 0, 60_000);
+    issueTime.addPersonTime('ZZ-1', [[120_000, 180_000]]);
+    issueTime.addPersonTime('ZZ-1', [[200_000, 260_000]], 'uat');
+    issueTime.addAwayTime('ZZ-1', [[300_000, 360_000]]);
+    issueTime.addManual('ZZ-1', 400_000, 30_000);
+    issueTime.addAgentTime('ZZ-2', 0, 90_000);
+    issueTime.complete('ZZ-2', 100_000, [{ date: '1970-01-01', hours: 0.03 }]);
+    issueTime.addAgentTime('ZZ-2', 500_000, 560_000);
+    const ids = ['ZZ-1', 'ZZ-2', 'ZZ-3', 'ZZ-9'];
+    const open = issueTime.openOf(ids);
+    const all = issueTime.allActivityOf(ids);
+    for (const id of ids) {
+      expect(open.get(id)).toEqual(issueTime.open(id));
+      expect(all.get(id)).toEqual(issueTime.allActivity(id));
+    }
+    expect(open.get('ZZ-1')).toMatchObject({
+      uatSpans: [[200_000, 260_000]],
+      awaySpans: [[300_000, 360_000]],
+      adjustMs: 30_000,
+    });
+    // Logged time is open no more, but it's still activity the issue had.
+    expect(open.get('ZZ-2')?.spans).toEqual([[500_000, 560_000]]);
+    expect(all.get('ZZ-2')?.spans).toHaveLength(2);
+    expect(open.get('ZZ-9')).toEqual({ spans: [], exactSpans: [], uatSpans: [], awaySpans: [], adjustMs: 0 });
+    expect([...issueTime.issues(ids).keys()].sort()).toEqual(['ZZ-1', 'ZZ-2', 'ZZ-3']);
+    expect(issueTime.issues(ids).get('ZZ-2')).toEqual(issueTime.issue('ZZ-2'));
+    expect(issueTime.issues([]).size).toBe(0);
+  });
+
+  it("keeps issues' Linear projects, and says whose are due to be asked again (ME-205)", () => {
+    const { issueTime } = repos;
+    for (const id of ['ZZ-1', 'ZZ-2', 'ZZ-3']) issueTime.upsertIssue({ id, title: id, url: 'u' });
+    issueTime.setProjects(
+      [
+        { id: 'ZZ-1', project: 'MB: 2026-Q4' },
+        { id: 'ZZ-2', project: null },
+        { id: 'ZZ-9', project: 'X' },
+      ],
+      100,
+    );
+    issueTime.setProjects([{ id: 'ZZ-2', project: 'WT: 2026-Q4' }], 200);
+    expect(issueTime.issue('ZZ-1')).toMatchObject({ project: 'MB: 2026-Q4' });
+    expect(issueTime.issue('ZZ-3')).toMatchObject({ project: null });
+    expect(issueTime.issue('ZZ-9')).toBeUndefined(); // Only of issues it keeps.
+    // Never told first, then the oldest told; ones told since `before` aren't due; nor ones it doesn't keep.
+    expect(issueTime.projectsDue(['ZZ-2', 'ZZ-1', 'ZZ-3', 'ZZ-9'], 300)).toEqual(['ZZ-3', 'ZZ-1', 'ZZ-2']);
+    expect(issueTime.projectsDue(['ZZ-2', 'ZZ-1', 'ZZ-3'], 150)).toEqual(['ZZ-3', 'ZZ-1']);
+    expect(issueTime.projectsDue([], 300)).toEqual([]);
+  });
+
+  it("says when issues' time was last logged", () => {
+    const { issueTime } = repos;
+    for (const id of ['ZZ-1', 'ZZ-2']) issueTime.upsertIssue({ id, title: id, url: 'u' });
+    issueTime.complete('ZZ-1', 100, []);
+    issueTime.complete('ZZ-1', 300, []);
+    expect(issueTime.loggedAt(['ZZ-1', 'ZZ-2'])).toEqual(new Map([['ZZ-1', 300]]));
+    expect(issueTime.lastCompletedAt('ZZ-1')).toBe(300);
+    expect(issueTime.lastCompletedAt('ZZ-2')).toBeNull();
   });
 
   it('keeps one UAT timer at most', () => {

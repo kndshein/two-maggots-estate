@@ -20,6 +20,8 @@ import {
   type ChatMessage,
   type Hold,
   type IssueRef,
+  type PickIssue,
+  type AwayOffer,
   type IssueTime,
   type LongRunningWork,
   type MessageLink,
@@ -36,7 +38,7 @@ import {
   type RoomMessage,
 } from './models';
 import { SETTING_KEYS, roomLimitOverride, type SettingKey, type Settings } from './settings';
-import type { LinearSignIn, LinearSourceOption, PrLink, RoomIssues } from './linear';
+import type { IssueSearch, LinearSignIn, LinearSourceOption, PrLink, RoomIssues } from './linear';
 import { roomDevPatch, type DevServerInfo, type DevSetupInfo } from './dev-servers';
 
 const id = z.string().min(1).max(100);
@@ -85,6 +87,8 @@ export const schemas = {
   'linear.roomIssues': z.object({ roomId: id, refresh: z.boolean().optional() }),
   /** Pull requests for a room's issues in flight, by issue id. */
   'linear.prs': z.object({ roomId: id }),
+  /** The person looks up an issue in Linear, to put time on it: by its ID, or words from its title. */
+  'linear.search': z.object({ query: z.string().trim().min(2).max(200) }),
   /** Asks the majordomo, as the person, to plan an issue in a room. */
   'rooms.planIssue': z.object({ roomId: id, issueId: id, title: z.string().max(500) }),
   /** Each room's issues in flight against its limit, and its queue. */
@@ -203,10 +207,12 @@ export const schemas = {
    */
   'time.uatStart': z.union([z.object({ issueId: id }), z.object({ needsYouId: id })]),
   'time.uatStop': z.object({}),
-  /** Issues a UAT timer can be started on, latest first. */
+  /** Issues the person can put time on (a UAT timer, an unplaced message): in flight, open, then the latest. */
   'time.issues': z.object({}),
   /** Time away from the app still asked about (ME-152). */
   'time.away': z.object({}),
+  /** What a time away can count on an issue it doesn't offer: one the person's Linear lookup found. */
+  'time.awayOffer': z.object({ awayId: id, issueId: id }),
   /** Counts a time away on an issue: all it can, or that many minutes of it from when the person left. */
   'time.countAway': z.object({
     awayId: id,
@@ -278,6 +284,7 @@ export interface Outputs {
   'linear.sources': LinearSourceOption[];
   'linear.roomIssues': RoomIssues;
   'linear.prs': Record<string, PrLink[]>;
+  'linear.search': IssueSearch;
   'rooms.planIssue': void;
   'queue.start': void;
   'queue.drop': void;
@@ -334,8 +341,9 @@ export interface Outputs {
   /** The issue it started on, or null if the card is about none (pick one instead). */
   'time.uatStart': IssueRef | null;
   'time.uatStop': void;
-  'time.issues': IssueRef[];
+  'time.issues': PickIssue[];
   'time.away': TimeAway[];
+  'time.awayOffer': AwayOffer;
   'time.countAway': void;
   'time.uncountAway': void;
   'time.dismissAway': void;

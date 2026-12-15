@@ -2,6 +2,8 @@
 
 import { useEffect, useState } from 'react';
 import { ADJUST_STEPS, type IssueTime } from '../shared/models';
+import { midnight } from '../shared/days';
+import { clientCode } from '../shared/linear';
 import { issueMs, uatGrowth } from './issue-clock';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
@@ -25,9 +27,27 @@ export function useTimeNow(issues: IssueTime[]): number {
   return now;
 }
 
-export function IssueLink({ issue }: { issue: IssueTime['issue'] }) {
+/** The day of `at` in words, or nothing for today. */
+export function dayWords(at: number, now: number): string {
+  if (at >= midnight(now)) return '';
+  if (at >= midnight(now, -1)) return ' yesterday';
+  return ` on ${new Date(at).toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
+}
+
+/**
+ * The client's code from the issue's Linear project ("MB" of "MB: 2026-Q4"),
+ * where it says more than the issue's ID: not when it's the team's prefix.
+ */
+export function ClientCode({ project, issueId }: { project: string | null | undefined; issueId: string }) {
+  const code = clientCode(project ?? null, issueId);
+  return code ? <span className="client-code">{code}</span> : null;
+}
+
+/** An issue's ID, linked, and its title; with its client's code when its project is given. */
+export function IssueLink({ issue, project }: { issue: IssueTime['issue']; project?: string | null }) {
   return (
     <span>
+      <ClientCode project={project} issueId={issue.id} />
       <a href={issue.url} target="_blank" rel="noreferrer">
         {issue.id}
       </a>{' '}

@@ -32,6 +32,8 @@ const RULES: { [C in Channel]: Rule<C> } = {
   // Signed out on hold, so it has none to fetch.
   'linear.roomIssues': 'look',
   'linear.prs': () => ({}),
+  // Signed out on hold; and what it finds would be saved (issues' projects).
+  'linear.search': () => ({ state: 'signed-out' }),
   'queue.start': 'block',
   'queue.drop': 'block',
   'queue.move': 'block',
@@ -89,6 +91,8 @@ const RULES: { [C in Channel]: Rule<C> } = {
   'time.uatStop': 'block',
   'time.issues': 'look',
   'time.away': 'look',
+  // Only for counting, which is blocked.
+  'time.awayOffer': 'block',
   'time.countAway': 'block',
   'time.uncountAway': 'block',
   'time.dismissAway': 'block',

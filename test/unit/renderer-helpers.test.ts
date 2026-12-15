@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { languageOf } from '../../src/renderer/chat/highlight';
 import { crewAgents } from '../../src/renderer/needs-you/crew';
-import { matches } from '../../src/renderer/palette-match';
+import { linearQuery, matches } from '../../src/renderer/palette-match';
 import { issueMs } from '../../src/renderer/issue-clock';
 import { countAllPrimary, stepLabel } from '../../src/renderer/away-offer';
 import { AWAY_STEPS, type Agent, type IssueTime, type UatRun } from '../../src/shared/models';
@@ -12,6 +12,17 @@ describe('command palette matching', () => {
     expect(matches('Pip Garden', 'pi')).toBe(true);
     expect(matches('Pip Garden', 'moss')).toBe(false);
     expect(matches('Anything', '  ')).toBe(true);
+  });
+
+  it('asks Linear only for an issue ID, or words no command matches', () => {
+    expect(linearQuery('sett', 1)).toBe(''); // Typing "Settings": no Linear call.
+    expect(linearQuery('uat', 4)).toBe('');
+    expect(linearQuery(' shed door ', 0)).toBe('shed door');
+    expect(linearQuery('zz-41', 2)).toBe('zz-41'); // An ID, even with a "Time UAT on ZZ-41" command.
+    expect(linearQuery('zz-', 0)).toBe('zz-'); // Under an ID, still words nothing matches.
+    // Opened on "Time UAT" before the issues' commands load: nothing yet, not a search for those words.
+    expect(linearQuery('Time UAT', null)).toBe('');
+    expect(linearQuery('zz-41', null)).toBe('');
   });
 });
 

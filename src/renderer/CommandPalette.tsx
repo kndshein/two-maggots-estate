@@ -1,16 +1,22 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { freshSession } from './chat/agent-actions';
-import { matches } from './palette-match';
+import { linearQuery, matches } from './palette-match';
 import { useAgents } from './store/agents';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
-import type { IssueRef } from '../shared/models';
+import type { IssueRef, PickIssue } from '../shared/models';
+import { clientCode } from '../shared/linear';
+import { ClientCode } from './issue-time';
+import { useIssueSearch } from './IssuePicker';
 import { useRooms } from './store/rooms';
 import { useView } from './store/view';
 import { canCheck, checkForUpdate, restartToUpdate } from './update-actions';
 
 interface Command {
+  /** What the query matches. */
   label: string;
+  /** How it shows, if not as the label. */
+  text?: ReactNode;
   hint?: string;
   run(): void;
 }
@@ -46,9 +52,9 @@ function Palette({ onClose }: { onClose: () => void }) {
   const uat = useAppState((s) => s.uat);
   const { show, showRoom, add } = useView.getState();
   const [query, setQuery] = useState(() => useView.getState().paletteQuery);
-  const [issues, setIssues] = useState<IssueRef[]>([]);
+  const [issues, setIssues] = useState<PickIssue[] | null>(null);
   useEffect(() => {
-    void attempt(() => estate.invoke('time.issues', {})).then((list) => list && setIssues(list));
+    void attempt(() => estate.invoke('time.issues', {})).then((list) => setIssues(list ?? []));
   }, []);
   const [at, setAt] = useState(0);
   const list = useRef<HTMLUListElement>(null);
@@ -91,13 +97,9 @@ function Palette({ onClose }: { onClose: () => void }) {
         ? [{ label: 'Restart to update', hint: 'Action', run: () => void restartToUpdate() }]
         : []),
       // Before Stop: a card that opens this on "Time UAT" means to time an issue, so Enter shouldn't stop the timer.
-      ...issues
-        .filter((i) => i.id !== uat?.issue.id)
-        .map((i) => ({
-          label: `Time UAT on ${i.id} ${i.title}`,
-          hint: 'Action',
-          run: () => void attempt(() => estate.invoke('time.uatStart', { issueId: i.id })),
-        })),
+      ...(issues ?? [])
+        .filter((p) => p.issue.id !== uat?.issue.id)
+        .map((p) => uatCommand(p.issue, p.project, 'Action')),
       ...(uat
         ? [
             {
@@ -120,7 +122,17 @@ function Palette({ onClose }: { onClose: () => void }) {
     ];
   }, [agents, rooms, updateReady, updateCheckable, uat, issues, select, show, showRoom, add]);
 
-  const shown = commands.filter((c) => matches(`${c.label} ${c.hint ?? ''}`, query));
+  const matched = commands.filter((c) => matches(`${c.label} ${c.hint ?? ''}`, query));
+  // Any other open issue, from Linear, to time UAT on.
+  const { result: search } = useIssueSearch(linearQuery(query, issues && matched.length));
+  // Linear matched them itself, by words its own way.
+  const fromLinear =
+    search !== null && search !== 'busy' && search.state === 'ok'
+      ? search.issues
+          .filter((i) => i.id !== uat?.issue.id && !issues?.some((p) => p.issue.id === i.id))
+          .map((i) => uatCommand(i, i.project, 'From Linear'))
+      : [];
+  const shown = [...matched, ...fromLinear];
   const current = Math.min(at, Math.max(0, shown.length - 1));
 
   useEffect(() => {
@@ -179,7 +191,7 @@ function Palette({ onClose }: { onClose: () => void }) {
               onMouseEnter={() => setAt(i)}
               onClick={() => run(c)}
             >
-              <span>{c.label}</span>
+              <span>{c.text ?? c.label}</span>
               {c.hint && <span className="palette-hint">{c.hint}</span>}
             </li>
           ))}
@@ -187,4 +199,19 @@ function Palette({ onClose }: { onClose: () => void }) {
       </div>
     </div>
   );
+}
+
+function uatCommand(issue: Pick<IssueRef, 'id' | 'title'>, project: string | null, hint: string): Command {
+  const code = clientCode(project, issue.id);
+  return {
+    label: `Time UAT on ${code ? `${code} ` : ''}${issue.id} ${issue.title}`,
+    text: (
+      <>
+        Time UAT on <ClientCode project={project} issueId={issue.id} />
+        {issue.id} {issue.title}
+      </>
+    ),
+    hint,
+    run: () => void attempt(() => estate.invoke('time.uatStart', { issueId: issue.id })),
+  };
 }

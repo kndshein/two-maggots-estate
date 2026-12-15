@@ -3,10 +3,11 @@
 // each with a picker to say what it was for.
 
 import { useEffect, useId, useState } from 'react';
-import type { IssueRef, OwnTime } from '../shared/models';
+import type { OwnTime, PickIssue } from '../shared/models';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
 import { formatMs } from './issue-time';
+import { IssuePicker } from './IssuePicker';
 
 /** Whose Business Operations it is, in words. */
 export const clientName = (client: string | null) => client ?? 'your own';
@@ -23,7 +24,7 @@ function UnplacedMessage({
   clients,
 }: {
   message: OwnTime['unplaced'][number];
-  issues: IssueRef[];
+  issues: PickIssue[];
   clients: string[];
 }) {
   const [busy, setBusy] = useState(false);
@@ -39,7 +40,6 @@ function UnplacedMessage({
   const pick = (value: string) => {
     if (value === 'other') setTyping('');
     else if (value === 'own') place({ client: null });
-    else if (value.startsWith('issue:')) place({ issueId: value.slice('issue:'.length) });
     else if (value.startsWith('client:')) place({ client: value.slice('client:'.length) });
   };
   return (
@@ -51,33 +51,25 @@ function UnplacedMessage({
           {new Date(message.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}
         </span>
         {typing === null ? (
-          <select
-            className="away-pick"
-            aria-label="What was it about?"
-            value=""
+          <IssuePicker
+            items={issues}
+            label="What was it about?"
             disabled={busy}
-            onChange={(e) => pick(e.target.value)}
-          >
-            <option value="">What was it about?</option>
-            <optgroup label="Business Operations">
-              <option value="own">No client (your own)</option>
-              {clients.map((c) => (
-                <option key={c} value={`client:${c}`}>
-                  {c}
-                </option>
-              ))}
-              <option value="other">Another client…</option>
-            </optgroup>
-            {issues.length > 0 && (
-              <optgroup label="Issues">
-                {issues.map((i) => (
-                  <option key={i.id} value={`issue:${i.id}`}>
-                    {i.id} {i.title}
+            onPick={(issueId) => place({ issueId })}
+            onFound={(i) => place({ issueId: i.id })}
+            onOther={pick}
+            before={
+              <optgroup label="Business Operations">
+                <option value="own">No client (your own)</option>
+                {clients.map((c) => (
+                  <option key={c} value={`client:${c}`}>
+                    {c}
                   </option>
                 ))}
+                <option value="other">Another client…</option>
               </optgroup>
-            )}
-          </select>
+            }
+          />
         ) : (
           <form
             className="unplaced-client"
@@ -117,7 +109,7 @@ function UnplacedMessage({
 
 export function OwnTimeSection({ own, clients }: { own: OwnTime; clients: string[] }) {
   const open = useAppState((s) => s.issueTimes);
-  const [issues, setIssues] = useState<IssueRef[]>([]);
+  const [issues, setIssues] = useState<PickIssue[]>([]);
   const asking = own.unplaced.length > 0;
   useEffect(() => {
     if (!asking) return;
