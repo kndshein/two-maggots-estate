@@ -51,8 +51,8 @@ const start = async () => {
     engines: {
       claude: engine,
       antigravity: new AntigravityEngine({
+        platform: 'win32',
         transport: acp,
-        unsafeSettings: () => undefined,
         resolveExecutable: async () => 'agy',
         usage: async () => 'Gemini Models\tWeekly Limit Remaining\t100%',
       }),

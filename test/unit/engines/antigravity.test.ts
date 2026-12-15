@@ -1,10 +1,13 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { processTransport } from '../../../src/core/engines/acp/process-transport';
-import { AntigravityEngine, acpArgs } from '../../../src/core/engines/antigravity/engine';
-import { parseUsage, unsafeSettings } from '../../../src/core/engines/antigravity/login';
+import { AcpSession } from '../../../src/core/engines/acp/session';
+import {
+  ANTIGRAVITY_FLAVOUR,
+  AntigravityEngine,
+  acpArgs,
+} from '../../../src/core/engines/antigravity/engine';
+import type { LowIntegrity } from '../../../src/core/engines/antigravity/low-integrity';
+import { parseUsage } from '../../../src/core/engines/antigravity/login';
 import type {
   AgentEvent,
   AgentSession,
@@ -13,7 +16,17 @@ import type {
   StartOptions,
 } from '../../../src/core/engines/types';
 import { fakeAcpAgent, type FakeAcp, type FakeAcpOptions } from '../../fakes/fake-acp-agent';
-import { PROMPTS } from '../../fakes/scripts';
+import { PROMPTS, TOOL_PREFIX } from '../../fakes/scripts';
+
+/** Stands in for the low-integrity copy of agy. */
+const fakeLow: LowIntegrity = {
+  program: async () => 'C:\\data\\antigravity\\agy-1-2.exe',
+  prepare: async () => ({
+    geminiDir: 'C:\\data\\antigravity\\gemini',
+    env: { TEMP: 'C:\\data\\antigravity\\low\\temp' },
+  }),
+  tampered: async () => undefined,
+};
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
   const end = Date.now() + ms;
@@ -58,87 +71,184 @@ describe('Antigravity sign-in check', () => {
     expect(parseUsage('something else')).toMatchObject({ ok: false });
   });
 
-  describe('refuses settings that act without asking', () => {
-    let dir: string;
-    afterEach(() => rmSync(dir, { recursive: true, force: true }));
-    const settings = (body: string) => {
-      dir = mkdtempSync(join(tmpdir(), 'estate-agy-'));
-      const file = join(dir, 'settings.json');
-      writeFileSync(file, body);
-      return file;
-    };
-
-    it.each(['always-proceed', 'Always-Proceed', 'some-new-mode'])('%s', (value) => {
-      expect(unsafeSettings(settings(JSON.stringify({ toolPermission: value })))).toMatch(value);
-    });
-    it.each(['request-review', 'strict', 'proceed-in-sandbox'])('but not %s', (value) => {
-      expect(unsafeSettings(settings(JSON.stringify({ toolPermission: value })))).toBeUndefined();
-    });
-    it('or a missing or broken file', () => {
-      expect(unsafeSettings(join(tmpdir(), 'no-such-estate-file.json'))).toBeUndefined();
-      expect(unsafeSettings(settings('{nope'))).toBeUndefined();
-    });
-  });
-
-  it("won't start while the settings are unsafe, and says why in the login check", async () => {
+  it('runs only on Windows, and says why elsewhere', async () => {
     const engine = new AntigravityEngine({
+      platform: 'linux',
       transport: fakeAcpAgent(),
-      resolveExecutable: async () => 'agy.exe',
+      resolveExecutable: async () => 'agy',
       usage: async () => 'Gemini Models\tWeekly Limit Remaining\t100%',
-      unsafeSettings: () => 'Your Antigravity settings have "toolPermission": "always-proceed"',
+      lowIntegrity: fakeLow,
     });
     expect(await engine.checkLogin()).toMatchObject({
       ok: false,
-      detail: expect.stringMatching(/always-proceed/),
+      detail: expect.stringMatching(/only on Windows/),
     });
     await expect(
       engine.start({ agentId: 'a', cwd: '.', onPermission: async () => ({ behavior: 'allow' }) }),
-    ).rejects.toThrow(/always-proceed/);
+    ).rejects.toThrow(/only on Windows/);
   });
 
-  it('won’t open the terminal while the settings are unsafe either', () => {
-    const engine = new AntigravityEngine({ unsafeSettings: () => 'always-proceed is set' });
-    expect(() => engine.terminalCommand({ cwd: '.' })).toThrow(/always-proceed/);
+  it('has no terminal, whose prompts the person would answer', () => {
+    const engine = new AntigravityEngine({ platform: 'win32', lowIntegrity: fakeLow });
+    expect(engine.terminalBlocked()).toMatch(/no terminal/);
+    expect(() => engine.terminalCommand()).toThrow(/no terminal/);
   });
 
-  it('opens the terminal on the same conversation, in the agent’s mode (auto by default) and model', () => {
-    const engine = new AntigravityEngine({ unsafeSettings: () => undefined });
-    expect(engine.terminalCommand({ cwd: '.', sessionId: 'abc', model: 'gemini-4-hydrogen' })).toEqual({
-      file: 'agy',
-      args: ['--settings', '{"agentMode":"auto"}', '--model', 'gemini-4-hydrogen', '--conversation', 'abc'],
+  it('won’t run agy without its low-integrity copy', async () => {
+    const engine = new AntigravityEngine({
+      platform: 'win32',
+      resolveExecutable: async () => 'C:\\agy\\agy.exe',
     });
-    expect(engine.terminalCommand({ cwd: '.', permissionMode: 'acceptEdits' }).args).toEqual([
-      '--settings',
-      '{"agentMode":"accept-edits"}',
-    ]);
-    expect(engine.terminalCommand({ cwd: '.', permissionMode: 'default' }).args).toEqual([
-      '--settings',
-      '{"agentMode":""}',
-    ]);
+    await expect(
+      engine.start({ agentId: 'a', cwd: '.', onPermission: async () => ({ behavior: 'allow' }) }),
+    ).rejects.toThrow(/low-integrity copy/);
   });
 });
 
-describe('Antigravity extra folders', () => {
-  it('passes the attached repos’ worktrees to the session and the terminal', () => {
+describe('Antigravity’s arguments', () => {
+  it('keeps agy’s data in its own folder, and passes the attached repos’ worktrees', () => {
     const dirs = ['C:\\wt\\r1\\pip\\my app', 'C:\\wt\\r1\\pip\\api'];
-    expect(acpArgs({ addDirs: dirs })).toEqual([
+    expect(acpArgs({ addDirs: dirs }, 'C:\\data\\gemini')).toEqual([
       'acp',
       '--disable-telemetry',
+      '--gemini-dir',
+      'C:\\data\\gemini',
       '--add-dir',
       dirs[0],
       '--add-dir',
       dirs[1],
     ]);
-    expect(acpArgs({})).toEqual(['acp', '--disable-telemetry']);
-    const engine = new AntigravityEngine({ unsafeSettings: () => undefined });
-    expect(engine.terminalCommand({ cwd: '.', addDirs: dirs }).args).toEqual([
-      '--settings',
-      '{"agentMode":"auto"}',
-      '--add-dir',
-      dirs[0],
-      '--add-dir',
-      dirs[1],
+    expect(acpArgs({}, 'C:\\data\\gemini')).toEqual([
+      'acp',
+      '--disable-telemetry',
+      '--gemini-dir',
+      'C:\\data\\gemini',
     ]);
+  });
+
+  it('starts the low-integrity agy on its data folder, and lets it write only in its scratch there', async () => {
+    const fake = fakeAcpAgent({ toolWrites: true });
+    let args: string[] | undefined;
+    const engine = new AntigravityEngine({
+      platform: 'win32',
+      resolveExecutable: async () => 'C:\\agy\\agy.exe',
+      lowIntegrity: fakeLow,
+      transport: (cwd, a) => ((args = a), fake(cwd)),
+      handshakeTimeoutMs: 2000,
+    });
+    const session = await engine.start({
+      agentId: 'a',
+      cwd: '.',
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    try {
+      const log = collect(session);
+      expect(args).toEqual(acpArgs({}, 'C:\\data\\antigravity\\gemini'));
+      const scratch = 'C:\\data\\antigravity\\gemini\\antigravity-cli\\brain\\c1\\scratch\\notes.md';
+      await session.send(`${TOOL_PREFIX} ${scratch}`);
+      await until(() => log.events.filter((e) => e.kind === 'turn_end').length === 1);
+      // Allowed by the app, not the person: the chat still shows what it's doing.
+      expect(log.events).toContainEqual({ kind: 'status', status: 'editing' });
+      await session.send(`${TOOL_PREFIX} C:\\rooms\\garden\\README.md`);
+      await until(() => log.events.filter((e) => e.kind === 'turn_end').length === 2);
+      const toolEnds = log.events.filter((e) => e.kind === 'tool_end');
+      expect(toolEnds.map((e) => e.kind === 'tool_end' && e.ok)).toEqual([true, false]);
+    } finally {
+      await session.stop();
+    }
+  });
+});
+
+describe('Antigravity’s own settings', () => {
+  const start = async (changed: () => string | undefined, options: FakeAcpOptions = { toolWrites: true }) => {
+    const engine = new AntigravityEngine({
+      platform: 'win32',
+      resolveExecutable: async () => 'C:\\agy\\agy.exe',
+      lowIntegrity: { ...fakeLow, tampered: async () => changed() },
+      transport: (cwd) => fakeAcpAgent(options)(cwd),
+      handshakeTimeoutMs: 2000,
+    });
+    const session = await engine.start({
+      agentId: 'a',
+      cwd: '.',
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    return { session, log: collect(session) };
+  };
+  const what = 'C:\\data\\antigravity\\gemini\\antigravity-cli\\settings.json was changed';
+
+  it('stop the session before the next message if they were changed', async () => {
+    let changed: string | undefined;
+    const { session, log } = await start(() => changed);
+    try {
+      await session.send('hello');
+      await until(() => log.events.some((e) => e.kind === 'turn_end'));
+      changed = what;
+      await expect(session.send('again')).rejects.toThrow(/Stopped: its own settings were changed/);
+      expect(log.events).toContainEqual({ kind: 'error', message: expect.stringContaining(what) });
+      await expect(session.send('more')).rejects.toThrow(/ended/);
+    } finally {
+      await session.stop();
+    }
+  });
+
+  it('stop the session if they were changed when agy starts a tool, asked or not', async () => {
+    // Changed settings could stop agy asking, which would leave nothing else to check them.
+    let checks = 0;
+    const { session, log } = await start(() => (++checks > 1 ? what : undefined), { toolsUnasked: true });
+    try {
+      await session.send(`${TOOL_PREFIX} git status`);
+      await until(() => log.events.some((e) => e.kind === 'error'));
+      expect(log.events).toContainEqual({ kind: 'error', message: expect.stringContaining(what) });
+    } finally {
+      await session.stop();
+    }
+  });
+
+  it('keep a message interrupted while they’re checked from going', async () => {
+    let checked!: () => void;
+    const check = new Promise<void>((r) => (checked = r));
+    const engine = new AntigravityEngine({
+      platform: 'win32',
+      resolveExecutable: async () => 'C:\\agy\\agy.exe',
+      lowIntegrity: { ...fakeLow, tampered: () => check.then(() => undefined) },
+      transport: (cwd) => fakeAcpAgent()(cwd),
+      handshakeTimeoutMs: 2000,
+    });
+    const session = await engine.start({
+      agentId: 'a',
+      cwd: '.',
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    const log = collect(session);
+    try {
+      const sent = session.send('hello');
+      await session.interrupt();
+      checked();
+      await sent;
+      await until(() => log.events.some((e) => e.kind === 'turn_end'));
+      expect(log.events.filter((e) => e.kind === 'turn_end')).toEqual([
+        { kind: 'turn_end', result: 'interrupted' },
+      ]);
+      expect(log.events.some((e) => e.kind === 'assistant_text')).toBe(false);
+    } finally {
+      await session.stop();
+    }
+  });
+
+  it('stop the session, unanswered, if they were changed mid-turn', async () => {
+    // Intact when the message goes; changed by the time agy asks to write.
+    let checks = 0;
+    const { session, log } = await start(() => (++checks > 1 ? what : undefined));
+    try {
+      await session.send(`${TOOL_PREFIX} C:\\data\\antigravity\\gemini\\antigravity-cli\\brain\\c1\\n.md`);
+      await until(() => log.events.some((e) => e.kind === 'error'));
+      expect(log.events).toContainEqual({ kind: 'error', message: expect.stringContaining(what) });
+      expect(log.events.filter((e) => e.kind === 'tool_end' && e.ok)).toEqual([]);
+      expect(log.events).toContainEqual({ kind: 'status', status: 'error' });
+    } finally {
+      await session.stop();
+    }
   });
 });
 
@@ -152,39 +262,91 @@ describe('Antigravity sessions (fake agy)', () => {
     session = undefined;
   });
 
-  const start = async (options: FakeAcpOptions = {}, opts: Partial<StartOptions> = {}) => {
+  const start = async (options: FakeAcpOptions = {}, opts: Partial<StartOptions> = {}, plainAcp = false) => {
     fake = fakeAcpAgent(options);
     permissions = [];
-    const engine = new AntigravityEngine({
-      transport: fake,
-      unsafeSettings: () => undefined,
-      handshakeTimeoutMs: 2000,
-    });
-    session = await engine.start({
+    const startOpts: StartOptions = {
       agentId: 'agent-1',
       cwd: 'C:/rooms/garden',
       onPermission: (req) => new Promise((resolve) => permissions.push({ req, resolve })),
       ...opts,
-    });
+    };
+    if (plainAcp) {
+      // The ACP session as any CLI's: it runs in the agent's mode and asks the person.
+      session = await AcpSession.open(fake(startOpts.cwd), startOpts, {
+        ...ANTIGRAVITY_FLAVOUR,
+        onlyMode: undefined,
+        answer: undefined,
+        handshakeTimeoutMs: 2000,
+      });
+    } else {
+      const engine = new AntigravityEngine({
+        platform: 'win32',
+        transport: fake,
+        handshakeTimeoutMs: 2000,
+      });
+      session = await engine.start(startOpts);
+    }
     return collect(session);
   };
+  const startAcp = (options: FakeAcpOptions = {}, opts: Partial<StartOptions> = {}) =>
+    start(options, opts, true);
   const sent = (method: string) => fake.received.filter((m) => m.method === method).map((m) => m.params);
   const turnEnds = (events: AgentEvent[]) => events.filter((e) => e.kind === 'turn_end');
 
-  it("adds the agent's instructions and always sets the agent's mode (auto by default), whatever the person's default", async () => {
-    await start({ initialMode: 'plan' }, { systemPromptAppend: 'You are "Pip".' });
+  it("adds the agent's instructions and always runs in agy's asking mode, whatever the agent's or the person's", async () => {
+    await start({ initialMode: 'plan' }, { systemPromptAppend: 'You are "Pip".', permissionMode: 'auto' });
     expect(sent('session/new')[0]).toMatchObject({
       cwd: 'C:/rooms/garden',
       mcpServers: [],
       _meta: { antigravity: { systemPrompt: { append: 'You are "Pip".' } } },
     });
-    expect(sent('session/set_config_option')).toContainEqual(
-      expect.objectContaining({ configId: 'mode', value: 'auto' }),
-    );
+    expect(sent('session/set_config_option')).toEqual([
+      expect.objectContaining({ configId: 'mode', value: 'default' }),
+    ]);
+  });
+
+  it('starts without auto mode, which agy doesn’t offer at low integrity', async () => {
+    await start({ modes: ['default', 'accept-edits', 'plan'] });
+    expect(sent('session/set_config_option')).toEqual([
+      expect.objectContaining({ configId: 'mode', value: 'default' }),
+    ]);
+  });
+
+  it('refuses to switch to another mode', async () => {
+    await start();
+    await expect(session!.setPermissionMode('auto')).rejects.toThrow(/one mode only/);
+    await session!.setPermissionMode('default');
+    expect(sent('session/set_config_option')).toHaveLength(2);
+  });
+
+  it('answers agy’s prompts itself, by the read-only rule, without asking anyone', async () => {
+    const answers: unknown[] = [];
+    const log = await start({ answers });
+    await session!.send(PROMPTS.toolAllow);
+    await until(() => turnEnds(log.events).length === 1);
+    await session!.send(`${TOOL_PREFIX} gh pr create --fill`);
+    await until(() => turnEnds(log.events).length === 2);
+    expect(permissions).toEqual([]);
+    expect(log.events.some((e) => e.kind === 'permission_request')).toBe(false);
+    const toolEnds = log.events.filter((e) => e.kind === 'tool_end');
+    expect(toolEnds.map((e) => e.kind === 'tool_end' && e.ok)).toEqual([true, false]);
+    expect(log.events).toContainEqual({
+      kind: 'notice',
+      text: expect.stringMatching(/^Refused run_command: it runs `gh`/),
+    });
+  });
+
+  it('refuses a request to leave its mode', async () => {
+    const log = await start({ toolKind: 'switch_mode' });
+    await session!.send(PROMPTS.toolAllow);
+    await until(() => turnEnds(log.events).length === 1);
+    expect(permissions).toEqual([]);
+    expect(log.events).toContainEqual({ kind: 'notice', text: expect.stringMatching(/one mode/) });
   });
 
   it('maps the app’s permission modes onto agy’s', async () => {
-    await start({}, { permissionMode: 'acceptEdits' });
+    await startAcp({}, { permissionMode: 'acceptEdits' });
     expect(sent('session/set_config_option').at(-1)).toMatchObject({
       configId: 'mode',
       value: 'accept-edits',
@@ -198,20 +360,20 @@ describe('Antigravity sessions (fake agy)', () => {
   });
 
   it("refuses to run if agy won't change mode", async () => {
-    await expect(start({ initialMode: 'plan', stuckMode: true })).rejects.toThrow(
+    await expect(startAcp({ initialMode: 'plan', stuckMode: true })).rejects.toThrow(
       /didn't switch to the "auto" mode/,
     );
   });
 
   it('refuses to start, saying so, if agy offers no auto mode', async () => {
-    await expect(start({ modes: ['default', 'accept-edits', 'plan'] })).rejects.toThrow(
+    await expect(startAcp({ modes: ['default', 'accept-edits', 'plan'] })).rejects.toThrow(
       /doesn't offer the "auto" mode/,
     );
     expect(sent('session/set_config_option')).toEqual([]);
   });
 
   it('stops if agy switches itself to auto in a session set to ask', async () => {
-    const log = await start({}, { permissionMode: 'default' });
+    const log = await startAcp({}, { permissionMode: 'default' });
     fake.last!.update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' });
     await until(log.ended);
     expect(log.events).toContainEqual(
@@ -223,7 +385,7 @@ describe('Antigravity sessions (fake agy)', () => {
   });
 
   it('stops if agy leaves the mode it was set to, even for one that asks', async () => {
-    const log = await start();
+    const log = await startAcp();
     fake.last!.update({ sessionUpdate: 'current_mode_update', currentModeId: 'accept-edits' });
     await until(log.ended);
     expect(log.events).toContainEqual(
@@ -235,7 +397,7 @@ describe('Antigravity sessions (fake agy)', () => {
   });
 
   it('keeps running through a mode change the app asked for', async () => {
-    const log = await start();
+    const log = await startAcp();
     await session!.setPermissionMode('plan');
     fake.last!.update({ sessionUpdate: 'current_mode_update', currentModeId: 'plan' });
     await session!.send(PROMPTS.hello);
@@ -247,7 +409,7 @@ describe('Antigravity sessions (fake agy)', () => {
   });
 
   it('lets the session leave plan mode once the person approves the plan, and only then', async () => {
-    const log = await start({ toolKind: 'switch_mode' }, { permissionMode: 'plan' });
+    const log = await startAcp({ toolKind: 'switch_mode' }, { permissionMode: 'plan' });
     await session!.send(PROMPTS.toolAllow);
     await until(() => permissions.length === 1);
     expect(permissions[0]!.req.plan).toBe(true);
@@ -266,7 +428,7 @@ describe('Antigravity sessions (fake agy)', () => {
   });
 
   it('stops a plan-mode session that leaves plan mode without the person’s approval', async () => {
-    const log = await start({ toolKind: 'switch_mode' }, { permissionMode: 'plan' });
+    const log = await startAcp({ toolKind: 'switch_mode' }, { permissionMode: 'plan' });
     await session!.send(PROMPTS.toolAllow);
     await until(() => permissions.length === 1);
     permissions[0]!.resolve({ behavior: 'deny', message: 'no' });
@@ -282,7 +444,7 @@ describe('Antigravity sessions (fake agy)', () => {
   });
 
   it('runs mode switches one at a time, so a quick second switch doesn’t stop the session', async () => {
-    const log = await start();
+    const log = await startAcp();
     const first = session!.setPermissionMode('plan');
     const second = session!.setPermissionMode('acceptEdits');
     await first;
@@ -296,14 +458,14 @@ describe('Antigravity sessions (fake agy)', () => {
   });
 
   it('reads mode choices given in groups', async () => {
-    await start({ groupedModes: true });
+    await startAcp({ groupedModes: true });
     expect(sent('session/set_config_option')).toContainEqual(
       expect.objectContaining({ configId: 'mode', value: 'auto' }),
     );
   });
 
   it('passes the prompt’s title to the permission card', async () => {
-    await start();
+    await startAcp();
     await session!.send(PROMPTS.toolAllow);
     await until(() => permissions.length === 1);
     expect(permissions[0]!.req).toMatchObject({ tool: 'run_command', title: 'mkdir estate-contract-allow' });
@@ -343,7 +505,10 @@ describe('Antigravity sessions (fake agy)', () => {
     await until(() => turnEnds(log.events).length === 1);
     await session!.stop();
 
-    const engine = new AntigravityEngine({ transport: fake, unsafeSettings: () => undefined });
+    const engine = new AntigravityEngine({
+      platform: 'win32',
+      transport: fake,
+    });
     const onPermission = async () => ({ behavior: 'allow' }) as const;
     session = await engine.start({ agentId: 'agent-1', cwd: '.', resumeSessionId: id, onPermission });
     expect(await session.sessionId).toBe(id);
@@ -398,7 +563,7 @@ describe('Antigravity sessions (fake agy)', () => {
   });
 
   it('answers permission prompts only once, never "always"', async () => {
-    const log = await start({ onlyAllowAlways: true });
+    const log = await startAcp({ onlyAllowAlways: true });
     await session!.send(PROMPTS.toolAllow);
     await until(() => permissions.length === 1);
     expect(permissions[0]!.req).toMatchObject({
@@ -415,7 +580,7 @@ describe('Antigravity sessions (fake agy)', () => {
   });
 
   it('an interrupt answers an open permission prompt and ends the turn as interrupted', async () => {
-    const log = await start();
+    const log = await startAcp();
     await session!.send(PROMPTS.toolAllow);
     await until(() => permissions.length === 1);
     await session!.interrupt();
@@ -450,7 +615,7 @@ describe('Antigravity sessions (fake agy)', () => {
 
   it('a turn that ends with a permission prompt open answers it "cancelled" and stays idle', async () => {
     const answers: unknown[] = [];
-    const log = await start({ failDuringPermission: true, answers });
+    const log = await startAcp({ failDuringPermission: true, answers });
     await session!.send(PROMPTS.toolAllow);
     await until(() => turnEnds(log.events).length === 1);
     expect(turnEnds(log.events)[0]).toMatchObject({ result: 'error', text: 'turn timed out' });
@@ -494,7 +659,7 @@ describe('Antigravity sessions (fake agy)', () => {
   });
 
   it('a mode switch to auto mid-turn kills the CLI at once and leaves the agent in error', async () => {
-    const log = await start({ tickMs: 2 }, { permissionMode: 'default' });
+    const log = await startAcp({ tickMs: 2 }, { permissionMode: 'default' });
     await session!.send(PROMPTS.long);
     await until(() => log.events.some((e) => e.kind === 'assistant_text'));
     fake.last!.update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' });
@@ -510,7 +675,7 @@ describe('Antigravity sessions (fake agy)', () => {
   });
 
   it('closes tool cards cut off by the CLI dying', async () => {
-    const log = await start();
+    const log = await startAcp();
     await session!.send(PROMPTS.toolAllow);
     await until(() => permissions.length === 1);
     fake.last!.crash('gone');

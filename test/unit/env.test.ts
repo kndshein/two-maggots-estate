@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildAgentEnv, STRIPPED_ENV_KEYS } from '../../src/core/env';
+import { buildAgentEnv, GITHUB_TOKEN_KEYS, STRIPPED_ENV_KEYS } from '../../src/core/env';
 
 describe('buildAgentEnv (hard rule 1)', () => {
   const source = {
@@ -43,6 +43,12 @@ describe('buildAgentEnv (hard rule 1)', () => {
   it('strips keys passed as extras too', () => {
     const env = buildAgentEnv({ PATH: '/bin' }, { ANTHROPIC_API_KEY: 'sneaky', ESTATE: '1' });
     expect(env).toEqual({ PATH: '/bin', ESTATE: '1' });
+  });
+
+  it('strips other keys when asked, like GitHub sign-ins for agents that only read', () => {
+    const source = { PATH: '/bin', gh_token: 'gho_x', GITHUB_TOKEN: 'ghp_y', GH_HOST: 'github.com' };
+    expect(buildAgentEnv(source, {}, GITHUB_TOKEN_KEYS)).toEqual({ PATH: '/bin', GH_HOST: 'github.com' });
+    expect(buildAgentEnv(source)).toEqual(source);
   });
 
   it('defaults to process.env without modifying it', () => {

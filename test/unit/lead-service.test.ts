@@ -2032,7 +2032,10 @@ describe('LeadService with more than one engine', () => {
       hub: new EventHub(),
       engines: {
         claude: new FakeEngine(),
-        antigravity: new AntigravityEngine({ transport: fakeAcpAgent(), unsafeSettings: () => undefined }),
+        antigravity: new AntigravityEngine({
+          platform: 'win32',
+          transport: fakeAcpAgent(),
+        }),
       },
       loginStatus: (engine) =>
         engine === 'antigravity' && !agyReady

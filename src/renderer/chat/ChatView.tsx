@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Agent, ChatMessage, Decision, IssueRef, QueuedMessage, Room } from '../../shared/models';
 import { APP_SENDER } from '../../shared/models';
+import { READ_ONLY_ENGINES } from '../../shared/agent-events';
 import { useTimeNow } from '../issue-time';
 import { useAgents } from '../store/agents';
 import { QuestionCard } from '../needs-you/NeedsYouView';
@@ -489,9 +490,11 @@ export function ChatView({ agent }: { agent: Agent }) {
                       ? `, and in its own worktrees of the attached repos (${room.repos.map(folderName).join(', ')})`
                       : ''}
                     .{' '}
-                    {agent.permissionMode === 'auto'
-                      ? 'Auto mode checks its tool calls and asks you when it can’t tell.'
-                      : 'It asks before running tools.'}
+                    {READ_ONLY_ENGINES.has(agent.engine)
+                      ? 'It only reads: files, git and the web. It can’t change anything.'
+                      : agent.permissionMode === 'auto'
+                        ? 'Auto mode checks its tool calls and asks you when it can’t tell.'
+                        : 'It asks before running tools.'}
                   </p>
                 </>
               )}

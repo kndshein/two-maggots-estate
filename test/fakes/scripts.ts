@@ -11,6 +11,9 @@ export const PROMPTS = {
   /** Each should make the engine ask permission for one shell command (mkdir is never auto-allowed). */
   toolAllow: `${TOOL_PREFIX} mkdir estate-contract-allow`,
   toolDeny: `${TOOL_PREFIX} mkdir estate-contract-deny`,
+  /** For engines that answer their own prompts, read-only: one their rule lets run, and one it refuses. */
+  toolRead: `${TOOL_PREFIX} git --version`,
+  toolRefused: `${TOOL_PREFIX} gh --version`,
   /**
    * Should keep the engine busy long enough to interrupt. The fakes run it
    * until it's interrupted (FakeEngine: or until FakeSession.finishLong).

@@ -18,6 +18,10 @@ export interface FakeAcpOptions {
   stuckMode?: boolean;
   /** The ACP kind of the tool call a tool prompt makes. Default: execute. 'switch_mode' asks to leave plan mode. */
   toolKind?: string;
+  /** A tool prompt writes the file it names, with agy's `write_file`, instead of running it. */
+  toolWrites?: boolean;
+  /** Tools run without asking, as a CLI whose own settings approve everything would. */
+  toolsUnasked?: boolean;
   /** Offer the modes in a group, as ACP allows. */
   groupedModes?: boolean;
   /** The modes its `mode` option offers. Default: agy's (default, accept-edits, auto, plan). */
@@ -228,12 +232,23 @@ export class FakeAcpConnection {
       const command = text.split(':').slice(1).join(':').trim();
       const call = {
         toolCallId,
-        name: 'run_command',
-        kind: this.agent.options.toolKind ?? 'execute',
+        ...(this.agent.options.toolWrites
+          ? { name: 'write_file', kind: 'edit', rawInput: { Path: command, Content: 'x' } }
+          : {
+              name: 'run_command',
+              kind: this.agent.options.toolKind ?? 'execute',
+              rawInput: { CommandLine: command },
+            }),
         title: command,
-        rawInput: { CommandLine: command },
       };
       this.update({ sessionUpdate: 'tool_call', ...call, status: 'in_progress' });
+      if (this.agent.options.toolsUnasked) {
+        await this.tick();
+        if (this.closed) return;
+        this.update({ sessionUpdate: 'tool_call_update', ...call, status: 'completed', rawOutput: '' });
+        chunk('Done.');
+        return finish('end_turn');
+      }
       const options = this.agent.options.onlyAllowAlways
         ? [
             { optionId: 'always', name: 'Always allow', kind: 'allow_always' },

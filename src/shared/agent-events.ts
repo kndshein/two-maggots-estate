@@ -18,6 +18,13 @@ export const turnFailed = (result: TurnResult): boolean => result === 'error' ||
 /** Engines the app can run today. */
 export const AVAILABLE_ENGINES = ['claude', 'antigravity'] as const;
 
+/**
+ * Engines whose agents only read (files, git, the web) and can't change
+ * anything: they run in one mode, so the agent's permission mode doesn't apply,
+ * and have no Terminal tab, where the person could approve a change.
+ */
+export const READ_ONLY_ENGINES: ReadonlySet<EngineId> = new Set<EngineId>(['antigravity']);
+
 export type AgentStatus =
   /** Waiting for a free slot: the engine's concurrency cap is reached. */
   | 'queued'

@@ -650,7 +650,7 @@ function Sections({ settings }: { settings: Settings }) {
       </Section>
       <Section
         title="New agents"
-        intro="The mode agents start in when they're added, by you or by the Majordomo. Each agent's own mode is in its chat header. With Plan only, the Majordomo's workers can't do work; with Ask before every tool, all their prompts come to you."
+        intro="The mode agents start in when they're added, by you or by the Majordomo. Each agent's own mode is in its chat header. With Plan only, the Majordomo's workers can't do work; with Ask before every tool, all their prompts come to you. Antigravity agents always only read, whatever this says."
       >
         <NewAgentMode value={settings['agents.permissionMode']} />
       </Section>

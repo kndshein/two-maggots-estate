@@ -1,40 +1,27 @@
 // Antigravity CLI adapter (BUILD_SPEC phase 6), over `agy acp`: the Agent
 // Client Protocol on stdin and stdout.
 
-import { buildAgentEnv } from '../../env';
+import { GITHUB_TOKEN_KEYS, buildAgentEnv } from '../../env';
 import type { AcpTransport } from '../acp/connection';
 import { processTransport } from '../acp/process-transport';
 import { AcpSession, type AcpFlavour } from '../acp/session';
 import { findExecutable } from '../executable';
-import { DEFAULT_PERMISSION_MODE } from '../types';
-import type {
-  AgentSession,
-  EngineInfo,
-  LoginStatus,
-  PermissionMode,
-  StartOptions,
-  TerminalOptions,
-} from '../types';
-import { parseUsage, runUsage, unsafeSettings } from './login';
+import type { AgentSession, EngineInfo, LoginStatus, StartOptions } from '../types';
+import { parseUsage, runUsage } from './login';
+import { lowIntegrityUnsupported, type LowIntegrity } from './low-integrity';
+import { agyBrainDir, readOnlyAnswer } from './read-only';
 
 export interface AntigravityEngineDeps {
-  /** Tests pass an in-memory agent. Defaults to running `agy acp`. */
-  transport?: (cwd: string) => AcpTransport;
+  /** Tests pass an in-memory agent, given agy's arguments if there's a low-integrity copy. Defaults to running `agy acp`. */
+  transport?: (cwd: string, args?: string[]) => AcpTransport;
   resolveExecutable?: () => Promise<string | null>;
   usage?: (executable: string) => Promise<string>;
-  /** Defaults to reading the person's agy settings. */
-  unsafeSettings?: () => string | undefined;
+  /** Runs agy at low integrity. Without it, no real agy starts. */
+  lowIntegrity?: LowIntegrity;
+  platform?: NodeJS.Platform;
   stopTimeoutMs?: number;
   handshakeTimeoutMs?: number;
 }
-
-/** agy's `agentMode` setting for each of the app's permission modes. */
-const TERMINAL_MODE: Record<PermissionMode, string> = {
-  auto: 'auto',
-  default: '',
-  acceptEdits: 'accept-edits',
-  plan: 'plan',
-};
 
 const SIGN_IN = 'Run `agy` in a terminal and sign in with your Google account.';
 
@@ -45,6 +32,8 @@ const tierOf = (result: Record<string, unknown>): unknown =>
 export const ANTIGRAVITY_FLAVOUR: Omit<AcpFlavour, 'handshakeTimeoutMs'> = {
   displayName: 'Antigravity',
   modes: { auto: 'auto', default: 'default', acceptEdits: 'accept-edits', plan: 'plan' },
+  // At low integrity agy has no sandbox, so no auto mode: it asks, and the app answers.
+  onlyMode: 'default',
   sessionMeta: (opts: StartOptions) =>
     opts.systemPromptAppend
       ? { antigravity: { systemPrompt: { append: opts.systemPromptAppend } } }
@@ -69,10 +58,13 @@ function addDirArgs(addDirs: string[] | undefined): string[] {
   return (addDirs ?? []).flatMap((dir) => ['--add-dir', dir]);
 }
 
-/** How `agy acp` is started for a session. */
-export function acpArgs(opts: Pick<StartOptions, 'addDirs'>): string[] {
-  return ['acp', '--disable-telemetry', ...addDirArgs(opts.addDirs)];
+/** How `agy acp` is started for a session, keeping its data in `geminiDir`. */
+export function acpArgs(opts: Pick<StartOptions, 'addDirs'>, geminiDir: string): string[] {
+  return ['acp', '--disable-telemetry', '--gemini-dir', geminiDir, ...addDirArgs(opts.addDirs)];
 }
+
+const NO_TERMINAL =
+  'Antigravity agents have no terminal: they only read, and agy’s terminal can’t be kept to that.';
 
 export class AntigravityEngine implements EngineInfo {
   readonly id = 'antigravity' as const;
@@ -89,13 +81,30 @@ export class AntigravityEngine implements EngineInfo {
   };
 
   private executable: Promise<string | null> | undefined;
-  private resolved: string | null = null;
 
   constructor(private readonly deps: AntigravityEngineDeps = {}) {}
 
+  /** Why no session may start now, if so. */
+  private blocked(): string | undefined {
+    return lowIntegrityUnsupported(this.deps.platform);
+  }
+
+  /** The low-integrity agy to run, its data folder, and the variables it needs. */
+  private async lowAgy(): Promise<{
+    file: string;
+    geminiDir: string;
+    env: Record<string, string>;
+    low: LowIntegrity;
+  }> {
+    const exe = await this.resolveExecutable();
+    if (!exe) throw new Error(`Antigravity CLI (agy) not found on PATH. ${SIGN_IN}`);
+    const low = this.deps.lowIntegrity;
+    if (!low) throw new Error('Antigravity agents need a folder for their low-integrity copy of agy.');
+    return { file: await low.program(exe), ...(await low.prepare()), low };
+  }
+
   private resolveExecutable(): Promise<string | null> {
     this.executable ??= (this.deps.resolveExecutable ?? (() => findExecutable('agy')))().then((exe) => {
-      this.resolved = exe;
       // Not found now may mean not installed yet: look again next time.
       if (!exe) this.executable = undefined;
       return exe;
@@ -111,8 +120,8 @@ export class AntigravityEngine implements EngineInfo {
         detail: `Antigravity CLI (agy) not found on PATH. Install it, then ${SIGN_IN.charAt(0).toLowerCase()}${SIGN_IN.slice(1)}`,
       };
     }
-    const unsafe = (this.deps.unsafeSettings ?? unsafeSettings)();
-    if (unsafe) return { ok: false, detail: unsafe };
+    const blocked = this.blocked();
+    if (blocked) return { ok: false, detail: blocked };
     try {
       return parseUsage(await (this.deps.usage ?? runUsage)(exe));
     } catch (err) {
@@ -120,44 +129,42 @@ export class AntigravityEngine implements EngineInfo {
     }
   }
 
-  /** Settings that stop chat agents would let the terminal act without asking too. */
-  terminalBlocked(): string | undefined {
-    return (this.deps.unsafeSettings ?? unsafeSettings)();
+  /** agy's terminal would ask the person, who could allow any change: Antigravity agents have none (the chat hides its tab). */
+  terminalBlocked(): string {
+    return NO_TERMINAL;
   }
 
-  terminalCommand(opts: TerminalOptions): { file: string; args: string[] } {
-    const blocked = this.terminalBlocked();
-    if (blocked) throw new Error(blocked);
-    // The TUI starts in the person's own default mode: start it in the agent's
-    // mode instead. "" is agy's standard, ask-first mode, which --mode has no value for.
-    const args = [
-      '--settings',
-      JSON.stringify({ agentMode: TERMINAL_MODE[opts.permissionMode ?? DEFAULT_PERMISSION_MODE] }),
-    ];
-    args.push(...addDirArgs(opts.addDirs));
-    if (opts.model) args.push('--model', opts.model);
-    if (opts.sessionId) args.push('--conversation', opts.sessionId);
-    return { file: this.resolved ?? 'agy', args };
+  terminalCommand(): never {
+    throw new Error(NO_TERMINAL);
   }
 
   async start(opts: StartOptions): Promise<AgentSession> {
     if (opts.appTools?.length) throw new Error("Antigravity agents can't use the majordomo's tools.");
-    const unsafe = (this.deps.unsafeSettings ?? unsafeSettings)();
-    if (unsafe) throw new Error(unsafe);
+    const blocked = this.blocked();
+    if (blocked) throw new Error(blocked);
     let transport: AcpTransport;
-    if (this.deps.transport) {
+    let brainDir: string | undefined;
+    let tampered: (() => Promise<string | undefined>) | undefined;
+    if (this.deps.transport && !this.deps.lowIntegrity) {
       transport = this.deps.transport(opts.cwd);
     } else {
-      const exe = await this.resolveExecutable();
-      if (!exe) throw new Error(`Antigravity CLI (agy) not found on PATH. ${SIGN_IN}`);
-      transport = processTransport(exe, acpArgs(opts), {
-        cwd: opts.cwd,
-        env: buildAgentEnv(),
-        stopTimeoutMs: this.deps.stopTimeoutMs ?? 5_000,
-      });
+      const { file, geminiDir, env, low } = await this.lowAgy();
+      tampered = () => low.tampered();
+      const args = acpArgs(opts, geminiDir);
+      brainDir = agyBrainDir(geminiDir);
+      transport =
+        this.deps.transport?.(opts.cwd, args) ??
+        processTransport(file, args, {
+          cwd: opts.cwd,
+          env: buildAgentEnv(process.env, env, GITHUB_TOKEN_KEYS),
+          stopTimeoutMs: this.deps.stopTimeoutMs ?? 5_000,
+        });
     }
     return AcpSession.open(transport, opts, {
       ...ANTIGRAVITY_FLAVOUR,
+      // Without agy's data folder (an in-memory agy in tests), every write is refused.
+      answer: (ask) => readOnlyAnswer(ask, brainDir),
+      ...(tampered ? { tampered } : {}),
       handshakeTimeoutMs: this.deps.handshakeTimeoutMs ?? 60_000,
     });
   }
