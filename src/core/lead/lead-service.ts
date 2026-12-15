@@ -93,6 +93,7 @@ import type { TimeKeeper } from '../time/time-keeper';
 import { writtenAt } from '../../shared/replied';
 import { DEFAULT_LIMIT, MAX_LIMIT, chatPage, readMessage, searchChats, type Chat } from './chat-reader';
 import { BackgroundWatch, CHECK_EVERY_MS, type LongRunningWork } from '../agents/background-watch';
+import { asksPerson } from './asks-person';
 
 export const MAX_AGENTS_PER_GOAL = 5;
 /** Tasks per goal before the majordomo has to check with the person: stops hand-off loops. */
@@ -297,9 +298,26 @@ interface Said {
   message: Set<string>;
   also: Set<string>;
   quotes: Array<{ words: string; about: Set<string> }>;
+  /** The messages tell_papa made: they aren't the reply's own text. */
+  told: Set<string>;
+  /** What its tell_papa calls with no decision said: a question there has no card either. */
+  undecided: string[];
+  /** stopCheck sent it back once already. */
+  sentBack: boolean;
 }
 
-const nothingSaid = (): Said => ({ message: new Set(), also: new Set(), quotes: [] });
+const nothingSaid = (): Said => ({
+  message: new Set(),
+  also: new Set(),
+  quotes: [],
+  told: new Set(),
+  undecided: [],
+  sentBack: false,
+});
+
+/** What stopCheck sends the majordomo back with, when its reply asks the person something no card holds. */
+export const ASK_ON_A_CARD =
+  "Your reply asks the person something, but this turn opened no decision, so it isn't in Needs-you. Ask it now with tell_papa and a decision: for its room, or with no room when it's about no room. If it asks an open decision again, give that one's id as updates. Keep tell_papa's text to the question, and end after it without another word: your reply already says the rest. If your reply asks them nothing that's still to ask (a question you quoted or answered, or one already seen to, say), end now without another word.";
 
 /** What a tell_papa call says of the decision it leaves to the person. */
 interface AskedInChat {
@@ -501,6 +519,8 @@ export class LeadService {
         coming: (agentId: string, d: Decision, by: AskedBy) => string;
         /** What it leaves to them so far (NeedsYouService.decisionsComing). */
         asking: (agentId: string) => Array<Decision & { id: string }>;
+        /** Whether it still leaves any to them (NeedsYouService.hasDecisionComing). */
+        hasComing: (agentId: string) => boolean;
         open: () => Array<NeedsYouItem & { kind: 'decision' }>;
         decided: (ids: string[], wroteAt: number) => void;
       };
@@ -900,7 +920,7 @@ export class LeadService {
       {
         name: 'ask_papa',
         description:
-          'Asks the person a question and waits for the answer. They get a notification, so use it when you need a decision to go on, for example mid-way through a goal. Offer short options when the choice is clear. Their answer is their own words: it may also settle open decisions (list_decisions), as a chat message can; close those with decided. It counts as being about the rooms you give.',
+          'Asks the person a question and waits for the answer. They get a notification, so use it when you need a decision to go on, for example mid-way through a goal. Only for that: any other question goes in tell_papa with a decision. Offer short options when the choice is clear. Their answer is their own words: it may also settle open decisions (list_decisions), as a chat message can; close those with decided. It counts as being about the rooms you give.',
         input: {
           question: z.string().min(1).max(2_000),
           options: z.array(z.string().min(1).max(200)).max(6).optional().describe('Choices to offer.'),
@@ -918,7 +938,7 @@ export class LeadService {
         run: async (a, call) => {
           const lead = this.deps.agents.lead();
           if (!lead || !this.deps.ask)
-            throw new Error("Can't reach the person from here; ask in your reply.");
+            throw new Error("Can't reach the person from here: ask with tell_papa and a decision instead.");
           const rooms = ((a.rooms as string[] | undefined) ?? []).map((r) => this.findRoom(r));
           if (rooms.length) call.about({ roomIds: rooms.map((r) => r.id) });
           // Its card, so Needs-you can show the question in the chat.
@@ -1073,6 +1093,28 @@ export class LeadService {
       .filter((m) => m.agentId !== lead?.id && m.body.type === 'user' && !m.body.from);
   }
 
+  /**
+   * As the majordomo's turn is about to end (the engine's Stop hook, on every
+   * turn, quiet ones too): what to send it back with, if its reply or a
+   * tell_papa with no decision asks the person something while the turn leaves
+   * no decision to them, so the question would be on no Needs-you card. An
+   * ask_papa question doesn't count: it's answered by now. Once a turn: if it
+   * still opens none, the turn ends. `lastText`: the reply's last words, which
+   * may not be saved yet.
+   */
+  stopCheck(lastText?: string): string | undefined {
+    const { agents, repos, decisions } = this.deps;
+    const lead = agents.lead();
+    if (!lead || !decisions || this.said.sentBack) return undefined;
+    const reply = repos.messages
+      .thisTurn(lead.id)
+      .flatMap((m) => (m.body.type === 'assistant' && !this.said.told.has(m.id) ? [m.body.text] : []));
+    const words = [...reply, ...(lastText ? [lastText] : []), ...this.said.undecided];
+    if (!words.some(asksPerson) || decisions.hasComing(lead.id)) return undefined;
+    this.said.sentBack = true;
+    return ASK_ON_A_CARD;
+  }
+
   /** For the majordomo: telling the person about a room, what that leaves to them, and passing on their decisions. */
   private decisionTools(): AppTool[] {
     const decisions = this.deps.decisions;
@@ -1080,7 +1122,7 @@ export class LeadService {
       {
         name: 'tell_papa',
         description:
-          "Tells the person something, as your own message in the chat: each room's news (a report on its work, plans compared, a question about it) in its own call, one room per call, labelled with that room and shown on its page as its latest message. Don't repeat it in your reply. decision: what it leaves the person to decide (a question at the end of a report, options, an approval), so it's listed in Needs-you, where they can answer it, and the room shows it waits on them, until they decide (close it with decided once their words settle it; an answer in chat may settle several at once). Asking again about one still open, or adding to it (an answer to their question about it, another choice on it, the links you promised), updates it: give its id as updates, with the question as it now stands, and its card stays one. Plans you compare, and queued work the app asks about, are marked already: give those no decision. Not for ask_papa's questions.",
+          "Tells the person something, as your own message in the chat: each room's news (a report on its work, plans compared, a question about it) in its own call, one room per call, labelled with that room and shown on its page as its latest message. Don't repeat it in your reply. Every question for the person goes in a call with a decision (or to ask_papa, when you can't go on until they answer), never only in your reply or a call with none, which put it on no card: one about no room goes in a call without a room. decision: what it leaves the person to decide (a question at the end of a report, options, an approval), so it's listed in Needs-you, where they can answer it, and the room shows it waits on them, until they decide (close it with decided once their words settle it; an answer in chat may settle several at once). Asking again about one still open, or adding to it (an answer to their question about it, another choice on it, the links you promised), updates it: give its id as updates, with the question as it now stands, and its card stays one. Plans you compare, and queued work the app asks about, are marked already: give those no decision. Not for ask_papa's questions.",
         input: {
           text: z
             .string()
@@ -1133,11 +1175,14 @@ export class LeadService {
           const room = a.room ? this.findRoom(String(a.room)) : undefined;
           if (room) call.about({ roomIds: [room.id] });
           const decision = a.decision as AskedInChat | undefined;
-          if (decision && !decisions) throw new Error("Decisions can't be kept here: ask in the message.");
+          if (decision && !decisions)
+            throw new Error("Decisions can't be kept here: ask with ask_papa instead.");
           const asks = decision && this.decisionToAsk(lead.id, decision, room);
           // After the text the reply had before this call, so the chat keeps the order it was written in.
           if (call.toolUseId) await this.deps.agents.toolStarted(call.toolUseId);
           const message = this.deps.agents.tell(lead.id, String(a.text), room?.id);
+          this.said.told.add(message.id);
+          if (!asks) this.said.undecided.push(String(a.text));
           const id =
             asks && decisions?.coming(lead.id, asks, { messageId: message.id, updates: decision.updates });
           const where = room ? ` about ${room.name}` : '';

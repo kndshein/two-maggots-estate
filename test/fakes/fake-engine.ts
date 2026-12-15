@@ -63,7 +63,20 @@ export const FAKE_PROMPTS = {
   limited: 'FAKE: hit the usage limit',
   /** Calls one of its app tools: the prompt goes on with the tool's name, then its input as JSON. */
   appTool: 'FAKE: call app tool ',
+  /** Plays a FakeScript: the prompt goes on with it as JSON. */
+  script: 'FAKE: play ',
 } as const;
+
+/** A turn FAKE_PROMPTS.script plays: its app tool calls, in order, then its reply. */
+export interface FakeScript {
+  tools?: Array<{ name: string; args?: Record<string, unknown> }>;
+  say?: string;
+  /** What it does if the turn is sent back as it would end (StartOptions.onStop). */
+  sentBack?: FakeScript;
+}
+
+/** How many times one turn is sent back before the fake ends it anyway: the app should stop well before. */
+const MAX_SENT_BACK = 3;
 
 /** The questions FAKE_PROMPTS.question asks. */
 export const FAKE_QUESTIONS = [
@@ -151,6 +164,10 @@ export class FakeSession implements AgentSession {
   servingFails = false;
   /** Model and effort changes made mid-session, in order. */
   readonly configured: Array<{ model?: string; effort?: string }> = [];
+  /** Why each turn that would have ended was sent back (StartOptions.onStop), in order. */
+  readonly sentBack: string[] = [];
+  /** The turn's last reply text so far, as the Stop hook gets it. */
+  private lastText: string | undefined;
 
   constructor(
     private readonly opts: StartOptions,
@@ -169,7 +186,9 @@ export class FakeSession implements AgentSession {
   private resolveId!: (id: string) => void;
 
   private emit(ev: AgentEvent): void {
-    if (!this.ended) this.events.push(ev);
+    if (this.ended) return;
+    if (ev.kind === 'assistant_text' && !ev.partial) this.lastText = ev.text;
+    this.events.push(ev);
   }
 
   private setStatus(status: AgentStatus): void {
@@ -217,6 +236,7 @@ export class FakeSession implements AgentSession {
   }
 
   private async runTurn(text: string, turn: Turn): Promise<void> {
+    this.lastText = undefined;
     if (!this.announced) {
       this.announced = true;
       this.emit({ kind: 'session', sessionId: this.id });
@@ -247,19 +267,13 @@ export class FakeSession implements AgentSession {
     }
     if (text.startsWith(FAKE_PROMPTS.appTool)) {
       const [name = '', ...input] = text.slice(FAKE_PROMPTS.appTool.length).split(' ');
-      const args = JSON.parse(input.join(' ') || '{}') as Record<string, unknown>;
-      const toolUseId = `tool-${randomUUID()}`;
-      this.emit({ kind: 'tool_start', toolUseId, tool: `mcp__estate__${name}`, input: args });
-      const call = toolCall(toolUseId);
-      const tool = this.opts.appTools?.find((t) => t.name === name);
-      const out = tool
-        ? await tool.run(args, call).then(
-            (summary) => ({ ok: true, summary }),
-            (err: Error) => ({ ok: false, summary: err.message }),
-          )
-        : { ok: false, summary: `No tool ${name}` };
-      this.emit({ kind: 'tool_end', toolUseId, ...out, about: call.ids });
+      await this.callTool(name, JSON.parse(input.join(' ') || '{}') as Record<string, unknown>);
       return this.endTurn('success');
+    }
+    if (text.startsWith(FAKE_PROMPTS.script)) {
+      const script = JSON.parse(text.slice(FAKE_PROMPTS.script.length)) as FakeScript;
+      await this.play(script);
+      return this.endTurn('success', script.sentBack);
     }
     if (text.startsWith(FAKE_PROMPTS.blocked)) {
       const toolUseId = `tool-${randomUUID()}`;
@@ -418,10 +432,43 @@ export class FakeSession implements AgentSession {
       await this.tick();
     }
     this.emit({ kind: 'assistant_text', text: text.startsWith(PROMPTS.hello) ? 'pong' : `echo: ${text}` });
-    this.endTurn('success');
+    await this.endTurn('success');
   }
 
-  private endTurn(result: 'success' | 'interrupted'): void {
+  /** Calls one of its app tools, as Claude does: its card, the call, its result. */
+  private async callTool(name: string, args: Record<string, unknown>): Promise<void> {
+    const toolUseId = `tool-${randomUUID()}`;
+    this.emit({ kind: 'tool_start', toolUseId, tool: `mcp__estate__${name}`, input: args });
+    const call = toolCall(toolUseId);
+    const tool = this.opts.appTools?.find((t) => t.name === name);
+    const out = tool
+      ? await tool.run(args, call).then(
+          (summary) => ({ ok: true, summary }),
+          (err: Error) => ({ ok: false, summary: err.message }),
+        )
+      : { ok: false, summary: `No tool ${name}` };
+    this.emit({ kind: 'tool_end', toolUseId, ...out, about: call.ids });
+  }
+
+  private async play(script: FakeScript): Promise<void> {
+    for (const t of script.tools ?? []) await this.callTool(t.name, t.args ?? {});
+    if (script.say) this.emit({ kind: 'assistant_text', text: script.say });
+  }
+
+  /**
+   * Ends the turn, unless (as Claude's Stop hook) onStop sends it back: then
+   * it plays `sentBack`, if given, and would end again.
+   */
+  private async endTurn(result: 'success' | 'interrupted', sentBack?: FakeScript, times = 0): Promise<void> {
+    const reason =
+      result === 'success' && !this.stopping && !this.ended && times < MAX_SENT_BACK
+        ? this.opts.onStop?.(this.lastText)
+        : undefined;
+    if (reason) {
+      this.sentBack.push(reason);
+      if (sentBack) await this.play(sentBack);
+      return this.endTurn(result, undefined, times + 1);
+    }
     this.emit({
       kind: 'turn_end',
       result,
@@ -455,7 +502,7 @@ export class FakeSession implements AgentSession {
       this.setStatus('thinking');
       await this.tick();
       this.emit({ kind: 'assistant_text', text: reply });
-      this.endTurn('success');
+      await this.endTurn('success');
     });
   }
 

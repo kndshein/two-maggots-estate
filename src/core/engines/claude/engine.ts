@@ -439,12 +439,33 @@ function shellGuardHook(guard: (command: string) => string | null): HookCallback
   };
 }
 
+/**
+ * Keeps a turn going when the check gives a reason, the model told why. Never
+ * once the session is stopping, or the hook's call was cancelled.
+ */
+function stopCheckHook(
+  check: (lastText?: string) => string | undefined,
+  stopping: () => boolean,
+): HookCallbackMatcher {
+  return {
+    hooks: [
+      async (input, _id, { signal }) => {
+        if (input.hook_event_name !== 'Stop' || stopping() || signal.aborted) return {};
+        const reason = check(input.last_assistant_message);
+        return reason ? { decision: 'block', reason } : {};
+      },
+    ],
+  };
+}
+
 class ClaudeSession implements AgentSession {
   readonly sessionId: Promise<string>;
   readonly events = new AsyncQueue<AgentEvent>();
 
   private readonly input = new AsyncQueue<SDKUserMessage>();
   private readonly abort = new AbortController();
+  /** stop() was called: a turn ending now ends as it is. */
+  private ending = false;
   private readonly mapper = new ClaudeEventMapper();
   private readonly query: QueryLike;
   private readonly done: Promise<void>;
@@ -519,6 +540,11 @@ class ClaudeSession implements AgentSession {
       },
     };
     if (opts.shellGuard) options.hooks = { PreToolUse: [shellGuardHook(opts.shellGuard)] };
+    if (opts.onStop)
+      options.hooks = {
+        ...options.hooks,
+        Stop: [stopCheckHook(opts.onStop, () => this.ending || this.abort.signal.aborted)],
+      };
     if (opts.addDirs?.length) options.additionalDirectories = opts.addDirs;
     if (opts.model) options.model = opts.model;
     if (opts.effort) options.effort = opts.effort;
@@ -784,6 +810,7 @@ class ClaudeSession implements AgentSession {
   }
 
   async stop(): Promise<void> {
+    this.ending = true;
     const busy = !['idle', 'starting', 'stopped', 'error'].includes(this.mapper.status);
     // What runs under it, taken while the interrupt goes (the CLI stays until its input closes).
     const [before] = await Promise.all([

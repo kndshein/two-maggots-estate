@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import type { Options, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
+import type { HookCallback, Options, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ClaudeEngine, type QueryFn } from '../../../src/core/engines/claude/engine';
 import type { AgentEvent } from '../../../src/core/engines/types';
@@ -51,7 +51,12 @@ function machine(initial: ProcessInfo[], stubborn: number[] = []) {
 /** Starts a session and has the SDK "spawn" the CLI as pid CLI, as the real one would. */
 async function started(
   m: ReturnType<typeof machine>,
-  extra: { shellGuard?: (c: string) => string | null; query?: QueryFn; stderr?: PassThrough } = {},
+  extra: {
+    shellGuard?: (c: string) => string | null;
+    onStop?: (lastText?: string) => string | undefined;
+    query?: QueryFn;
+    stderr?: PassThrough;
+  } = {},
 ) {
   const query = fakeClaudeQuery();
   const leftovers: string[] = [];
@@ -68,6 +73,7 @@ async function started(
     onPermission: async () => ({ behavior: 'allow' }),
     onLeftovers: (t) => leftovers.push(t),
     shellGuard: extra.shellGuard,
+    onStop: extra.onStop,
   });
   return { query, session, leftovers };
 }
@@ -194,6 +200,44 @@ describe('Claude session cleanup', () => {
     });
     expect(await ask('npm test')).toEqual({});
     await session.stop();
+  });
+
+  describe('the stop check', () => {
+    const stopping = (hook: HookCallback, last: string, signal = new AbortController().signal) =>
+      hook(
+        { hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: last } as never,
+        undefined,
+        { signal },
+      );
+
+    it('keeps the turn going with its reason, given the reply’s last words, and ends it on none', async () => {
+      const seen: Array<string | undefined> = [];
+      const onStop = (last?: string) => {
+        seen.push(last);
+        return last?.endsWith('?') ? 'Ask it on a card.' : undefined;
+      };
+      const guard = () => null;
+      const { query, session } = await started(machine([]), { shellGuard: guard, onStop });
+      // Alongside the shell guard, not in its place.
+      expect(query.calls[0]!.hooks!.PreToolUse).toHaveLength(1);
+      const hook = query.calls[0]!.hooks!.Stop![0]!.hooks[0]!;
+      expect(await stopping(hook, 'Which name?')).toEqual({ decision: 'block', reason: 'Ask it on a card.' });
+      expect(await stopping(hook, 'Done.')).toEqual({});
+      expect(seen).toEqual(['Which name?', 'Done.']);
+      await session.stop();
+    });
+
+    it('never keeps a turn going once its call was cancelled or the session is stopping', async () => {
+      const onStop = vi.fn(() => 'Ask it on a card.');
+      const { query, session } = await started(machine([]), { onStop });
+      const hook = query.calls[0]!.hooks!.Stop![0]!.hooks[0]!;
+      const cancelled = new AbortController();
+      cancelled.abort();
+      expect(await stopping(hook, 'Which name?', cancelled.signal)).toEqual({});
+      await session.stop();
+      expect(await stopping(hook, 'Which name?')).toEqual({});
+      expect(onStop).not.toHaveBeenCalled();
+    });
   });
 
   it('adds no hooks without a guard', async () => {

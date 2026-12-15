@@ -113,6 +113,13 @@ export interface StartOptions {
    */
   shellGuard?: (command: string) => string | null;
   /**
+   * Checked as each turn would end, with the reply's last text (it may not
+   * have come as an event yet): a reason keeps the turn going, the model told
+   * that reason; nothing ends it. The caller limits how often it sends one
+   * back. Not called when the session is stopping. For engines with `mcpTools`.
+   */
+  onStop?: (lastText?: string) => string | undefined;
+  /**
    * Told about processes its session left behind (as its background work or
    * the session itself stopped) that the engine then stopped, or couldn't.
    */

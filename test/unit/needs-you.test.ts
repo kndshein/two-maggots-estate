@@ -629,6 +629,30 @@ describe('NeedsYouService', () => {
       expect(kinds()).toEqual([]);
     });
 
+    it('says a reply has a decision coming only while one still asks: not moot, not settled', async () => {
+      const lead = agents.ensureLead();
+      const moved = new Set<string>();
+      await needsYou.watchLead({
+        rooms: () => repos.rooms.list(),
+        spare: () => [],
+        hears: () => false,
+        settled: (d) => moved.has(d.question),
+        working: () => false,
+        decisionsOn: () => [],
+        answered: () => undefined,
+      });
+      expect(needsYou.hasDecisionComing(lead.id)).toBe(false);
+      let seenTo = false;
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Start ME-2?' }, { moot: () => seenTo });
+      expect(needsYou.hasDecisionComing(lead.id)).toBe(true);
+      seenTo = true;
+      expect(needsYou.hasDecisionComing(lead.id)).toBe(false);
+      needsYou.decisionComing(lead.id, { room: null, question: 'Which client is ME-9 for?' });
+      expect(needsYou.hasDecisionComing(lead.id)).toBe(true);
+      moved.add('Which client is ME-9 for?');
+      expect(needsYou.hasDecisionComing(lead.id)).toBe(false);
+    });
+
     it('can be dismissed', async () => {
       const lead = agents.ensureLead();
       needsYou.decisionComing(lead.id, { room: null, question: 'Go on?' });

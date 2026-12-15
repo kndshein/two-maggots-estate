@@ -681,6 +681,20 @@ export class NeedsYouService {
     return [...by.values()];
   }
 
+  /**
+   * Whether the agent's reply under way still leaves a decision to the person
+   * (one asked again counts): what it asked that was seen to meanwhile, or
+   * settled, doesn't. LeadService.stopCheck.
+   */
+  hasDecisionComing(agentId: string): boolean {
+    return (this.coming.get(agentId) ?? []).some((c) => this.stillAsks(c));
+  }
+
+  /** Whether what the reply asked is still to be asked: not seen to before it ended, nor settled. */
+  private stillAsks({ d, id, updates, moot }: Coming): boolean {
+    return !moot?.() && !this.lead?.settled(updates ? { ...d, id } : d);
+  }
+
   /** The open decisions, all agents'. */
   decisions(): DecisionItem[] {
     return this.open().filter((i): i is DecisionItem => i.kind === 'decision');
@@ -772,11 +786,12 @@ export class NeedsYouService {
     const messageOf = ({ d, messageId, raisedBy }: Coming) =>
       messageId ?? (d.room ? aboutRoom(d.room.id) : undefined) ?? raisedBy;
     const asked = decisions.filter(
-      ({ d, id, updates, messageId, moot }, n) =>
-        !moot?.() &&
-        !this.lead?.settled(updates ? { ...d, id } : d) &&
+      (c, n) =>
+        this.stillAsks(c) &&
         // What the app raised, the majordomo's own message on it stands in for.
-        !decisions.slice(n + 1).some((later) => this.sameAsk(d, later.d) || (!messageId && later.id === id)),
+        !decisions
+          .slice(n + 1)
+          .some((later) => this.sameAsk(c.d, later.d) || (!c.messageId && later.id === c.id)),
     );
     if (!asked.length) return false;
     // The reply's "finished" would say the same.
