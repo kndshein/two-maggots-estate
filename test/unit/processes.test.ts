@@ -2,10 +2,13 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   descendants,
   leftoversText,
+  byParentId,
   orphansUnder,
+  parseMsysPs,
   parsePs,
   parseWindowsProcesses,
   parseListeners,
+  repairGitBashParents,
   servingTasks,
   sameProcess,
   sharedScanner,
@@ -203,6 +206,26 @@ describe('orphans under the worktrees', () => {
     expect(orphansUnder(WT, list.slice(1, 3).concat(list.slice(4))).map((x) => x.pid)).toEqual([21, 31]);
   });
 
+  it('takes a Unix shell running a script for a launcher, and reads only its own options', () => {
+    const gone = (cmd: string) => [p(40, 999, cmd), vite(41, 40)];
+    // A script, under options that take a value; then its own `-c config`, which isn't bash's.
+    expect(
+      orphansUnder(WT, gone('bash -o pipefail /c/tools/run-dev.sh -c dev.config')).map((x) => x.pid),
+    ).toEqual([40]);
+    expect(orphansUnder(WT, gone('bash --norc -ec "npm run dev"')).map((x) => x.pid)).toEqual([40]);
+    // Interactive: options only, or commands read from its input.
+    for (const cmd of [
+      'bash --login -i',
+      'bash -O extglob',
+      'bash -eo pipefail -i',
+      'bash --rcfile "C:/Users/Ada Fern/.bashrc" -i',
+      'bash -s -- -c x',
+      'bash - script.sh',
+      '/usr/bin/bash',
+    ])
+      expect(orphansUnder(WT, gone(cmd))).toEqual([]);
+  });
+
   it('climbs through npm off Windows, where ps shows the title npm gives itself', () => {
     const list = [
       p(1, 0, '/sbin/launchd'),
@@ -359,6 +382,94 @@ describe('a shared scanner', () => {
     const second = shared.list();
     await expect(first).rejects.toThrow('boom');
     expect(await second).toHaveLength(1);
+  });
+});
+
+describe('Git Bash’s parents', () => {
+  const NPX = `"C:\\Program Files\\Git\\usr\\bin\\bash.exe" /c/nodejs/npx playwright test -c ${WT}\\r1\\pip\\pw.config.mjs`;
+  /**
+   * An agent's test run as Windows shows it: Git Bash ran the npx script in a
+   * process it left (25), so the bash running it names a parent that's gone.
+   */
+  const run = [
+    p(10, 1, 'node C:\\claude\\cli.js'),
+    p(
+      20,
+      10,
+      `"C:\\Program Files\\Git\\usr\\bin\\bash.exe" -c "npx playwright test -c pw.config.mjs > run.log; echo done"`,
+    ),
+    p(30, 25, NPX),
+    p(31, 30, 'node C:\\nodejs\\node_modules\\npm\\bin\\npx-cli.js playwright test'),
+    p(32, 31, 'cmd.exe /d /s /c playwright test'),
+    p(33, 32, `node ${WT}\\r1\\pip\\node_modules\\@playwright\\test\\cli.js test`),
+  ];
+  /** Git Bash's own records of the two bashes: 300 was started by 200. */
+  const msys = (shellAlive: boolean) => [
+    [
+      ...(shellAlive ? [{ pid: 200, ppid: 1, winpid: 20 }] : []),
+      { pid: 300, ppid: shellAlive ? 200 : 1, winpid: 30 },
+    ],
+  ];
+
+  it('reads Git Bash’s ps, with or without a status letter', () => {
+    const out = [
+      '      PID    PPID    PGID     WINPID   TTY         UID    STIME COMMAND',
+      '      300     200     200         30  ?         197609 22:42:13 /usr/bin/bash',
+      'S     301     300     200         31  pty0      197609   Dec 13 /usr/bin/sleep',
+      '',
+    ].join('\r\n');
+    expect(parseMsysPs(out)).toEqual([
+      { pid: 300, ppid: 200, winpid: 30 },
+      { pid: 301, ppid: 300, winpid: 31 },
+    ]);
+  });
+
+  it('gives a process whose parent looks gone the parent Git Bash knows, keeping Windows’ for taskkill', () => {
+    const fixed = repairGitBashParents(run, msys(true));
+    expect(fixed.find((x) => x.pid === 30)).toMatchObject({ ppid: 20, winPpid: 25 });
+    expect(fixed.filter((x) => x.pid !== 30)).toEqual(run.filter((x) => x.pid !== 30));
+    expect(descendants(10, fixed).map((x) => x.pid)).toEqual([20, 30, 31, 32, 33]);
+    expect(byParentId(20, fixed)).toEqual([]);
+  });
+
+  it('leaves a test run alone while the command that started it still runs, and stops it once that has gone', () => {
+    expect(orphansUnder(WT, repairGitBashParents(run, msys(true)))).toEqual([]);
+    const shellGone = repairGitBashParents(
+      run.filter((x) => x.pid !== 20),
+      msys(false),
+    );
+    expect(orphansUnder(WT, shellGone).map((x) => x.pid)).toEqual([30]);
+  });
+
+  it('keeps Windows’ parent where it still runs the process, or Git Bash’s parent isn’t in the scan or started later', () => {
+    const alive = run.map((x) => (x.pid === 30 ? { ...x, ppid: 20 } : x));
+    expect(repairGitBashParents(alive, [[{ pid: 300, ppid: 999, winpid: 30 }]])).toEqual(alive);
+    expect(repairGitBashParents(run, [[{ pid: 300, ppid: 200, winpid: 30 }]])).toEqual(run);
+    const later = run.map((x) => (x.pid === 20 ? { ...x, startedAt: 5_000 } : x));
+    expect(repairGitBashParents(later, msys(true))).toEqual(later);
+  });
+
+  it('looks up a parent only in the install that started the process, since each numbers its own', () => {
+    const other = p(40, 1, '"C:\\msys64\\usr\\bin\\bash.exe" -c "make watch"', 900);
+    // Another install's 200 is the person's shell, 40; this install has no 200.
+    const installs = [[{ pid: 300, ppid: 200, winpid: 30 }], [{ pid: 200, ppid: 1, winpid: 40 }]];
+    const list = [...run, other];
+    expect(repairGitBashParents(list, installs)).toEqual(list);
+  });
+
+  it('finds a server Git Bash started, under the shell that runs its command', () => {
+    const tasks = [{ id: 'serve', command: 'npm run serve' }];
+    const served = [
+      p(10, 1, 'node C:\\claude\\cli.js'),
+      p(20, 10, `"C:\\Program Files\\Git\\usr\\bin\\bash.exe" -c "npm run serve; echo done"`),
+      p(30, 25, '"C:\\Program Files\\Git\\usr\\bin\\bash.exe" /c/nodejs/npm run serve'),
+      p(31, 30, 'node serve.js'),
+    ];
+    const on = [{ pid: 31, since: 2_000 }];
+    expect(servingTasks(tasks, 10, served, on)).toEqual(new Map());
+    expect(servingTasks(tasks, 10, repairGitBashParents(served, msys(true)), on)).toEqual(
+      new Map([['serve', 2_000]]),
+    );
   });
 });
 

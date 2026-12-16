@@ -86,10 +86,12 @@ const pidArgs = (pids: number[]) => pids.flatMap((pid) => ['/pid', String(pid)])
 
 /**
  * The taskkill runs that end these trees on Windows, given a scan. taskkill
- * /T follows parent ids, so it would also end a stranger whose parent id is a
- * pid Windows reused for the root or one under it: when the scan shows one,
- * only the processes really under the root are ended, each by pid. Otherwise
- * /T, which also reaches what started since the scan.
+ * /T follows Windows' parent ids, so it would also end a stranger whose parent
+ * id is a pid Windows reused for the root or one under it, and miss what only
+ * Git Bash knows is under it (repairGitBashParents): when /T would reach
+ * other processes than those really under the root, those are ended each by
+ * pid, and what starts under them after the scan is missed. Otherwise /T,
+ * which also reaches what started since the scan.
  */
 export function taskkillRuns(pids: number[], list: ProcessInfo[], expected?: ProcessInfo): string[][] {
   const whole: number[] = [];
@@ -104,7 +106,8 @@ export function taskkillRuns(pids: number[], list: ProcessInfo[], expected?: Pro
     // Gone (taskkill /T can't follow a root that's gone either), or now another process.
     if (!root || (expected && !sameProcess(expected, root))) continue;
     const tree = descendants(pid, list).map((p) => p.pid);
-    if (tree.length === byParentId(pid, list).length) whole.push(pid);
+    const reach = byParentId(pid, list);
+    if (reach.length === tree.length && reach.every((p) => tree.includes(p))) whole.push(pid);
     else each.push(pid, ...tree);
   }
   return [

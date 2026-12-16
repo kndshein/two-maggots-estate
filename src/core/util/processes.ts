@@ -4,11 +4,18 @@
 // nothing else does it on a repeating timer.
 
 import { execFile, execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { agentWorktrees, type Agent } from '../../shared/models';
 
 export interface ProcessInfo {
   pid: number;
   ppid: number;
+  /**
+   * The parent id Windows records, where `ppid` was set from Git Bash's own
+   * records instead (repairGitBashParents): taskkill /T follows this one.
+   */
+  winPpid?: number;
   /** Epoch ms: exact on Windows; off Windows, worked out from ps's elapsed seconds. */
   startedAt?: number;
   commandLine: string;
@@ -36,13 +43,10 @@ export interface ProcessScanner {
 
 const SCAN_TIMEOUT_MS = 15_000;
 
-function run(file: string, args: string[]): Promise<string> {
+function run(file: string, args: string[], timeout = SCAN_TIMEOUT_MS): Promise<string> {
   return new Promise((resolve) => {
-    execFile(
-      file,
-      args,
-      { windowsHide: true, timeout: SCAN_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 },
-      (_err, stdout) => resolve(typeof stdout === 'string' ? stdout : ''),
+    execFile(file, args, { windowsHide: true, timeout, maxBuffer: 64 * 1024 * 1024 }, (_err, stdout) =>
+      resolve(typeof stdout === 'string' ? stdout : ''),
     );
   });
 }
@@ -133,9 +137,98 @@ function parseOrNone(json: string): ProcessInfo[] {
   }
 }
 
-/** Processes on Windows, all or those `filter` (a WQL condition) picks. Empty if the scan failed. */
+/**
+ * Processes on Windows, all or those `filter` (a WQL condition) picks. Empty
+ * if the scan failed. A whole scan has Git Bash's parents repaired
+ * (repairGitBashParents). The blocking scan at quit is left as it is: ME-206
+ * is changing how quitting scans.
+ */
 export async function windowsProcesses(filter?: string): Promise<ProcessInfo[]> {
-  return parseOrNone(await powershell(windowsScan(filter)));
+  const list = parseOrNone(await powershell(windowsScan(filter)));
+  return filter ? list : repairGitBashParents(list, await msysScans(list));
+}
+
+/** A row of Git Bash's `ps -a -l`. Its pids are Git Bash's own; `winpid` is Windows'. */
+export interface MsysProcess {
+  pid: number;
+  ppid: number;
+  winpid: number;
+}
+
+/** Output of Git Bash's `ps -a -l`. Cygwin's ps puts a status letter before some rows. */
+export function parseMsysPs(out: string): MsysProcess[] {
+  return out.split('\n').flatMap((line) => {
+    const m = /^\s*(?:[A-Z]\s+)?(\d+)\s+(\d+)\s+\d+\s+(\d+)\s/.exec(line);
+    return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), winpid: Number(m[3]) }] : [];
+  });
+}
+
+const MSYS_PS_TIMEOUT_MS = 5_000;
+const msysDirs = new Map<string, boolean>();
+
+/** Whether a program is Git Bash's (MSYS2's) own, beside its msys-2.0.dll and ps.exe. */
+function isMsysDir(dir: string): boolean {
+  const key = dir.toLowerCase();
+  let is = msysDirs.get(key);
+  if (is === undefined) {
+    is = existsSync(join(dir, 'msys-2.0.dll')) && existsSync(join(dir, 'ps.exe'));
+    msysDirs.set(key, is);
+  }
+  return is;
+}
+
+/** A parent id that names no process, or one started after the child. */
+function parentLooksGone(p: ProcessInfo, byPid: Map<number, ProcessInfo>): boolean {
+  const parent = byPid.get(p.ppid);
+  return !parent || (p.startedAt !== undefined && parent.startedAt !== undefined && !isChildOf(p, parent));
+}
+
+/**
+ * Git Bash's ps for each install with a process whose parent looks gone: the
+ * only ones repairGitBashParents could change. One per install, since each
+ * numbers its own processes. A ps that fails or times out repairs nothing.
+ */
+async function msysScans(list: ProcessInfo[]): Promise<MsysProcess[][]> {
+  const byPid = new Map(list.map((p) => [p.pid, p]));
+  const dirs = new Map<string, string>();
+  for (const p of list) {
+    if (!p.executable || !parentLooksGone(p, byPid)) continue;
+    const dir = dirname(p.executable);
+    if (isMsysDir(dir)) dirs.set(dir.toLowerCase(), dir);
+  }
+  const outs = await Promise.all(
+    [...dirs.values()].map((dir) => run(join(dir, 'ps.exe'), ['-a', '-l'], MSYS_PS_TIMEOUT_MS)),
+  );
+  return outs.map(parseMsysPs);
+}
+
+/**
+ * Git Bash runs a program in a process it starts and then leaves, so Windows
+ * gives the program a parent id that names nothing (the bash running an npx
+ * script, under the shell an agent's command runs in, say). Git Bash keeps
+ * the real parent: a process whose parent looks gone gets it, where that
+ * parent is in the scan and started before it. Windows' id stays as
+ * `winPpid`, which taskkill /T follows.
+ */
+export function repairGitBashParents(list: ProcessInfo[], installs: MsysProcess[][]): ProcessInfo[] {
+  if (!installs.some((rows) => rows.length)) return list;
+  const byPid = new Map(list.map((p) => [p.pid, p]));
+  // Windows pids are the machine's, so they find the install; its own pids are looked up only in it.
+  const rowOf = new Map<number, { row: MsysProcess; install: Map<number, MsysProcess> }>();
+  for (const rows of installs) {
+    const install = new Map(rows.map((m) => [m.pid, m]));
+    for (const row of rows) rowOf.set(row.winpid, { row, install });
+  }
+  return list.map((p) => {
+    if (!parentLooksGone(p, byPid)) return p;
+    const own = rowOf.get(p.pid);
+    // 1: its parent isn't Git Bash's, or has gone.
+    const parentRow = own && own.row.ppid !== 1 ? own.install.get(own.row.ppid) : undefined;
+    const parent = parentRow && byPid.get(parentRow.winpid);
+    if (!parent) return p;
+    const repaired = { ...p, ppid: parent.pid, winPpid: p.ppid };
+    return isChildOf(repaired, parent) ? repaired : p;
+  });
 }
 
 /** Every process on Windows, blocking: for quitting, when nothing async will run. Empty if the scan failed. */
@@ -322,13 +415,16 @@ export function startedWhileRunning(
     .flatMap((c) => [c, ...under(c, list)]);
 }
 
-/** Every process whose parent id leads to `pid`, whether or not the parent is really its parent: what taskkill /T ends. */
+/**
+ * Every process whose Windows parent id leads to `pid`, whether or not the
+ * parent is really its parent: what taskkill /T ends.
+ */
 export function byParentId(pid: number, list: ProcessInfo[]): number[] {
   const found = new Set<number>([pid]);
   for (let grew = true; grew;) {
     grew = false;
     for (const p of list)
-      if (!found.has(p.pid) && found.has(p.ppid)) {
+      if (!found.has(p.pid) && found.has(p.winPpid ?? p.ppid)) {
         found.add(p.pid);
         grew = true;
       }
@@ -401,12 +497,50 @@ function isLauncher(p: ProcessInfo): boolean {
     return (
       /(^|\s)-(c|command|ec|encodedcommand|f|file)(\s|$)/i.test(args) && !/(^|\s)-noexit(\s|$)/i.test(args)
     );
-  if (/^(bash|sh|zsh|dash)(\.exe)?$/.test(name)) return /(^|\s)-[a-z]*c[a-z]*(\s|$)/.test(args);
+  if (/^(bash|sh|zsh|dash)(\.exe)?$/.test(name)) return runsOneCommand(args);
   // Off Windows ps shows the title npm gives itself ("npm run dev"), not node and npm-cli.js.
   return (
     /^(npm|npx|pnpm|yarn)(\.cmd)?$/.test(name) ||
     /[\\/](npm-cli|npx-cli|pnpm|yarn)\.c?js\b/i.test(p.commandLine)
   );
+}
+
+/** Options of bash and sh that take the next word as their value: -o pipefail, -eo pipefail. */
+const SHELL_OPTION_VALUE = /^([-+][a-zA-Z]*[oO]|--rcfile|--init-file)$/;
+
+/** The words of a command line's arguments, each quoted one (a path with a space, say) as one. */
+function words(args: string): string[] {
+  return [...args.matchAll(/"[^"]*"|'[^']*'|[^\s"']+/g)].map((m) => m[0]);
+}
+
+/**
+ * Whether a Unix shell given these arguments runs one command (-c) or a
+ * script, and ends: only its own options, before the first word that isn't
+ * one, count. After that come the script's or command's (`-c config`, say).
+ * With neither it's interactive: a person's terminal.
+ */
+function runsOneCommand(args: string): boolean {
+  const ws = words(args);
+  // -s: the commands come from its input, and the words after are their arguments.
+  let fromInput = false;
+  for (let i = 0; i < ws.length; i++) {
+    const w = ws[i]!;
+    // `-` ends the options, but the commands still come from its input.
+    if (w === '-') return false;
+    if (w === '--') return !fromInput && i + 1 < ws.length;
+    if (/^-[a-zA-Z]+$/.test(w) && w.includes('c')) return true;
+    if (SHELL_OPTION_VALUE.test(w)) {
+      i++;
+      continue;
+    }
+    if (/^-[a-zA-Z]+$/.test(w)) {
+      fromInput ||= w.includes('s');
+      continue;
+    }
+    if (/^(--[a-z-]+|\+[a-zA-Z]+)$/.test(w)) continue;
+    return !fromInput;
+  }
+  return false;
 }
 
 /**

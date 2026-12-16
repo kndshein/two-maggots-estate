@@ -87,6 +87,14 @@ describe('taskkill runs on Windows', () => {
     expect(taskkillRuns([10], list)).toEqual([['/pid', '10', '/pid', '11', '/F']]);
   });
 
+  it('ends by pid what only Git Bash knows is under the root, which /T can’t reach', () => {
+    // 12's Windows parent (8) has gone; Git Bash says 11 started it.
+    const list = [server, own, { ...p(12, 11, 5_200), winPpid: 8 }, p(13, 12, 5_300)];
+    expect(taskkillRuns([10], list)).toEqual([
+      ['/pid', '10', '/pid', '11', '/pid', '12', '/pid', '13', '/F'],
+    ]);
+  });
+
   it('ends nothing for a root that has gone, or that is now another process', () => {
     expect(taskkillRuns([10], [own])).toEqual([]);
     expect(taskkillRuns([10], [server, own], { ...server, commandLine: 'other.exe' })).toEqual([]);
