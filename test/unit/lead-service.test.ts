@@ -1052,6 +1052,7 @@ describe('LeadService (the majordomo’s tools)', () => {
             return id;
           },
           asking: () => coming,
+          hasComing: () => coming.length > 0,
           open: () => open,
           decided: (ids) => (open = open.filter((i) => !ids.includes(i.id))),
         },

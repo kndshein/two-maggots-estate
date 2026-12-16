@@ -231,6 +231,7 @@ export function createApp(opts: {
     decisions: {
       coming: (id, d, by) => needsYou.decisionComing(id, d, by),
       asking: (id) => needsYou.decisionsComing(id),
+      hasComing: (id, by) => needsYou.hasDecisionComing(id, by),
       open: () => needsYou.decisions(),
       decided: (ids, wroteAt) => needsYou.decided(ids, wroteAt),
     },
@@ -283,6 +284,7 @@ export function createApp(opts: {
   });
   agents.setLeadTools(() => lead.tools());
   agents.setLeadBriefing(() => lead.briefing());
+  agents.setLeadStopCheck((lastText) => lead.stopCheck(lastText));
 
   /** Everything that starting the app runs, changes or stops, in order. */
   function goLive(): Live {

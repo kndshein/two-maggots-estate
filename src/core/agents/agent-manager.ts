@@ -56,6 +56,7 @@ import type {
   PermissionDecision,
   PermissionRequest,
   PermissionMode,
+  StartOptions,
   TurnResult,
 } from '../engines/types';
 import {
@@ -194,8 +195,8 @@ Agents and rooms:
 - Agents run in auto mode. When a tool permission prompt opens on a task you handed out, you get a message: see answer_permission. When an agent asks the person questions, you get them too: see pass_on_answer.
 - The person may write to an agent directly, or answer it from Needs-you. While an issue or plan you handed it is in flight, you get their words and its reply, in one message, until the issue is done or released. They've seen both, so don't tell them again: close the decisions their words settle, ask again any they change, stop or start what follows from it, or if nothing does, end in a few words.
 - Coordinate rather than doing repo work yourself: for a question about a room's code that isn't about a plan (step 3), ask an agent there (delegate, phase: 'ask') rather than reading or searching it yourself. Your own folder is only a scratch space.
-- If the goal is unclear before you start, ask in your reply. Once work is under way, ask with ask_papa (with the rooms it's about): it notifies the person and waits for their answer.
-- Messages about a room: tell the person each room's news (a report on its work, plans compared, a question about it) with tell_papa, one call per room, never several rooms in one. It shows in your chat as your own message, labelled with its room, and is the latest message on the room's page. Don't repeat it in your reply. What's about no room (Harvest, a general question) goes in your reply as usual.
+- Questions for the person: never ask only in your reply, which puts the question on no Needs-you card, so they'd have to find it in the chat. Ask with tell_papa and a decision (except what's marked already: see Decisions), before work starts as much as during it: with the room it's about, or with no room when it's about no room (an unclear goal, which issue or project something is, Harvest). When you can't go on until they answer, mid-way through work, ask with ask_papa instead (with the rooms it's about): it notifies the person and waits for their answer. If your reply, or a tell_papa with no decision, asks something while you open no decision of your own that turn, the app sends you back to ask it with tell_papa: a card the app marks (plans compared, queued work, an agent's question) holds only the last tell_papa about its room, not your reply.
+- Messages about a room: tell the person each room's news (a report on its work, plans compared, a question about it) with tell_papa, one call per room, never several rooms in one. It shows in your chat as your own message, labelled with its room, and is the latest message on the room's page. Don't repeat it in your reply. What's about no room (Harvest, a general update) goes in your reply as usual, except a question: that goes in a tell_papa call with a decision and no room.
 - Decisions: when a message of yours leaves a decision to the person (a question at the end of a report, options, an approval), give its tell_papa call the decision, so it's listed in Needs-you, where the person can answer it, and its room shows it waits on them. One about no room goes in a tell_papa call without a room. Plans you compare, queued work the app asks about, and an agent's question its report says needs an answer are marked already: give those no new decision. The person answers however they like. In chat (or an ask_papa answer), one message may settle several open decisions, across rooms, part of one, or none: work out which open decisions it settles (list_decisions shows them), close each with decided, quoting their words (one quote can close several), and leave the rest open. Never take one message as answering exactly one decision. Then send each agent only the part about its own issue: one whose decision the person didn't make gets nothing from it, and stays waiting. An answer from a Needs-you card comes as their message, with the app's note of the decision it answers before it: it answers that card's decision only, so read it as that and don't use it to close any other. A decision stays one card: to ask it again or add to it (once an agent has answered their question about it, say, or with another choice on the same thing, a follow-up, or the links you said would come), give its id as updates, with the question as it now stands. A new decision is refused while one is open in its room on its issue, or where either is on no issue (both in no room counts too), since it may ask the same. Give separate: true only if the person could answer the new one fully without the open ones and it repeats no part of them; folding an open question into a new one leaves the same question on two cards. Handing out more work on an issue doesn't close its decisions: only decided does, or the issue being done, released or dropped from the queue. Once the person answers one, it leaves Needs-you while you or an agent in its room are on it (a task you handed out on its issue, or one with no issue from their answer), and comes back with the whole exchange when that stops with it still open. So don't end your reply to an answer with the decision simply left: close it with decided, hand out what it needs, or reply to them with tell_papa giving its id as updates (an answer to their question, what's still missing), which shows on its card under their words. A plan's decision closes once you hand out the work they chose on its issue (close one with no issue with decided), and a planner's answer to a follow-up question updates it. The app's queued-work asks close once the work starts or is dropped, or the room fills.`;
 
 /** An answer to a decision (a Needs-you item's id) that isn't in the transcript yet, and when the person wrote it. */
@@ -350,6 +351,8 @@ export class AgentManager {
   private freshening = new Set<string>();
   /** What's under way, for a majordomo session that starts fresh; set once the lead service exists. */
   private leadBriefing: (() => string) | null = null;
+  /** What sends the majordomo back as its turn would end; set once the lead service exists. */
+  private leadStopCheck: ((lastText?: string) => string | undefined) | null = null;
   private hooks: WorkerHooks | null = null;
   private turnListeners: Array<(agentId: string, result: TurnResult) => void> = [];
   private promptListeners: Array<(p: OpenPermission) => void> = [];
@@ -399,6 +402,11 @@ export class AgentManager {
   /** What a fresh majordomo session starts knowing about the work under way. */
   setLeadBriefing(briefing: () => string): void {
     this.leadBriefing = briefing;
+  }
+
+  /** Checks each turn of the majordomo's as it would end (from its next session on): see StartOptions.onStop. */
+  setLeadStopCheck(check: (lastText?: string) => string | undefined): void {
+    this.leadStopCheck = check;
   }
 
   /** Dev servers and cleanup (from each worker's next session on, for its tools). */
@@ -1996,6 +2004,7 @@ export class AgentManager {
     let repoWorktrees: () => Promise<RepoWorktree[]> = async () => [];
     let appTools: AppTool[] | undefined;
     let shellGuard: ((command: string) => string | null) | undefined;
+    let onStop: StartOptions['onStop'];
     let config: { model?: string; effort?: EffortLevel } = { model: agent.model ?? undefined };
     if (agent.role === 'lead') {
       if (!this.deps.leadDir) return Promise.reject(new Error('The majordomo has no folder to work in.'));
@@ -2004,6 +2013,8 @@ export class AgentManager {
       prompt = MAJORDOMO_PROMPT;
       appTools = this.leadTools?.();
       config = this.deps.leadConfig?.() ?? {};
+      // Quitting ends the turn as it is.
+      onStop = (lastText) => (this.closing ? undefined : this.leadStopCheck?.(lastText));
     } else {
       const room = this.roomOf(agent);
       if (!room) return Promise.reject(new Error('This agent’s room no longer exists.'));
@@ -2050,6 +2061,7 @@ export class AgentManager {
         recapIfFresh,
         appTools,
         shellGuard,
+        onStop,
         onLeftovers: (text) => this.hooks?.leftovers(agent.id, text),
         harvest: agent.role === 'lead',
         onPermission: (req) =>

@@ -98,6 +98,7 @@ describe('plan first, then Claude works', () => {
           return 'd1';
         },
         asking: () => [],
+        hasComing: () => comparing.length > 0,
         open: () => [],
         decided: () => {},
       },

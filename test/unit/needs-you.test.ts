@@ -629,6 +629,50 @@ describe('NeedsYouService', () => {
       expect(kinds()).toEqual([]);
     });
 
+    it('says a reply has a decision coming only from the messages given, while it still asks: not moot, not settled', async () => {
+      const lead = agents.ensureLead();
+      const moved = new Set<string>();
+      await needsYou.watchLead({
+        rooms: () => repos.rooms.list(),
+        spare: () => [],
+        hears: () => false,
+        settled: (d) => moved.has(d.question),
+        working: () => false,
+        decisionsOn: () => [],
+        answered: () => undefined,
+      });
+      const mine = new Set(['m1', 'm2']);
+      expect(needsYou.hasDecisionComing(lead.id, { messageIds: mine })).toBe(false);
+      // The app's own, raised by a report: no message of the reply's asks it.
+      needsYou.decisionComing(
+        lead.id,
+        { room: garden(), question: 'Choose a plan for ME-1' },
+        { raisedBy: 'r1' },
+      );
+      needsYou.decisionComing(lead.id, { room: garden(), question: 'Start ME-3?' }, { messageId: 'other' });
+      expect(needsYou.hasDecisionComing(lead.id, { messageIds: mine })).toBe(false);
+      // Though they are about their rooms.
+      expect(needsYou.hasDecisionComing(lead.id, { roomId: roomId })).toBe(true);
+      expect(needsYou.hasDecisionComing(lead.id, { roomId: 'elsewhere' })).toBe(false);
+      let seenTo = false;
+      needsYou.decisionComing(
+        lead.id,
+        { room: garden(), question: 'Start ME-2?' },
+        { messageId: 'm1', moot: () => seenTo },
+      );
+      expect(needsYou.hasDecisionComing(lead.id, { messageIds: mine })).toBe(true);
+      seenTo = true;
+      expect(needsYou.hasDecisionComing(lead.id, { messageIds: mine })).toBe(false);
+      needsYou.decisionComing(
+        lead.id,
+        { room: null, question: 'Which client is ME-9 for?' },
+        { messageId: 'm2' },
+      );
+      expect(needsYou.hasDecisionComing(lead.id, { messageIds: mine })).toBe(true);
+      moved.add('Which client is ME-9 for?');
+      expect(needsYou.hasDecisionComing(lead.id, { messageIds: mine })).toBe(false);
+    });
+
     it('can be dismissed', async () => {
       const lead = agents.ensureLead();
       needsYou.decisionComing(lead.id, { room: null, question: 'Go on?' });

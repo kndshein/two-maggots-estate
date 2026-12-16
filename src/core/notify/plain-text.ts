@@ -8,6 +8,11 @@ import { unified } from 'unified';
 
 const parser = unified().use(remarkParse).use(remarkGfm);
 
+/** A Markdown message's syntax tree, as the chat reads it. */
+export function markdownTree(markdown: string): Root {
+  return parser.parse(markdown) as Root;
+}
+
 /** Nodes that sit inside a line; anything else ends with a space so words don't run together. */
 const INLINE = new Set([
   'text',
@@ -36,7 +41,7 @@ function collect(node: Nodes, out: string[]): void {
 /** The text of a Markdown message on one line, cut to `max` characters. */
 export function plainText(markdown: string, max: number): string {
   const out: string[] = [];
-  collect(parser.parse(markdown) as Root, out);
+  collect(markdownTree(markdown), out);
   const one = out.join('').replace(/\s+/g, ' ').trim();
   return one.length > max ? `${one.slice(0, max - 1)}…` : one;
 }
