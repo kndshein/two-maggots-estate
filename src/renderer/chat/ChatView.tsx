@@ -28,7 +28,16 @@ import { BUSY_STATUSES } from '../status';
 import { Icon } from '../icons';
 import { ChatHeader } from './ChatHeader';
 import { nameClass } from './names';
-import { TranscriptRow, useTranscriptMeta } from './transcript';
+import {
+  firstDrawn,
+  follow,
+  FOLLOWING,
+  type FollowEvent,
+  newestShown,
+  SHOWN_PAGE,
+  TranscriptRow,
+  useTranscriptMeta,
+} from './transcript';
 import { DEV_SCRIPT_NAME } from '../../shared/dev-servers';
 
 const NO_MESSAGES: ChatMessage[] = [];
@@ -45,7 +54,7 @@ const NEAR_BOTTOM = 40;
 const FOCUS_MS = 2000;
 
 /**
- * Memoised: while a reply streams the chat re-renders often, and old messages don't change.
+ * Memoised: the chat re-renders on each new message, status or prompt, and old messages don't change.
  * `about`: the rooms this is the majordomo's latest message about. `asks`: the rooms
  * (null: none) it asks an open decision for. `answers`: for the person's answer from
  * Needs-you, the decision's question and room, open or since closed (until it's looked up, null).
@@ -233,7 +242,6 @@ function useAgentIssue(agent: Agent): IssueRef | null {
 
 export function ChatView({ agent }: { agent: Agent }) {
   const messages = useChat((s) => s.messages[agent.id] ?? NO_MESSAGES);
-  const streaming = useChat((s) => s.streaming[agent.id] ?? '');
   const permissions = useChat((s) => s.permissions[agent.id]);
   const allWaiting = useNeedsYou((s) => s.items);
   const openDecisions = useNeedsYou((s) => s.openDecisions);
@@ -324,14 +332,36 @@ export function ChatView({ agent }: { agent: Agent }) {
     for (const id of asking.keys()) said.delete(id);
     return said;
   }, [isLead, messages, links, openDecisions, asking]);
-  const rows = useTranscriptMeta(messages, replied);
   const focus = useView((s) => (isLead ? s.focusMessage : null));
+  // Follows new output only while the person is at the bottom: scrolled up, they stay where they are.
+  // Only the newest messages are drawn while it follows. Not following, the first one drawn stays
+  // put (`from`), so new messages don't push the one they're reading out from above. Kept by id:
+  // the history loading in front of the live messages doesn't move it.
+  const [view, setView] = useState(FOLLOWING);
+  // The same, read by scroll handlers between renders.
+  const viewRef = useRef(view);
+  const apply = useCallback((e: FollowEvent) => {
+    const next = follow(viewRef.current, e);
+    if (next === viewRef.current) return;
+    viewRef.current = next;
+    setView(next);
+  }, []);
+  const fromAt = view.from === null ? -1 : messages.findIndex((m) => m.id === view.from);
+  const drawnFrom = fromAt === -1 ? newestShown(messages.length) : fromAt;
   const loaded = useChat((s) => Boolean(s.loaded[agent.id]));
+  // A message picked on a room's page among the earlier ones: drawn from it in the render the jump
+  // below runs after, so it finds it, then stops following there.
+  const focusAt = focus ? messages.findIndex((m) => m.id === focus) : -1;
+  const start = firstDrawn(drawnFrom, focusAt, loaded && tab === 'chat');
+  const shown = useMemo(() => (start ? messages.slice(start) : messages), [messages, start]);
+  const rows = useTranscriptMeta(shown, replied);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const busy = BUSY_STATUSES.includes(agent.status);
   // Waiting on background work counts as busy (Interrupt stops it), but a message starts a turn at once.
   const replying = busy && agent.status !== 'waiting_background';
+  // At work on its reply, shown as a placeholder: its text comes whole, as a message, when it's written.
+  const writing = replying && agent.status !== 'queued' && agent.status !== 'waiting_permission';
 
   useEffect(() => {
     void loadTranscript(agent.id);
@@ -345,15 +375,20 @@ export function ChatView({ agent }: { agent: Agent }) {
     }
   }, [agent.id, isLead]);
 
-  // Follows new output only while the person is at the bottom: scrolled up, they stay where they are.
-  // The ref decides (scroll handlers read it at once); the state only shows the jump button.
-  const atBottomRef = useRef(true);
-  const [atBottom, setAtBottom] = useState(true);
-  const pin = useCallback((value: boolean) => {
-    if (atBottomRef.current === value) return;
-    atBottomRef.current = value;
-    setAtBottom(value);
-  }, []);
+  // Read by pin, which scroll handlers call between renders.
+  const latest = useRef(messages);
+  useLayoutEffect(() => {
+    latest.current = messages;
+  }, [messages]);
+  const pin = useCallback(
+    (value: boolean) =>
+      apply(
+        value
+          ? { type: 'bottom' }
+          : { type: 'up', first: latest.current[newestShown(latest.current.length)]?.id ?? null },
+      ),
+    [apply],
+  );
   /** Where the transcript was last scrolled to, to tell which way the next scroll went. */
   const lastTop = useRef(0);
   const toBottom = useCallback(() => {
@@ -365,11 +400,13 @@ export function ChatView({ agent }: { agent: Agent }) {
     pin(true);
   }, [pin]);
   // By direction, not just distance: a smooth scroll's first frame upwards can still be within
-  // NEAR_BOTTOM, and counting that as the bottom would let the next streamed chunk pull them back.
+  // NEAR_BOTTOM, and counting that as the bottom would let the next message pull them back.
   // Content shrinking clamps the scroll up too, but always to the very end, which still counts.
   const onScroll = () => {
     const el = scroller.current;
-    if (!el) return;
+    // At lastTop: the chat's own scroll (it sets lastTop with it, and follows or not itself), such as
+    // Show earlier keeping the view, which can land at the bottom without the person going there.
+    if (!el || el.scrollTop === lastTop.current) return;
     const up = el.scrollTop < lastTop.current;
     lastTop.current = el.scrollTop;
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -378,17 +415,22 @@ export function ChatView({ agent }: { agent: Agent }) {
     else if (gap <= NEAR_BOTTOM) pin(true);
   };
 
+  // The first message drawn when this last ran: rows let go above lower the scroll too, so a step
+  // of the newest ones isn't taken for the person scrolling up.
+  const lastStart = useRef(start);
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (!atBottomRef.current || !el) return;
+    const shifted = lastStart.current !== start;
+    lastStart.current = start;
+    if (!viewRef.current.following || !el) return;
     // Scrolled up since, though its scroll event hasn't come yet: leave them there.
-    if (el.scrollTop < lastTop.current && el.scrollHeight - el.scrollTop - el.clientHeight > 1) {
+    if (!shifted && el.scrollTop < lastTop.current && el.scrollHeight - el.scrollTop - el.clientHeight > 1) {
       lastTop.current = el.scrollTop;
       pin(false);
       return;
     }
     toBottom();
-  }, [pin, toBottom, messages.length, streaming, permissions?.length, questions.length, late.length]);
+  }, [pin, toBottom, messages.length, start, writing, permissions?.length, questions.length, late.length]);
 
   // Opening the chat (it mounts per agent) and coming back from the terminal tab start at the latest.
   useLayoutEffect(() => {
@@ -406,12 +448,34 @@ export function ChatView({ agent }: { agent: Agent }) {
     if (!target) return;
     target.scrollIntoView({ block: 'center' });
     lastTop.current = el.scrollTop;
-    pin(el.scrollHeight - el.scrollTop - el.clientHeight <= 1);
+    // Drawn only for it, above the first otherwise drawn: kept drawn, which following would let go.
+    const all = latest.current;
+    const { from } = viewRef.current;
+    const fromAt = from === null ? -1 : all.findIndex((m) => m.id === from);
+    const at = all.findIndex((m) => m.id === focus);
+    if (at !== -1 && at < (fromAt === -1 ? newestShown(all.length) : fromAt))
+      apply({ type: 'earlier', id: focus });
+    else pin(el.scrollHeight - el.scrollTop - el.clientHeight <= 1);
     el.querySelector('[data-msg].focused')?.classList.remove('focused');
     target.classList.add('focused');
     clearTimeout(unfocus.current);
     unfocus.current = setTimeout(() => target.classList.remove('focused'), FOCUS_MS);
-  }, [focus, loaded, pin, tab]);
+  }, [apply, focus, loaded, pin, tab]);
+
+  // Show earlier adds messages above: the ones in view stay where they were.
+  const fromEnd = useRef<number | null>(null);
+  const showEarlier = () => {
+    const el = scroller.current;
+    if (el) fromEnd.current = el.scrollHeight - el.scrollTop;
+    apply({ type: 'earlier', id: messages[Math.max(0, start - SHOWN_PAGE)]?.id ?? null });
+  };
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (fromEnd.current === null || !el) return;
+    el.scrollTop = el.scrollHeight - fromEnd.current;
+    lastTop.current = el.scrollTop;
+    fromEnd.current = null;
+  }, [view.from]);
   useEffect(() => () => clearTimeout(unfocus.current), []);
 
   // Esc interrupts, after a second press to confirm.
@@ -475,7 +539,7 @@ export function ChatView({ agent }: { agent: Agent }) {
 
       <div className="transcript-wrap" hidden={tab !== 'chat'}>
         <div className="transcript" ref={scroller} onScroll={onScroll}>
-          {messages.length === 0 && !streaming && (
+          {messages.length === 0 && !writing && (
             <div className="empty">
               {isLead ? (
                 <>
@@ -504,6 +568,11 @@ export function ChatView({ agent }: { agent: Agent }) {
               )}
             </div>
           )}
+          {start > 0 && (
+            <button className="link transcript-earlier" onClick={showEarlier}>
+              Show earlier messages
+            </button>
+          )}
           {rows.map(({ message: m, meta }) => (
             <TranscriptRow key={m.id} meta={meta}>
               <Message
@@ -514,9 +583,11 @@ export function ChatView({ agent }: { agent: Agent }) {
               />
             </TranscriptRow>
           ))}
-          {streaming && (
-            <div className="msg msg-assistant msg-streaming">
-              <Markdown text={streaming} />
+          {writing && (
+            <div className="msg-writing" role="status" aria-label={`${agent.name} is working`}>
+              <span />
+              <span />
+              <span />
             </div>
           )}
           {permissions?.map((p) => (
@@ -529,7 +600,7 @@ export function ChatView({ agent }: { agent: Agent }) {
             <QuestionCard key={q.id} item={q} />
           ))}
         </div>
-        {!atBottom && (
+        {!view.following && (
           <button className="btn small jump-latest" onClick={toBottom}>
             Jump to latest ↓
           </button>

@@ -2123,7 +2123,10 @@ export class AgentManager {
       raw.kind === 'status' && raw.status === 'idle' && this.awaitedBackground(agentId).length
         ? { kind: 'status', status: 'waiting_background' }
         : raw;
-    hub.publish({ type: 'agent-event', agentId, event });
+    // Partial text goes no further (ME-218): the chat shows the reply whole, as its message,
+    // and redrawing it at every few characters kept the window at a full CPU core.
+    if (!(event.kind === 'assistant_text' && event.partial))
+      hub.publish({ type: 'agent-event', agentId, event });
     switch (event.kind) {
       case 'session':
         repos.agents.setSessionId(agentId, event.sessionId);

@@ -29,6 +29,21 @@ describe('the reset clock', () => {
     expect(resetClock(at(0, 5), 'en-US')).toBe('12:05am');
   });
 
+  // Formatters are kept, and each keeps the zone it was made in: one made before a trip mustn't answer after it.
+  it('reads the time in the zone asked for, each from its own kept formatter', () => {
+    const utc = Date.UTC(2026, 11, 8, 15, 40);
+    expect(resetClock(utc, 'en-US', 'UTC')).toBe('3:40pm');
+    expect(resetClock(utc, 'en-US', 'Asia/Kolkata')).toBe('9:10pm');
+    expect(resetClock(utc, 'en-US', 'UTC')).toBe('3:40pm');
+    // On the hour in its zone, not the computer's: 15:30 UTC is 9pm in India.
+    expect(resetClock(Date.UTC(2026, 11, 8, 15, 30), 'en-US', 'Asia/Kolkata')).toBe('9pm');
+    expect(resetClock(Date.UTC(2026, 11, 8, 15, 30), 'en-US', 'UTC')).toBe('3:30pm');
+  });
+
+  it("falls back to the default zone when the computer's can't be given back", () => {
+    expect(resetClock(at(15, 40), 'en-US', 'Etc/Unknown')).toBe('3:40pm');
+  });
+
   it('adds the weekday to a time on another day (laterClock)', () => {
     expect(laterClock(at(15, 40), NOW, 'en-US')).toBe('3:40pm');
     // 8 December 2026 is a Tuesday.

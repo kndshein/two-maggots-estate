@@ -4,6 +4,7 @@
 
 import type { EngineLogin } from '../shared/ipc';
 import type { UsageLimit } from '../shared/agent-events';
+import { currentZone, dateFormat } from './date-format';
 import { ENGINE_LABEL } from './status';
 
 const ORDER: UsageLimit['window'][] = ['weekly', '5-hour'];
@@ -17,14 +18,15 @@ export function current(l: EngineLogin, w: UsageLimit['window'], now: number): U
 /**
  * A time of day in the locale's own 12- or 24-hour style and order, as short as
  * it reads: "3:40pm", "9am", "15:40", "下午3:40". No day: a 5-hour reset is
- * never more than 5 hours off.
+ * never more than 5 hours off. `zone`: the computer's now, unless the caller has it already.
  */
-export function resetClock(at: number, locale?: string): string {
-  const parts = new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit' }).formatToParts(at);
+export function resetClock(at: number, locale?: string, zone = currentZone()): string {
+  const parts = dateFormat('clock', { hour: 'numeric', minute: '2-digit' }, locale, zone).formatToParts(at);
   const p = parts.findIndex((x) => x.type === 'dayPeriod');
   if (p < 0) return parts.map((x) => x.value).join('');
-  // Checked on the date, not the digits, which needn't be Latin.
-  const onTheHour = new Date(at).getMinutes() === 0;
+  // Read in Latin digits, as the clock's own may not be, and in the clock's zone, which a half-hour offset sets apart.
+  const onTheHour =
+    dateFormat('minute', { minute: 'numeric', numberingSystem: 'latn' }, undefined, zone).format(at) === '0';
   const hour = parts.findIndex((x) => x.type === 'hour');
   const kept = parts.filter((x, i) => {
     // On the hour, drop the minutes and the separator before them: "9am", not "9:00am".

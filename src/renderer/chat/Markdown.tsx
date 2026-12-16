@@ -99,7 +99,7 @@ function linkBareIpv6Loopback() {
 
 const plugins = [remarkGfm, linkBareIpv6Loopback, htmlBlocksAsText, remarkBreaks];
 
-/** Memoised: a streaming reply re-renders the chat often, but old messages don't change. */
+/** Memoised: the chat re-renders on each new message, status or prompt, but old messages don't change. */
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <div className="md">
