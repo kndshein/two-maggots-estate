@@ -130,6 +130,7 @@ describe('a data folder', () => {
       const [agent] = repos.agents.list().filter((a) => a.roomId);
       repos.devServers.put({
         agentId: agent!.id,
+        name: 'dev',
         roomId: agent!.roomId!,
         pid: info?.pid ?? 999_999,
         port: 4321,
@@ -390,9 +391,9 @@ describe('a data folder', () => {
         'agents.setPermissionMode': { id, mode: 'default' },
         'devServers.list': {},
         'devServers.start': { agentId: id },
-        'devServers.stop': { agentId: id },
-        'devServers.logs': { agentId: id },
-        'devServers.open': { agentId: id },
+        'devServers.stop': { agentId: id, name: 'dev' },
+        'devServers.logs': { agentId: id, name: 'dev' },
+        'devServers.open': { agentId: id, name: 'dev' },
         'devServers.setup': { roomId: room },
         'needsYou.list': {},
         'needsYou.decisions': { ids: ['d'] },

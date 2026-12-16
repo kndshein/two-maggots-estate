@@ -932,6 +932,28 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(lead.longRunningWork()).toEqual([]);
     });
 
+    it('a server already listening when the turn ends: the task ends then, never held (ME-159)', async () => {
+      const out = await lead.delegate({
+        direct: true,
+        room: 'Workshop',
+        name: 'Pip',
+        task: FAKE_PROMPTS.serverListening,
+      });
+      const id = delegationId(out);
+      const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
+      await until(() => repos.delegations.get(id)?.status === 'done');
+      expect(repos.delegations.get(id)?.resultText).toContain('The dev server is up.');
+      expect(nudges(pip)).toHaveLength(0);
+      expect(lead.longRunningWork()).toEqual([]);
+      expect(agents.backgroundTasks(pip.id)).toEqual([FAKE_SERVER]);
+    });
+
+    it('work that isn’t a server still holds the task after the turn-end check', async () => {
+      const { id } = await start();
+      await new Promise((r) => setTimeout(r, 80));
+      expect(repos.delegations.get(id)?.status).toBe('running');
+    });
+
     it('a server that stops while its task is held is still no work that ended: no nudge', async () => {
       const { id, pip, session } = await start({ name: 'Pip', task: FAKE_PROMPTS.server });
       session.servers.set(FAKE_SERVER.id, 0);
@@ -1957,14 +1979,16 @@ describe('LeadService (the majordomo’s tools)', () => {
       running = new Set();
       const devServers = {
         list: () => [...running].map((agentId) => ({ agentId, url: 'http://localhost:4400' })),
-        get: (agentId: string) => (running.has(agentId) ? { agentId } : undefined),
+        get: (agentId: string, name = 'dev') =>
+          running.has(agentId) && name === 'dev' ? { agentId } : undefined,
+        ofAgent: (agentId: string) => (running.has(agentId) ? [{ agentId }] : []),
         start: async (agentId: string, how: string) => {
           calls.push(`start ${agentId} ${how}`);
           running.add(agentId);
           return { agentName: agents.get(agentId)!.name, url: 'http://localhost:4400' };
         },
-        stop: async (agentId: string) => {
-          calls.push(`stop ${agentId}`);
+        stop: async (agentId: string, name?: string) => {
+          calls.push(`stop ${agentId}${name ? ` ${name}` : ''}`);
           running.delete(agentId);
         },
         stopRoom: async (roomId: string) => {
@@ -1996,13 +2020,23 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(JSON.parse(await devTool('list_dev_servers'))).toEqual([
         { agentId: pip.id, url: 'http://localhost:4400' },
       ]);
-      expect(await devTool('stop_dev_server', { agent: 'Pip' })).toBe("Stopped Pip's dev server.");
-      expect(await devTool('stop_dev_server', { agent: 'Pip' })).toBe('Pip has no dev server.');
+      expect(await devTool('stop_dev_server', { agent: 'Pip', name: 'watch' })).toBe(
+        'Pip has no "watch" running.',
+      );
+      expect(await devTool('stop_dev_server', { agent: 'Pip', name: 'dev' })).toBe('Stopped Pip\'s "dev".');
+      expect(await devTool('stop_dev_server', { agent: 'Pip' })).toBe('Pip has nothing running.');
+      running.add(pip.id);
+      expect(await devTool('stop_dev_server', { agent: 'Pip' })).toBe("Stopped Pip's processes.");
       expect(await devTool('stop_dev_server', { room: 'workshop' })).toBe(
-        'Stopped the dev servers in Workshop.',
+        'Stopped the processes in Workshop.',
       );
       await expect(devTool('stop_dev_server', {})).rejects.toThrow('Give agent or room.');
-      expect(calls).toEqual([`start ${pip.id} switch`, `stop ${pip.id}`, `room ${workshop.id}`]);
+      expect(calls).toEqual([
+        `start ${pip.id} switch`,
+        `stop ${pip.id} dev`,
+        `stop ${pip.id}`,
+        `room ${workshop.id}`,
+      ]);
     });
 
     it('won’t run the majordomo’s own dev server', async () => {

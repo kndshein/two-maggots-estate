@@ -11,7 +11,7 @@ export type Framework = 'astro' | 'vite' | 'next' | 'other';
 /** The port each framework starts on by itself, so a room's port matches what its README says. */
 export const DEFAULT_PORT: Record<Framework, number> = { astro: 4321, vite: 5173, next: 3000, other: 3000 };
 
-/** What the dev script runs. Electron apps (ME-97) and scripts with nothing to serve get no server. */
+/** What the dev script runs. An Electron app (ME-97) opens a window and listens on no port. */
 export function detectFramework(script: string): Framework | 'electron' {
   if (/\belectron(-vite|-forge)?\b/.test(script)) return 'electron';
   if (/\bastro\b/.test(script)) return 'astro';
@@ -38,6 +38,8 @@ function portArgs(framework: Framework, port: number): string {
 
 export interface DevSetup {
   framework: Framework;
+  /** It listens on a port (and so is ready once that answers); an Electron app doesn't. */
+  usesPort: boolean;
   /** The command for a port: the room's own, or `npm run dev` with the port flag. */
   command(port: number): string;
   /** The room's command, or the dev script it runs. */
@@ -53,6 +55,11 @@ interface PackageJson {
   engines?: { node?: string };
 }
 
+/** engines.node from `dir`'s package.json, if any. */
+export function enginesOf(dir: string): string | null {
+  return readPackage(dir)?.engines?.node ?? null;
+}
+
 function readPackage(dir: string): PackageJson | null {
   const file = join(dir, 'package.json');
   if (!existsSync(file)) return null;
@@ -65,7 +72,12 @@ function readPackage(dir: string): PackageJson | null {
 
 /** The "dev" script in `dir`'s package.json, if any. */
 export function devScriptOf(dir: string): string | null {
-  return readPackage(dir)?.scripts?.dev ?? null;
+  return scriptsOf(dir).dev ?? null;
+}
+
+/** Its package.json scripts, by name. */
+export function scriptsOf(dir: string): Record<string, string> {
+  return readPackage(dir)?.scripts ?? {};
 }
 
 /** How a server for `dir` (an agent's worktree, or the room's folder) starts, or why it can't. */
@@ -79,10 +91,10 @@ export function devSetup(
   const custom = config.command?.trim();
   if (custom) {
     const framework = detectFramework(custom);
-    const fw: Framework = framework === 'electron' ? 'other' : framework;
     return {
       ok: true,
-      framework: fw,
+      framework: framework === 'electron' ? 'other' : framework,
+      usesPort: framework !== 'electron' || custom.includes('{port}'),
       label: custom,
       engines,
       command: (port) => custom.replaceAll('{port}', String(port)),
@@ -92,16 +104,24 @@ export function devSetup(
   const script = pkg.scripts?.dev;
   if (!script) return { ok: false, reason: 'Its package.json has no "dev" script.' };
   const framework = detectFramework(script);
-  if (framework === 'electron')
-    return { ok: false, reason: `Its dev script starts an Electron app ("${script}"), not a web server.` };
   if (opts.needModules && !existsSync(join(dir, 'node_modules')))
     return {
       ok: false,
       reason: 'Its worktree has no node_modules yet. Run npm install there first (the agent can).',
     };
+  if (framework === 'electron')
+    return {
+      ok: true,
+      framework: 'other',
+      usesPort: false,
+      label: `npm run dev (${script})`,
+      engines,
+      command: () => 'npm run dev',
+    };
   return {
     ok: true,
     framework,
+    usesPort: true,
     label: `npm run dev (${script})`,
     engines,
     command: (port) => `npm run dev${portArgs(framework, port)}`,

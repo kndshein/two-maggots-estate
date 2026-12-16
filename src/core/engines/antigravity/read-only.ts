@@ -5,6 +5,7 @@
 
 import { win32 } from 'node:path';
 import { inputString, toolFile } from '../../../shared/tool-input';
+import { readOnlyRefusal } from '../../dev/serve-guard';
 import type { PermissionDecision } from '../types';
 
 export interface ReadOnlyAsk {
@@ -79,7 +80,7 @@ export function readOnlyAnswer(ask: ReadOnlyAsk, brainDir?: string): PermissionD
   if (kind === 'switch_mode') return deny('Antigravity agents stay in the one mode the app sets');
   if (kind === 'execute' || tool === 'run_command') {
     const command = inputString(input, 'CommandLine', 'command') ?? '';
-    const why = refusedCommand(command);
+    const why = refusedCommand(command) ?? readOnlyRefusal(command);
     return why ? deny(why) : { behavior: 'allow' };
   }
   if (EDIT_KINDS.has(kind as string) || tool === 'write_file' || tool === 'edit_file') {

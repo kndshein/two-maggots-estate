@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { devScriptOf, devSetup } from '../../src/core/dev/dev-config';
 import { matchesPin, pickNode, readPin, satisfies } from '../../src/core/dev/node-versions';
-import { SERVE_REFUSAL, serveRefusal } from '../../src/core/dev/serve-guard';
 import { DEV_SERVER_PROMPT, devServerTool, workerSession } from '../../src/core/dev/worker-tools';
 import type { DevServerService } from '../../src/core/dev/dev-servers';
 import type { DevServerInfo } from '../../src/shared/dev-servers';
@@ -39,7 +38,7 @@ describe('dev setup', () => {
     expect(s.ok && s.command(4001)).toBe('pnpm dev --port 4001');
   });
 
-  it('gives no server, saying why, for no package.json, no dev script, an Electron app or missing modules', () => {
+  it('gives no server, saying why, for no package.json, no dev script or missing modules', () => {
     expect(devSetup(dir, noDev)).toMatchObject({
       ok: false,
       reason: expect.stringMatching(/no package\.json/),
@@ -54,8 +53,9 @@ describe('dev setup', () => {
       ok: false,
       reason: expect.stringMatching(/no "dev" script/),
     });
+    // An Electron app runs as it is, needing no port (ME-159).
     pkg({ scripts: { dev: 'electron-forge start' } });
-    expect(devSetup(dir, noDev)).toMatchObject({ ok: false, reason: expect.stringMatching(/Electron app/) });
+    expect(devSetup(dir, noDev)).toMatchObject({ ok: true, framework: 'other', usesPort: false });
     rmSync(join(dir, 'node_modules'), { recursive: true });
     pkg({ scripts: { dev: 'vite' } }, false);
     expect(devSetup(dir, noDev).ok).toBe(true);
@@ -122,40 +122,6 @@ describe('choosing Node', () => {
   });
 });
 
-describe('the shell guard', () => {
-  it('refuses commands that start a dev server', () => {
-    for (const cmd of [
-      'npm run dev',
-      'cd site && npm run dev -- --port 4322',
-      'pnpm dev',
-      'yarn preview',
-      'npx astro dev',
-      'next start',
-      'npx vite',
-      'vite --port 5000',
-    ])
-      expect(serveRefusal(cmd), cmd).toBe(SERVE_REFUSAL);
-  });
-
-  it('lets builds, tests and other commands run', () => {
-    for (const cmd of [
-      'npm run build',
-      'npx vitest run',
-      'vite build',
-      'npm test',
-      'git status',
-      'npm run devtools',
-    ])
-      expect(serveRefusal(cmd), cmd).toBeNull();
-  });
-
-  it('refuses the room’s own dev script run as written, but not inside an Electron room', () => {
-    expect(serveRefusal('node scripts/serve.mjs', 'node scripts/serve.mjs')).toBe(SERVE_REFUSAL);
-    expect(serveRefusal('npm run dev', 'electron-forge start')).toBeNull();
-    expect(serveRefusal('npx electron-vite dev')).toBeNull();
-  });
-});
-
 describe('a worker’s dev-server tool', () => {
   let dir: string;
   beforeEach(() => (dir = mkdtempSync(join(tmpdir(), 'estate-tool-'))));
@@ -164,50 +130,99 @@ describe('a worker’s dev-server tool', () => {
   const info: DevServerInfo = {
     agentId: 'a',
     agentName: 'Pip',
+    name: 'dev',
     roomId: 'r',
     roomName: 'Garden',
     port: 4322,
     url: 'http://localhost:4322/',
+    dir: 'C:\\wt\\pip',
     status: 'running',
     command: 'npm run dev -- --port 4322',
+    env: [],
     node: '22.12.0',
     startedAt: 0,
   };
 
+  const fake = () => ({
+    start: vi.fn((_a: string, _m: string, spec: { name: string }) =>
+      Promise.resolve(spec.name === 'dev' ? info : { ...info, name: spec.name, port: null, url: null }),
+    ),
+    get: vi.fn((): DevServerInfo | null => null),
+    ofAgent: vi.fn((): DevServerInfo[] => []),
+    stop: vi.fn(() => Promise.resolve()),
+    logs: vi.fn(() => 'line 1\nline 2'),
+  });
+
   it('starts its own server side by side, asks first, and says where it answers', async () => {
-    const devServers = {
-      start: vi.fn(() => Promise.resolve(info)),
-      get: vi.fn((): DevServerInfo | null => null),
-      stop: vi.fn(() => Promise.resolve()),
-      logs: vi.fn(() => 'line 1\nline 2'),
-    };
+    const devServers = fake();
     const tool = devServerTool(devServers as unknown as DevServerService, 'a');
     expect(tool.ask).toBe(true);
     expect(await tool.run({ action: 'start' }, toolCall())).toBe(
-      'Your dev server answers at http://localhost:4322/ (port 4322, Node 22.12.0, "npm run dev -- --port 4322").',
+      'Your "dev" answers at http://localhost:4322/ (port 4322), in C:\\wt\\pip, Node 22.12.0: "npm run dev -- --port 4322".',
     );
-    expect(devServers.start).toHaveBeenCalledWith('a', 'self');
-    expect(await tool.run({ action: 'stop' }, toolCall())).toBe('You have no dev server running.');
+    expect(devServers.start).toHaveBeenCalledWith('a', 'self', { name: 'dev' });
+    expect(await tool.run({ action: 'stop' }, toolCall())).toBe('You have nothing running.');
+    expect(await tool.run({ action: 'stop', name: 'dev' }, toolCall())).toBe('You have no "dev" running.');
     expect(devServers.stop).not.toHaveBeenCalled();
     devServers.get.mockReturnValue({ ...info, status: 'crashed', error: 'It exited with code 1.' });
-    expect(await tool.run({ action: 'status' }, toolCall())).toMatch(
+    expect(await tool.run({ action: 'status', name: 'dev' }, toolCall())).toMatch(
       /is stopped: It exited with code 1\..*\nline 1\nline 2$/s,
     );
   });
 
-  it('adds the prompt line and guard only for a room that gets a server', () => {
+  it('passes a named process’s command, dir, readiness and env references on', async () => {
+    const devServers = fake();
+    const tool = devServerTool(devServers as unknown as DevServerService, 'a');
+    const env = { KEY: { file: '.env', key: 'STRIPE_KEY' } };
+    expect(
+      await tool.run(
+        { action: 'start', name: 'hook', command: 'stripe listen', dir: 'site', output: 'Ready!', env },
+        toolCall(),
+      ),
+    ).toBe('Your "hook" is running in C:\\wt\\pip, Node 22.12.0: "npm run dev -- --port 4322".');
+    expect(devServers.start).toHaveBeenCalledWith('a', 'self', {
+      name: 'hook',
+      command: 'stripe listen',
+      dir: 'site',
+      ready: { output: 'Ready!' },
+      env,
+    });
+    await expect(tool.run({ action: 'start', name: 'x', ready: 'output' }, toolCall())).rejects.toThrow(
+      /needs output/,
+    );
+    await expect(
+      tool.run({ action: 'start', name: 'x', ready: 'now', output: 'y' }, toolCall()),
+    ).rejects.toThrow(/only for ready "output"/);
+  });
+
+  it('lists and stops all of its processes when no name is given, showing env names only', async () => {
+    const devServers = fake();
+    const two = [info, { ...info, name: 'w', port: null, url: null, command: 'tsc --watch', env: ['TOKEN'] }];
+    devServers.ofAgent.mockReturnValue(two);
+    const tool = devServerTool(devServers as unknown as DevServerService, 'a');
+    const status = await tool.run({ action: 'status' }, toolCall());
+    expect(status.split('\n')).toEqual([
+      '"dev" at http://localhost:4322/ is running ("npm run dev -- --port 4322" in C:\\wt\\pip, Node 22.12.0)',
+      '"w" (no port) is running ("tsc --watch" in C:\\wt\\pip, Node 22.12.0, env TOKEN)',
+    ]);
+    expect(await tool.run({ action: 'stop' }, toolCall())).toBe('Stopped "dev", "w".');
+    expect(devServers.stop).toHaveBeenCalledWith('a');
+  });
+
+  it('adds the prompt line and guard for every worker, whether or not its room has a dev script', () => {
     const room = { id: 'r', path: dir, dev: noDev } as Room;
     const agent = { id: 'a', worktreePath: dir, repoWorktrees: [] as Agent['repoWorktrees'] } as Agent;
     const svc = {} as DevServerService;
     const none = workerSession(svc, agent, () => room);
-    expect(none.prompt).toBe('');
+    expect(none.prompt).toBe(DEV_SERVER_PROMPT);
     expect(none.appTools.map((t) => t.name)).toEqual(['dev_server']);
-    expect(none.shellGuard('npm run dev')).toBeNull();
-    writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { dev: 'astro dev' } }));
+    expect(none.shellGuard('npm run dev')).toMatch(
+      /dev_server \{"action":"start","name":"dev","command":"npm run dev"\}/,
+    );
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { dev: 'node serve.mjs' } }));
     const serves = workerSession(svc, agent, () => room);
-    expect(serves.prompt).toBe(DEV_SERVER_PROMPT);
-    expect(serves.shellGuard('npm run dev')).toBe(SERVE_REFUSAL);
-    expect(serves.shellGuard('npx astro dev --port 4400')).toBe(SERVE_REFUSAL);
+    // The room's own dev script, run as written: the default call.
+    expect(serves.shellGuard('node serve.mjs')).toMatch(/dev_server \{"action":"start"\}\./);
     expect(serves.shellGuard('npm run build')).toBeNull();
   });
 });

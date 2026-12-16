@@ -302,7 +302,7 @@ export function parseListeners(out: string): Listener[] {
  * on their result: they're never servers.
  */
 const TEST_RUNNER =
-  /\b(vitest|jest|playwright|cypress|mocha|pytest|karma)\b|\b(npm|pnpm|yarn|bun)\s+(run\s+)?test\b/i;
+  /\b(vitest|jest|playwright|cypress|mocha|pytest|karma)\b|\b(npm|pnpm|yarn|bun)\s+(run\s+)?(test|e2e)\b/i;
 
 /** A command line reduced to letters and digits: shells quote and escape a command differently. */
 const bare = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
