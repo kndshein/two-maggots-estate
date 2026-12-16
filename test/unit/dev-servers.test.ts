@@ -762,6 +762,16 @@ describe('DevServerService', () => {
       expect(rooms[0]!.dev.port).toBeNull();
     });
 
+    it('hides values that overlap as one, so no part of either shows', () => {
+      const both = [
+        ['A', 'SECRET123'],
+        ['B', '123456'],
+      ] as const;
+      expect(hideSecrets('at SECRET123456 end', both)).toBe('at [A] end');
+      expect(hideSecrets('123456SECRET123', both)).toBe('[B]SECRET123'.replace('SECRET123', '[A]'));
+      expect(hideSecrets('aaaa', [['C', 'aa']])).toBe('[C]');
+    });
+
     it('hides a value of several lines line by line, as output comes', () => {
       const key = '-----BEGIN KEY-----\nabc123\n-----END KEY-----';
       expect(hideSecrets('got -----BEGIN KEY-----', [['KEY', key]])).toBe('got [KEY]');
@@ -811,60 +821,32 @@ describe('DevServerService', () => {
       // The room's dev script, when no command is given, is read for it too.
       agents = [agent('c', 'Wren', 'r1', makeWorktree('c', { scripts: { dev: 'next dev --token $TOKEN' } }))];
       await expect(svc.start('c', 'self', { env })).rejects.toThrow(/names TOKEN \(\$TOKEN\)/);
-      // So is a script a command runs by name, and one that script runs.
-      agents.push(
-        agent(
-          'd',
-          'Fern',
-          'r1',
-          makeWorktree('d', { scripts: { serve: 'pnpm inner', inner: 'next start --t %TOKEN%' } }),
-        ),
-      );
-      await expect(svc.start('d', 'self', { name: 's', command: 'npm run serve', env })).rejects.toThrow(
-        /names TOKEN \(%TOKEN%\)/,
-      );
-      // Past flags, through pre and post scripts, and not tripped by a name every object has.
-      agents.push(
-        agent(
-          'e',
-          'Ash',
-          'r1',
-          makeWorktree('e', { scripts: { dev: 'next dev', predev: 'curl -H "A: $TOKEN" x' } }),
-        ),
-      );
-      await expect(svc.start('e', 'self', { name: 's', command: 'npm run -s dev', env })).rejects.toThrow(
-        /names TOKEN \(\$TOKEN\)/,
-      );
-      // However a runner names a script: quoted, as npm:name or pnpm:name, in run-p's list, or by a glob.
-      for (const [id, name, dev] of [
-        ['f', 'Moss', 'concurrently "npm run web" "npm run api"'],
-        ['g', 'Reed', 'concurrently npm:web npm:api'],
-        ['h', 'Sorrel', 'run-p web api'],
-        ['j', 'Yarrow', 'concurrently "pnpm:web" "pnpm:api"'],
-        ['k', 'Vetch', 'npm-run-all --parallel "a*"'],
-        ['l', 'Burnet', 'concurrently "npm:*"'],
+      // So is every script beside it, however it would be run: by name, quoted, npm:/pnpm:/deno:, a
+      // glob, brace or regex selector, an alias (npm t) or a lifecycle (npm i runs prepare), or not at all.
+      for (const [id, name, command, scripts] of [
+        ['d', 'Fern', 'npm run serve', { serve: 'pnpm inner', inner: 'next start --t %TOKEN%' }],
+        ['e', 'Ash', 'npm run -s dev', { dev: 'next dev', predev: 'curl -H "A: $TOKEN" x' }],
+        ['f', 'Moss', 'concurrently "pnpm:web" "deno:api"', { web: 'next dev', api: 'node s.js --k $TOKEN' }],
+        ['g', 'Reed', 'run-p "dev:{api,web}"', { 'dev:web': 'next dev', 'dev:api': 'node s.js --k $TOKEN' }],
+        [
+          'h',
+          'Sorrel',
+          'npm i && npm run "dev server"',
+          { 'dev server': 'next dev', prepare: 'husky --t $TOKEN' },
+        ],
+        ['j', 'Yarrow', `run-p ${'a*'.repeat(30)}b`, { [`${'a'.repeat(60)}`]: 'node s.js --k $TOKEN' }],
+        ['k', 'Vetch', 'npm run dev', { dev: 'next dev', deploy: 'vercel --token $TOKEN' }],
       ] as const) {
-        agents.push(
-          agent(
-            id,
-            name,
-            'r1',
-            makeWorktree(id, { scripts: { dev, web: 'next dev', api: 'node s.js --k $TOKEN' } }),
-          ),
-        );
-        await expect(svc.start(id, 'self', { name: 's', command: 'npm run dev', env })).rejects.toThrow(
-          /names TOKEN \(\$TOKEN\)/,
+        agents.push(agent(id, name, 'r1', makeWorktree(id, { scripts })));
+        await expect(svc.start(id, 'self', { name: 's', command, env })).rejects.toThrow(
+          /Its package.json script ".+" names TOKEN \((\$TOKEN|%TOKEN%)\)/,
         );
       }
-      // Too many scripts to read is refused, not passed unread; without such a value it isn't read at all.
-      const chain = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`s${i}`, `npm run s${i + 1}`]));
-      agents.push(agent('i', 'Teasel', 'r1', makeWorktree('i', { scripts: chain })));
-      await expect(svc.start('i', 'self', { name: 's', command: 'npm run s0', env })).rejects.toThrow(
-        /too many/,
-      );
       expect(runForValue).toHaveBeenCalledTimes(1);
-      await svc.start('i', 'self', { name: 's', command: 'npm run s0', env: { PLAIN: { value: 'v' } } });
-      await svc.start('e', 'self', { name: 't', command: 'yarn constructor', env });
+      // Scripts are read only for a value from a file or a command; one every object has isn't a script.
+      await svc.start('k', 'self', { name: 's', command: 'npm run dev', env: { TOKEN: { value: 'v' } } });
+      agents.push(agent('l', 'Burnet', 'r1', makeWorktree('l', { scripts: { dev: 'next dev' } })));
+      await svc.start('l', 'self', { name: 't', command: 'yarn constructor', env });
       expect(runForValue).toHaveBeenCalledTimes(2);
     });
 
@@ -928,31 +910,53 @@ describe('DevServerService', () => {
 
     it('cuts a line too long to wait for without splitting a value', async () => {
       const secrets = [['KEY', 'abcdef123']] as const;
-      // Cut anywhere, the head never ends with part of a value.
+      // Cut anywhere, what shows now never ends with part of a value, and the rest is all kept.
       for (let at = 0; at < 9; at++) {
         const line = `${'x'.repeat(20 - at)}abcdef123${'y'.repeat(at)}`;
-        const [head, tail] = cutLine(line, secrets);
-        expect(head + tail).toBe(line);
-        expect(hideSecrets(head, secrets)).not.toMatch(/a$|ab$|abc$|abcd$|abcde$|abcdef$|abcdef1$|abcdef12$/);
+        const { head, tail, from } = cutLine(line, secrets);
+        expect(from).toBe(0);
+        expect(line.endsWith(tail)).toBe(true);
+        expect(head).not.toMatch(/a$|ab$|abc$|abcd$|abcde$|abcdef$|abcdef1$|abcdef12$/);
       }
       // A short value inside a long one's beginning doesn't keep the long one from being found whole.
       const both = [
         ['DEBUG', '1'],
         ['TOKEN', 'sk_live_1abcdefgh'],
       ] as const;
-      const [head, tail] = cutLine(`${'x'.repeat(30)}sk_live_1ab`, both);
-      expect(hideSecrets(head, both)).toBe('x'.repeat(25));
-      expect(hideSecrets(`${tail}cdefgh more`, both)).toBe('xxxxx[TOKEN] more');
-      // A value repeated without end still lets the line be cut.
-      const run = '='.repeat(70_000);
-      const [h, t] = cutLine(run, [['SEP', '==']]);
-      expect(h.length).toBeGreaterThan(69_000);
-      expect(h + t).toBe(run);
+      const cut = cutLine(`${'x'.repeat(30)}sk_live_1ab`, both);
+      expect(cut.head).toBe('x'.repeat(25));
+      expect(hideSecrets(`${cut.tail}cdefgh more`, both, cut.from)).toBe('xxxxx[TOKEN] more');
       // One only begun at the end stays in the tail, to be whole with the next piece.
-      expect(cutLine(`${'x'.repeat(20)}abcd`, secrets)).toEqual(['x'.repeat(16), 'xxxxabcd']);
+      expect(cutLine(`${'x'.repeat(20)}abcd`, secrets)).toEqual({
+        head: 'x'.repeat(16),
+        tail: 'xxxxabcd',
+        from: 0,
+      });
+
+      // Values overlapping end to end, cut mid-value and finished in the next piece: no part shows.
+      for (const [value, first, next] of [
+        ['s3cr3ts3cr3t', `${'s3cr3t'.repeat(11_000)}s3c`, 'r3t\nend\n'],
+        ['aa', 'a'.repeat(70_000), 'ab\nend\n'],
+        ['==', '='.repeat(70_001), '=b\nend\n'],
+        // A colour code the next piece finishes, inside a value at the cut.
+        ['abcdef', `${'x'.repeat(70_000)}abc\x1b[3`, '1mdef\nend\n'],
+        ['aa', `${'a'.repeat(70_000)}\x1b[`, '0ma\nend\n'],
+        // A code that never ends is cut like text, not held whole.
+        ['zz', `\x1b[${'1'.repeat(70_000)}`, '1\nend\n'],
+      ] as const) {
+        svc = build();
+        await svc.start('a', 'self', { name: 'p', command: 'x', env: { V: { value } } });
+        const child = m.children.get(m.spawned.at(-1)!.pid)!;
+        child.stdout.emit('data', first);
+        child.stdout.emit('data', next);
+        const logs = svc.logs('a', 'p');
+        expect(logs).toMatch(/end$/);
+        expect(logs.replace(/end$/, '').replace(/\[V\]/g, '')).not.toMatch(new RegExp(`[${value}]`));
+      }
+      svc = build();
 
       await svc.start('a', 'self', { name: 'p', command: 'x', env: { KEY: { value: 'abcdef123' } } });
-      const child = m.children.get(m.spawned[0]!.pid)!;
+      const child = m.children.get(m.spawned.at(-1)!.pid)!;
       child.stdout.emit('data', `${'x'.repeat(64 * 1024 - 2)}abcd`);
       child.stdout.emit('data', 'ef123 end\n');
       const logs = svc.logs('a', 'p');

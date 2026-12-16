@@ -7,7 +7,6 @@
 
 import path from 'node:path';
 import type { UpdateState, UpdateStatus } from '../shared/ipc';
-import { escapeRegExp } from '../shared/regexp';
 
 /** How often the app checks on its own. */
 export const UPDATE_CHECK_MS = 10 * 60_000;
@@ -27,7 +26,7 @@ export interface Release {
  * byte-order mark.
  */
 export function newestRelease(text: string, appName: string): Release | undefined {
-  const full = new RegExp(`^${escapeRegExp(appName)}-(.+)-full\\.nupkg$`);
+  const full = new RegExp(`^${appName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-(.+)-full\\.nupkg$`);
   let newest: Release | undefined;
   for (const line of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
     const [, file, size] = line.trim().split(/\s+/);

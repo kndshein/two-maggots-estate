@@ -12,7 +12,6 @@ import { connect } from 'node:net';
 import { delimiter, isAbsolute, relative, resolve } from 'node:path';
 import type { DevServerRepo } from '../db';
 import type { Agent, Room, RoomDevConfig } from '../../shared/models';
-import { escapeRegExp } from '../../shared/regexp';
 import {
   DEV_SCRIPT_NAME,
   type DevServerInfo,
@@ -168,6 +167,8 @@ interface Plan {
 }
 
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
+/** A colour code begun at the end, which the next piece finishes; one longer is no colour code. */
+const ANSI_BEGUN = new RegExp(`${String.fromCharCode(27)}(\\[[0-9;?]{0,24}[ -/]{0,4})?$`);
 
 const keyOf = (agentId: string, name: string) => `${agentId}\u0000${name}`;
 
@@ -220,64 +221,50 @@ async function defaultProbe(port: number): Promise<boolean> {
  * or a command reaches the process through its environment only: a command
  * naming it (%NAME%, $NAME) would have the shell put the value on a command
  * line, which any process list shows, and a crash leaves it there with no
- * value in memory to hide it by.
+ * value in memory to hide it by. `commands` is read only when a value comes
+ * from a file or a command.
  */
-/** `commands` is read only when a value comes from a file or a command. */
-function checkSpec(spec: ProcessSpec, commands: () => string[]): void {
+function checkSpec(spec: ProcessSpec, commands: () => Array<readonly [string | null, string]>): void {
   const wait = spec.waitSeconds;
   if (wait !== undefined && !(Number.isInteger(wait) && wait >= 1 && wait <= LONGEST_WAIT_S))
     throw new Error(`The wait for it to be ready is 1 to ${LONGEST_WAIT_S} seconds.`);
   const stripped = new Set<string>(STRIPPED_ENV_KEYS);
-  let text: string | undefined;
+  let run: Array<readonly [string | null, string]> | undefined;
   for (const [name, ref] of Object.entries(spec.env ?? {})) {
     if (!ENV_NAME.test(name)) throw new Error(`"${name}" can't be the name of an environment variable.`);
     if (stripped.has(name.toUpperCase()))
       throw new Error(`The app never sets ${name}: agents' work runs on the person's login, not an API key.`);
     if ('value' in ref) continue;
     // cmd's %N%, %N:~0,4%, !N! and !N:a=b!; sh's $N and ${N}; PowerShell's $env:N and ${env:N}.
-    const named = new RegExp(
+    const naming = new RegExp(
       `%${name}(:[^%]*)?%|!${name}(:[^!]*)?!|\\$\\{?(env:)?${name}(?![A-Za-z0-9_])`,
       'i',
-    ).exec((text ??= commands().join('\n')));
-    if (named)
-      throw new Error(
-        `The command it runs names ${name} (${named[0]}), so the shell would put its value on the command line, where any process list shows it. Leave it out: the program reads ${name} from its environment.`,
-      );
+    );
+    for (const [where, text] of (run ??= commands())) {
+      const named = naming.exec(text);
+      if (named)
+        throw new Error(
+          where === null
+            ? `The command it runs names ${name} (${named[0]}), so the shell would put its value on the command line, where any process list shows it. Leave it out: the program reads ${name} from its environment.`
+            : `Its package.json script "${where}" names ${name} (${named[0]}), and every script there is checked, run or not, since the shell would put the value on a command line, where any process list shows it. Leave ${name} out of the script, or give the variable another name.`,
+        );
+    }
   }
 }
 
 /**
- * The command, and every package.json script it may run, with their pre and
- * post scripts, and theirs in turn. Runners name scripts in many ways (npm run
- * "dev", concurrently "npm:api", run-p api web), so any word that is a
- * script's name counts: a word that isn't one costs nothing, and one that only
- * looks like a run can at worst refuse a start, never let a value through.
- * Neither a workspace package's scripts (pnpm --filter web dev) nor files a
- * script calls (a .sh) are read.
+ * The command (null), and every script in the package.json in its folder, by
+ * name. Runners name the scripts they run in too many ways to follow (npm run
+ * "dev", npm:api, run-p "dev:{api,web}", pnpm's /regex/, npm i running
+ * prepare, npm t), so each is read: one naming a value but never run only
+ * refuses a start. A workspace package's scripts and files a script calls
+ * aren't read.
  */
-function commandsRun(command: string, cwd: string): string[] {
-  const scripts = scriptsOf(cwd);
-  const names = Object.keys(scripts).filter((n) => typeof scripts[n] === 'string');
-  // A glob (run-p dev:*, "npm:dev:*") is matched loosely: too wide only refuses a start.
-  const named = (word: string) =>
-    word.includes('*')
-      ? names.filter((n) => new RegExp(`^${word.split('*').map(escapeRegExp).join('.*')}$`).test(n))
-      : names.filter((n) => n === word);
-  const out = [command];
-  const seen = new Set<string>();
-  for (let i = 0; i < out.length; i++)
-    for (const token of out[i]!.match(/[\w:.@/*-]+/g) ?? []) {
-      const word = token.replace(/^(?:npm|pnpm|yarn|bun|node):/, '');
-      for (const name of [`pre${word}`, word, `post${word}`].flatMap(named))
-        if (!seen.has(name)) {
-          seen.add(name);
-          // Past this many, refuse rather than pass what was never read.
-          if (seen.size > 50)
-            throw new Error('It runs too many package.json scripts to check them all for env values.');
-          out.push(scripts[name]!);
-        }
-    }
-  return out;
+function commandsRun(command: string, cwd: string): Array<readonly [string | null, string]> {
+  const scripts = Object.entries(scriptsOf(cwd)).filter(
+    (e): e is [string, string] => typeof e[1] === 'string',
+  );
+  return [[null, command], ...scripts];
 }
 
 /** PATH with the chosen Node's folder first; Windows spells the key any way. */
@@ -304,18 +291,35 @@ function lineMatcher(pattern: string): (line: string) => boolean {
 }
 
 /**
- * Each value replaced by its name in brackets; the longest first, so one inside another goes too.
- * A value of several lines (a key from a .env file, say) is also hidden line by line, since
- * output is hidden a line at a time.
+ * Each value replaced by its name in brackets; values that overlap go as one.
+ * A value of several lines (a key from a .env file, say) is also hidden line
+ * by line, since output is hidden a line at a time. What is before `from` was
+ * shown already (see cutLine): a value begun there is hidden through its end
+ * with no name again.
  */
-export function hideSecrets(text: string, secrets: ReadonlyArray<readonly [string, string]>): string {
+export function hideSecrets(
+  text: string,
+  secrets: ReadonlyArray<readonly [string, string]>,
+  from = 0,
+): string {
+  return shown(text, secretSpans(text, secrets), from, text.length);
+}
+
+/** `text` from `from` to `to`, spans hidden; `to` never falls inside a span. */
+function shown(
+  text: string,
+  spans: ReadonlyArray<{ start: number; end: number; name: string }>,
+  from: number,
+  to: number,
+): string {
   let out = '';
-  let from = 0;
-  for (const span of secretSpans(text, secrets)) {
-    out += `${text.slice(from, span.start)}[${span.name}]`;
-    from = span.end;
+  let at = from;
+  for (const span of spans) {
+    if (span.end <= at || span.start >= to) continue;
+    if (span.start >= at) out += `${text.slice(at, span.start)}[${span.name}]`;
+    at = span.end;
   }
-  return out + text.slice(from);
+  return out + text.slice(at, Math.max(at, to));
 }
 
 /** Each value, and each line of one of several lines: what hideSecrets looks for. */
@@ -328,48 +332,62 @@ function hiddenParts(secrets: ReadonlyArray<readonly [string, string]>): Array<r
   ]);
 }
 
-/** Where hideSecrets puts a name: the longest values first, none overlapping another, in order. */
+/**
+ * Where hideSecrets puts a name, in order. Every place a value occurs counts,
+ * and places that overlap become one, named for the one starting first (the
+ * longest of those), so no part of either shows.
+ */
 function secretSpans(
   text: string,
   secrets: ReadonlyArray<readonly [string, string]>,
 ): Array<{ start: number; end: number; name: string }> {
-  const spans: Array<{ start: number; end: number; name: string }> = [];
-  const parts = hiddenParts(secrets).filter(([, value]) => value);
-  if (!parts.length) return spans;
-  const taken = new Uint8Array(text.length);
-  for (const [name, value] of parts.sort((a, b) => b[1].length - a[1].length)) {
-    for (let at = text.indexOf(value); at !== -1;) {
-      const end = at + value.length;
-      if (taken.subarray(at, end).includes(1)) {
-        at = text.indexOf(value, at + 1);
-        continue;
-      }
-      taken.fill(1, at, end);
-      spans.push({ start: at, end, name });
-      at = text.indexOf(value, end);
-    }
+  const found: Array<{ start: number; end: number; name: string }> = [];
+  for (const [name, value] of hiddenParts(secrets))
+    if (value)
+      for (let at = text.indexOf(value); at !== -1; at = text.indexOf(value, at + 1))
+        found.push({ start: at, end: at + value.length, name });
+  found.sort((a, b) => a.start - b.start || b.end - a.end);
+  const spans: typeof found = [];
+  for (const span of found) {
+    const last = spans.at(-1);
+    if (last && span.start < last.end) last.end = Math.max(last.end, span.end);
+    else spans.push({ ...span });
   }
-  return spans.sort((a, b) => a.start - b.start);
+  return spans;
 }
 
 /**
- * A line too long to wait for its end, cut where no value is split. The tail
- * kept for the next piece is at least a character shorter than the longest
- * value, so one only begun is whole there later; a value hidden across the
- * cut moves it back to that value's start. Both stay as they came: hiding
- * first would hide a short value inside a long one's beginning, so the long
- * one would never be found whole.
+ * A line too long to wait for its end: what to show of it now, and what to
+ * keep for the next piece. The tail is at least as long as the longest value
+ * but one character, so a value only begun is whole there later; a value
+ * crossing the cut moves it back to that value's start. Values overlapping
+ * from what was shown already past the cut (one repeated end to end) leave no
+ * place to cut between them: they go hidden through their end, and the tail
+ * is still the last characters, with `from` saying how many of them went, so
+ * one finishing in the next piece is found whole there. Lines hold no line
+ * break, so only one-line values count. `from` is what of the line was shown.
  */
 export function cutLine(
   line: string,
   secrets: ReadonlyArray<readonly [string, string]>,
-): [head: string, tail: string] {
-  const carry = Math.max(0, ...hiddenParts(secrets).map(([, value]) => value.length - 1));
-  let cut = line.length - carry;
-  // Spans never overlap, so one move is enough.
-  const across = secretSpans(line, secrets).find((s) => s.start < cut && cut < s.end);
-  if (across) cut = across.start;
-  return cut > 0 ? [line.slice(0, cut), line.slice(cut)] : ['', line];
+  from = 0,
+): { head: string; tail: string; from: number } {
+  const carry = Math.max(
+    0,
+    ...hiddenParts(secrets)
+      .filter(([, value]) => !/[\r\n]/.test(value))
+      .map(([, value]) => value.length - 1),
+  );
+  const cut = line.length - carry;
+  if (cut <= from) return { head: '', tail: line, from };
+  const spans = secretSpans(line, secrets);
+  // Spans never overlap, so one crosses the cut at most.
+  const across = spans.find((s) => s.start < cut && cut < s.end);
+  if (!across || across.start > from) {
+    const at = across ? across.start : cut;
+    return { head: shown(line, spans, from, at), tail: line.slice(at), from: 0 };
+  }
+  return { head: shown(line, spans, from, across.end), tail: line.slice(cut), from: across.end - cut };
 }
 
 export class DevServerService {
@@ -664,12 +682,13 @@ export class DevServerService {
       commandLine,
     });
     const matches = typeof readyWhen === 'object' ? lineMatcher(readyWhen.output) : null;
-    // Whole lines only, so a value split across two chunks is still found and hidden.
+    // Whole lines only, so a value split across two chunks is still found and hidden. Colour codes
+    // go before the split, so `from` (what of `partial` was shown) counts the same text.
     const reader = () => {
       let partial = '';
+      let from = 0;
       const keep = (lines: string[]) => {
-        for (const raw of lines) {
-          const line = hideSecrets(raw.replace(ANSI, ''), secrets);
+        for (const line of lines) {
           if (!line.trim()) continue;
           server.output.push(line);
           if (matches && !server.matched && matches(line)) server.matched = true;
@@ -678,18 +697,25 @@ export class DevServerService {
       };
       return {
         data: (chunk: Buffer | string) => {
-          const lines = (partial + String(chunk)).split(/\r\n|\r|\n/);
+          const lines = (partial + String(chunk)).replace(ANSI, '').split(/\r\n|\r|\n/);
           partial = lines.pop() ?? '';
+          const out = lines.map((line, i) => hideSecrets(line, secrets, i === 0 ? from : 0));
+          if (lines.length) from = 0;
           if (partial.length > LONGEST_LINE) {
-            const [head, tail] = cutLine(partial, secrets);
-            lines.push(head);
-            partial = tail;
+            // A colour code the next piece finishes isn't text yet: cut what's before it, so the
+            // tail keeps enough real characters to find a value whole.
+            const open = ANSI_BEGUN.exec(partial)?.[0] ?? '';
+            const cut = cutLine(partial.slice(0, partial.length - open.length), secrets, from);
+            out.push(cut.head);
+            partial = cut.tail + open;
+            from = cut.from;
           }
-          keep(lines);
+          keep(out);
         },
         end: () => {
-          keep([partial]);
+          keep([hideSecrets(partial, secrets, from)]);
           partial = '';
+          from = 0;
         },
       };
     };
