@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.27.0 — Agents run their servers through the app, test runs aren't stopped mid-command, and the window stays light
+
+- **Every server goes through the app.** Agents now run anything that keeps running (dev servers, watchers, webhook listeners, static servers, Electron dev builds) through the app's dev server hosting, never in their shell. So none outlives a task or holds one open, and the app can see and stop all of them.
+  - Besides the room's dev script, an agent can run named processes, each with its own command and worktree, ready when it answers on its port, when a line of its output matches, or at once. One that builds first can wait up to 30 minutes to be ready. Only the dev script takes the room's port; the others get the next free one.
+  - The room card in the sidebar shows a row per process: the dev script by its port, the others by name. Logs, Open, Stop and Switch, the Majordomo's list and stop, restarts around a branch switch, giving up a worktree and cleanup after a crash all handle each one. A process with nothing to open, like a watcher, is no longer dimmed as if it had stopped.
+  - A value can come from a .env file or a command's output. It's kept only in memory, and output shows `[NAME]` in its place. A start is refused if its command, or any script in the package.json beside it, names such a value, since the shell would put it on a command line where any process list shows it.
+  - A Claude worker's shell refuses these commands and names the call to make instead. The Majordomo's refuses them too, and tells it to ask a worker. Quoted text, like a PR body that mentions `npm run dev`, no longer trips it.
+  - When a worker's turn ends with only servers left running, its task ends then, not at the next periodic check.
+- **Test runs aren't stopped mid-command.** On Windows, a program run through Git Bash looked left behind while the agent's command still waited on it, so a run like `npx playwright test` was stopped when another agent's task ended. The app now reads Git Bash's own process list for the real parent, so it's left running, and a server started through Git Bash is found under its agent.
+- **The window stays light.** With agents working and a long chat open, the window used most of a CPU core and climbed past 2 GB. It now stays around 2% and under 100 MB.
+  - Working pills, room tiles and the Majordomo's button are solid green, with no animated ring.
+  - While an agent writes, three dots light in turn below the chat, then the reply appears whole, not word by word. All tool lines are dimmed, not just finished ones.
+  - A chat draws its newest 100 to 150 messages, with **Show earlier messages** for the rest. Scrolled up, what you're reading stays put as new messages arrive, with **Jump to latest** to go back.
+  - The status bar's **Recheck** arrow spins again while it checks.
+
 ## 0.26.0 — Every question the Majordomo asks goes to Needs you
 
 - **Every question goes to Needs you.** The Majordomo sometimes asked a question only in its chat reply, so it never reached **Needs you**. Now it asks each one on a decision card: with the room it's about, or with no room for a question like which issue or which Harvest project. Questions that wait for an answer mid-work are asked as before.
