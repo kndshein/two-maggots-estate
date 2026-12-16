@@ -29,6 +29,7 @@ import { Icon } from '../icons';
 import { ChatHeader } from './ChatHeader';
 import { nameClass } from './names';
 import {
+  firstDrawn,
   follow,
   FOLLOWING,
   type FollowEvent,
@@ -347,13 +348,13 @@ export function ChatView({ agent }: { agent: Agent }) {
   }, []);
   const fromAt = view.from === null ? -1 : messages.findIndex((m) => m.id === view.from);
   const drawnFrom = fromAt === -1 ? newestShown(messages.length) : fromAt;
-  // A message picked on a room's page among the earlier ones: drawn from it in this render, so the
-  // jump below finds it, which then stops following there.
+  const loaded = useChat((s) => Boolean(s.loaded[agent.id]));
+  // A message picked on a room's page among the earlier ones: drawn from it in the render the jump
+  // below runs after, so it finds it, then stops following there.
   const focusAt = focus ? messages.findIndex((m) => m.id === focus) : -1;
-  const start = focusAt !== -1 && focusAt < drawnFrom ? focusAt : drawnFrom;
+  const start = firstDrawn(drawnFrom, focusAt, loaded && tab === 'chat');
   const shown = useMemo(() => (start ? messages.slice(start) : messages), [messages, start]);
   const rows = useTranscriptMeta(shown, replied);
-  const loaded = useChat((s) => Boolean(s.loaded[agent.id]));
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const busy = BUSY_STATUSES.includes(agent.status);

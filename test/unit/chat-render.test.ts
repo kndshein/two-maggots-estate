@@ -7,6 +7,7 @@ import { DecisionThread } from '../../src/renderer/needs-you/DecisionThread';
 import type { ChatMessage, MessageBody } from '../../src/shared/models';
 import { COLLAPSE_AT, isLong, Report, summaryLine } from '../../src/renderer/chat/report';
 import {
+  firstDrawn,
   follow,
   FOLLOWING,
   newestShown,
@@ -289,5 +290,14 @@ describe('following the newest messages', () => {
     expect(after({ type: 'up', first: 'm100' })).toEqual({ following: false, from: 'm100' });
     expect(after({ type: 'up', first: 'm100' }, { type: 'up', first: 'm150' }).from).toBe('m100');
     expect(after({ type: 'up', first: 'm100' }, { type: 'bottom' })).toEqual(FOLLOWING);
+  });
+
+  // The jump waits on the history (its load can fail and never come) and on the chat showing: drawn
+  // from the picked message meanwhile, every new one would add a row and none be let go.
+  it('draws from a picked message only once it can jump to it', () => {
+    const drawn = (total: number, canJump: boolean) => total - firstDrawn(newestShown(total), 0, canJump);
+    expect(drawn(200, true)).toBe(200);
+    for (const total of [200, 2_000, 20_000]) expect(drawn(total, false)).toBeLessThan(SHOWN_PAGE * 1.5);
+    expect(firstDrawn(newestShown(200), 180, true)).toBe(newestShown(200));
   });
 });

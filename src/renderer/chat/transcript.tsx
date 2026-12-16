@@ -59,6 +59,16 @@ export function follow(s: Follow, e: FollowEvent): Follow {
   }
 }
 
+/**
+ * The first message drawn: `drawnFrom`, or the message picked on a room's page (`focusAt`) when it's
+ * earlier, so the jump to it finds it. `canJump`: the jump can run now (the history is loaded and
+ * the chat is showing). Only then: the jump hands it to `from` and clears the focus, and drawn from it
+ * before (the load failed, say), each new message would add a row with none let go.
+ */
+export function firstDrawn(drawnFrom: number, focusAt: number, canJump: boolean): number {
+  return canJump && focusAt !== -1 && focusAt < drawnFrom ? focusAt : drawnFrom;
+}
+
 const DAY_LABEL: Intl.DateTimeFormatOptions = { weekday: 'short', day: 'numeric', month: 'short' };
 const DAY_YEAR_LABEL: Intl.DateTimeFormatOptions = { ...DAY_LABEL, year: 'numeric' };
 
