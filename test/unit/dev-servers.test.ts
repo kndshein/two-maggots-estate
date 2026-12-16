@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  cutLine,
   DevServerService,
   hideSecrets,
   type DevServerDeps,
@@ -766,6 +767,207 @@ describe('DevServerService', () => {
       expect(hideSecrets('got -----BEGIN KEY-----', [['KEY', key]])).toBe('got [KEY]');
       expect(hideSecrets('abc123', [['KEY', key]])).toBe('[KEY]');
       expect(hideSecrets(`all of it: ${key}`, [['KEY', key]])).toBe('all of it: [KEY]');
+    });
+
+    it('reads no env reference again for one already running as asked', async () => {
+      const runForValue = vi.fn(() => Promise.resolve('tok-from-cmd\n'));
+      svc = build({ runForValue });
+      const spec = { name: 'hook', command: 'listen', env: { TOKEN: { command: 'vault read x' } } };
+      await svc.start('a', 'self', spec);
+      await svc.start('a', 'self', spec);
+      expect(runForValue).toHaveBeenCalledTimes(1);
+      expect(m.spawned).toHaveLength(1);
+      // Asked for another way, it starts again, reading them again.
+      await svc.start('a', 'self', { ...spec, command: 'listen --v' });
+      expect(runForValue).toHaveBeenCalledTimes(2);
+      expect(m.spawned).toHaveLength(2);
+    });
+
+    it('refuses a command naming a value from a file or a command, before reading or running anything', async () => {
+      const runForValue = vi.fn(() => Promise.resolve('tok'));
+      svc = build({ runForValue });
+      const env = { TOKEN: { command: 'vault read x' } };
+      for (const command of [
+        'use %TOKEN%',
+        'use %token%',
+        'use $TOKEN',
+        'use ${TOKEN}',
+        'use $env:TOKEN',
+        'use !TOKEN!',
+        'use %TOKEN:~0,4%',
+        'use !TOKEN:a=b!',
+        'use ${env:TOKEN}',
+      ])
+        await expect(svc.start('a', 'self', { name: 'p', command, env })).rejects.toThrow(
+          /The command it runs names TOKEN \(.+\), so the shell would put its value on the command line/,
+        );
+      expect(runForValue).not.toHaveBeenCalled();
+      expect(m.spawned).toHaveLength(0);
+      // Another name that starts the same, or a { value } (shown in the chat anyway), is fine.
+      await svc.start('a', 'self', { name: 'p', command: 'use $TOKENS', env });
+      await svc.start('a', 'self', { name: 'q', command: 'use %PLAIN%', env: { PLAIN: { value: 'v' } } });
+      expect(m.spawned).toHaveLength(2);
+      expect(runForValue).toHaveBeenCalledTimes(1);
+      // The room's dev script, when no command is given, is read for it too.
+      agents = [agent('c', 'Wren', 'r1', makeWorktree('c', { scripts: { dev: 'next dev --token $TOKEN' } }))];
+      await expect(svc.start('c', 'self', { env })).rejects.toThrow(/names TOKEN \(\$TOKEN\)/);
+      // So is a script a command runs by name, and one that script runs.
+      agents.push(
+        agent(
+          'd',
+          'Fern',
+          'r1',
+          makeWorktree('d', { scripts: { serve: 'pnpm inner', inner: 'next start --t %TOKEN%' } }),
+        ),
+      );
+      await expect(svc.start('d', 'self', { name: 's', command: 'npm run serve', env })).rejects.toThrow(
+        /names TOKEN \(%TOKEN%\)/,
+      );
+      // Past flags, through pre and post scripts, and not tripped by a name every object has.
+      agents.push(
+        agent(
+          'e',
+          'Ash',
+          'r1',
+          makeWorktree('e', { scripts: { dev: 'next dev', predev: 'curl -H "A: $TOKEN" x' } }),
+        ),
+      );
+      await expect(svc.start('e', 'self', { name: 's', command: 'npm run -s dev', env })).rejects.toThrow(
+        /names TOKEN \(\$TOKEN\)/,
+      );
+      // However a runner names a script: quoted, as npm:name or pnpm:name, in run-p's list, or by a glob.
+      for (const [id, name, dev] of [
+        ['f', 'Moss', 'concurrently "npm run web" "npm run api"'],
+        ['g', 'Reed', 'concurrently npm:web npm:api'],
+        ['h', 'Sorrel', 'run-p web api'],
+        ['j', 'Yarrow', 'concurrently "pnpm:web" "pnpm:api"'],
+        ['k', 'Vetch', 'npm-run-all --parallel "a*"'],
+        ['l', 'Burnet', 'concurrently "npm:*"'],
+      ] as const) {
+        agents.push(
+          agent(
+            id,
+            name,
+            'r1',
+            makeWorktree(id, { scripts: { dev, web: 'next dev', api: 'node s.js --k $TOKEN' } }),
+          ),
+        );
+        await expect(svc.start(id, 'self', { name: 's', command: 'npm run dev', env })).rejects.toThrow(
+          /names TOKEN \(\$TOKEN\)/,
+        );
+      }
+      // Too many scripts to read is refused, not passed unread; without such a value it isn't read at all.
+      const chain = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`s${i}`, `npm run s${i + 1}`]));
+      agents.push(agent('i', 'Teasel', 'r1', makeWorktree('i', { scripts: chain })));
+      await expect(svc.start('i', 'self', { name: 's', command: 'npm run s0', env })).rejects.toThrow(
+        /too many/,
+      );
+      expect(runForValue).toHaveBeenCalledTimes(1);
+      await svc.start('i', 'self', { name: 's', command: 'npm run s0', env: { PLAIN: { value: 'v' } } });
+      await svc.start('e', 'self', { name: 't', command: 'yarn constructor', env });
+      expect(runForValue).toHaveBeenCalledTimes(2);
+    });
+
+    it('waits as long as asked for one to be ready, within bounds', async () => {
+      svc = build({ readyTimeoutMs: 10 });
+      const start = svc.start('a', 'self', {
+        name: 'site',
+        command: 'next build && next start -p {port}',
+        ready: { output: 'Ready in' },
+        waitSeconds: 1,
+      });
+      await vi.waitFor(() => expect(m.spawned).toHaveLength(1));
+      await new Promise((r) => setTimeout(r, 100));
+      m.children.get(m.spawned[0]!.pid)!.stdout.emit('data', 'Ready in 2.1s\n');
+      expect((await start).status).toBe('running');
+      // Asked again without the wait once it's up, it keeps running: the wait only counts at a start.
+      await svc.start('a', 'self', {
+        name: 'site',
+        command: 'next build && next start -p {port}',
+        ready: { output: 'Ready in' },
+      });
+      expect(m.spawned).toHaveLength(1);
+      for (const waitSeconds of [0, 0.5, 1801])
+        await expect(svc.start('a', 'self', { name: 'x', command: 'y', waitSeconds })).rejects.toThrow(
+          /1 to 1800 seconds/,
+        );
+    });
+
+    it('runs two processes for one agent: an upstream on its own port, and a build then start on one it is given', async () => {
+      const env = {
+        API_URL: { value: 'http://localhost:3941' },
+        NODE_OPTIONS: { value: '--import=./tests/local/preload.mjs' },
+      };
+      // Its port is its own (3941), so it's ready by its output, not a port the app gives.
+      const upstream = svc.start('a', 'self', {
+        name: 'upstream',
+        command: 'node tests/local/upstream.mjs',
+        ready: { output: 'listening on 3941' },
+        env,
+      });
+      await vi.waitFor(() => expect(m.spawned).toHaveLength(1));
+      m.children.get(m.spawned[0]!.pid)!.stdout.emit('data', 'upstream listening on 3941\n');
+      expect(await upstream).toMatchObject({ port: null, status: 'running' });
+      const site = await svc.start('a', 'self', {
+        name: 'site',
+        command: 'npx next build && npx next start -p {port}',
+        waitSeconds: 600,
+        env,
+      });
+      expect(site.status).toBe('running');
+      expect(svc.ofAgent('a').map((s) => [s.name, s.status])).toEqual([
+        ['upstream', 'running'],
+        ['site', 'running'],
+      ]);
+      expect(m.spawned[1]!.command).toBe(`npx next build && npx next start -p ${site.port}`);
+      expect(m.spawned[1]!.env).toMatchObject({
+        NODE_OPTIONS: '--import=./tests/local/preload.mjs',
+        PORT: String(site.port),
+      });
+    });
+
+    it('cuts a line too long to wait for without splitting a value', async () => {
+      const secrets = [['KEY', 'abcdef123']] as const;
+      // Cut anywhere, the head never ends with part of a value.
+      for (let at = 0; at < 9; at++) {
+        const line = `${'x'.repeat(20 - at)}abcdef123${'y'.repeat(at)}`;
+        const [head, tail] = cutLine(line, secrets);
+        expect(head + tail).toBe(line);
+        expect(hideSecrets(head, secrets)).not.toMatch(/a$|ab$|abc$|abcd$|abcde$|abcdef$|abcdef1$|abcdef12$/);
+      }
+      // A short value inside a long one's beginning doesn't keep the long one from being found whole.
+      const both = [
+        ['DEBUG', '1'],
+        ['TOKEN', 'sk_live_1abcdefgh'],
+      ] as const;
+      const [head, tail] = cutLine(`${'x'.repeat(30)}sk_live_1ab`, both);
+      expect(hideSecrets(head, both)).toBe('x'.repeat(25));
+      expect(hideSecrets(`${tail}cdefgh more`, both)).toBe('xxxxx[TOKEN] more');
+      // A value repeated without end still lets the line be cut.
+      const run = '='.repeat(70_000);
+      const [h, t] = cutLine(run, [['SEP', '==']]);
+      expect(h.length).toBeGreaterThan(69_000);
+      expect(h + t).toBe(run);
+      // One only begun at the end stays in the tail, to be whole with the next piece.
+      expect(cutLine(`${'x'.repeat(20)}abcd`, secrets)).toEqual(['x'.repeat(16), 'xxxxabcd']);
+
+      await svc.start('a', 'self', { name: 'p', command: 'x', env: { KEY: { value: 'abcdef123' } } });
+      const child = m.children.get(m.spawned[0]!.pid)!;
+      child.stdout.emit('data', `${'x'.repeat(64 * 1024 - 2)}abcd`);
+      child.stdout.emit('data', 'ef123 end\n');
+      const logs = svc.logs('a', 'p');
+      expect(logs).not.toMatch(/abc|ef123/);
+      expect(logs.replace('\n', '')).toBe(`${'x'.repeat(64 * 1024 - 2)}[KEY] end`);
+    });
+
+    it('hides a value it holds where a leftover process holding the port is named', async () => {
+      await svc.start('a', 'self', { name: 'p', command: 'x', env: { KEY: { value: 'abcdef123' } } });
+      rooms = [room('r1', { port: 5173 }), rooms[1]!];
+      m.others = [proc(77, 3, `node ${agents[1]!.worktreePath}\\server.js --key abcdef123`)];
+      m.listening.set(5173, 77);
+      await svc.start('a', 'switch');
+      expect(reports.map(([, text]) => text).join('\n')).toMatch(/--key \[KEY\]/);
+      expect(JSON.stringify(reports)).not.toContain('abcdef123');
     });
 
     it('after a crash, names a process by its name', async () => {

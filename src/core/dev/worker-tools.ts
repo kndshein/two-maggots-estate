@@ -7,7 +7,13 @@ import type { Agent, Room } from '../../shared/models';
 import { DEV_SCRIPT_NAME, type DevServerInfo } from '../../shared/dev-servers';
 import type { AppTool } from '../engines/types';
 import { devScriptOf } from './dev-config';
-import type { DevServerService, EnvRef, ProcessSpec, ReadyWhen } from './dev-servers';
+import {
+  LONGEST_WAIT_S,
+  type DevServerService,
+  type EnvRef,
+  type ProcessSpec,
+  type ReadyWhen,
+} from './dev-servers';
 import { workerRefusal } from './serve-guard';
 
 export const DEV_SERVER_PROMPT =
@@ -35,8 +41,8 @@ export function devServerTool(devServers: DevServerService, agentId: string): Ap
       'Your long-running processes, run where the app sees and stops them: dev servers, watchers, webhook listeners, Electron dev builds. Each has a name; without one it\'s "dev", the room\'s dev script.',
       "action start: starts it (or keeps the one you have running the same way) and waits until it's ready, then gives its URL if it has a port. Another agent's server may hold the room's port, so yours may get the next free one: use the URL it gives.",
       'command: what to run instead of the dev script; put {port} where its port goes (like --port {port}) to get a free one. It runs in the system shell (cmd.exe on Windows, not Git Bash): quote with double quotes, and pass variables with env, not VAR=value or $VAR. dir: one of your worktrees (or a folder in one) to run it in; default your own.',
-      "ready: port (something answers on its port; the default when it has one), output (a line of its output matches the output pattern), or now (once it's running; the default without a port).",
-      'env: environment variables, each { value }, { file, key } (from a .env file, relative to dir) or { command } (its trimmed output). A value read from a file or a command is never stored or shown: it reads [NAME] in output, and is read again each time it starts. A { value } is written in this call, so it is in your chat: use it only for what is not secret.',
+      "ready: port (something answers on its port; the default when it has one), output (a line of its output matches the output pattern), or now (once it's running; the default without a port). wait: seconds it gets to be ready by port or output (default 90, up to 1800): give more to a command that builds first, like a production build before it starts. It counts at a start only: one already running or starting keeps its own.",
+      'env: environment variables, each { value }, { file, key } (from a .env file, relative to dir) or { command } (its trimmed output). A value read from a file or a command is never stored or shown: it reads [NAME] in output, and is read again each time it starts (not when it is already running as asked). The command must not name one (%NAME% or $NAME), nor a package.json script it runs: the program reads it from its environment. The scripts of a workspace package and files a script calls are not checked, so keep it out of those too. A { value } is written in this call, so it is in your chat: use it only for what is not secret.',
       'action stop: stops it, or every one of yours when no name is given. action status: its state and last lines of output, or a list of yours when no name is given.',
     ].join(' '),
     input: {
@@ -49,6 +55,7 @@ export function devServerTool(devServers: DevServerService, agentId: string): Ap
       dir: z.string().min(1).optional(),
       ready: z.enum(['port', 'output', 'now']).optional(),
       output: z.string().min(1).optional(),
+      wait: z.number().int().min(1).max(LONGEST_WAIT_S).optional(),
       env: z.record(z.string(), envRef).optional(),
     },
     // It runs a command the agent wrote or can edit (package.json): it asks, as a shell command would.
@@ -101,6 +108,7 @@ function specOf(args: Record<string, unknown>, name: string): ProcessSpec {
     ...(args.command ? { command: args.command as string } : {}),
     ...(args.dir ? { dir: args.dir as string } : {}),
     ...(ready ? { ready } : {}),
+    ...(args.wait !== undefined ? { waitSeconds: args.wait as number } : {}),
     ...(args.env ? { env: args.env as Record<string, EnvRef> } : {}),
   };
 }

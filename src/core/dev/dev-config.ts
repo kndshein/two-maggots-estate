@@ -72,7 +72,12 @@ function readPackage(dir: string): PackageJson | null {
 
 /** The "dev" script in `dir`'s package.json, if any. */
 export function devScriptOf(dir: string): string | null {
-  return readPackage(dir)?.scripts?.dev ?? null;
+  return scriptsOf(dir).dev ?? null;
+}
+
+/** Its package.json scripts, by name. */
+export function scriptsOf(dir: string): Record<string, string> {
+  return readPackage(dir)?.scripts ?? {};
 }
 
 /** How a server for `dir` (an agent's worktree, or the room's folder) starts, or why it can't. */

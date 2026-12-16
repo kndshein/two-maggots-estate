@@ -12,6 +12,7 @@ import { connect } from 'node:net';
 import { delimiter, isAbsolute, relative, resolve } from 'node:path';
 import type { DevServerRepo } from '../db';
 import type { Agent, Room, RoomDevConfig } from '../../shared/models';
+import { escapeRegExp } from '../../shared/regexp';
 import {
   DEV_SCRIPT_NAME,
   type DevServerInfo,
@@ -37,11 +38,13 @@ import {
   type KillTree,
   type ProcessScanner,
 } from '../util/processes';
-import { DEFAULT_PORT, devSetup, enginesOf, type Framework } from './dev-config';
+import { DEFAULT_PORT, devSetup, enginesOf, scriptsOf, type Framework } from './dev-config';
 import { pickNode, readPin, type NodeFinder, type NodeInstall, type NodePick } from './node-versions';
 
-/** How long a process gets to be ready: its port answers, or its output says so. */
+/** How long a process gets to be ready (its port answers, or its output says so), unless it asks for longer. */
 const READY_TIMEOUT_MS = 90_000;
+/** The longest wait one may ask for: a production build before it starts takes minutes. */
+export const LONGEST_WAIT_S = 30 * 60;
 const PROBE_EVERY_MS = 500;
 /** One that's ready at once still gets this long to fail at once (a program that isn't there, say). */
 const SETTLE_MS = 1_500;
@@ -86,6 +89,8 @@ export interface ProcessSpec {
   dir?: string;
   /** Default: its port answers when it has one, else once it's running. */
   ready?: ReadyWhen;
+  /** Seconds it gets to be ready by its port or output, up to LONGEST_WAIT_S; default 90. */
+  waitSeconds?: number;
   env?: Record<string, EnvRef>;
 }
 
@@ -148,6 +153,20 @@ interface Server {
 
 export type StartMode = 'switch' | 'self';
 
+/** What a spec runs, worked out before anything starts. */
+interface Plan {
+  name: string;
+  cwd: string;
+  custom: string | undefined;
+  framework: Framework;
+  usesPort: boolean;
+  /** The room's dev script on a port: the one that goes on the room's port. */
+  roomScript: boolean;
+  makeCommand: (port: number) => string;
+  engines: string | null;
+  readyWhen: ReadyWhen;
+}
+
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
 
 const keyOf = (agentId: string, name: string) => `${agentId}\u0000${name}`;
@@ -196,6 +215,71 @@ async function defaultProbe(port: number): Promise<boolean> {
   return (await answers(port, '127.0.0.1')) || (await answers(port, '::1'));
 }
 
+/**
+ * Refuses a spec before anything is read or run for it. A value from a file
+ * or a command reaches the process through its environment only: a command
+ * naming it (%NAME%, $NAME) would have the shell put the value on a command
+ * line, which any process list shows, and a crash leaves it there with no
+ * value in memory to hide it by.
+ */
+/** `commands` is read only when a value comes from a file or a command. */
+function checkSpec(spec: ProcessSpec, commands: () => string[]): void {
+  const wait = spec.waitSeconds;
+  if (wait !== undefined && !(Number.isInteger(wait) && wait >= 1 && wait <= LONGEST_WAIT_S))
+    throw new Error(`The wait for it to be ready is 1 to ${LONGEST_WAIT_S} seconds.`);
+  const stripped = new Set<string>(STRIPPED_ENV_KEYS);
+  let text: string | undefined;
+  for (const [name, ref] of Object.entries(spec.env ?? {})) {
+    if (!ENV_NAME.test(name)) throw new Error(`"${name}" can't be the name of an environment variable.`);
+    if (stripped.has(name.toUpperCase()))
+      throw new Error(`The app never sets ${name}: agents' work runs on the person's login, not an API key.`);
+    if ('value' in ref) continue;
+    // cmd's %N%, %N:~0,4%, !N! and !N:a=b!; sh's $N and ${N}; PowerShell's $env:N and ${env:N}.
+    const named = new RegExp(
+      `%${name}(:[^%]*)?%|!${name}(:[^!]*)?!|\\$\\{?(env:)?${name}(?![A-Za-z0-9_])`,
+      'i',
+    ).exec((text ??= commands().join('\n')));
+    if (named)
+      throw new Error(
+        `The command it runs names ${name} (${named[0]}), so the shell would put its value on the command line, where any process list shows it. Leave it out: the program reads ${name} from its environment.`,
+      );
+  }
+}
+
+/**
+ * The command, and every package.json script it may run, with their pre and
+ * post scripts, and theirs in turn. Runners name scripts in many ways (npm run
+ * "dev", concurrently "npm:api", run-p api web), so any word that is a
+ * script's name counts: a word that isn't one costs nothing, and one that only
+ * looks like a run can at worst refuse a start, never let a value through.
+ * Neither a workspace package's scripts (pnpm --filter web dev) nor files a
+ * script calls (a .sh) are read.
+ */
+function commandsRun(command: string, cwd: string): string[] {
+  const scripts = scriptsOf(cwd);
+  const names = Object.keys(scripts).filter((n) => typeof scripts[n] === 'string');
+  // A glob (run-p dev:*, "npm:dev:*") is matched loosely: too wide only refuses a start.
+  const named = (word: string) =>
+    word.includes('*')
+      ? names.filter((n) => new RegExp(`^${word.split('*').map(escapeRegExp).join('.*')}$`).test(n))
+      : names.filter((n) => n === word);
+  const out = [command];
+  const seen = new Set<string>();
+  for (let i = 0; i < out.length; i++)
+    for (const token of out[i]!.match(/[\w:.@/*-]+/g) ?? []) {
+      const word = token.replace(/^(?:npm|pnpm|yarn|bun|node):/, '');
+      for (const name of [`pre${word}`, word, `post${word}`].flatMap(named))
+        if (!seen.has(name)) {
+          seen.add(name);
+          // Past this many, refuse rather than pass what was never read.
+          if (seen.size > 50)
+            throw new Error('It runs too many package.json scripts to check them all for env values.');
+          out.push(scripts[name]!);
+        }
+    }
+  return out;
+}
+
 /** PATH with the chosen Node's folder first; Windows spells the key any way. */
 function withNode(env: Record<string, string>, install: NodeInstall): Record<string, string> {
   if (!install.dir) return env;
@@ -225,16 +309,67 @@ function lineMatcher(pattern: string): (line: string) => boolean {
  * output is hidden a line at a time.
  */
 export function hideSecrets(text: string, secrets: ReadonlyArray<readonly [string, string]>): string {
-  const parts = secrets.flatMap(([name, value]) => [
+  let out = '';
+  let from = 0;
+  for (const span of secretSpans(text, secrets)) {
+    out += `${text.slice(from, span.start)}[${span.name}]`;
+    from = span.end;
+  }
+  return out + text.slice(from);
+}
+
+/** Each value, and each line of one of several lines: what hideSecrets looks for. */
+function hiddenParts(secrets: ReadonlyArray<readonly [string, string]>): Array<readonly [string, string]> {
+  return secrets.flatMap(([name, value]) => [
     [name, value] as const,
     ...(/[\r\n]/.test(value)
       ? value.split(/\r\n|\r|\n/).flatMap((line) => (line.trim() ? [[name, line.trim()] as const] : []))
       : []),
   ]);
-  let out = text;
-  for (const [name, value] of parts.sort((a, b) => b[1].length - a[1].length))
-    if (value) out = out.split(value).join(`[${name}]`);
-  return out;
+}
+
+/** Where hideSecrets puts a name: the longest values first, none overlapping another, in order. */
+function secretSpans(
+  text: string,
+  secrets: ReadonlyArray<readonly [string, string]>,
+): Array<{ start: number; end: number; name: string }> {
+  const spans: Array<{ start: number; end: number; name: string }> = [];
+  const parts = hiddenParts(secrets).filter(([, value]) => value);
+  if (!parts.length) return spans;
+  const taken = new Uint8Array(text.length);
+  for (const [name, value] of parts.sort((a, b) => b[1].length - a[1].length)) {
+    for (let at = text.indexOf(value); at !== -1;) {
+      const end = at + value.length;
+      if (taken.subarray(at, end).includes(1)) {
+        at = text.indexOf(value, at + 1);
+        continue;
+      }
+      taken.fill(1, at, end);
+      spans.push({ start: at, end, name });
+      at = text.indexOf(value, end);
+    }
+  }
+  return spans.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * A line too long to wait for its end, cut where no value is split. The tail
+ * kept for the next piece is at least a character shorter than the longest
+ * value, so one only begun is whole there later; a value hidden across the
+ * cut moves it back to that value's start. Both stay as they came: hiding
+ * first would hide a short value inside a long one's beginning, so the long
+ * one would never be found whole.
+ */
+export function cutLine(
+  line: string,
+  secrets: ReadonlyArray<readonly [string, string]>,
+): [head: string, tail: string] {
+  const carry = Math.max(0, ...hiddenParts(secrets).map(([, value]) => value.length - 1));
+  let cut = line.length - carry;
+  // Spans never overlap, so one move is enough.
+  const across = secretSpans(line, secrets).find((s) => s.start < cut && cut < s.end);
+  if (across) cut = across.start;
+  return cut > 0 ? [line.slice(0, cut), line.slice(cut)] : ['', line];
 }
 
 export class DevServerService {
@@ -306,8 +441,25 @@ export class DevServerService {
   private async begin(agentId: string, mode: StartMode, spec: ProcessSpec): Promise<Server> {
     const agent = this.requireAgent(agentId);
     const room = this.roomOf(agent);
+    const cwd = this.dirFor(agent, room, spec.dir);
+    checkSpec(spec, () =>
+      commandsRun(spec.command?.trim() || room.dev.command?.trim() || 'npm run dev', cwd),
+    );
+    const refs = spec.env ?? {};
+    if (Object.keys(refs).length) {
+      // Already running as asked: nothing new starts, so its references aren't read (or their commands run) again.
+      const live = await this.inRoom(room.id, async () => {
+        const now = this.requireAgent(agentId);
+        const nowRoom = this.roomOf(now);
+        const plan = this.plan(now, nowRoom, spec);
+        // A room with no port yet gets one stored by startLocked, running or not.
+        if (plan.roomScript && nowRoom.dev.port === null) return undefined;
+        return this.runningAsAsked(now, mode, spec, plan, nowRoom.dev.port);
+      });
+      if (live) return live;
+    }
     // Before the lock: a reference's command may take a while, and the room's other starts and stops shouldn't wait on it.
-    const secrets = await this.resolveEnv(spec.env ?? {}, this.dirFor(agent, room, spec.dir));
+    const secrets = await this.resolveEnv(refs, cwd);
     // The lock covers taking the port, not the wait for it to be ready: Stop must work meanwhile.
     return this.inRoom(room.id, () => {
       // Read again inside the lock: a start queued behind another sees settings changed meanwhile.
@@ -419,7 +571,7 @@ export class DevServerService {
       this.deps.report(
         row.agentId,
         res.failed.length
-          ? `Couldn't stop ${name}'s ${what}, left running when the app last closed: ${describeProcess(p)}. ${STOP_IT_YOURSELF}`
+          ? `Couldn't stop ${name}'s ${what}, left running when the app last closed: ${this.describe(p)}. ${STOP_IT_YOURSELF}`
           : `Stopped ${name}'s ${what}, left running when the app last closed.`,
       );
     }
@@ -433,46 +585,18 @@ export class DevServerService {
     secrets: Array<[string, string]>,
   ): Promise<Server> {
     if (this.closed) throw new Error('Two Maggots Estate is closing.');
-    const name = spec.name ?? DEV_SCRIPT_NAME;
-    const cwd = this.dirFor(agent, room, spec.dir);
-    const custom = spec.command?.trim();
-    let framework: Framework = 'other';
-    let usesPort: boolean;
-    let makeCommand: (port: number) => string;
-    let engines: string | null;
-    if (custom) {
-      usesPort = custom.includes('{port}') || spec.ready === 'port';
-      makeCommand = (port) => custom.replaceAll('{port}', String(port));
-      engines = enginesOf(cwd);
-    } else {
-      const found = devSetup(cwd, room.dev, { needModules: true });
-      if (!found.ok) throw new Error(`${room.name} gets no dev server: ${found.reason}`);
-      ({ framework, usesPort, engines } = found);
-      makeCommand = found.command;
-    }
-    const readyWhen: ReadyWhen = spec.ready ?? (usesPort ? 'port' : 'now');
-    if (readyWhen === 'port' && !usesPort)
-      throw new Error(
-        `${room.name}'s dev script takes no port, so it can't be ready by one: use ready "now" or "output".`,
-      );
-    const node = await this.pickNode(cwd, room.dev, engines);
+    const plan = this.plan(agent, room, spec);
+    const { name, cwd, framework, usesPort, roomScript, makeCommand, readyWhen } = plan;
+    const node = await this.pickNode(cwd, room.dev, plan.engines);
     if (!node.ok) throw new Error(node.reason);
 
-    // Only the room's dev script goes on the room's port: anything else gets a free one past it.
-    const roomScript = !custom && usesPort;
     // Only the dev script stores the room's port: a process of another kind would fix it at that kind's default.
     const roomPort = !usesPort
       ? null
       : (room.dev.port ?? (roomScript ? this.assignPort(room, framework) : this.freshPort(room, framework)));
+    const live = this.runningAsAsked(agent, mode, spec, plan, roomPort);
+    if (live) return live;
     const own = this.servers.get(keyOf(agent.id, name));
-    const live = own && own.status !== 'crashed' ? own : undefined;
-    // Already running as asked.
-    if (
-      live &&
-      this.sameRun(live, cwd, custom, spec) &&
-      (mode === 'self' || !roomScript || live.port === roomPort)
-    )
-      return live;
     if (own) await this.stopServer(own);
     let port: number | null = null;
     if (roomPort !== null) {
@@ -557,8 +681,9 @@ export class DevServerService {
           const lines = (partial + String(chunk)).split(/\r\n|\r|\n/);
           partial = lines.pop() ?? '';
           if (partial.length > LONGEST_LINE) {
-            lines.push(partial);
-            partial = '';
+            const [head, tail] = cutLine(partial, secrets);
+            lines.push(head);
+            partial = tail;
           }
           keep(lines);
         },
@@ -581,7 +706,49 @@ export class DevServerService {
     return server;
   }
 
-  /** It runs what was asked now: same command, folder, readiness and env references. */
+  /** What the spec would run, and how; reads the room's dev script, but starts and stores nothing. */
+  private plan(agent: Agent, room: Room, spec: ProcessSpec): Plan {
+    const name = spec.name ?? DEV_SCRIPT_NAME;
+    const cwd = this.dirFor(agent, room, spec.dir);
+    const custom = spec.command?.trim();
+    let framework: Framework = 'other';
+    let usesPort: boolean;
+    let makeCommand: (port: number) => string;
+    let engines: string | null;
+    if (custom) {
+      usesPort = custom.includes('{port}') || spec.ready === 'port';
+      makeCommand = (port) => custom.replaceAll('{port}', String(port));
+      engines = enginesOf(cwd);
+    } else {
+      const found = devSetup(cwd, room.dev, { needModules: true });
+      if (!found.ok) throw new Error(`${room.name} gets no dev server: ${found.reason}`);
+      ({ framework, usesPort, engines } = found);
+      makeCommand = found.command;
+    }
+    const readyWhen: ReadyWhen = spec.ready ?? (usesPort ? 'port' : 'now');
+    if (readyWhen === 'port' && !usesPort)
+      throw new Error(
+        `${room.name}'s dev script takes no port, so it can't be ready by one: use ready "now" or "output".`,
+      );
+    // Only the room's dev script goes on the room's port: anything else gets a free one past it.
+    const roomScript = !custom && usesPort;
+    return { name, cwd, custom, framework, usesPort, roomScript, makeCommand, engines, readyWhen };
+  }
+
+  /** The agent's process by that name, if it already runs as asked (and, switched to, on the room's port). */
+  private runningAsAsked(
+    agent: Agent,
+    mode: StartMode,
+    spec: ProcessSpec,
+    plan: Plan,
+    roomPort: number | null,
+  ): Server | undefined {
+    const own = this.servers.get(keyOf(agent.id, plan.name));
+    if (!own || own.status === 'crashed' || !this.sameRun(own, plan.cwd, plan.custom, spec)) return undefined;
+    return mode === 'self' || !plan.roomScript || own.port === roomPort ? own : undefined;
+  }
+
+  /** It runs what was asked now: same command, folder, readiness and env references. A wait counts only at a start. */
   private sameRun(s: Server, cwd: string, custom: string | undefined, spec: ProcessSpec): boolean {
     const was = s.spec;
     return (
@@ -607,13 +774,7 @@ export class DevServerService {
   /** Each reference's value, by name, in the order given. Nothing of them is stored. */
   private async resolveEnv(refs: Record<string, EnvRef>, cwd: string): Promise<Array<[string, string]>> {
     const out: Array<[string, string]> = [];
-    const stripped = new Set<string>(STRIPPED_ENV_KEYS);
     for (const [name, ref] of Object.entries(refs)) {
-      if (!ENV_NAME.test(name)) throw new Error(`"${name}" can't be the name of an environment variable.`);
-      if (stripped.has(name.toUpperCase()))
-        throw new Error(
-          `The app never sets ${name}: agents' work runs on the person's login, not an API key.`,
-        );
       if ('value' in ref) out.push([name, ref.value]);
       else if ('file' in ref) {
         const file = resolve(cwd, ref.file);
@@ -683,7 +844,10 @@ export class DevServerService {
       if (!gone && !s.stopping) return up();
     } else {
       const probe = this.deps.probe ?? defaultProbe;
-      const timeout = this.deps.readyTimeoutMs ?? READY_TIMEOUT_MS;
+      const timeout =
+        s.spec.waitSeconds !== undefined
+          ? s.spec.waitSeconds * 1000
+          : (this.deps.readyTimeoutMs ?? READY_TIMEOUT_MS);
       const deadline = Date.now() + timeout;
       while (!gone && !s.stopping) {
         if (s.readyWhen === 'port' ? await probe(s.port!) : s.matched) {
@@ -784,18 +948,31 @@ export class DevServerService {
         const owner = byPid.get(pid);
         const from = owner && this.agentRunning(owner);
         throw new Error(
-          `Port ${port} is in use by ${owner ? describeProcess(owner) : `PID ${pid}`}, ${from ? `running from ${from.name}'s worktree but not as one of the app's dev servers` : "which the app didn't start"}, so it was left alone. ${await another()}`,
+          `Port ${port} is in use by ${owner ? this.describe(owner) : `PID ${pid}`}, ${from ? `running from ${from.name}'s worktree but not as one of the app's dev servers` : "which the app didn't start"}, so it was left alone. ${await another()}`,
         );
       }
       const res = await stopTrees(this.deps.scanner, [root], this.kill);
       const from = this.agentRunning(root) ?? this.agentRunning(byPid.get(pid) ?? root);
-      const what = `${describeProcess(root)}, left running from ${from ? `${from.name}'s worktree` : 'an agent worktree'}, which held port ${port}`;
+      const what = `${this.describe(root)}, left running from ${from ? `${from.name}'s worktree` : 'an agent worktree'}, which held port ${port}`;
       if (res.failed.length) {
         this.deps.report(from?.id ?? agent.id, `Couldn't stop ${what}. ${MAY_STILL_HOLD}`);
         throw new Error(`Port ${port} is held by ${what}, and it wouldn't stop. ${await another()}`);
       }
       this.deps.report(from?.id ?? agent.id, `Stopped ${what}.`);
     }
+  }
+
+  /**
+   * A process as notes name it, every value the app holds hidden. checkSpec
+   * keeps file and command values off command lines; this covers what a
+   * running process's values put on another's (a port holder's, say). After a
+   * crash nothing is held, so only checkSpec keeps them off.
+   */
+  private describe(p: ProcessInfo): string {
+    return hideSecrets(
+      describeProcess(p),
+      [...this.servers.values()].flatMap((s) => s.secrets),
+    );
   }
 
   /** The agent whose worktree a process runs from. */
