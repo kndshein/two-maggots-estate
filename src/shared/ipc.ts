@@ -139,10 +139,10 @@ export const schemas = {
   'devServers.list': z.object({}),
   /** Starts the agent's server on its room's port, replacing the one there. */
   'devServers.start': z.object({ agentId: id }),
-  'devServers.stop': z.object({ agentId: id }),
-  'devServers.logs': z.object({ agentId: id }),
+  'devServers.stop': z.object({ agentId: id, name: z.string().max(40) }),
+  'devServers.logs': z.object({ agentId: id, name: z.string().max(40) }),
   /** Opens a server the app runs in the browser. */
-  'devServers.open': z.object({ agentId: id }),
+  'devServers.open': z.object({ agentId: id, name: z.string().max(40) }),
   /** How the room's server would start, for its settings. */
   'devServers.setup': z.object({ roomId: id }),
   'needsYou.list': z.object({}),

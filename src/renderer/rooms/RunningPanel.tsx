@@ -1,9 +1,9 @@
-// What the app runs for agents beside their sessions: their dev servers (ME-105),
+// What the app runs for agents beside their sessions: their dev servers and other processes (ME-105, ME-159),
 // and background work still running at a check (ME-117). Both show on their room's
 // card; the Running panel keeps the background work no card holds.
 
 import { useState } from 'react';
-import type { DevServerInfo } from '../../shared/dev-servers';
+import { DEV_SCRIPT_NAME, type DevServerInfo } from '../../shared/dev-servers';
 import type { LongRunningWork } from '../../shared/models';
 import { estate } from '../estate';
 import { attempt, useAppState } from '../store/app';
@@ -22,7 +22,7 @@ export async function switchDevServer(agentId: string): Promise<void> {
 export function useServerActions(server: DevServerInfo) {
   const roomPort = useRooms((s) => s.rooms.find((r) => r.id === server.roomId)?.dev.port ?? null);
   const [logs, setLogs] = useState<string | null>(null);
-  const id = { agentId: server.agentId };
+  const id = { agentId: server.agentId, name: server.name };
   const up = server.status !== 'crashed';
   return {
     up,
@@ -33,10 +33,13 @@ export function useServerActions(server: DevServerInfo) {
       const text = await attempt(() => estate.invoke('devServers.logs', id));
       if (text !== undefined) setLogs(text || 'No output yet.');
     },
+    canOpen: up && server.url !== null,
     open: () => void attempt(() => estate.invoke('devServers.open', id)),
     stop: () => void attempt(() => estate.invoke('devServers.stop', id)),
-    // A worker's own server beside the room's, or one that stopped: Switch puts it on the room's port.
-    canSwitch: !up || roomPort !== server.port,
+    // A worker's own dev script beside the room's, or one that stopped: Switch puts it on the room's port.
+    // Only the dev script goes there; the agent's other processes keep their own ports. One with
+    // no port (an Electron dev build) has nothing to switch to while it runs.
+    canSwitch: server.name === DEV_SCRIPT_NAME && (!up || (server.port !== null && roomPort !== server.port)),
     switchIt: () => void switchDevServer(server.agentId),
     switchTitle: `Run it on ${server.roomName}'s port${roomPort ? ` (${roomPort})` : ''}, stopping the server there`,
   };

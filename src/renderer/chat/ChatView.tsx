@@ -29,6 +29,7 @@ import { Icon } from '../icons';
 import { ChatHeader } from './ChatHeader';
 import { nameClass } from './names';
 import { TranscriptRow, useTranscriptMeta } from './transcript';
+import { DEV_SCRIPT_NAME } from '../../shared/dev-servers';
 
 const NO_MESSAGES: ChatMessage[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
@@ -246,7 +247,10 @@ export function ChatView({ agent }: { agent: Agent }) {
   const room = rooms.find((r) => r.id === agent.roomId);
   const isLead = agent.role === 'lead';
   const terminal = useAppState((s) => s.terminals.find((t) => t.agentId === agent.id));
-  const devServer = useAppState((s) => s.devServers.some((d) => d.agentId === agent.id));
+  // Its dev script, which the menu's Start dev server runs: its other processes don't count.
+  const devServer = useAppState((s) =>
+    s.devServers.some((d) => d.agentId === agent.id && d.name === DEV_SCRIPT_NAME),
+  );
   const [tab, setTab] = useState<'chat' | 'terminal'>(terminal ? 'terminal' : 'chat');
   const draft = useDrafts((s) => s.drafts[agent.id] ?? '');
   const setDraftText = useDrafts((s) => s.setDraft);

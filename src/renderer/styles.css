@@ -2603,6 +2603,10 @@ code.branch {
 .server-port:disabled {
   cursor: default;
 }
+/* Running with nothing to open (a watcher, a listener): it's up, so not dimmed as if stopped. */
+.server-running .server-port:disabled {
+  opacity: 1;
+}
 .server-port::before {
   content: '';
   display: inline-block;

@@ -7,7 +7,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import type { DayTime } from '../../shared/models';
-import { serveRefusal } from '../dev/serve-guard';
+import { longRunningPart } from '../dev/serve-guard';
 import { runOnce } from '../db';
 import { dayOf, type Span } from './spans';
 import {
@@ -79,22 +79,18 @@ export function readRunEnds(dir: string): Map<string, RunEnd> {
 }
 
 /**
- * Servers the serve guard lets through: the app run from source (its renderer
- * is served by vite), plain file servers and scripts named for serving. A
- * server here is what ME-153 counts as one live: a job listening on a port.
+ * Servers the serve guard doesn't take for servers: the app run from source
+ * (the guard counts it as long-running, but its renderer is served by vite)
+ * and scripts named for serving. A server here is what ME-153 counts as one
+ * live: a job listening on a port.
  */
-const MORE_SERVERS = [
-  /\belectron-forge\s+start\b/,
-  /\bhttp\.server\b/,
-  /\bhttp-server\b/,
-  /\bnode\s.*serv\w*\.[cm]?js\b/,
-];
+const MORE_SERVERS = [/\belectron-forge\s+start\b/, /\bnode\s.*serv\w*\.[cm]?js\b/];
 
 /** A first guess at whether a run was a server, for Papa to check. */
 export function looksLikeServer(run: Pick<BackgroundRun, 'tool' | 'command'>): boolean {
   if (run.tool !== 'Bash' && run.tool !== 'PowerShell') return false;
   const cmd = run.command.replace(/\s+/g, ' ');
-  return MORE_SERVERS.some((re) => re.test(cmd)) || serveRefusal(cmd) !== null;
+  return MORE_SERVERS.some((re) => re.test(cmd)) || longRunningPart(cmd)?.serves === true;
 }
 
 interface MessageRow {

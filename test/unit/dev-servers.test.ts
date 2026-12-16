@@ -3,7 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DevServerService, type DevServerDeps, type SpawnServer } from '../../src/core/dev/dev-servers';
+import {
+  DevServerService,
+  hideSecrets,
+  type DevServerDeps,
+  type SpawnServer,
+} from '../../src/core/dev/dev-servers';
 import type { DevServerRow } from '../../src/core/db';
 import { descendants, MAY_STILL_HOLD, type ProcessInfo } from '../../src/core/util/processes';
 
@@ -39,7 +44,8 @@ class Machine {
     this.children.set(pid, child);
     this.spawned.push({ command, cwd: opts.cwd, env: opts.env, pid });
     const port = Number(opts.env.PORT);
-    if (this.autoListen) queueMicrotask(() => this.children.has(pid) && this.listening.set(port, pid));
+    if (this.autoListen && opts.env.PORT)
+      queueMicrotask(() => this.children.has(pid) && this.listening.set(port, pid));
     return child;
   };
 
@@ -131,9 +137,9 @@ describe('DevServerService', () => {
       },
       repo: {
         list: () => [...rows.values()],
-        put: (r) => void rows.set(r.agentId, r),
-        remove: (id, pid) => {
-          if (pid === undefined || rows.get(id)?.pid === pid) rows.delete(id);
+        put: (r) => void rows.set(`${r.agentId}:${r.name}`, r),
+        remove: (id, name, pid) => {
+          if (pid === undefined || rows.get(`${id}:${name}`)?.pid === pid) rows.delete(`${id}:${name}`);
         },
         clear: () => rows.clear(),
       },
@@ -148,6 +154,7 @@ describe('DevServerService', () => {
       kill: m.kill,
       readyTimeoutMs: 200,
       probeEveryMs: 5,
+      settleMs: 5,
       ...over,
     });
 
@@ -177,7 +184,8 @@ describe('DevServerService', () => {
       cwd: agents[0]!.worktreePath,
     });
     expect(m.spawned[0]!.env.PORT).toBe('5173');
-    expect(rows.get('a')).toMatchObject({
+    expect(rows.get('a:dev')).toMatchObject({
+      name: 'dev',
       port: 5173,
       pid: m.spawned[0]!.pid,
       executable: CMD,
@@ -191,7 +199,11 @@ describe('DevServerService', () => {
     m.others = [npm];
     await svc.start('a', 'switch');
     await vi.waitFor(() =>
-      expect(rows.get('a')).toMatchObject({ pid: npm.pid, executable: 'npm', commandLine: npm.commandLine }),
+      expect(rows.get('a:dev')).toMatchObject({
+        pid: npm.pid,
+        executable: 'npm',
+        commandLine: npm.commandLine,
+      }),
     );
   });
 
@@ -238,7 +250,7 @@ describe('DevServerService', () => {
     const second = svc.start('b', 'switch');
     rooms = [room('r1', { port: 5180 })];
     // The first took its turn after the change too, then gave the port to the second.
-    const firstFailed = expect(first).rejects.toThrow('It was stopped before it answered.');
+    const firstFailed = expect(first).rejects.toThrow('It was stopped before it was ready.');
     expect((await second).port).toBe(5180);
     await firstFailed;
     expect(m.spawned.map((x) => x.env.PORT)).toEqual(['5180', '5180']);
@@ -250,7 +262,7 @@ describe('DevServerService', () => {
     expect(info.port).toBe(5173);
     expect(m.kill).toHaveBeenCalledWith(m.spawned[0]!.pid);
     expect(svc.list().map((s) => s.agentName)).toEqual(['Moss']);
-    expect([...rows.keys()]).toEqual(['b']);
+    expect([...rows.keys()]).toEqual(['b:dev']);
   });
 
   it('a worker’s own server goes beside another agent’s, on the next free port, and is reused', async () => {
@@ -337,8 +349,6 @@ describe('DevServerService', () => {
   });
 
   it('refuses rooms that get no server, saying why', async () => {
-    agents = [agent('c', 'Wren', 'r1', makeWorktree('c', { scripts: { dev: 'electron-forge start' } }))];
-    await expect(svc.start('c', 'switch')).rejects.toThrow(/starts an Electron app/);
     agents = [agent('d', 'Fern', 'r1', makeWorktree('d', { scripts: { dev: 'vite' } }, false))];
     await expect(svc.start('d', 'switch')).rejects.toThrow(/no node_modules yet/);
     agents = [agent('e', 'Bee', 'r1', makeWorktree('e', { scripts: { build: 'x' } }))];
@@ -384,7 +394,7 @@ describe('DevServerService', () => {
     const start = svc.start('a', 'switch');
     await vi.waitFor(() => expect(m.spawned).toHaveLength(1));
     await svc.stop('a');
-    await expect(start).rejects.toThrow(/stopped before it answered/);
+    await expect(start).rejects.toThrow(/stopped before it was ready/);
     expect(reports).toEqual([]);
     expect(svc.list()).toEqual([]);
   });
@@ -448,6 +458,7 @@ describe('DevServerService', () => {
     const command = `${CMD} /d /s /c "npm run dev -- --port 5173"`;
     const row = (agentId: string, pid: number, over: Partial<DevServerRow> = {}): DevServerRow => ({
       agentId,
+      name: 'dev',
       roomId: 'r1',
       pid,
       port: 5173,
@@ -468,18 +479,18 @@ describe('DevServerService', () => {
       ),
     ];
     agents.push(agent('f', 'Fern'));
-    rows.set('a', row('a', 50));
+    rows.set('a:dev', row('a', 50));
     // Its pid went to another program since.
-    rows.set('b', row('b', 51));
+    rows.set('b:dev', row('b', 51));
     // The same command started at the same moment, but from another agent's worktree.
-    rows.set('c', row('c', 53));
+    rows.set('c:dev', row('c', 53));
     // The same command, moment and folder, but another program.
-    rows.set('d', row('d', 54));
+    rows.set('d:dev', row('d', 54));
     // From before the app kept what it started: it can't tell, so only forgets it.
-    rows.set('e', row('e', 55, { executable: null, commandLine: null }));
+    rows.set('e:dev', row('e', 55, { executable: null, commandLine: null }));
     // A script that names no folder: nothing says it runs elsewhere.
-    rows.set('f', row('f', 56, { cwd: agents[2]!.worktreePath! }));
-    rows.set('z', row('z', 52));
+    rows.set('f:dev', row('f', 56, { cwd: agents[2]!.worktreePath! }));
+    rows.set('z:dev', row('z', 52));
     m.others = [
       ...tree(50, wt),
       proc(51, 1, 'notepad.exe', at + 50_000),
@@ -501,20 +512,21 @@ describe('DevServerService', () => {
     const at = Date.now() - 60_000;
     const row = {
       agentId: 'a',
+      name: 'dev',
       roomId: 'r1',
       port: 5173,
       cwd: 'x',
       executable: CMD,
       commandLine: `${CMD} /c x`,
     };
-    rows.set('a', { ...row, pid: 50, startedAt: at });
+    rows.set('a:dev', { ...row, pid: 50, startedAt: at });
     const scan = m.scanner.list;
     m.scanner.list = () => {
-      rows.set('a', { ...row, pid: 1234, startedAt: Date.now() });
+      rows.set('a:dev', { ...row, pid: 1234, startedAt: Date.now() });
       return scan();
     };
     await svc.cleanUpAfterCrash();
-    expect(rows.get('a')?.pid).toBe(1234);
+    expect(rows.get('a:dev')?.pid).toBe(1234);
   });
 
   it('works out a room’s setup for its settings, or why it gets none', async () => {
@@ -542,5 +554,237 @@ describe('DevServerService', () => {
     await expect(svc.start('a', 'switch')).rejects.toThrow(
       /asks for Node 18, which isn't installed\. Installed: 22\.12\.0\./,
     );
+  });
+  describe('named processes (ME-159)', () => {
+    it('runs a named command beside the dev script, with a free port for {port}', async () => {
+      await svc.start('a', 'self');
+      const api = await svc.start('a', 'self', { name: 'api', command: 'node api.js --port {port}' });
+      // 5174 is Shed's.
+      expect(api).toMatchObject({
+        name: 'api',
+        port: 5175,
+        url: 'http://localhost:5175/',
+        status: 'running',
+      });
+      expect(m.spawned[1]).toMatchObject({
+        command: 'node api.js --port 5175',
+        cwd: agents[0]!.worktreePath,
+      });
+      expect(svc.ofAgent('a').map((s) => s.name)).toEqual(['dev', 'api']);
+      expect([...rows.keys()]).toEqual(['a:dev', 'a:api']);
+      // The room's port stays the dev script's.
+      expect(rooms[0]!.dev.port).toBe(5173);
+    });
+
+    it('a command with no port is ready once it runs, and is told by name', async () => {
+      const w = await svc.start('a', 'self', { name: 'watch', command: 'tsc --watch' });
+      expect(w).toMatchObject({ name: 'watch', port: null, url: null, status: 'running' });
+      expect(m.spawned[0]!.env.PORT).toBeUndefined();
+      expect(rooms[0]!.dev.port).toBeNull();
+      expect(svc.urlOf('a', 'watch')).toBeNull();
+      m.crash(m.spawned[0]!.pid, 2);
+      await vi.waitFor(() =>
+        expect(reports).toEqual([
+          ['a', expect.stringMatching(/^Its "watch" process stopped\. It exited with code 2\./)],
+        ]),
+      );
+    });
+
+    it('a command that exits at once fails its start, even when ready right away', async () => {
+      svc = build({ settleMs: 1_000 });
+      const start = svc.start('a', 'self', { name: 'oops', command: 'nope', ready: 'now' });
+      await vi.waitFor(() => expect(m.spawned).toHaveLength(1));
+      m.children.get(m.spawned[0]!.pid)!.stderr.emit('data', "'nope' is not recognized\n");
+      m.crash(m.spawned[0]!.pid);
+      await expect(start).rejects.toThrow(
+        /"nope" exited before it got going\. Its last output:\n'nope' is not recognized$/,
+      );
+    });
+
+    it('waits for a line of its output when told to, and stops it if none comes', async () => {
+      const start = svc.start('a', 'self', {
+        name: 'hook',
+        command: 'stripe listen',
+        ready: { output: 'Ready! .*secret' },
+      });
+      await vi.waitFor(() => expect(m.spawned).toHaveLength(1));
+      const child = m.children.get(m.spawned[0]!.pid)!;
+      child.stdout.emit('data', 'Getting ready...\nReady! Your webhook signing ');
+      await new Promise((r) => setTimeout(r, 20));
+      expect(svc.get('a', 'hook')?.status).toBe('starting');
+      // The rest of the line comes in the next chunk.
+      child.stdout.emit('data', 'secret is whsec_x\n');
+      expect((await start).status).toBe('running');
+
+      await expect(
+        svc.start('a', 'self', { name: 'quiet', command: 'stripe listen --x', ready: { output: 'never' } }),
+      ).rejects.toThrow(/No line of its output matched "never" after 0 s, so it was stopped/);
+    });
+
+    it('runs in another of its worktrees given by dir, and refuses folders outside them', async () => {
+      const repo = join(dir, 'worktrees', 'attached', 'a');
+      mkdirSync(join(repo, 'web'), { recursive: true });
+      agents[0] = { ...agents[0]!, repoWorktrees: [{ path: repo }] as Agent['repoWorktrees'] };
+      await svc.start('a', 'self', { name: 'web', command: 'serve-it', dir: join(repo, 'web') });
+      expect(m.spawned[0]!.cwd).toBe(join(repo, 'web'));
+      await expect(svc.start('a', 'self', { name: 'x', command: 'y', dir: dir })).rejects.toThrow(
+        /isn't in one of Pip's worktrees/,
+      );
+      await expect(svc.start('a', 'self', { name: 'x', command: 'y', dir: '..' })).rejects.toThrow(
+        /isn't in one of Pip's worktrees/,
+      );
+      await expect(svc.start('a', 'self', { name: 'x', command: 'y', dir: 'missing' })).rejects.toThrow(
+        /doesn't exist/,
+      );
+      // Giving up that worktree stops what runs there, and only that.
+      await svc.start('a', 'self', { name: 'watch', command: 'tsc --watch' });
+      await svc.stopIn('a', repo);
+      expect(svc.ofAgent('a').map((s) => s.name)).toEqual(['watch']);
+    });
+
+    it('resolves env references at each start, and never shows their values', async () => {
+      const wt = agents[0]!.worktreePath!;
+      writeFileSync(join(wt, '.env.local'), 'STRIPE_KEY="sk_test_made_up_123"\n');
+      const runForValue = vi.fn(() => Promise.resolve('tok-from-cmd\n'));
+      svc = build({ runForValue });
+      const s = await svc.start('a', 'self', {
+        name: 'hook',
+        command: 'listen',
+        env: {
+          STRIPE_KEY: { file: '.env.local', key: 'STRIPE_KEY' },
+          TOKEN: { command: 'vault read x' },
+          PLAIN: { value: 'plain-value-9' },
+        },
+      });
+      expect(m.spawned[0]!.env).toMatchObject({
+        STRIPE_KEY: 'sk_test_made_up_123',
+        TOKEN: 'tok-from-cmd',
+        PLAIN: 'plain-value-9',
+      });
+      expect(s.env).toEqual(['STRIPE_KEY', 'TOKEN', 'PLAIN']);
+      m.children.get(m.spawned[0]!.pid)!.stdout.emit('data', 'using sk_test_made_up_123 and tok-from-cmd\n');
+      expect(svc.logs('a', 'hook')).toBe('using [STRIPE_KEY] and [TOKEN]');
+      const shown = JSON.stringify([svc.list(), [...rows.values()]]);
+      for (const v of ['sk_test_made_up_123', 'tok-from-cmd', 'plain-value-9'])
+        expect(shown).not.toContain(v);
+
+      // A restart reads them again.
+      writeFileSync(join(wt, '.env.local'), 'STRIPE_KEY=sk_test_changed\n');
+      await svc.around('a', () => Promise.resolve());
+      await vi.waitFor(() => expect(m.spawned).toHaveLength(2));
+      expect(m.spawned[1]!.env.STRIPE_KEY).toBe('sk_test_changed');
+      expect(runForValue).toHaveBeenCalledTimes(2);
+    });
+
+    it('a value split across two chunks of output is still hidden', async () => {
+      await svc.start('a', 'self', { name: 'p', command: 'x', env: { KEY: { value: 'abcdef123' } } });
+      const child = m.children.get(m.spawned[0]!.pid)!;
+      child.stdout.emit('data', 'key abc');
+      child.stdout.emit('data', 'def123 ok');
+      child.stdout.emit('end');
+      expect(svc.logs('a', 'p')).toBe('key [KEY] ok');
+    });
+
+    it('refuses bad env references before running anything', async () => {
+      const start = (env: Record<string, unknown>) =>
+        svc.start('a', 'self', { name: 'p', command: 'x', env: env as never });
+      await expect(start({ 'NOT OK': { value: 'x' } })).rejects.toThrow(/can't be the name/);
+      await expect(start({ ANTHROPIC_API_KEY: { value: 'x' } })).rejects.toThrow(
+        /never sets ANTHROPIC_API_KEY/,
+      );
+      await expect(start({ K: { file: 'none.env', key: 'K' } })).rejects.toThrow(
+        /Couldn't read .*none\.env for K/,
+      );
+      writeFileSync(join(agents[0]!.worktreePath!, '.env'), 'OTHER=1\n');
+      await expect(start({ K: { file: '.env', key: 'K' } })).rejects.toThrow(/has no K, for K/);
+      svc = build({ runForValue: () => Promise.resolve('  \n') });
+      await expect(start({ K: { command: 'echo' } })).rejects.toThrow(/printed nothing/);
+      svc = build({ runForValue: () => Promise.reject(new Error('not logged in')) });
+      await expect(start({ K: { command: 'vault' } })).rejects.toThrow(
+        /"vault" \(for K\) failed: not logged in/,
+      );
+      expect(m.spawned).toHaveLength(0);
+    });
+
+    it('reuses one running as asked, and restarts one asked for another way', async () => {
+      await svc.start('a', 'self', { name: 'w', command: 'tsc --watch' });
+      await svc.start('a', 'self', { name: 'w', command: 'tsc --watch' });
+      expect(m.spawned).toHaveLength(1);
+      await svc.start('a', 'self', { name: 'w', command: 'tsc -w -p app' });
+      expect(m.spawned).toHaveLength(2);
+      expect(m.kill).toHaveBeenCalledWith(m.spawned[0]!.pid);
+      expect(svc.ofAgent('a')).toHaveLength(1);
+    });
+
+    it('stops one by name or all of an agent’s, and restarts all of them around a branch switch', async () => {
+      await svc.start('a', 'switch');
+      await svc.start('a', 'self', { name: 'w', command: 'tsc --watch' });
+      await svc.start('a', 'self', { name: 'api', command: 'api --port {port}' });
+      await svc.around('a', () => {
+        expect(svc.ofAgent('a')).toEqual([]);
+        return Promise.resolve();
+      });
+      await vi.waitFor(() => expect(svc.ofAgent('a').every((s) => s.status === 'running')).toBe(true));
+      expect(svc.ofAgent('a').map((s) => [s.name, s.port])).toEqual([
+        ['dev', 5173],
+        ['w', null],
+        ['api', 5175],
+      ]);
+      await svc.stop('a', 'w');
+      expect(svc.ofAgent('a').map((s) => s.name)).toEqual(['dev', 'api']);
+      await svc.stop('a');
+      expect(svc.ofAgent('a')).toEqual([]);
+      expect(rows.size).toBe(0);
+    });
+
+    it('switching the dev script leaves the agent’s other processes running', async () => {
+      await svc.start('a', 'self', { name: 'w', command: 'tsc --watch' });
+      await svc.start('b', 'switch');
+      await svc.start('a', 'switch');
+      expect(svc.list().map((s) => `${s.agentName}:${s.name}`)).toEqual(['Pip:w', 'Pip:dev']);
+    });
+
+    it('runs an Electron dev script, ready once it runs, with no port', async () => {
+      agents = [agent('c', 'Wren', 'r1', makeWorktree('c', { scripts: { dev: 'electron-forge start' } }))];
+      const s = await svc.start('c', 'switch');
+      expect(s).toMatchObject({ name: 'dev', port: null, status: 'running', command: 'npm run dev' });
+      expect(rooms[0]!.dev.port).toBeNull();
+      // Nothing to wait for on a port it doesn't have.
+      await expect(svc.start('c', 'self', { ready: 'port' })).rejects.toThrow(
+        /dev script takes no port, so it can't be ready by one/,
+      );
+    });
+
+    it('a custom process on a port leaves the room’s port for its dev script to take', async () => {
+      const w = await svc.start('a', 'self', { name: 'site', command: 'serve -l {port}' });
+      expect(w.port).not.toBeNull();
+      expect(rooms[0]!.dev.port).toBeNull();
+    });
+
+    it('hides a value of several lines line by line, as output comes', () => {
+      const key = '-----BEGIN KEY-----\nabc123\n-----END KEY-----';
+      expect(hideSecrets('got -----BEGIN KEY-----', [['KEY', key]])).toBe('got [KEY]');
+      expect(hideSecrets('abc123', [['KEY', key]])).toBe('[KEY]');
+      expect(hideSecrets(`all of it: ${key}`, [['KEY', key]])).toBe('all of it: [KEY]');
+    });
+
+    it('after a crash, names a process by its name', async () => {
+      const at = Date.now() - 60_000;
+      const command = `${CMD} /d /s /c "tsc --watch"`;
+      rows.set('a:w', {
+        agentId: 'a',
+        name: 'w',
+        roomId: 'r1',
+        pid: 60,
+        port: null,
+        cwd: agents[0]!.worktreePath!,
+        startedAt: at,
+        executable: CMD,
+        commandLine: command,
+      });
+      m.others = [{ ...proc(60, 1, command, at + 100), executable: CMD }];
+      await svc.cleanUpAfterCrash();
+      expect(reports).toEqual([['a', `Stopped Pip's "w" process, left running when the app last closed.`]]);
+    });
   });
 });

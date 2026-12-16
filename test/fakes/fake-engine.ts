@@ -49,6 +49,8 @@ export const FAKE_PROMPTS = {
   backgroundEndsFirst: 'FAKE: start a quick background reviewer',
   /** Starts a dev server in the background (FAKE_SERVER) and ends its turn. */
   server: 'FAKE: start a dev server',
+  /** Starts a dev server in the background that already listens when its turn ends. */
+  serverListening: 'FAKE: start a listening dev server',
   /** Starts a dev server and the reviewer in the background, and ends its turn waiting for the reviewer. */
   serverAndReviewer: 'FAKE: start a dev server and a background reviewer',
   /** Starts a reviewer in the background, then its turn fails. */
@@ -350,6 +352,13 @@ export class FakeSession implements AgentSession {
       });
       this.emit({ kind: 'background', tasks: [] });
       this.emit({ kind: 'assistant_text', text: 'The quick review is done.' });
+      return this.endTurn('success');
+    }
+    if (text.startsWith(FAKE_PROMPTS.serverListening)) {
+      this.background = [FAKE_SERVER];
+      this.servers.set(FAKE_SERVER.id, 0);
+      this.emit({ kind: 'background', tasks: [...this.background] });
+      this.emit({ kind: 'assistant_text', text: 'The dev server is up.' });
       return this.endTurn('success');
     }
     if (text.startsWith(FAKE_PROMPTS.serverAndReviewer) || text.startsWith(FAKE_PROMPTS.server)) {

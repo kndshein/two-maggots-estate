@@ -244,12 +244,14 @@ function handlers(app: App): Handlers {
     },
     'devServers.list': () => app.devServers.list(),
     'devServers.start': (input: { agentId: string }) => app.devServers.start(input.agentId, 'switch'),
-    'devServers.stop': (input: { agentId: string }) => app.devServers.stop(input.agentId),
-    'devServers.logs': (input: { agentId: string }) => app.devServers.logs(input.agentId),
-    'devServers.open': async (input: { agentId: string }) => {
+    'devServers.stop': (input: { agentId: string; name: string }) =>
+      app.devServers.stop(input.agentId, input.name),
+    'devServers.logs': (input: { agentId: string; name: string }) =>
+      app.devServers.logs(input.agentId, input.name),
+    'devServers.open': async (input: { agentId: string; name: string }) => {
       // Only a server the app runs, and only on this machine: stricter than the window's link rule (shared/links).
       // urlOf builds a localhost URL today; the check keeps this handler from opening anything else if that changes.
-      const url = app.devServers.urlOf(input.agentId);
+      const url = app.devServers.urlOf(input.agentId, input.name);
       if (!url || !/^http:\/\/(localhost|127\.0\.0\.1):\d+(\/|$)/.test(url)) {
         throw new Error('That dev server isn’t running.');
       }

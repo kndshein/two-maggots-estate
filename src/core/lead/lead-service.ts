@@ -1718,7 +1718,7 @@ export class LeadService {
       );
   }
 
-  /** For the majordomo: agents' dev servers, each in its agent's worktree, on its room's port. */
+  /** For the majordomo: agents' processes, each in its agent's worktree; the dev script on its room's port. */
   private devServerTools(): AppTool[] {
     const dev = this.deps.devServers;
     if (!dev) return [];
@@ -1726,7 +1726,7 @@ export class LeadService {
       {
         name: 'list_dev_servers',
         description:
-          "Lists the dev servers the app runs for agents: whose, which room, its URL and port, and whether it's starting, running or crashed (with why).",
+          'Lists the processes the app runs for agents (dev servers, watchers, listeners): whose, its name ("dev" is the room\'s dev script), which room and folder, its URL and port if it has one, the names of the env variables it was given (never their values), and whether it\'s starting, running or crashed (with why).',
         input: {},
         run: async () => json(dev.list()),
       },
@@ -1739,29 +1739,40 @@ export class LeadService {
           const worker = this.findWorker(String(a.agent));
           call.about({ agentIds: [worker.id] });
           const s = await dev.start(worker.id, 'switch');
-          return `${s.agentName}'s dev server answers at ${s.url}.`;
+          // An Electron dev build has no URL: it opens its own window.
+          return s.url
+            ? `${s.agentName}'s dev server answers at ${s.url}.`
+            : `${s.agentName}'s dev server is running.`;
         },
       },
       {
         name: 'stop_dev_server',
-        description: "Stops an agent's dev server, or every one in a room. Give agent or room.",
+        description:
+          "Stops an agent's processes (one by name, or all of them), or every one in a room. Give agent or room.",
         input: {
           agent: z.string().max(200).optional().describe('Agent id or name.'),
+          name: z
+            .string()
+            .max(40)
+            .optional()
+            .describe("One of the agent's processes, as list_dev_servers names it."),
           room: z.string().max(200).optional().describe('Room id or name.'),
         },
         run: async (a, call) => {
           if (a.agent) {
             const worker = this.findWorker(String(a.agent));
             call.about({ agentIds: [worker.id] });
-            if (!dev.get(worker.id)) return `${worker.name} has no dev server.`;
-            await dev.stop(worker.id);
-            return `Stopped ${worker.name}'s dev server.`;
+            const name = a.name === undefined ? undefined : String(a.name);
+            if (name === undefined ? !dev.ofAgent(worker.id).length : !dev.get(worker.id, name))
+              return `${worker.name} has ${name === undefined ? 'nothing' : `no "${name}"`} running.`;
+            await dev.stop(worker.id, name);
+            return `Stopped ${worker.name}'s ${name === undefined ? 'processes' : `"${name}"`}.`;
           }
           if (!a.room) throw new Error('Give agent or room.');
           const room = this.findRoom(String(a.room));
           call.about({ roomIds: [room.id] });
           await dev.stopRoom(room.id);
-          return `Stopped the dev servers in ${room.name}.`;
+          return `Stopped the processes in ${room.name}.`;
         },
       },
     ];
@@ -3625,15 +3636,28 @@ export class LeadService {
       else this.followedUp(worker, result);
       return;
     }
-    // Work it left running, or that ended as the turn did: the engine starts a turn about it.
-    if (
-      result === 'success' &&
-      (agents.awaitedBackground(agentId).length || agents.endedBackground(agentId).length)
-    ) {
-      this.hold(d, worker);
+    // Work that ended as the turn did: the engine starts a turn about it.
+    if (result === 'success' && agents.endedBackground(agentId).length) return this.hold(d, worker);
+    // Work it left running: a server among it is looked for first, so a turn that left
+    // only servers running closes now, not once a later check finds them.
+    if (result === 'success' && agents.awaitedBackground(agentId).length) {
+      void agents.checkServing(agentId).finally(() => this.afterServerCheck(d.id, agentId));
       return;
     }
     this.close(d, STATUS_OF[result]);
+  }
+
+  /** turnEnded, once the work it left running has been checked for servers. */
+  private afterServerCheck(delegationId: string, agentId: string): void {
+    const { agents, repos } = this.deps;
+    const d = repos.delegations.get(delegationId);
+    const worker = agents.get(agentId);
+    // Meanwhile closed, held, or taken up by a new turn, which says what happens next when it ends.
+    if (!d || d.status !== 'running' || !worker || this.holding.has(agentId) || agents.isBusy(agentId))
+      return;
+    if (agents.awaitedBackground(agentId).length || agents.endedBackground(agentId).length)
+      this.hold(d, worker);
+    else this.close(d, STATUS_OF.success);
   }
 
   private close(d: Delegation, status: EndedStatus, after = ''): void {

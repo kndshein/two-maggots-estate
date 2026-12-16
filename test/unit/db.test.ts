@@ -107,6 +107,7 @@ describe('database', () => {
       { name: '027_lead_news.sql' },
       { name: '028_dev_server_identity.sql' },
       { name: '029_issue_project.sql' },
+      { name: '030_dev_server_names.sql' },
     ]);
   });
 
@@ -285,6 +286,45 @@ describe('database', () => {
       await app.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('keys dev servers by agent and name, keeping a running server’s row as its dev script', () => {
+    const old = oldDatabase('029', (db) =>
+      db.exec(`INSERT INTO dev_servers (agent_id, room_id, pid, port, cwd, started_at, executable, command_line)
+        VALUES ('pip', 'r1', 4242, 5173, 'C:\\wt\\pip', 1000, 'cmd.exe', 'cmd.exe /c npm run dev'),
+        ('moss', 'r1', 4343, 5174, 'C:\\wt\\moss', 2000, NULL, NULL)`),
+    );
+    migrate(old);
+    const { devServers } = createRepos(old);
+    expect(devServers.list()).toEqual([
+      {
+        agentId: 'pip',
+        name: 'dev',
+        roomId: 'r1',
+        pid: 4242,
+        port: 5173,
+        cwd: 'C:\\wt\\pip',
+        startedAt: 1000,
+        executable: 'cmd.exe',
+        commandLine: 'cmd.exe /c npm run dev',
+      },
+      expect.objectContaining({ agentId: 'moss', name: 'dev', pid: 4343, executable: null }),
+    ]);
+    // An agent may now run several, and one with no port.
+    const row = { roomId: 'r1', cwd: 'x', startedAt: 3, executable: null, commandLine: null };
+    devServers.put({ ...row, agentId: 'pip', name: 'watch', pid: 1, port: null });
+    devServers.remove('pip', 'dev', 999);
+    expect(devServers.list().map((r) => `${r.agentId}:${r.name}`)).toEqual([
+      'pip:dev',
+      'moss:dev',
+      'pip:watch',
+    ]);
+    devServers.remove('pip', 'dev');
+    expect(devServers.list().map((r) => `${r.agentId}:${r.name}:${r.port}`)).toEqual([
+      'moss:dev:5174',
+      'pip:watch:null',
+    ]);
+    old.close();
   });
 
   it('starts with nothing to tell the majordomo, and keeps what it has to from then on', () => {

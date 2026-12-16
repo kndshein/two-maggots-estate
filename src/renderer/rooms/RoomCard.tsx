@@ -4,7 +4,7 @@
 
 import type { MouseEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import type { DevServerInfo } from '../../shared/dev-servers';
+import { DEV_SCRIPT_NAME, type DevServerInfo } from '../../shared/dev-servers';
 import { editorName } from '../../shared/editors';
 import type { LongRunningWork, Room } from '../../shared/models';
 import { estate } from '../estate';
@@ -47,13 +47,24 @@ function ServerLine({ server }: { server: DevServerInfo }) {
     up,
     logs,
     toggleLogs,
+    canOpen,
     open,
     stop: stopServer,
     canSwitch,
     switchIt,
     switchTitle,
   } = useServerActions(server);
-  const what = [`${server.agentName}’s server · ${server.command} · Node ${server.node}`, server.error]
+  const dev = server.name === DEV_SCRIPT_NAME;
+  // The dev script by its port, as before; another process by its name, and its port if it has one.
+  const label =
+    dev && server.port !== null
+      ? `:${server.port}`
+      : `${server.name}${server.port === null ? '' : ` :${server.port}`}`;
+  const what = [
+    `${server.agentName}’s ${dev ? 'server' : `“${server.name}”`} · ${server.command} · Node ${server.node}`,
+    server.env.length ? `Env: ${server.env.join(', ')}` : '',
+    server.error,
+  ]
     .filter(Boolean)
     .join('\n');
   return (
@@ -61,11 +72,11 @@ function ServerLine({ server }: { server: DevServerInfo }) {
       <div className="server-line">
         <button
           className="server-port"
-          title={server.status === 'running' ? `Open in the browser\n${what}` : what}
-          disabled={server.status !== 'running'}
+          title={canOpen && server.status === 'running' ? `Open in the browser\n${what}` : what}
+          disabled={!canOpen || server.status !== 'running'}
           onClick={open}
         >
-          :{server.port}
+          {label}
         </button>
         {server.status !== 'running' && (
           <span className="server-state">{server.status === 'starting' ? 'starting' : 'stopped'}</span>
@@ -73,7 +84,7 @@ function ServerLine({ server }: { server: DevServerInfo }) {
         <button
           className="icon-btn"
           title="Logs"
-          aria-label={`Logs for :${server.port}`}
+          aria-label={`Logs for ${label}`}
           aria-expanded={logs !== null}
           onClick={() => void toggleLogs()}
         >
@@ -87,7 +98,7 @@ function ServerLine({ server }: { server: DevServerInfo }) {
           />
         )}
         <IconButton
-          label={`${up ? 'Stop' : 'Clear'} :${server.port}`}
+          label={`${up ? 'Stop' : 'Clear'} ${label}`}
           intent={up ? 'danger' : undefined}
           icon="stop"
           onClick={stopServer}
@@ -208,7 +219,7 @@ export function RoomCard({ room }: { room: Room }) {
         </div>
       )}
       {servers.map((s) => (
-        <ServerLine key={s.agentId} server={s} />
+        <ServerLine key={`${s.agentId}:${s.name}`} server={s} />
       ))}
       {work.map((w) => (
         <TaskLine key={w.agentId} work={w} />

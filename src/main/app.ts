@@ -272,8 +272,8 @@ export function createApp(opts: {
     leftovers: report,
     aroundBranch: (agentId, fn) => devServers.around(agentId, fn),
     releaseWorktree: async (agentId, path) => {
-      // Dev servers run from its own worktree or the room's folder, never from one of an attached repo's (path).
-      if (!path) await devServers.stop(agentId);
+      // Its processes there go; without a path, its own worktree goes, and all of them with it.
+      await (path ? devServers.stopIn(agentId, path) : devServers.stop(agentId));
       await sweepNow();
     },
     roomRemoved: async (roomId) => {

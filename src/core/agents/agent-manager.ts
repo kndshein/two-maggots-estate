@@ -27,6 +27,7 @@ import { APP_MCP_NAME } from '../engines/claude/engine';
 import type { EventHub } from '../events/event-hub';
 import { publishLinks } from '../lead/message-links';
 import { isAttached, isRepoRoot, samePath, type RoomRegistry } from '../rooms/room-registry';
+import { leadRefusal } from '../dev/serve-guard';
 import {
   addRepoWorktree,
   addWorktree,
@@ -2012,6 +2013,8 @@ export class AgentManager {
       cwd = this.deps.leadDir;
       prompt = MAJORDOMO_PROMPT;
       appTools = this.leadTools?.();
+      // It has no dev_server of its own: what keeps running goes to a worker.
+      shellGuard = leadRefusal;
       config = this.deps.leadConfig?.() ?? {};
       // Quitting ends the turn as it is.
       onStop = (lastText) => (this.closing ? undefined : this.leadStopCheck?.(lastText));

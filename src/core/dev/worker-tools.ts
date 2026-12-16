@@ -1,69 +1,123 @@
-// What a worker's session gets for dev servers: the dev_server tool, the
-// shell guard that sends it there, and the line in its prompt saying so.
+// What a worker's session gets for long-running processes: the dev_server
+// tool, the shell guard that sends them there, and the line in its prompt
+// saying so.
 
 import { z } from 'zod';
 import type { Agent, Room } from '../../shared/models';
+import { DEV_SCRIPT_NAME, type DevServerInfo } from '../../shared/dev-servers';
 import type { AppTool } from '../engines/types';
-import { devScriptOf, devSetup } from './dev-config';
-import type { DevServerService } from './dev-servers';
-import { serveRefusal } from './serve-guard';
+import { devScriptOf } from './dev-config';
+import type { DevServerService, EnvRef, ProcessSpec, ReadyWhen } from './dev-servers';
+import { workerRefusal } from './serve-guard';
 
 export const DEV_SERVER_PROMPT =
-  " To run the room's dev server, use the dev_server tool, never the shell: it runs in your worktree, and the app stops it when it's no longer needed.";
+  " Run anything that keeps running until stopped (a dev server, a watcher, a webhook listener, an Electron dev build) with the dev_server tool, never the shell: the app runs it where it can see and stop it, so it doesn't hold your task open. Builds and tests that end by themselves may run in the shell, in the background too.";
 
-/** The worker's own dev server: started side by side with others in its room (`self`). */
+const envRef = z.union([
+  z.object({ value: z.string() }).strict(),
+  z.object({ file: z.string(), key: z.string() }).strict(),
+  z.object({ command: z.string() }).strict(),
+]);
+
+/** One line on one of its processes. */
+function describe(s: DevServerInfo): string {
+  const where = s.url ? `at ${s.url}` : `(no port)`;
+  const env = s.env.length ? `, env ${s.env.join(', ')}` : '';
+  const state = s.status === 'crashed' ? `stopped: ${s.error ?? 'it exited'}` : s.status;
+  return `"${s.name}" ${where} is ${state} ("${s.command}" in ${s.dir}, Node ${s.node}${env})`;
+}
+
+/** The worker's own processes: started side by side with others in its room (`self`). */
 export function devServerTool(devServers: DevServerService, agentId: string): AppTool {
   return {
     name: 'dev_server',
-    description:
-      "Your dev server: the room's dev script run in your worktree, where the app sees and stops it. action start: starts it (or keeps the one you have) and waits until it answers, then gives its URL. Another agent's server may hold the room's port, so yours may get the next free one: use the URL it gives. action stop: stops it. action status: its URL and state, with its last lines of output.",
-    input: { action: z.enum(['start', 'stop', 'status']) },
-    // It runs the command in package.json, which the agent can edit: it asks, as a shell command would.
+    description: [
+      'Your long-running processes, run where the app sees and stops them: dev servers, watchers, webhook listeners, Electron dev builds. Each has a name; without one it\'s "dev", the room\'s dev script.',
+      "action start: starts it (or keeps the one you have running the same way) and waits until it's ready, then gives its URL if it has a port. Another agent's server may hold the room's port, so yours may get the next free one: use the URL it gives.",
+      'command: what to run instead of the dev script; put {port} where its port goes (like --port {port}) to get a free one. It runs in the system shell (cmd.exe on Windows, not Git Bash): quote with double quotes, and pass variables with env, not VAR=value or $VAR. dir: one of your worktrees (or a folder in one) to run it in; default your own.',
+      "ready: port (something answers on its port; the default when it has one), output (a line of its output matches the output pattern), or now (once it's running; the default without a port).",
+      'env: environment variables, each { value }, { file, key } (from a .env file, relative to dir) or { command } (its trimmed output). A value read from a file or a command is never stored or shown: it reads [NAME] in output, and is read again each time it starts. A { value } is written in this call, so it is in your chat: use it only for what is not secret.',
+      'action stop: stops it, or every one of yours when no name is given. action status: its state and last lines of output, or a list of yours when no name is given.',
+    ].join(' '),
+    input: {
+      action: z.enum(['start', 'stop', 'status']),
+      name: z
+        .string()
+        .regex(/^[\w.-]{1,40}$/)
+        .optional(),
+      command: z.string().min(1).optional(),
+      dir: z.string().min(1).optional(),
+      ready: z.enum(['port', 'output', 'now']).optional(),
+      output: z.string().min(1).optional(),
+      env: z.record(z.string(), envRef).optional(),
+    },
+    // It runs a command the agent wrote or can edit (package.json): it asks, as a shell command would.
     ask: true,
     run: async (args) => {
+      const name = (args.name as string | undefined) ?? DEV_SCRIPT_NAME;
       switch (args.action) {
         case 'start': {
-          const s = await devServers.start(agentId, 'self');
-          return `Your dev server answers at ${s.url} (port ${s.port}, Node ${s.node}, "${s.command}").`;
+          const s = await devServers.start(agentId, 'self', specOf(args, name));
+          const where = s.url ? ` answers at ${s.url} (port ${s.port}),` : ' is running';
+          return `Your "${s.name}"${where} in ${s.dir}, Node ${s.node}: "${s.command}".`;
         }
-        case 'stop':
-          if (!devServers.get(agentId)) return 'You have no dev server running.';
-          await devServers.stop(agentId);
-          return 'Stopped your dev server.';
+        case 'stop': {
+          if (args.name === undefined) {
+            const mine = devServers.ofAgent(agentId);
+            if (!mine.length) return 'You have nothing running.';
+            await devServers.stop(agentId);
+            return `Stopped ${mine.map((s) => `"${s.name}"`).join(', ')}.`;
+          }
+          if (!devServers.get(agentId, name)) return `You have no "${name}" running.`;
+          await devServers.stop(agentId, name);
+          return `Stopped "${name}".`;
+        }
         default: {
-          const s = devServers.get(agentId);
-          if (!s) return 'You have no dev server running.';
-          const state = s.status === 'crashed' ? `stopped: ${s.error ?? 'it exited'}` : s.status;
-          return `Your dev server at ${s.url} is ${state} ("${s.command}", Node ${s.node}). Last output:\n${devServers.logs(agentId).split('\n').slice(-30).join('\n') || '(none)'}`;
+          if (args.name === undefined) {
+            const mine = devServers.ofAgent(agentId);
+            if (mine.length !== 1)
+              return mine.length ? mine.map(describe).join('\n') : 'You have nothing running.';
+          }
+          const s = args.name === undefined ? devServers.ofAgent(agentId)[0] : devServers.get(agentId, name);
+          if (!s) return `You have no "${name}" running.`;
+          const logs = devServers.logs(agentId, s.name).split('\n').slice(-30).join('\n');
+          return `${describe(s)}. Last output:\n${logs || '(none)'}`;
         }
       }
     },
   };
 }
 
-/**
- * Refuses shell commands that start a dev server, for an agent whose room gets
- * one (so it has the tool to use instead). Read per command: package.json may change.
- */
-export function shellGuard(agent: Agent, room: () => Room | undefined): (command: string) => string | null {
-  return (command) => {
-    const dir = servedDir(agent, room());
-    return dir ? serveRefusal(command, devScriptOf(dir)) : null;
+function specOf(args: Record<string, unknown>, name: string): ProcessSpec {
+  if (args.ready === 'output' && !args.output)
+    throw new Error('ready "output" needs output: the pattern to wait for.');
+  if (args.output && args.ready !== undefined && args.ready !== 'output')
+    throw new Error('output is only for ready "output".');
+  const ready: ReadyWhen | undefined = args.output
+    ? { output: args.output as string }
+    : (args.ready as 'port' | 'now' | undefined);
+  return {
+    name,
+    ...(args.command ? { command: args.command as string } : {}),
+    ...(args.dir ? { dir: args.dir as string } : {}),
+    ...(ready ? { ready } : {}),
+    ...(args.env ? { env: args.env as Record<string, EnvRef> } : {}),
   };
 }
 
-/** The folder the agent's dev server would run in, or null when its room gets none. */
-function servedDir(agent: Agent, room: Room | undefined): string | null {
-  const dir = agent.worktreePath ?? room?.path;
-  return room && dir && devSetup(dir, room.dev).ok ? dir : null;
+/** Refuses shell commands that keep running, naming the dev_server call to make. Read per command: package.json may change. */
+export function shellGuard(agent: Agent, room: () => Room | undefined): (command: string) => string | null {
+  return (command) => {
+    const dir = agent.worktreePath ?? room()?.path;
+    return workerRefusal(command, dir ? devScriptOf(dir) : null);
+  };
 }
 
-/** A worker's session extras for dev servers (WorkerHooks.session). */
+/** A worker's session extras for long-running processes (WorkerHooks.session). */
 export function workerSession(devServers: DevServerService, agent: Agent, room: () => Room | undefined) {
-  const serves = servedDir(agent, room()) !== null;
   return {
     appTools: [devServerTool(devServers, agent.id)],
     shellGuard: shellGuard(agent, room),
-    prompt: serves ? DEV_SERVER_PROMPT : '',
+    prompt: DEV_SERVER_PROMPT,
   };
 }
