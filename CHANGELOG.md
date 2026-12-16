@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.26.0 — Every question the Majordomo asks goes to Needs you
+
+- **Every question goes to Needs you.** The Majordomo sometimes asked a question only in its chat reply, so it never reached **Needs you**. Now it asks each one on a decision card: with the room it's about, or with no room for a question like which issue or which Harvest project. Questions that wait for an answer mid-work are asked as before.
+- **The app checks.** When the Majordomo's turn ends with a question that isn't on a card it opened that turn, the app sends it back once to ask it on one. You first see the question in its reply, then a moment later as a **Waiting on you** message, with a card in **Needs you**.
+  - A question counts when a sentence of the Majordomo's own ends in "?". One in code, a link, a quote or a blockquote doesn't.
+  - A question in its message about plans that came back ("Go ahead with it?") is already on the plan card, so it isn't asked again.
+  - It doesn't send the Majordomo back while its session is stopping or the app is closing.
+
 ## 0.25.0 — Copied data opens on hold, the app stops only its own processes, Antigravity agents only read, and every issue in flight is there to put time on
 
 - **A copy of the data opens on hold.** The data now names the folder it belongs to. Opened from another folder, you can look at everything, but nothing runs and nothing changes, and a bar above the status bar says so. In the installed app, **Use this copy as my real data** on the bar takes the copy on, after a confirmation, and restarts.
