@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { midnight, onMidnight } from '../../shared/days';
 import type { ChatMessage } from '../../shared/models';
 import { writtenAt } from '../../shared/replied';
+import { dateFormat, currentZone } from '../date-format';
 import { resetClock } from '../usage-format';
 
 const DAY = 24 * 60 * 60_000;
@@ -26,32 +27,31 @@ const NEWEST_STEP = 50;
 export const newestShown = (total: number): number =>
   total <= SHOWN_PAGE ? 0 : Math.floor((total - SHOWN_PAGE) / NEWEST_STEP) * NEWEST_STEP;
 
-// Made once: making a formatter is far slower than using one (ME-218).
-const DAY_FORMAT = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
-const DAY_YEAR_FORMAT = new Intl.DateTimeFormat(undefined, {
-  weekday: 'short',
-  day: 'numeric',
-  month: 'short',
-  year: 'numeric',
-});
-const FULL_FORMAT = new Intl.DateTimeFormat([], { dateStyle: 'full', timeStyle: 'medium' });
+const DAY_LABEL: Intl.DateTimeFormatOptions = { weekday: 'short', day: 'numeric', month: 'short' };
+const DAY_YEAR_LABEL: Intl.DateTimeFormatOptions = { ...DAY_LABEL, year: 'numeric' };
 
 /** "Today", "Yesterday", "Fri 11 Dec", with the year when it isn't this year. */
-function dayLabel(at: number, now = Date.now()): string {
+function dayLabel(at: number, now: number, zone: string): string {
   const days = Math.round((midnight(now) - midnight(at)) / DAY);
   if (days === 0) return 'Today';
   if (days === 1) return 'Yesterday';
   const sameYear = new Date(at).getFullYear() === new Date(now).getFullYear();
-  return (sameYear ? DAY_FORMAT : DAY_YEAR_FORMAT).format(at);
+  return (
+    sameYear
+      ? dateFormat('day', DAY_LABEL, undefined, zone)
+      : dateFormat('day-year', DAY_YEAR_LABEL, undefined, zone)
+  ).format(at);
 }
 
 /** The short time, with the day before it when it isn't today: "2:05pm", "Yesterday 4:10pm". */
-function whenShort(at: number, now = Date.now()): string {
-  const day = dayLabel(at, now);
-  return day === 'Today' ? resetClock(at) : `${day} ${resetClock(at)}`;
+function whenShort(at: number, now: number, zone: string): string {
+  const day = dayLabel(at, now, zone);
+  const time = resetClock(at, undefined, zone);
+  return day === 'Today' ? time : `${day} ${time}`;
 }
 
-const full = (at: number) => FULL_FORMAT.format(at);
+const full = (at: number, zone: string) =>
+  dateFormat('full', { dateStyle: 'full', timeStyle: 'medium' }, undefined, zone).format(at);
 
 interface RowMeta {
   side: 'user' | 'agent' | 'other';
@@ -87,28 +87,31 @@ export function useTranscriptMeta(
   // Each message's meta, made once per day label: the list changes with every tool event, and
   // formatting every row's dates again each time was the window's main memory climb (ME-218).
   // Keyed by the message itself, so an entry goes with it, and a message changed is new.
-  const [made] = useState(() => new WeakMap<ChatMessage, { now: number; meta: RowMeta }>());
-  return useMemo(
-    () =>
-      messages.map((m) => {
-        const isReplied = replied.has(m.id);
-        const had = made.get(m);
-        if (had && had.now === now && had.meta.replied === isReplied) return { message: m, meta: had.meta };
-        const k = kindOf(m);
-        const at = m.createdAt;
-        const written = writtenAt(m);
-        const meta: RowMeta = {
-          side: k === 'person' ? 'user' : k,
-          title: written !== at ? `Written ${full(written)}, sent ${resetClock(at)}` : full(at),
-          iso: new Date(at).toISOString(),
-          time: k === 'other' ? undefined : whenShort(at, now),
-          replied: isReplied,
-        };
-        made.set(m, { now, meta });
-        return { message: m, meta };
-      }),
-    [messages, replied, now, made],
-  );
+  const [made] = useState(() => new WeakMap<ChatMessage, { now: number; zone: string; meta: RowMeta }>());
+  return useMemo(() => {
+    const zone = currentZone();
+    return messages.map((m) => {
+      const isReplied = replied.has(m.id);
+      const had = made.get(m);
+      if (had && had.now === now && had.zone === zone && had.meta.replied === isReplied)
+        return { message: m, meta: had.meta };
+      const k = kindOf(m);
+      const at = m.createdAt;
+      const written = writtenAt(m);
+      const meta: RowMeta = {
+        side: k === 'person' ? 'user' : k,
+        title:
+          written !== at
+            ? `Written ${full(written, zone)}, sent ${resetClock(at, undefined, zone)}`
+            : full(at, zone),
+        iso: new Date(at).toISOString(),
+        time: k === 'other' ? undefined : whenShort(at, now, zone),
+        replied: isReplied,
+      };
+      made.set(m, { now, zone, meta });
+      return { message: m, meta };
+    });
+  }, [messages, replied, now, made]);
 }
 
 /** A message with its time beside it. */
