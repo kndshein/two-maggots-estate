@@ -682,12 +682,18 @@ export class NeedsYouService {
   }
 
   /**
-   * Whether the agent's reply under way still leaves a decision to the person
-   * (one asked again counts): what it asked that was seen to meanwhile, or
+   * Whether the agent's reply under way leaves the person a decision (one
+   * asked again counts) that one of these messages of its own asks, or, given
+   * a room, about that room: what it asked that was seen to meanwhile, or
    * settled, doesn't. LeadService.stopCheck.
    */
-  hasDecisionComing(agentId: string): boolean {
-    return (this.coming.get(agentId) ?? []).some((c) => this.stillAsks(c));
+  hasDecisionComing(agentId: string, by: { messageIds?: ReadonlySet<string>; roomId?: string }): boolean {
+    return (this.coming.get(agentId) ?? []).some(
+      (c) =>
+        ((c.messageId !== undefined && by.messageIds?.has(c.messageId)) ||
+          (by.roomId !== undefined && c.d.room?.id === by.roomId)) &&
+        this.stillAsks(c),
+    );
   }
 
   /** Whether what the reply asked is still to be asked: not seen to before it ended, nor settled. */

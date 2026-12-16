@@ -166,6 +166,8 @@ export class FakeSession implements AgentSession {
   readonly configured: Array<{ model?: string; effort?: string }> = [];
   /** Why each turn that would have ended was sent back (StartOptions.onStop), in order. */
   readonly sentBack: string[] = [];
+  /** What its next turn plays, whatever it's sent: for a turn on what the app sends (a report, say). */
+  nextTurn: FakeScript | undefined;
   /** The turn's last reply text so far, as the Stop hook gets it. */
   private lastText: string | undefined;
 
@@ -270,8 +272,9 @@ export class FakeSession implements AgentSession {
       await this.callTool(name, JSON.parse(input.join(' ') || '{}') as Record<string, unknown>);
       return this.endTurn('success');
     }
-    if (text.startsWith(FAKE_PROMPTS.script)) {
-      const script = JSON.parse(text.slice(FAKE_PROMPTS.script.length)) as FakeScript;
+    if (this.nextTurn || text.startsWith(FAKE_PROMPTS.script)) {
+      const script = this.nextTurn ?? (JSON.parse(text.slice(FAKE_PROMPTS.script.length)) as FakeScript);
+      this.nextTurn = undefined;
       await this.play(script);
       return this.endTurn('success', script.sentBack);
     }

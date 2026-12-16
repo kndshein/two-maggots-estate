@@ -231,7 +231,7 @@ export function createApp(opts: {
     decisions: {
       coming: (id, d, by) => needsYou.decisionComing(id, d, by),
       asking: (id) => needsYou.decisionsComing(id),
-      hasComing: (id) => needsYou.hasDecisionComing(id),
+      hasComing: (id, by) => needsYou.hasDecisionComing(id, by),
       open: () => needsYou.decisions(),
       decided: (ids, wroteAt) => needsYou.decided(ids, wroteAt),
     },

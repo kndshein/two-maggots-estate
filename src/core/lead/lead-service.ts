@@ -298,10 +298,10 @@ interface Said {
   message: Set<string>;
   also: Set<string>;
   quotes: Array<{ words: string; about: Set<string> }>;
-  /** The messages tell_papa made: they aren't the reply's own text. */
+  /** The messages tell_papa made: they aren't the reply's own text, and their decisions cover its questions (with no decision, one about a room the app marks a card for, like plans compared, queued work or an agent's question, is on that card). */
   told: Set<string>;
-  /** What its tell_papa calls with no decision said: a question there has no card either. */
-  undecided: string[];
+  /** What its tell_papa calls with no decision said, and about which room: a question there may have no card either. */
+  undecided: Array<{ text: string; roomId?: string }>;
   /** stopCheck sent it back once already. */
   sentBack: boolean;
 }
@@ -317,7 +317,7 @@ const nothingSaid = (): Said => ({
 
 /** What stopCheck sends the majordomo back with, when its reply asks the person something no card holds. */
 export const ASK_ON_A_CARD =
-  "Your reply asks the person something, but this turn opened no decision, so it isn't in Needs-you. Ask it now with tell_papa and a decision: for its room, or with no room when it's about no room. If it asks an open decision again, give that one's id as updates. Keep tell_papa's text to the question, and end after it without another word: your reply already says the rest. If your reply asks them nothing that's still to ask (a question you quoted or answered, or one already seen to, say), end now without another word.";
+  "Your reply asks the person something, but you opened no decision this turn (a card the app marks, like plans compared, queued work or an agent's question, holds only what you told about its room, not your reply), so it isn't in Needs-you. Ask it now with tell_papa and a decision: for its room, or with no room when it's about no room. If it asks an open decision again, give that one's id as updates. Keep tell_papa's text to the question, and end after it without another word: your reply already says the rest. If your reply asks them nothing that's still to ask (a question you quoted or answered, or one already seen to, say), end now without another word.";
 
 /** What a tell_papa call says of the decision it leaves to the person. */
 interface AskedInChat {
@@ -519,8 +519,8 @@ export class LeadService {
         coming: (agentId: string, d: Decision, by: AskedBy) => string;
         /** What it leaves to them so far (NeedsYouService.decisionsComing). */
         asking: (agentId: string) => Array<Decision & { id: string }>;
-        /** Whether it still leaves any to them (NeedsYouService.hasDecisionComing). */
-        hasComing: (agentId: string) => boolean;
+        /** Whether these messages of its own, or what's about this room, still leave any to them (NeedsYouService.hasDecisionComing). */
+        hasComing: (agentId: string, by: { messageIds?: ReadonlySet<string>; roomId?: string }) => boolean;
         open: () => Array<NeedsYouItem & { kind: 'decision' }>;
         decided: (ids: string[], wroteAt: number) => void;
       };
@@ -1096,11 +1096,17 @@ export class LeadService {
   /**
    * As the majordomo's turn is about to end (the engine's Stop hook, on every
    * turn, quiet ones too): what to send it back with, if its reply or a
-   * tell_papa with no decision asks the person something while the turn leaves
-   * no decision to them, so the question would be on no Needs-you card. An
-   * ask_papa question doesn't count: it's answered by now. Once a turn: if it
-   * still opens none, the turn ends. `lastText`: the reply's last words, which
-   * may not be saved yet.
+   * tell_papa with no decision asks the person something while it opened no
+   * decision of its own this turn (tell_papa with one, or asking an open one
+   * again), so the question may be on no Needs-you card. Those the app marks
+   * (plans compared, queued work, an agent's question) and ones open from
+   * before ask something else, so they don't count; nor does an ask_papa
+   * question: it's answered by now. One exception: a tell_papa with no
+   * decision about a room the app marks one for this turn is what that card
+   * points at (plans compared, told with no decision as asked), so its
+   * question is on it: the last such tell_papa about the room only, as the
+   * card links just that one. Once a turn: if it still opens none, the turn ends.
+   * `lastText`: the reply's last words, which may not be saved yet.
    */
   stopCheck(lastText?: string): string | undefined {
     const { agents, repos, decisions } = this.deps;
@@ -1109,8 +1115,16 @@ export class LeadService {
     const reply = repos.messages
       .thisTurn(lead.id)
       .flatMap((m) => (m.body.type === 'assistant' && !this.said.told.has(m.id) ? [m.body.text] : []));
-    const words = [...reply, ...(lastText ? [lastText] : []), ...this.said.undecided];
-    if (!words.some(asksPerson) || decisions.hasComing(lead.id)) return undefined;
+    // The card links only the last of them about its room (NeedsYouService's aboutRoom), so only that one is on it.
+    const unasked = this.said.undecided.filter(
+      ({ roomId }, i, all) =>
+        !roomId ||
+        all.findLastIndex((u) => u.roomId === roomId) !== i ||
+        !decisions.hasComing(lead.id, { roomId }),
+    );
+    const words = [...reply, ...(lastText ? [lastText] : []), ...unasked.map((u) => u.text)];
+    if (!words.some(asksPerson) || decisions.hasComing(lead.id, { messageIds: this.said.told }))
+      return undefined;
     this.said.sentBack = true;
     return ASK_ON_A_CARD;
   }
@@ -1182,7 +1196,7 @@ export class LeadService {
           if (call.toolUseId) await this.deps.agents.toolStarted(call.toolUseId);
           const message = this.deps.agents.tell(lead.id, String(a.text), room?.id);
           this.said.told.add(message.id);
-          if (!asks) this.said.undecided.push(String(a.text));
+          if (!asks) this.said.undecided.push({ text: String(a.text), roomId: room?.id });
           const id =
             asks && decisions?.coming(lead.id, asks, { messageId: message.id, updates: decision.updates });
           const where = room ? ` about ${room.name}` : '';

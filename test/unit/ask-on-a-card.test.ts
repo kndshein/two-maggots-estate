@@ -13,6 +13,7 @@ import { FAKE_PROMPTS, FakeEngine, type FakeScript } from '../fakes/fake-engine'
 import { fakeNameModel } from '../fakes/fake-names';
 import { noProcesses } from '../fakes/fake-processes';
 import { PROMPTS } from '../fakes/scripts';
+import { toolCall } from '../fakes/tool-call';
 
 async function until(pred: () => boolean, ms = 4000): Promise<void> {
   const end = Date.now() + ms;
@@ -163,6 +164,96 @@ describe('what is not sent back', () => {
       say: 'Told you about Garden.',
     });
     expect(sent).toEqual([]);
+  });
+});
+
+describe('decisions that aren’t the majordomo’s own this turn', () => {
+  const ME5 = { id: 'ME-5', title: 'Fix the footer', url: 'https://linear.app/x/issue/ME-5' };
+  /** Pip plans ME-5; its report comes to the majordomo, whose turn on it plays `turn`; what that was sent back with. */
+  const planReport = async (turn: FakeScript) => {
+    await plays({ say: 'Hello.' });
+    const garden = app.repos.rooms.list().find((r) => r.name === 'Garden')!.id;
+    await app.agents.create({ roomId: garden, name: 'Pip' });
+    const majordomo = session();
+    const before = majordomo.sentBack.length;
+    majordomo.nextTurn = turn;
+    await app.lead
+      .tools()
+      .find((t) => t.name === 'delegate')!
+      .run({ phase: 'plan', agent: 'Pip', task: PROMPTS.hello, issue: ME5 }, toolCall());
+    await until(
+      () => app.repos.delegations.list().every((d) => d.reportedAt !== null) && !majordomo.nextTurn,
+    );
+    await idle();
+    return majordomo.sentBack.slice(before);
+  };
+  const PLAN = expect.objectContaining({ question: 'Choose a plan for ME-5 "Fix the footer"' });
+
+  /** The plans, told as asked: about Garden, with no decision (the app marks it), ending in a question. */
+  const plans = tellPapa({ text: 'Pip planned ME-5: a footer of links. Go ahead with it?', room: 'Garden' });
+
+  it('plans compared, told with a question, aren’t sent back: their card has it', async () => {
+    const sent = await planReport({ tools: [plans], say: 'Pip has a plan for ME-5.' });
+    expect(sent).toEqual([]);
+    expect(decisions()).toEqual([PLAN]);
+  });
+
+  it('plans compared don’t cover another question in the reply: it is sent back', async () => {
+    const sent = await planReport({
+      tools: [plans],
+      say: 'Pip has a plan for ME-5. Which Harvest project should it go on?',
+    });
+    expect(sent).toEqual([ASK_ON_A_CARD]);
+    expect(decisions()).toEqual([PLAN]);
+  });
+
+  it('nor in a tell_papa about another room', async () => {
+    mkdirSync(join(dir, 'Shed'));
+    app.rooms.createWorkspaceRoom({ path: join(dir, 'Shed'), name: 'Shed' });
+    const sent = await planReport({
+      tools: [plans, tellPapa({ text: 'Shed is quiet. Shall I tidy it?', room: 'Shed' })],
+      say: 'Pip has a plan for ME-5.',
+    });
+    expect(sent).toEqual([ASK_ON_A_CARD]);
+  });
+
+  it('nor in an earlier tell_papa about the same room: the card links only the last', async () => {
+    const sent = await planReport({
+      tools: [tellPapa({ text: 'Garden builds again. Shall I rerun its tests?', room: 'Garden' }), plans],
+      say: 'Pip has a plan for ME-5.',
+    });
+    expect(sent).toEqual([ASK_ON_A_CARD]);
+  });
+
+  it('nor is it sent back when that question has its own card', async () => {
+    const question = 'Which Harvest project should ME-5 go on?';
+    const sent = await planReport({
+      tools: [plans, tellPapa({ text: question, decision: { question } })],
+      say: 'Pip has a plan for ME-5.',
+    });
+    expect(sent).toEqual([]);
+    expect(decisions()).toEqual(
+      expect.arrayContaining([PLAN, expect.objectContaining({ question, room: null })]),
+    );
+  });
+
+  it('a decision open from an earlier turn doesn’t cover a new question: it is sent back', async () => {
+    await plays({
+      tools: [tellPapa({ text: 'Start ME-4?', room: 'Garden', decision: { question: 'Start ME-4?' } })],
+    });
+    expect(decisions()).toHaveLength(1);
+    expect(await plays({ say: 'Moss is free. Which client is ME-9 for?' })).toEqual([ASK_ON_A_CARD]);
+  });
+
+  it('nor a question told about its room with no decision: it is sent back', async () => {
+    await plays({
+      tools: [tellPapa({ text: 'Start ME-4?', room: 'Garden', decision: { question: 'Start ME-4?' } })],
+    });
+    const sent = await plays({
+      tools: [tellPapa({ text: 'Moss is free in Garden. Shall it take ME-9?', room: 'Garden' })],
+      say: 'Told you about Garden.',
+    });
+    expect(sent).toEqual([ASK_ON_A_CARD]);
   });
 });
 
