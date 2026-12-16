@@ -27,6 +27,38 @@ const NEWEST_STEP = 50;
 export const newestShown = (total: number): number =>
   total <= SHOWN_PAGE ? 0 : Math.floor((total - SHOWN_PAGE) / NEWEST_STEP) * NEWEST_STEP;
 
+/**
+ * Whether the chat follows new output, and the first message drawn while it doesn't (`from`;
+ * null: the newest). Kept together, so the newest are drawn whenever it follows.
+ */
+export interface Follow {
+  following: boolean;
+  from: string | null;
+}
+
+export const FOLLOWING: Follow = { following: true, from: null };
+
+export type FollowEvent =
+  /** Scrolled to the bottom, or sent there. */
+  | { type: 'bottom' }
+  /** Scrolled up from the newest, whose first drawn is `first`. */
+  | { type: 'up'; first: string | null }
+  /** Earlier messages asked for (Show earlier, or one picked on a room's page): drawn from `id`. */
+  | { type: 'earlier'; id: string | null };
+
+export function follow(s: Follow, e: FollowEvent): Follow {
+  switch (e.type) {
+    case 'bottom':
+      return s.following && s.from === null ? s : FOLLOWING;
+    case 'up':
+      return s.following ? { following: false, from: s.from ?? e.first } : s;
+    // Not following, though where the newest all fit nothing scrolled: following on, nothing drawn
+    // would ever be let go, and the next message would pull the view from what was asked for.
+    case 'earlier':
+      return { following: false, from: e.id };
+  }
+}
+
 const DAY_LABEL: Intl.DateTimeFormatOptions = { weekday: 'short', day: 'numeric', month: 'short' };
 const DAY_YEAR_LABEL: Intl.DateTimeFormatOptions = { ...DAY_LABEL, year: 'numeric' };
 

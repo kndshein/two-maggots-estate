@@ -28,7 +28,15 @@ import { BUSY_STATUSES } from '../status';
 import { Icon } from '../icons';
 import { ChatHeader } from './ChatHeader';
 import { nameClass } from './names';
-import { newestShown, SHOWN_PAGE, TranscriptRow, useTranscriptMeta } from './transcript';
+import {
+  follow,
+  FOLLOWING,
+  type FollowEvent,
+  newestShown,
+  SHOWN_PAGE,
+  TranscriptRow,
+  useTranscriptMeta,
+} from './transcript';
 import { DEV_SCRIPT_NAME } from '../../shared/dev-servers';
 
 const NO_MESSAGES: ChatMessage[] = [];
@@ -324,16 +332,25 @@ export function ChatView({ agent }: { agent: Agent }) {
     return said;
   }, [isLead, messages, links, openDecisions, asking]);
   const focus = useView((s) => (isLead ? s.focusMessage : null));
-  // Only the newest messages are drawn while the person follows the latest. Scrolled up, the first
-  // one drawn stays put (`from`), so new messages don't push the one they're reading out from above.
-  // Kept by id: the history loading in front of the live messages doesn't move it.
-  const [from, setFrom] = useState<string | null>(null);
-  const fromAt = from === null ? -1 : messages.findIndex((m) => m.id === from);
-  const start = fromAt === -1 ? newestShown(messages.length) : fromAt;
-  // A message picked on a room's page among the earlier ones: drawn from it before this render
-  // commits, so the jump below finds it.
+  // Follows new output only while the person is at the bottom: scrolled up, they stay where they are.
+  // Only the newest messages are drawn while it follows. Not following, the first one drawn stays
+  // put (`from`), so new messages don't push the one they're reading out from above. Kept by id:
+  // the history loading in front of the live messages doesn't move it.
+  const [view, setView] = useState(FOLLOWING);
+  // The same, read by scroll handlers between renders.
+  const viewRef = useRef(view);
+  const apply = useCallback((e: FollowEvent) => {
+    const next = follow(viewRef.current, e);
+    if (next === viewRef.current) return;
+    viewRef.current = next;
+    setView(next);
+  }, []);
+  const fromAt = view.from === null ? -1 : messages.findIndex((m) => m.id === view.from);
+  const drawnFrom = fromAt === -1 ? newestShown(messages.length) : fromAt;
+  // A message picked on a room's page among the earlier ones: drawn from it in this render, so the
+  // jump below finds it, which then stops following there.
   const focusAt = focus ? messages.findIndex((m) => m.id === focus) : -1;
-  if (focusAt !== -1 && focusAt < start) setFrom(focus);
+  const start = focusAt !== -1 && focusAt < drawnFrom ? focusAt : drawnFrom;
   const shown = useMemo(() => (start ? messages.slice(start) : messages), [messages, start]);
   const rows = useTranscriptMeta(shown, replied);
   const loaded = useChat((s) => Boolean(s.loaded[agent.id]));
@@ -357,21 +374,20 @@ export function ChatView({ agent }: { agent: Agent }) {
     }
   }, [agent.id, isLead]);
 
-  // Follows new output only while the person is at the bottom: scrolled up, they stay where they are.
-  // The ref decides (scroll handlers read it at once); the state only shows the jump button.
-  const atBottomRef = useRef(true);
-  const [atBottom, setAtBottom] = useState(true);
   // Read by pin, which scroll handlers call between renders.
   const latest = useRef(messages);
   useLayoutEffect(() => {
     latest.current = messages;
   }, [messages]);
-  const pin = useCallback((value: boolean) => {
-    if (atBottomRef.current === value) return;
-    atBottomRef.current = value;
-    setAtBottom(value);
-    setFrom((f) => (value ? null : (f ?? latest.current[newestShown(latest.current.length)]?.id ?? null)));
-  }, []);
+  const pin = useCallback(
+    (value: boolean) =>
+      apply(
+        value
+          ? { type: 'bottom' }
+          : { type: 'up', first: latest.current[newestShown(latest.current.length)]?.id ?? null },
+      ),
+    [apply],
+  );
   /** Where the transcript was last scrolled to, to tell which way the next scroll went. */
   const lastTop = useRef(0);
   const toBottom = useCallback(() => {
@@ -387,7 +403,9 @@ export function ChatView({ agent }: { agent: Agent }) {
   // Content shrinking clamps the scroll up too, but always to the very end, which still counts.
   const onScroll = () => {
     const el = scroller.current;
-    if (!el) return;
+    // At lastTop: the chat's own scroll (it sets lastTop with it, and follows or not itself), such as
+    // Show earlier keeping the view, which can land at the bottom without the person going there.
+    if (!el || el.scrollTop === lastTop.current) return;
     const up = el.scrollTop < lastTop.current;
     lastTop.current = el.scrollTop;
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -398,12 +416,12 @@ export function ChatView({ agent }: { agent: Agent }) {
 
   // The first message drawn when this last ran: rows let go above lower the scroll too, so a step
   // of the newest ones isn't taken for the person scrolling up.
-  const drawnFrom = useRef(start);
+  const lastStart = useRef(start);
   useLayoutEffect(() => {
     const el = scroller.current;
-    const shifted = drawnFrom.current !== start;
-    drawnFrom.current = start;
-    if (!atBottomRef.current || !el) return;
+    const shifted = lastStart.current !== start;
+    lastStart.current = start;
+    if (!viewRef.current.following || !el) return;
     // Scrolled up since, though its scroll event hasn't come yet: leave them there.
     if (!shifted && el.scrollTop < lastTop.current && el.scrollHeight - el.scrollTop - el.clientHeight > 1) {
       lastTop.current = el.scrollTop;
@@ -429,19 +447,26 @@ export function ChatView({ agent }: { agent: Agent }) {
     if (!target) return;
     target.scrollIntoView({ block: 'center' });
     lastTop.current = el.scrollTop;
-    pin(el.scrollHeight - el.scrollTop - el.clientHeight <= 1);
+    // Drawn only for it, above the first otherwise drawn: kept drawn, which following would let go.
+    const all = latest.current;
+    const { from } = viewRef.current;
+    const fromAt = from === null ? -1 : all.findIndex((m) => m.id === from);
+    const at = all.findIndex((m) => m.id === focus);
+    if (at !== -1 && at < (fromAt === -1 ? newestShown(all.length) : fromAt))
+      apply({ type: 'earlier', id: focus });
+    else pin(el.scrollHeight - el.scrollTop - el.clientHeight <= 1);
     el.querySelector('[data-msg].focused')?.classList.remove('focused');
     target.classList.add('focused');
     clearTimeout(unfocus.current);
     unfocus.current = setTimeout(() => target.classList.remove('focused'), FOCUS_MS);
-  }, [focus, loaded, pin, tab]);
+  }, [apply, focus, loaded, pin, tab]);
 
   // Show earlier adds messages above: the ones in view stay where they were.
   const fromEnd = useRef<number | null>(null);
   const showEarlier = () => {
     const el = scroller.current;
     if (el) fromEnd.current = el.scrollHeight - el.scrollTop;
-    setFrom(messages[Math.max(0, start - SHOWN_PAGE)]?.id ?? null);
+    apply({ type: 'earlier', id: messages[Math.max(0, start - SHOWN_PAGE)]?.id ?? null });
   };
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -449,7 +474,7 @@ export function ChatView({ agent }: { agent: Agent }) {
     el.scrollTop = el.scrollHeight - fromEnd.current;
     lastTop.current = el.scrollTop;
     fromEnd.current = null;
-  }, [from]);
+  }, [view.from]);
   useEffect(() => () => clearTimeout(unfocus.current), []);
 
   // Esc interrupts, after a second press to confirm.
@@ -574,7 +599,7 @@ export function ChatView({ agent }: { agent: Agent }) {
             <QuestionCard key={q.id} item={q} />
           ))}
         </div>
-        {!atBottom && (
+        {!view.following && (
           <button className="btn small jump-latest" onClick={toBottom}>
             Jump to latest ↓
           </button>

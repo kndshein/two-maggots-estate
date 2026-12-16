@@ -6,7 +6,14 @@ import { Markdown } from '../../src/renderer/chat/Markdown';
 import { DecisionThread } from '../../src/renderer/needs-you/DecisionThread';
 import type { ChatMessage, MessageBody } from '../../src/shared/models';
 import { COLLAPSE_AT, isLong, Report, summaryLine } from '../../src/renderer/chat/report';
-import { newestShown, SHOWN_PAGE } from '../../src/renderer/chat/transcript';
+import {
+  follow,
+  FOLLOWING,
+  newestShown,
+  SHOWN_PAGE,
+  type Follow,
+  type FollowEvent,
+} from '../../src/renderer/chat/transcript';
 
 const md = (text: string) => renderToStaticMarkup(createElement(Markdown, { text }));
 
@@ -252,5 +259,35 @@ describe('the transcript’s newest messages', () => {
       expect(drawn).toBeLessThan(SHOWN_PAGE * 1.5);
     }
     expect(newestShown(SHOWN_PAGE + 1)).toBe(newestShown(SHOWN_PAGE + 49));
+  });
+});
+
+describe('following the newest messages', () => {
+  const after = (...events: FollowEvent[]): Follow => events.reduce(follow, FOLLOWING);
+
+  // Where the newest all fit on screen, Show earlier never scrolls the chat up: following on with
+  // earlier ones drawn, each new message was drawn on top of them, and none ever let go.
+  it('stops following when earlier messages are asked for, though nothing scrolled', () => {
+    expect(after({ type: 'earlier', id: 'm50' })).toEqual({ following: false, from: 'm50' });
+  });
+
+  it('draws the newest whenever it follows, after any way there', () => {
+    const ways: FollowEvent[][] = [
+      [{ type: 'bottom' }],
+      [{ type: 'earlier', id: 'm50' }, { type: 'bottom' }],
+      [{ type: 'up', first: 'm100' }, { type: 'earlier', id: 'm0' }, { type: 'bottom' }],
+      [{ type: 'earlier', id: 'm50' }, { type: 'bottom' }, { type: 'bottom' }],
+    ];
+    for (const events of ways) expect(after(...events)).toEqual(FOLLOWING);
+    expect(after({ type: 'bottom' }, { type: 'earlier', id: 'm50' })).toEqual({
+      following: false,
+      from: 'm50',
+    });
+  });
+
+  it('keeps the first drawn while scrolled up, and lets it go at the bottom', () => {
+    expect(after({ type: 'up', first: 'm100' })).toEqual({ following: false, from: 'm100' });
+    expect(after({ type: 'up', first: 'm100' }, { type: 'up', first: 'm150' }).from).toBe('m100');
+    expect(after({ type: 'up', first: 'm100' }, { type: 'bottom' })).toEqual(FOLLOWING);
   });
 });
