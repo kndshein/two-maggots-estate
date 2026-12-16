@@ -9,18 +9,40 @@ import { resetClock } from '../usage-format';
 
 const DAY = 24 * 60 * 60_000;
 
+/**
+ * How many messages a chat shows at first, and how many more each Show earlier adds (ME-218):
+ * a long transcript drawn whole held tens of thousands of elements, slowing every redraw.
+ */
+export const SHOWN_PAGE = 100;
+
+/**
+ * While following the latest, the rows drawn move on this many at a time, not one per new message:
+ * letting go of rows above moves the scroll, and the chat can't tell that from the person scrolling up
+ * in the same frame, so it's rare.
+ */
+const NEWEST_STEP = 50;
+
+/** The first of the newest messages drawn, of `total`: between SHOWN_PAGE and SHOWN_PAGE + NEWEST_STEP of them. */
+export const newestShown = (total: number): number =>
+  total <= SHOWN_PAGE ? 0 : Math.floor((total - SHOWN_PAGE) / NEWEST_STEP) * NEWEST_STEP;
+
+// Made once: making a formatter is far slower than using one (ME-218).
+const DAY_FORMAT = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+const DAY_YEAR_FORMAT = new Intl.DateTimeFormat(undefined, {
+  weekday: 'short',
+  day: 'numeric',
+  month: 'short',
+  year: 'numeric',
+});
+const FULL_FORMAT = new Intl.DateTimeFormat([], { dateStyle: 'full', timeStyle: 'medium' });
+
 /** "Today", "Yesterday", "Fri 11 Dec", with the year when it isn't this year. */
 function dayLabel(at: number, now = Date.now()): string {
   const days = Math.round((midnight(now) - midnight(at)) / DAY);
   if (days === 0) return 'Today';
   if (days === 1) return 'Yesterday';
   const sameYear = new Date(at).getFullYear() === new Date(now).getFullYear();
-  return new Date(at).toLocaleDateString(undefined, {
-    weekday: 'short',
-    day: 'numeric',
-    month: 'short',
-    ...(sameYear ? {} : { year: 'numeric' }),
-  });
+  return (sameYear ? DAY_FORMAT : DAY_YEAR_FORMAT).format(at);
 }
 
 /** The short time, with the day before it when it isn't today: "2:05pm", "Yesterday 4:10pm". */
@@ -29,7 +51,7 @@ function whenShort(at: number, now = Date.now()): string {
   return day === 'Today' ? resetClock(at) : `${day} ${resetClock(at)}`;
 }
 
-const full = (at: number) => new Date(at).toLocaleString([], { dateStyle: 'full', timeStyle: 'medium' });
+const full = (at: number) => FULL_FORMAT.format(at);
 
 interface RowMeta {
   side: 'user' | 'agent' | 'other';
@@ -62,9 +84,16 @@ export function useTranscriptMeta(
   // Day labels count from today, which moves on at midnight while the chat stays open.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => onMidnight(() => setNow(Date.now())), []);
+  // Each message's meta, made once per day label: the list changes with every tool event, and
+  // formatting every row's dates again each time was the window's main memory climb (ME-218).
+  // Keyed by the message itself, so an entry goes with it, and a message changed is new.
+  const [made] = useState(() => new WeakMap<ChatMessage, { now: number; meta: RowMeta }>());
   return useMemo(
     () =>
       messages.map((m) => {
+        const isReplied = replied.has(m.id);
+        const had = made.get(m);
+        if (had && had.now === now && had.meta.replied === isReplied) return { message: m, meta: had.meta };
         const k = kindOf(m);
         const at = m.createdAt;
         const written = writtenAt(m);
@@ -73,11 +102,12 @@ export function useTranscriptMeta(
           title: written !== at ? `Written ${full(written)}, sent ${resetClock(at)}` : full(at),
           iso: new Date(at).toISOString(),
           time: k === 'other' ? undefined : whenShort(at, now),
-          replied: replied.has(m.id),
+          replied: isReplied,
         };
+        made.set(m, { now, meta });
         return { message: m, meta };
       }),
-    [messages, replied, now],
+    [messages, replied, now, made],
   );
 }
 

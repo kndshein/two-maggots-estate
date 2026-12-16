@@ -14,13 +14,23 @@ export function current(l: EngineLogin, w: UsageLimit['window'], now: number): U
   return limit && !(limit.resetsAt && limit.resetsAt <= now) ? limit : undefined;
 }
 
+// One formatter per locale, made once: making one is far slower than using it, and a chat
+// formats a time for each of its messages (ME-218).
+const clockFormats = new Map<string | undefined, Intl.DateTimeFormat>();
+function clockFormat(locale?: string): Intl.DateTimeFormat {
+  let f = clockFormats.get(locale);
+  if (!f)
+    clockFormats.set(locale, (f = new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit' })));
+  return f;
+}
+
 /**
  * A time of day in the locale's own 12- or 24-hour style and order, as short as
  * it reads: "3:40pm", "9am", "15:40", "下午3:40". No day: a 5-hour reset is
  * never more than 5 hours off.
  */
 export function resetClock(at: number, locale?: string): string {
-  const parts = new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit' }).formatToParts(at);
+  const parts = clockFormat(locale).formatToParts(at);
   const p = parts.findIndex((x) => x.type === 'dayPeriod');
   if (p < 0) return parts.map((x) => x.value).join('');
   // Checked on the date, not the digits, which needn't be Latin.

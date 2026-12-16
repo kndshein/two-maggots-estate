@@ -9,8 +9,6 @@ interface ChatState {
   messages: Record<string, ChatMessage[]>;
   /** What each message is about, per agent: filled in with its transcript. */
   links: Record<string, ChatLinks>;
-  /** Reply being typed right now (partial text deltas), per agent. */
-  streaming: Record<string, string>;
   /** Open permission prompts per agent. */
   permissions: Record<string, PendingPermission[]>;
   loaded: Record<string, boolean>;
@@ -21,8 +19,6 @@ interface ChatState {
   /** Replaces one message's links. */
   setLinks(agentId: string, messageId: string, links: MessageLink[]): void;
   upsertMessage(message: ChatMessage): void;
-  appendStreaming(agentId: string, delta: string): void;
-  clearStreaming(agentId: string): void;
   addPermission(agentId: string, p: PendingPermission): void;
   removePermission(agentId: string, requestId: string): void;
   setQueued(agentId: string, queued: QueuedMessage[]): void;
@@ -31,7 +27,6 @@ interface ChatState {
 export const useChat = create<ChatState>((set) => ({
   messages: {},
   links: {},
-  streaming: {},
   permissions: {},
   loaded: {},
   queued: {},
@@ -67,17 +62,8 @@ export const useChat = create<ChatState>((set) => ({
       const list = s.messages[message.agentId] ?? [];
       const i = list.findIndex((m) => m.id === message.id);
       const next = i === -1 ? [...list, message] : list.map((m, j) => (j === i ? message : m));
-      const streaming =
-        message.role === 'assistant' || message.body.type === 'turn_end'
-          ? { ...s.streaming, [message.agentId]: '' }
-          : s.streaming;
-      return { messages: { ...s.messages, [message.agentId]: next }, streaming };
+      return { messages: { ...s.messages, [message.agentId]: next } };
     }),
-
-  appendStreaming: (agentId, delta) =>
-    set((s) => ({ streaming: { ...s.streaming, [agentId]: (s.streaming[agentId] ?? '') + delta } })),
-
-  clearStreaming: (agentId) => set((s) => ({ streaming: { ...s.streaming, [agentId]: '' } })),
 
   addPermission: (agentId, p) =>
     set((s) => ({

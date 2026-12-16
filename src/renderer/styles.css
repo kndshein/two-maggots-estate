@@ -547,17 +547,47 @@ code {
   color: var(--ink-soft);
 }
 
-.msg-streaming .md > :last-child:not(ul, ol)::after,
-.msg-streaming .md > :is(ul, ol):last-child > li:last-child::after {
-  content: '▍';
-  color: var(--ink-soft);
-  animation: blink 1s steps(2) infinite;
+/* An agent at work on its reply: three dots, its text shows whole once it's written (ME-218).
+   Lit in turn with steps, not faded: a fade draws a frame 60 times a second, about twice the CPU. */
+.msg-writing {
+  display: flex;
+  gap: 4px;
+  align-self: flex-start;
+  padding: var(--space-2) var(--space-3);
+}
+.msg-writing span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-soft);
+  opacity: 0.25;
+  animation: writing 1.2s steps(1) infinite;
+}
+.msg-writing span:nth-child(2) {
+  animation-delay: 0.4s;
+}
+.msg-writing span:nth-child(3) {
+  animation-delay: 0.8s;
+}
+@keyframes writing {
+  0% {
+    opacity: 1;
+  }
+  33.333%,
+  100% {
+    opacity: 0.25;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .msg-writing span {
+    animation: none;
+    opacity: 0.5;
+  }
 }
 
-@keyframes blink {
-  50% {
-    opacity: 0;
-  }
+/* Above a long chat's newest messages, which are all it draws at first. */
+.transcript-earlier {
+  align-self: center;
 }
 
 .msg-note {
@@ -2872,13 +2902,8 @@ code.branch {
   background: var(--hover);
 }
 
-/* ---------- Agent pills: white marks, solid colours, a ring while working ---------- */
+/* ---------- Agent pills: white marks, solid colours, green while working ---------- */
 
-@property --spin {
-  syntax: '<angle>';
-  inherits: false;
-  initial-value: 0deg;
-}
 .pill {
   border: 1.5px solid transparent;
   background: rgb(255 255 255 / 0.08);
@@ -2893,7 +2918,7 @@ code.branch {
 }
 /* The coloured states set their own text colour, or on a waiting card the pill would
    inherit dark text. */
-:is(.pill-waiting, .pill-error) {
+:is(.pill-working, .pill-waiting, .pill-error) {
   color: #fffcf0;
 }
 /* The marks drawn in white, with no disc behind. */
@@ -2904,22 +2929,14 @@ code.branch {
   filter: brightness(0) invert(1);
 }
 /* Flexoki's 700s: white text reads on each (4.5:1 or better). */
+.pill-working {
+  background: var(--leaf-dark);
+}
 .pill-waiting {
   background: #8e6b01;
 }
 .pill-error {
   background: #942822;
-}
-@keyframes spin {
-  to {
-    --spin: 360deg;
-  }
-}
-/* With the ring still, a light green border under it keeps working apart from idle. */
-@media (prefers-reduced-motion: reduce) {
-  .pill-working {
-    border-color: #bec97e;
-  }
 }
 
 /* ---------- A room waiting on you: a dim, pastel yellow card ---------- */
@@ -3256,9 +3273,9 @@ code.branch {
   background: var(--neutral-bg);
 }
 
-/* ---------- Every tool line dim but the one running ---------- */
+/* ---------- Every tool line dim, the one running too ---------- */
 
-.transcript .tool-card:not(.tool-running) {
+.transcript .tool-card {
   opacity: 0.55;
 }
 
@@ -3590,48 +3607,21 @@ html.dark .md pre {
   padding: 0;
 }
 
-/* ---------- Working is a ring running round the whole button or pill ---------- */
+/* ---------- Working is solid green, as the pills are (ME-218) ---------- */
 
-/* One ring for both: a masked border drawn over the element, so its fill stays its own. */
-.working::before,
-.pill-working::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  padding: 1.5px;
-  border-radius: inherit;
-  background: conic-gradient(
-    from var(--spin),
-    rgb(255 255 255 / 0.18) 0 55%,
-    #f2f0e5 80%,
-    rgb(255 255 255 / 0.18)
-  );
-  mask:
-    linear-gradient(#000 0 0) content-box exclude,
-    linear-gradient(#000 0 0);
-  animation: spin 2.4s linear infinite;
-  pointer-events: none;
+/* Still, not a ring running round: an animated ring repainted the page every frame. Waiting
+   on the person outranks it, as on the pills. */
+:is(.room-acronym, .strip-lead).working:not(.waits) {
+  background: var(--leaf-dark);
 }
-/* The pill's own border sits under the ring; its fill is the idle pill's. */
-.pill-working {
-  background: rgb(255 255 255 / 0.08);
-  overflow: visible;
-}
-.pill-working::before {
-  inset: -1.5px;
+:is(.room-acronym, .strip-lead).working:not(.waits):hover {
+  background: color-mix(in srgb, var(--leaf-dark) 85%, #fff);
 }
 /* Centred by eye: Segoe UI sits low, its capitals half a pixel under the middle and its
    lowercase two. Up a pixel splits the difference; the icon stays put. */
 .pill-name {
   position: relative;
   top: -1px;
-}
-@media (prefers-reduced-motion: reduce) {
-  .working::before,
-  .pill-working::before {
-    animation: none;
-    background: rgb(242 240 229 / 0.6);
-  }
 }
 
 /* ---------- The collapsed Needs-you count in the middle of its button ---------- */
@@ -3939,24 +3929,6 @@ input[type='checkbox']::after {
   padding: 0;
   width: var(--control-md);
   height: var(--control-md);
-}
-
-/* ---------- A dimmer ring on what's working ---------- */
-
-/* One ring for pills and tiles: its bright arc at about half the light, and the rest
-   of the track fainter. */
-:is(.working, .pill-working)::before {
-  background: conic-gradient(
-    from var(--spin),
-    rgb(255 255 255 / 0.1) 0 55%,
-    rgb(242 240 229 / 0.5) 80%,
-    rgb(255 255 255 / 0.1)
-  );
-}
-@media (prefers-reduced-motion: reduce) {
-  :is(.working, .pill-working)::before {
-    background: rgb(242 240 229 / 0.3);
-  }
 }
 
 /* ---------- A title and its helper text on one baseline ---------- */

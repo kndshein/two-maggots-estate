@@ -6,6 +6,7 @@ import { Markdown } from '../../src/renderer/chat/Markdown';
 import { DecisionThread } from '../../src/renderer/needs-you/DecisionThread';
 import type { ChatMessage, MessageBody } from '../../src/shared/models';
 import { COLLAPSE_AT, isLong, Report, summaryLine } from '../../src/renderer/chat/report';
+import { newestShown, SHOWN_PAGE } from '../../src/renderer/chat/transcript';
 
 const md = (text: string) => renderToStaticMarkup(createElement(Markdown, { text }));
 
@@ -234,5 +235,22 @@ describe('Markdown in chat', () => {
       expect(html, text).not.toContain('javascript:');
     }
     expect(md('[site](ftp://example.com)')).toContain('site');
+  });
+});
+
+describe('the transcript’s newest messages', () => {
+  it('draws the newest page of a long chat, and all of a short one', () => {
+    expect(newestShown(SHOWN_PAGE - 1)).toBe(0);
+    expect(newestShown(SHOWN_PAGE)).toBe(0);
+    expect(newestShown(1500)).toBe(1500 - SHOWN_PAGE);
+  });
+
+  it('moves on in steps, drawing a page to a page and a half', () => {
+    for (let total = SHOWN_PAGE + 1; total < 400; total++) {
+      const drawn = total - newestShown(total);
+      expect(drawn).toBeGreaterThanOrEqual(SHOWN_PAGE);
+      expect(drawn).toBeLessThan(SHOWN_PAGE * 1.5);
+    }
+    expect(newestShown(SHOWN_PAGE + 1)).toBe(newestShown(SHOWN_PAGE + 49));
   });
 });

@@ -77,8 +77,6 @@ export function handleEvent(e: AppEvent): void {
     case 'agent-event': {
       const ev = e.event;
       if (ev.kind === 'status') useAgents.getState().setStatus(e.agentId, ev.status);
-      else if (ev.kind === 'assistant_text' && ev.partial)
-        useChat.getState().appendStreaming(e.agentId, ev.text);
       else if (ev.kind === 'permission_request') {
         const { kind: _kind, ...request } = ev;
         useChat.getState().addPermission(e.agentId, request);

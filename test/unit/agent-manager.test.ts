@@ -197,10 +197,10 @@ describe('AgentManager', () => {
     ]);
     expect(repos.agents.get(agent.id)?.sessionId).toMatch(/^fake-/);
     expect(repos.agents.get(agent.id)?.status).toBe('idle');
-    // Partial text reaches the UI but isn't stored.
+    // Partial text is neither stored nor sent to the UI, which shows the reply whole.
     expect(
       events.some((e) => e.type === 'agent-event' && e.event.kind === 'assistant_text' && e.event.partial),
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it('routes permission prompts to the UI and only a response approves', async () => {
@@ -262,7 +262,11 @@ describe('AgentManager', () => {
   it('interrupts a running turn', async () => {
     const agent = await manager.create({ roomId, name: 'Pip' });
     await manager.send(agent.id, PROMPTS.long);
-    await until(() => events.some((e) => e.type === 'agent-event' && e.event.kind === 'assistant_text'));
+    await until(() =>
+      events.some(
+        (e) => e.type === 'agent-event' && e.event.kind === 'status' && e.event.status === 'thinking',
+      ),
+    );
     await manager.interrupt(agent.id);
     await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
     expect(transcript(agent.id).at(-1)).toEqual({ type: 'turn_end', result: 'interrupted' });
