@@ -1440,18 +1440,16 @@ export class LeadService {
           const quote = String(a.quote);
           const theirs = (m: ChatMessage): m is ChatMessage & { body: { type: 'user'; text: string } } =>
             m.body.type === 'user' && !m.body.from;
-          const inThread = threads
-            .history(ask.threadId)
-            .entries.flatMap((e) =>
-              theirs(e.message)
-                ? [
-                    {
-                      m: e.message,
-                      text: e.part ? e.message.body.text.slice(...e.part) : e.message.body.text,
-                    },
-                  ]
-                : [],
-            );
+          const inThread = threads.history(ask.threadId).entries.flatMap((e) =>
+            theirs(e.message)
+              ? [
+                  {
+                    m: e.message,
+                    text: e.part ? e.message.body.text.slice(...e.part) : e.message.body.text,
+                  },
+                ]
+              : [],
+          );
           const toLead = agents.messages(lead.id).filter(theirs);
           const after = toLead.findIndex((m) => writtenAt(m) >= ask.createdAt);
           // From the person's last message before the ask: it's what led to it, and may answer it.
@@ -2468,24 +2466,48 @@ export class LeadService {
   }
 
   /**
+   * The thread a hand-out is in: its issue's, else the one it names, else
+   * `last` (what it follows on). The majordomo must say which (its plan or
+   * answer shows there, and its instructions come from the person's words
+   * there); work queued before threads were kept, or handed out by the app,
+   * gets one of its own, titled with its task.
+   */
+  private handOutThread(
+    args: { task: string; issue?: IssueRef; threadId?: string },
+    given: CheckOpts,
+    roomId: string | null,
+    last: () => string | undefined,
+  ): string {
+    const threads = this.requireThreads();
+    if (args.issue) return threads.resolve({ issueId: args.issue.id }).id;
+    const named = args.threadId ?? last();
+    if (named) return threads.resolve({ id: named }).id;
+    if (given.call && !given.queued)
+      throw new Error(
+        'Say which thread it is in (thread): with no issue, what comes of it belongs in one, so the person sees it there. Nothing was handed out.',
+      );
+    return threads.resolve({ new: gist(args.task), ...(roomId ? { room: roomId } : {}) }).id;
+  }
+
+  /**
    * `delegate`, and starting queued work: that keeps the goal it was handed out
    * under, isn't queued again, and with `anyway` goes over the room's limit.
    */
   private async dispatch(args: DelegateArgs, given: CheckOpts): Promise<string> {
-    const threads = this.threads;
-    if (given.call && threads) {
+    if (this.threads) {
       const worker = args.agent ? this.findWorker(args.agent) : undefined;
-      // With no issue, a hand-out to an agent whose last plan had none stays in that plan's thread (countedAs).
-      const last = worker && !args.issue && !args.threadId ? this.latestPlanOf(worker.id) : undefined;
-      const threadId = args.issue
-        ? threads.resolve({ issueId: args.issue.id }).id
-        : (args.threadId ?? (last && !last.issue ? (last.threadId ?? undefined) : undefined));
-      if (!threadId)
-        throw new Error(
-          'Say which thread it is in (thread): with no issue, its plan or answer belongs in one, so the person sees it there. Nothing was handed out.',
-        );
-      this.checkInstructs(threadId, args.task);
-      args = { ...args, threadId };
+      const threadId = this.handOutThread(
+        args,
+        given,
+        worker?.roomId ?? (args.room ? this.findRoom(args.room).id : null),
+        () => {
+          // With no issue, a hand-out to an agent whose last plan had none stays in that plan's thread (countedAs).
+          const last = worker && this.latestPlanOf(worker.id);
+          return last && !last.issue ? (last.threadId ?? undefined) : undefined;
+        },
+      );
+      if (given.call) this.checkInstructs(threadId, args.task);
+      if (!args.issue) args = { ...args, threadId };
     }
     const opts = { ...given, urgent: given.urgent ?? (await this.urgent(args.issue)) };
     // Checked and reserved with no await between: a second delegate can't slip in.
@@ -3044,14 +3066,9 @@ export class LeadService {
   ): Promise<string> {
     const room = this.findRoom(args.room);
     given.call?.about({ roomIds: [room.id] });
-    const threads = this.threads;
-    if (given.call && threads) {
-      const threadId = args.issue ? threads.resolve({ issueId: args.issue.id }).id : args.threadId;
-      if (!threadId)
-        throw new Error(
-          'Say which thread it is in (thread): with no issue, its plans belong in one, so the person sees them there. Nothing was asked.',
-        );
-      this.checkInstructs(threadId, args.task);
+    if (this.threads) {
+      const threadId = this.handOutThread(args, given, room.id, () => undefined);
+      if (given.call) this.checkInstructs(threadId, args.task);
       if (!args.issue) args = { ...args, threadId };
     }
     const opts = { ...given, urgent: given.urgent ?? (await this.urgent(args.issue)) };
