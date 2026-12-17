@@ -22,13 +22,19 @@ type Renderer = {
   viewStore: typeof import('../../src/renderer/store/view');
   bridge: typeof import('../../src/renderer/store/bridge');
   agents: typeof import('../../src/renderer/store/agents');
+  drafts: typeof import('../../src/renderer/store/drafts');
 };
 let r: Renderer;
 const invoke = vi.fn();
+const stored = new Map<string, string>();
 
 beforeAll(async () => {
-  // The renderer reads the preload API as it loads.
+  // The renderer reads the preload API, and local storage for drafts, as it loads.
   vi.stubGlobal('window', { estate: { invoke } });
+  vi.stubGlobal('localStorage', {
+    getItem: (k: string) => stored.get(k) ?? null,
+    setItem: (k: string, v: string) => void stored.set(k, v),
+  });
   r = {
     view: await import('../../src/renderer/threads/ThreadView'),
     parts: await import('../../src/renderer/threads/ThreadParts'),
@@ -37,6 +43,7 @@ beforeAll(async () => {
     viewStore: await import('../../src/renderer/store/view'),
     bridge: await import('../../src/renderer/store/bridge'),
     agents: await import('../../src/renderer/store/agents'),
+    drafts: await import('../../src/renderer/store/drafts'),
   };
   return () => vi.unstubAllGlobals();
 });
@@ -225,6 +232,27 @@ describe('the majordomo’s chat by threads', () => {
     expect(details.get('m1')?.map((m) => m.id)).toEqual(['r1']);
   });
 
+  it('gives back last time’s arrays when what it folds and lists comes out the same', () => {
+    const first = foldDetails(messages, threading);
+    // A links change that moves nothing in or out of the details.
+    const again = foldDetails(messages, withLinks(threading, [link('m2', { threadIds: ['gate'] })]));
+    expect(again.listed).toBe(first.listed);
+    expect(again.details.get('m1')).toBe(first.details.get('m1'));
+    // A new report folding under m1: the list stays, m1's details are new.
+    const r3 = report('r3', 'Madea', 'Done too', 3);
+    const grown = foldDetails(
+      [...messages, r3],
+      withLinks(threading, [link('r3', { role: 'details', under: 'm1' })]),
+    );
+    expect(grown.listed).toBe(first.listed);
+    expect(grown.details.get('m1')?.map((m) => m.id)).toEqual(['r1', 'r3']);
+    // A new message shown: a new list.
+    const m6 = majordomo('m6', 'And the fence', 11);
+    expect(foldDetails([...messages, m6], threading).listed).not.toBe(first.listed);
+    // Nothing folded (an agent's own chat): the messages as they are.
+    expect(foldDetails(messages, {}).listed).toBe(messages);
+  });
+
   it('puts a thread’s tab where a run of its answers starts', () => {
     const { listed } = foldDetails(messages, threading);
     expect([...threadHeaders(listed, threading)]).toEqual([
@@ -335,5 +363,55 @@ describe('a thread’s tab and details in the chat', () => {
       }),
     );
     expect(details).toContain('· Pip &amp; Moss');
+  });
+});
+
+describe('a thread’s reply draft', () => {
+  const summary = (id: string): ThreadSummary => ({
+    thread: { ...porch, id, title: id },
+    asks: [],
+    latest: null,
+    lastAt: 1,
+  });
+  const draftOf = (threadId: string) =>
+    r.drafts.useDrafts.getState().drafts[r.drafts.threadDraftKey(threadId)];
+
+  beforeEach(() => {
+    invoke.mockReset();
+    r.viewStore.useView.getState().show(null);
+    r.drafts.useDrafts.setState({ drafts: {} });
+  });
+
+  it('goes once it’s sent, and comes back if it couldn’t go', async () => {
+    const { setDraft } = r.drafts.useDrafts.getState();
+    invoke.mockResolvedValue(undefined);
+    setDraft(r.drafts.threadDraftKey('porch'), ' Green, please ');
+    await r.threads.useThreads.getState().reply('porch');
+    expect(invoke).toHaveBeenCalledWith('threads.reply', { id: 'porch', text: 'Green, please' });
+    expect(draftOf('porch')).toBeUndefined();
+    expect(JSON.parse(stored.get('estate.drafts') ?? '{}')).toEqual({});
+
+    invoke.mockRejectedValue(new Error('Not sent'));
+    setDraft(r.drafts.threadDraftKey('porch'), 'Grey, then');
+    await r.threads.useThreads.getState().reply('porch');
+    expect(draftOf('porch')).toBe('Grey, then');
+  });
+
+  it('goes with its thread (merged into another, or emptied), but not the one showing, nor other drafts', () => {
+    const { setDraft } = r.drafts.useDrafts.getState();
+    for (const id of ['porch', 'gate', 'shed']) setDraft(r.drafts.threadDraftKey(id), `About the ${id}`);
+    setDraft('lead', 'To the majordomo');
+    setDraft('Madea', 'To an agent');
+    // Nothing in the shed yet, so it isn't listed, but its box is open.
+    r.viewStore.useView.getState().showThread('shed');
+    r.threads.useThreads.getState().set([summary('porch')], []);
+    expect(Object.keys(r.drafts.useDrafts.getState().drafts).sort()).toEqual(
+      ['lead', 'Madea', r.drafts.threadDraftKey('porch'), r.drafts.threadDraftKey('shed')].sort(),
+    );
+    r.viewStore.useView.getState().show(null);
+    r.threads.useThreads.getState().set([], []);
+    expect(draftOf('porch')).toBeUndefined();
+    expect(draftOf('shed')).toBeUndefined();
+    expect(r.drafts.useDrafts.getState().drafts['lead']).toBe('To the majordomo');
   });
 });

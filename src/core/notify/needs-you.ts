@@ -60,7 +60,7 @@ import { inDoNotDisturb } from '../../shared/settings';
 import { turnFailed } from '../../shared/agent-events';
 import { plainText } from './plain-text';
 import type { IThreadService } from '../threads/types';
-import type { Ask, NeedsYouRow } from '../../shared/threads';
+import { papaAsks, type Ask, type NeedsYouRow } from '../../shared/threads';
 
 /** What the majordomo's question gets when its turn ends unanswered. */
 const noAnswer = (id: string) =>
@@ -1296,10 +1296,6 @@ export class NeedsYouService {
 /** What waits on the person, by key: each ask's id, and the error's message. */
 function waitingKeys(rows: NeedsYouRow[]): Set<string> {
   return new Set(
-    rows.flatMap((r) =>
-      r.kind === 'error'
-        ? [r.error.messageId]
-        : r.summary.asks.filter((a) => a.waitsOn === 'papa').map((a) => a.id),
-    ),
+    rows.flatMap((r) => (r.kind === 'error' ? [r.error.messageId] : papaAsks(r.summary).map((a) => a.id))),
   );
 }

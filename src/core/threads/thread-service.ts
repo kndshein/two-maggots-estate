@@ -18,6 +18,7 @@ import {
   type ThreadLink,
   type ThreadSummary,
   type ThreadTarget,
+  waitsOnPapa,
 } from '../../shared/threads';
 import type { AskFilter, IAskRepo, IThreadLinkRepo, IThreadRepo, IThreadService, ThreadPeers } from './types';
 
@@ -155,7 +156,7 @@ export class ThreadService implements IThreadService {
 
   waiting(): NeedsYouRow[] {
     const rows: NeedsYouRow[] = this.summaries()
-      .filter((s) => s.asks.some((a) => a.waitsOn === 'papa'))
+      .filter(waitsOnPapa)
       .map((summary) => ({ kind: 'thread', summary }));
     const { peers } = this.deps;
     const error = peers.lastError();
