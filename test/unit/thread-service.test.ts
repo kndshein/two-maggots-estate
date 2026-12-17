@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ThreadService } from '../../src/core/threads/thread-service';
 import type { IThreadService, ThreadPeers } from '../../src/core/threads/types';
 import { APP_SENDER, type ChatMessage } from '../../src/shared/models';
-import type { AskRow } from '../../src/shared/threads';
+import { roomsWaiting, waitsOnPapa, type AskRow } from '../../src/shared/threads';
 import {
   FakeAskRepo,
   FakeThreadLinkRepo,
@@ -224,6 +224,25 @@ describe.each([
       'majordomo',
     ]);
     expect(porch?.kind === 'thread' && porch.summary.asks.at(-1)?.id).toBe(theirs.id);
+  });
+
+  it('lists a thread as waiting exactly when it waits on the person, as the rooms read it', () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Porch', room: 'yard' });
+    const u = svc.resolve({ new: 'Attic', room: 'loft' });
+    const v = svc.resolve({ new: 'Shed', room: 'barn' });
+    svc.raise('lead', t.id, question('Which wood?'));
+    svc.raise('Madea', u.id, question('Screws or nails?'));
+    svc.raise('lead', v.id, question('Insulate?'));
+    const waiting = svc.waiting().flatMap((r) => (r.kind === 'thread' ? [r.summary.thread.id] : []));
+    expect(waiting).toEqual(
+      svc
+        .summaries()
+        .filter(waitsOnPapa)
+        .map((s) => s.thread.id),
+    );
+    expect(waiting.sort()).toEqual([t.id, v.id].sort());
+    expect([...roomsWaiting(svc.summaries())].sort()).toEqual(['barn', 'yard']);
   });
 
   it('works out late prompts and unsent answers', () => {
