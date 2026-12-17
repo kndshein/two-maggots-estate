@@ -1729,6 +1729,7 @@ export class LeadService {
                 ? `The person's answer to "${asked}"${title ? ` (thread "${title}", ${to.threadId})` : ''}:`
                 : `The person, in thread "${title ?? to.threadId}" (${to.threadId}):`,
               onDeliver: resolve,
+              onDropped: reject,
             })
             .catch(reject);
         });

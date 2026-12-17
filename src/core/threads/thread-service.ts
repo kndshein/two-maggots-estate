@@ -93,7 +93,12 @@ export class ThreadService implements IThreadService {
     const { links, peers } = this.deps;
     const asked = links.forAsk(row.id).filter((l) => l.role === 'asks' || l.role === 'updates');
     const fromAgent = row.kind !== 'crew' && !this.isMajordomos(row);
-    const waitsOn = fromAgent && !asked.length && !peers.onlyThePerson(row) ? 'majordomo' : 'papa';
+    // The majordomo's (or the app's) with the person's answer on its way to it: the majordomo has it now.
+    const waitsOn =
+      (fromAgent && !asked.length && !peers.onlyThePerson(row)) ||
+      (!fromAgent && row.kind !== 'crew' && this.answering.has(row.id))
+        ? 'majordomo'
+        : 'papa';
     const ask: Ask = { ...row, waitsOn };
     const last = asked.at(-1);
     if (last) ask.messageId = last.messageId;
@@ -318,12 +323,17 @@ export class ThreadService implements IThreadService {
    */
   private async forward(row: AskRow, answer: string | string[], send: () => Promise<string[]>) {
     this.answering.add(row.id);
+    // Needs-you and the thread hear at once that it's in hand, and again if it comes back.
+    this.changed();
     let linked: string[];
     try {
       linked = await send();
-    } finally {
+    } catch (err) {
       this.answering.delete(row.id);
+      this.changed();
+      throw err;
     }
+    this.answering.delete(row.id);
     // Closed meanwhile (its prompt answered in its chat): the answer that went is still kept.
     if (row.kind !== 'crew') this.deps.asks.setAnswer(row.id, asText(answer));
     this.deps.asks.resolve([row.id]);

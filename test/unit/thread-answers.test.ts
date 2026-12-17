@@ -295,8 +295,7 @@ describe('what the person’s messages and answers settle', () => {
       await settled();
     };
 
-    // SRC BUG (or a choice): the ask stays in Needs-you and the thread until the majordomo takes the answer from its queue.
-    it.skip('leaves Needs-you at once, while its answer is still on its way, and only it', async () => {
+    it('leaves Needs-you at once, while its answer is still on its way, and only it', async () => {
       const merge = await ask(1, MERGE);
       await ask(2, COLOUR);
       await replyEnds();
@@ -309,8 +308,7 @@ describe('what the person’s messages and answers settle', () => {
       expect(lists()).toEqual([COLOUR]);
     });
 
-    // SRC BUG: unqueued, the answer's promise never settles, so ThreadService keeps it "on its way" for good.
-    it.skip('may be answered again once its answer is taken out of the queue', async () => {
+    it('may be answered again once its answer is taken out of the queue', async () => {
       const merge = await ask(1, MERGE);
       await replyEnds();
       await busy();

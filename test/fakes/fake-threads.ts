@@ -272,7 +272,11 @@ export class FakeThreadService implements IThreadService {
   private shown(row: AskRow): Ask {
     const asked = this.links.forAsk(row.id).filter((l) => l.role === 'asks' || l.role === 'updates');
     const fromAgent = row.kind !== 'crew' && !this.majordomos(row);
-    const waitsOn = fromAgent && !asked.length && !this.peers.onlyThePerson(row) ? 'majordomo' : 'papa';
+    const waitsOn =
+      (fromAgent && !asked.length && !this.peers.onlyThePerson(row)) ||
+      (!fromAgent && row.kind !== 'crew' && this.answering.has(row.id))
+        ? 'majordomo'
+        : 'papa';
     const ask: Ask = { ...row, waitsOn };
     const last = asked.at(-1);
     if (last) ask.messageId = last.messageId;
@@ -470,12 +474,16 @@ export class FakeThreadService implements IThreadService {
   /** Sends an answer, then closes the ask with it kept; while it's on its way, the ask is held (answering). */
   private async forward(row: AskRow, answer: string | string[], send: () => Promise<string[]>) {
     this.answering.add(row.id);
+    this.changed();
     let linked: string[];
     try {
       linked = await send();
-    } finally {
+    } catch (err) {
       this.answering.delete(row.id);
+      this.changed();
+      throw err;
     }
+    this.answering.delete(row.id);
     if (row.kind !== 'crew') this.asks.setAnswer(row.id, Array.isArray(answer) ? answer.join('\n') : answer);
     this.asks.resolve([row.id]);
     this.changed(linked);

@@ -80,7 +80,11 @@ describe('NeedsYouService', () => {
       loginStatus: () => ({ ok: true, detail: 'ok' }),
       leadDir: join(dir, 'majordomo'),
     });
-    threads = FakeThreadService.create(
+    // Over the real tables, since a real LeadService ties its hand-outs to threads by foreign key.
+    threads = new FakeThreadService(
+      repos.threads,
+      repos.asks,
+      repos.threadLinks,
       fakeThreadPeers({ roomName: (id) => repos.rooms.get(id)?.name }).peers,
     );
     notices = [];

@@ -224,6 +224,12 @@ export interface SendOptions {
   /** Called with it, saved, once the agent's session took it (for the majordomo, maybe after a wait); not if sending fails. */
   onDeliver?: (message: ChatMessage) => void;
   /**
+   * Called if it leaves the majordomo's queue without being delivered (taken
+   * back, the app closing, a failure): the person's own `send` has returned by
+   * then, so this is how whoever waits on onDeliver stops waiting.
+   */
+  onDropped?: (err: Error) => void;
+  /**
    * The ask (the majordomo's or the app's) this is the person's answer to,
    * from its form: linked `answers` to it as it's saved, so one that never
    * goes can be put back in its box (ThreadPeers.unsent).
@@ -1227,7 +1233,11 @@ export class AgentManager {
       (this.running.has(agentId) || this.held.length || this.freshening.has(agentId))
     ) {
       const done = new Promise<void>((resolve, reject) => {
-        const entry = { id: randomUUID(), text, opts, queuedAt: Date.now(), resolve, reject };
+        const dropped = (err: Error) => {
+          opts.onDropped?.(err);
+          reject(err);
+        };
+        const entry = { id: randomUUID(), text, opts, queuedAt: Date.now(), resolve, reject: dropped };
         // Sent now: first in line, and the reply under way stops for it. (Steering
         // it instead would leave the engine to decide whether it joins that reply
         // or starts the next, and the app couldn't tell which.)
@@ -1299,7 +1309,7 @@ export class AgentManager {
     const h = this.held[i];
     if (!h || h.opts.from) throw new Error('That message has already gone, or isn’t yours to take back.');
     this.held.splice(i, 1);
-    h.resolve();
+    h.reject(new Error('The person took it back.'));
     this.publishQueue(agentId);
     return h.text;
   }

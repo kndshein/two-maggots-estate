@@ -454,13 +454,14 @@ describe.each([
     expect(await told(() => svc.move('p1', t.id, u.id))).toEqual([['p1']]);
     expect(await told(() => svc.fold(['r1', 'r2'], 'm1'))).toEqual([['r1', 'r2']]);
     expect(await told(() => svc.reply(t.id, 'Go on'))).toEqual([['sent-1']]);
-    expect(await told(() => svc.answer(q.id, 'Yes'))).toEqual([[]]);
+    // Each answer is told twice: as it goes (in hand), and as it closes.
+    expect(await told(() => svc.answer(q.id, 'Yes'))).toEqual([[], []]);
     const r = svc.raise('lead', t.id, question('Sluice?'));
-    expect(await told(() => svc.answer(r.id, 'No'))).toEqual([['sent-2']]);
+    expect(await told(() => svc.answer(r.id, 'No'))).toEqual([[], ['sent-2']]);
     const v = svc.raise('lead', t.id, question('Leat?'));
     expect(await told(() => svc.settle('p1', [v.id]))).toEqual([['p1']]);
     const w = svc.raise('Madea', t.id, question('Spillway?'));
-    expect(await told(() => svc.relay(w.id, 'Yes', 'p1'))).toEqual([['p1']]);
+    expect(await told(() => svc.relay(w.id, 'Yes', 'p1'))).toEqual([[], ['p1']]);
     const s = svc.raise('lead', t.id, question('Race?'));
     expect(await told(() => svc.dismiss(s.id))).toEqual([[]]);
     expect(await told(() => svc.dismissError('e1'))).toEqual([[]]);
