@@ -7,7 +7,7 @@
 //   logged (agents/waits.ts). Time before that, like its build, stays.
 //   The majordomo's replies count only
 //   for the issues they're about: its report on the issue, or a message it
-//   says is about it (about_issue, plan, delegate, issue_done).
+//   says is about it (place_message, plan, delegate, issue_done).
 // - The person counts while active in the app, each minute in one place only
 //   (person-time.ts): the issue whose chat they have open, or the one they
 //   respond to next, or Business Operations. This file tells it what they do
@@ -433,8 +433,8 @@ export class TimeKeeper {
 
   /**
    * The person's message reached an agent: about that agent's issue. To the
-   * majordomo, it's about what the majordomo says (about_issue), or the
-   * decision it answers from Needs-you.
+   * majordomo, it's about what the majordomo says (place_message), or the
+   * ask it answers from its form.
    */
   private wrote(m: ChatMessage): void {
     const agent = this.deps.agents.get(m.agentId);
@@ -747,22 +747,7 @@ export class TimeKeeper {
     this.publish();
   }
 
-  /** The majordomo closed asks about these issues with the person's message `m`. */
-  decided(m: ChatMessage, issues: readonly IssueRef[]): void {
-    for (const i of issues) {
-      this.noLongerWaits(i);
-      if (this.person.replying(m.id)) this.person.known(i.id);
-      if (!this.person.doneSince({ issueId: i.id }, writtenAt(m))) this.leadOn(i.id);
-    }
-    if (!this.person.replying(m.id))
-      this.person.placeMessage(
-        m.id,
-        issues.map((i) => ({ issueId: i.id })),
-      );
-    this.publish();
-  }
-
-  /** The majordomo says what the person's message is about (about_issue). */
+  /** The majordomo says what the person's message is about (place_message). */
   saysAbout(a: MessageAbout): void {
     const { repos, agents } = this.deps;
     const targets: Target[] = [
@@ -1125,7 +1110,7 @@ function businessText(entry: BusinessEntry, unplaced: OwnTime['unplaced']): stri
   if (unplaced.length) {
     parts.push(
       [
-        "The app doesn't know what these messages of the person's were about, so their time is on nothing yet. Where you can tell, say so with about_issue, with the message's id; leave the others, as the person can place them on the Time page:",
+        "The app doesn't know what these messages of the person's were about, so their time is on nothing yet. Where you can tell, place each with place_message, giving the message's id as message; leave the others, as the person can place them on the Time page:",
         ...unplaced.map((u) => `- message ${u.messageId} (${dayOf(u.at)}): "${u.text}"`),
       ].join('\n'),
     );

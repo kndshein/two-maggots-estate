@@ -975,13 +975,13 @@ describe('time kept per issue', () => {
       expect(time.list()).toMatchObject([{ issue: { id: ISSUE.id }, waiting: false }]);
     });
 
-    it("an answer to the majordomo's ask about no issue: the majordomo says, or closes its asks with it", () => {
+    it("an answer to the majordomo's ask about no issue: the majordomo says, placing or settling with it", () => {
       const ask = () => askOf(majordomo, null, { kind: 'question', question: 'Plan A or B?' });
       use(6);
       const asked = ask();
       const id = say('B', now, { answering: asked.id });
       time.respondToAsk(asked, 'answer');
-      time.decided(repos.messages.get(id)!, [ISSUE]);
+      about({ issues: [ISSUE], messageId: id });
       replied();
       expect(person()).toBe(6);
       // Unsaid, it's listed by its words.
@@ -997,14 +997,15 @@ describe('time kept per issue', () => {
       expect(business('Moonbeam Pickles')).toBe(3);
     });
 
-    it("closing decisions places the earlier message they were settled with, if it's still unplaced", () => {
+    it("settling asks with an earlier message places it, if it's still unplaced", () => {
       use(6);
       const id = say('Yes to both');
       replied();
       expect(unplaced()).toEqual([['Yes to both', 6]]);
-      time.decided(repos.messages.get(id)!, [ISSUE, OTHER]);
+      about({ issues: [ISSUE, OTHER], messageId: id });
       expect([person(ISSUE.id), person(OTHER.id)]).toEqual([3, 3]);
-      time.decided(repos.messages.get(id)!, [ISSUE]); // Nothing left: nothing counted twice.
+      // Nothing left: refused, and nothing counted twice.
+      expect(() => about({ issues: [ISSUE], messageId: id })).toThrow(/no time left/);
       expect(person(ISSUE.id)).toBe(3);
     });
 

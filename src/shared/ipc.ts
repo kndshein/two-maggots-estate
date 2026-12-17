@@ -22,7 +22,6 @@ import {
   type AwayOffer,
   type IssueTime,
   type LongRunningWork,
-  type MessageLink,
   type OwnTime,
   type PermissionContext,
   type QueuedMessage,
@@ -389,7 +388,6 @@ export type AppEvent =
   /** A transcript entry was added or changed. Upsert by id. */
   | { type: 'message'; message: ChatMessage }
   /** What a message is about changed: these are all its links now. */
-  | { type: 'links-changed'; agentId: string; messageId: string; links: MessageLink[] }
   | {
       type: 'permission-resolved';
       agentId: string;

@@ -29,13 +29,6 @@ import {
   type InFlightIssue,
   type IssueEntry,
   type IssueRef,
-  type LinkRole,
-  type LinkTarget,
-  type MessageLink,
-  type Decision,
-  type NeedsYouItem,
-  type NeedsYouKind,
-  type NeedsYouPayload,
   type MessageBody,
   type QueuedArgs,
   type QueuedWork,
@@ -973,109 +966,6 @@ export class DelegationRepo {
   /** The final answer of a task reported before its agent finished (at a background check). */
   setResult(id: string, resultText: string | null): void {
     this.db.prepare('UPDATE delegations SET result_text = ? WHERE id = ?').run(resultText, id);
-  }
-}
-
-interface NeedsYouRow {
-  id: string;
-  agent_id: string;
-  kind: NeedsYouKind;
-  payload_json: string;
-  created_at: number;
-  resolved_at: number | null;
-}
-
-function toNeedsYou(r: NeedsYouRow): NeedsYouItem {
-  const payload = JSON.parse(r.payload_json) as Omit<NeedsYouPayload, 'kind'>;
-  return {
-    ...payload,
-    kind: r.kind,
-    id: r.id,
-    agentId: r.agent_id,
-    createdAt: r.created_at,
-    resolvedAt: r.resolved_at,
-  } as NeedsYouItem;
-}
-
-export class NeedsYouRepo {
-  constructor(private readonly db: Db) {}
-
-  add(agentId: string, payload: NeedsYouPayload, id: string = randomUUID()): NeedsYouItem {
-    const { kind, ...rest } = payload;
-    this.db
-      .prepare('INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(id, agentId, kind, JSON.stringify(rest), Date.now());
-    return this.get(id) as NeedsYouItem;
-  }
-
-  get(id: string): NeedsYouItem | undefined {
-    const row = this.db.prepare('SELECT * FROM needs_you WHERE id = ?').get(id) as NeedsYouRow | undefined;
-    return row && toNeedsYou(row);
-  }
-
-  /** Open items, oldest first. */
-  open(): NeedsYouItem[] {
-    return (
-      this.db
-        .prepare('SELECT * FROM needs_you WHERE resolved_at IS NULL ORDER BY created_at, rowid')
-        .all() as NeedsYouRow[]
-    ).map(toNeedsYou);
-  }
-
-  /** Changes an open item's agent and what it says. */
-  update(id: string, agentId: string, payload: NeedsYouPayload): void {
-    const { kind, ...rest } = payload;
-    this.db
-      .prepare(
-        'UPDATE needs_you SET agent_id = ?, kind = ?, payload_json = ? WHERE id = ? AND resolved_at IS NULL',
-      )
-      .run(agentId, kind, JSON.stringify(rest), id);
-  }
-
-  /** Keeps the person's answer on an open question, as they're about to resolve it. */
-  setAnswer(id: string, answer: string): void {
-    this.db
-      .prepare(
-        `UPDATE needs_you SET payload_json = json_set(payload_json, '$.answer', ?)
-         WHERE id = ? AND kind = 'question' AND resolved_at IS NULL`,
-      )
-      .run(answer, id);
-  }
-
-  /** The agent's questions the person answered, oldest answer first. */
-  answered(agentId: string): Array<NeedsYouItem & { kind: 'question'; answer: string; resolvedAt: number }> {
-    return (
-      this.db
-        .prepare(
-          `SELECT * FROM needs_you
-           WHERE agent_id = ? AND kind = 'question' AND resolved_at IS NOT NULL
-             AND json_extract(payload_json, '$.answer') IS NOT NULL
-           ORDER BY resolved_at, rowid`,
-        )
-        .all(agentId) as NeedsYouRow[]
-    ).map(toNeedsYou) as Array<NeedsYouItem & { kind: 'question'; answer: string; resolvedAt: number }>;
-  }
-
-  /**
-   * Opens cards again that a message cleared, as it never went. Not a decision
-   * (one stays open until it's settled), nor a finish a later one has replaced.
-   */
-  reopen(ids: string[]): void {
-    const stmt = this.db.prepare(
-      `UPDATE needs_you SET resolved_at = NULL WHERE id = ? AND kind IN ('done', 'error', 'permission')
-         AND NOT (kind = 'done' AND EXISTS (SELECT 1 FROM needs_you n WHERE n.agent_id = needs_you.agent_id
-           AND n.kind = 'done' AND n.resolved_at IS NULL AND n.rowid > needs_you.rowid))`,
-    );
-    for (const id of ids) stmt.run(id);
-  }
-
-  /** Resolves items; returns how many were open. */
-  resolve(ids: string[]): number {
-    const stmt = this.db.prepare('UPDATE needs_you SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL');
-    let n = 0;
-    const now = Date.now();
-    for (const id of ids) n += stmt.run(now, id).changes;
-    return n;
   }
 }
 
@@ -2246,227 +2136,6 @@ export class ApprovalRepo {
   }
 }
 
-interface MessageLinkRow {
-  seq: number;
-  message_id: string;
-  role: LinkRole;
-  decision_id: string | null;
-  room_id: string | null;
-  at: number;
-}
-
-/** What each message in the majordomo's chat is about, as recorded (see 026_message_links.sql). */
-export class MessageLinkRepo {
-  constructor(private readonly db: Db) {}
-
-  /** Once each: adding the same link again keeps the first. */
-  add(messageId: string, role: LinkRole, to: LinkTarget): void {
-    this.db
-      .prepare(
-        'INSERT OR IGNORE INTO message_links (message_id, role, decision_id, room_id, created_at) VALUES (?, ?, ?, ?, ?)',
-      )
-      .run(messageId, role, to.decisionId ?? null, to.roomId ?? null, Date.now());
-  }
-
-  /** Adds the link, as the latest even if it was there before. */
-  renew(messageId: string, role: LinkRole, to: { decisionId: string }): void {
-    this.db.transaction(() => {
-      this.db
-        .prepare('DELETE FROM message_links WHERE message_id = ? AND role = ? AND decision_id = ?')
-        .run(messageId, role, to.decisionId);
-      this.add(messageId, role, to);
-    })();
-  }
-
-  /** What the message is about now, in place of what was said before. */
-  setAbout(messageId: string, to: LinkTarget[]): void {
-    this.db.transaction(() => {
-      this.db.prepare("DELETE FROM message_links WHERE message_id = ? AND role = 'about'").run(messageId);
-      for (const t of to) this.add(messageId, 'about', t);
-    })();
-  }
-
-  /** The links of every message in the agent's chat, and of its questions' answers, in the order they were made. */
-  forAgent(agentId: string): MessageLink[] {
-    return this.query('COALESCE(m.agent_id, q.agent_id) = ?', agentId);
-  }
-
-  of(messageId: string): MessageLink[] {
-    return this.query('l.message_id = ?', messageId);
-  }
-
-  /**
-   * A decision's room is read from it rather than kept twice. An answer that
-   * never went (its message is an unsent note now) answers nothing. What cleared
-   * any other card isn't about a decision, so it's left out (see cleared).
-   */
-  private query(where: string, param: string): MessageLink[] {
-    const rows = this.db
-      .prepare(
-        `SELECT l.rowid AS seq, l.message_id, l.role, l.decision_id,
-           COALESCE(l.room_id, json_extract(d.payload_json, '$.room.id')) AS room_id,
-           COALESCE(json_extract(m.body_json, '$.queuedAt'), m.created_at, q.resolved_at, l.created_at) AS at
-         FROM message_links l
-         LEFT JOIN messages m ON m.id = l.message_id
-         LEFT JOIN needs_you q ON q.id = l.message_id
-         LEFT JOIN needs_you d ON d.id = l.decision_id
-         WHERE ${where} AND json_extract(m.body_json, '$.unsent') IS NULL
-           AND (l.role <> 'answers' OR d.id IS NULL OR d.kind = 'decision')
-         ORDER BY l.rowid`,
-      )
-      .all(param) as MessageLinkRow[];
-    return rows.map((r) => ({
-      seq: r.seq,
-      messageId: r.message_id,
-      role: r.role,
-      decisionId: r.decision_id,
-      roomId: r.room_id,
-      at: r.at,
-    }));
-  }
-
-  /** The decision the message answers from its Needs-you card, if it does. */
-  answering(messageId: string): string | undefined {
-    return this.answered(messageId, "d.kind = 'decision'")[0];
-  }
-
-  /** The other Needs-you cards the person's message cleared: a reply, its errors, a question left unanswered. */
-  cleared(messageId: string): string[] {
-    return this.answered(messageId, "d.kind <> 'decision'");
-  }
-
-  private answered(messageId: string, which: string): string[] {
-    const rows = this.db
-      .prepare(
-        `SELECT l.decision_id AS id FROM message_links l JOIN needs_you d ON d.id = l.decision_id
-         WHERE l.message_id = ? AND l.role = 'answers' AND ${which} ORDER BY l.rowid`,
-      )
-      .all(messageId) as Array<{ id: string }>;
-    return rows.map((r) => r.id);
-  }
-
-  /** The latest message that asked the decision, and when the person could first see it ask. */
-  asked(decisionId: string): { messageId: string; at: number; seq: number } | undefined {
-    return this.db
-      .prepare(
-        `SELECT message_id AS messageId, created_at AS at, rowid AS seq FROM message_links
-         WHERE decision_id = ? AND role IN ('asks', 'updates') ORDER BY rowid DESC LIMIT 1`,
-      )
-      .get(decisionId) as { messageId: string; at: number; seq: number } | undefined;
-  }
-
-  /** When the person last replied to each open decision since it was last asked (see replies). */
-  answeredAt(): Map<string, number> {
-    return new Map([...this.replies()].map(([id, r]) => [id, r.at]));
-  }
-
-  /**
-   * The person's replies to each open decision since it was last asked: from its
-   * card, in a message the majordomo said is about it, or in one to the agent
-   * working on it. `at`: when they wrote the last of them; `seq`: the last link
-   * that made one; `to`: the agent that one was written to.
-   */
-  replies(): Map<string, { at: number; seq: number; to: string }> {
-    const rows = this.db
-      .prepare(
-        `SELECT r.*, COALESCE(lm.agent_id, lq.agent_id) AS "to" FROM (
-         SELECT l.decision_id AS decision, MAX(l.rowid) AS seq,
-           MAX(COALESCE(json_extract(m.body_json, '$.queuedAt'), m.created_at, q.resolved_at)) AS at
-         FROM message_links l
-         JOIN needs_you d ON d.id = l.decision_id AND d.resolved_at IS NULL
-         LEFT JOIN messages m ON m.id = l.message_id
-         LEFT JOIN needs_you q ON q.id = l.message_id
-         WHERE l.role IN ('answers', 'about') AND json_extract(m.body_json, '$.unsent') IS NULL
-           AND COALESCE(m.id, q.id) IS NOT NULL
-           AND l.rowid > COALESCE((SELECT MAX(a.rowid) FROM message_links a
-             WHERE a.decision_id = l.decision_id AND a.role IN ('asks', 'updates')), 0)
-         GROUP BY l.decision_id) r
-         JOIN message_links last ON last.rowid = r.seq
-         LEFT JOIN messages lm ON lm.id = last.message_id
-         LEFT JOIN needs_you lq ON lq.id = last.message_id`,
-      )
-      .all() as Array<{ decision: string; at: number; seq: number; to: string }>;
-    return new Map(rows.map(({ decision, ...r }) => [decision, r]));
-  }
-
-  /** The seq of the last link made, 0 for none. */
-  lastSeq(): number {
-    return (
-      this.db.prepare('SELECT COALESCE(MAX(rowid), 0) AS seq FROM message_links').get() as { seq: number }
-    ).seq;
-  }
-
-  /** The decisions the person's message replies to: from its card, or as the majordomo said. */
-  repliesTo(messageId: string): string[] {
-    return this.of(messageId).flatMap((l) =>
-      l.decisionId && (l.role === 'answers' || l.role === 'about') ? [l.decisionId] : [],
-    );
-  }
-
-  /**
-   * What was said about the decision, oldest first: each message that asked it,
-   * and the person's replies. An answer of theirs to a question of the
-   * majordomo's (ask_papa) reads as a message they wrote, and a question they
-   * hadn't answered when its turn ended as one the majordomo wrote (the call's
-   * card asked it). Not what never went. What first asked it comes first, even if
-   * they answered the agent whose question it is before the majordomo asked it.
-   */
-  thread(decisionId: string): ChatMessage[] {
-    const rows = this.db
-      .prepare(
-        `SELECT l.message_id AS id, COALESCE(m.agent_id, q.agent_id) AS agent_id, COALESCE(m.role, 'user') AS role,
-           COALESCE(m.body_json, json_object('type', 'user', 'text', json_extract(q.payload_json, '$.answer'))) AS body_json,
-           COALESCE(m.created_at, q.resolved_at) AS created_at
-         FROM (SELECT message_id, MIN(rowid) AS seq FROM message_links WHERE decision_id = @decisionId GROUP BY message_id) l
-         LEFT JOIN messages m ON m.id = l.message_id
-         LEFT JOIN needs_you q ON q.id = l.message_id AND json_extract(q.payload_json, '$.answer') IS NOT NULL
-         WHERE COALESCE(m.id, q.id) IS NOT NULL AND json_extract(m.body_json, '$.unsent') IS NULL
-         ORDER BY l.seq = (SELECT MIN(rowid) FROM message_links WHERE decision_id = @decisionId AND role = 'asks') DESC,
-           created_at, m.rowid, l.seq`,
-      )
-      .all({ decisionId }) as MessageRow[];
-    return rows.map(toMessage).map((m): ChatMessage => {
-      if (m.body.type !== 'tool') return m;
-      const { question } = (m.body.input ?? {}) as { question?: unknown };
-      const body = { type: 'assistant' as const, text: typeof question === 'string' ? question : '' };
-      return { ...m, role: roleForBody(body), body };
-    });
-  }
-
-  /**
-   * The person's latest answer to each open card that never went (an unsent
-   * note), unless a reply of theirs that did go entered the chat after it. Not by the links' order, as what a message is about may be said much later.
-   */
-  unsentAnswers(): Map<string, ChatMessage> {
-    const rows = this.db
-      .prepare(
-        `SELECT m.*, l.decision_id FROM message_links l
-         JOIN messages m ON m.id = l.message_id
-         JOIN needs_you d ON d.id = l.decision_id AND d.resolved_at IS NULL
-         WHERE l.role = 'answers' AND json_extract(m.body_json, '$.unsent') IS NOT NULL
-           AND NOT EXISTS (
-             SELECT 1 FROM message_links r
-             LEFT JOIN messages rm ON rm.id = r.message_id
-             LEFT JOIN needs_you q ON q.id = r.message_id
-             WHERE r.decision_id = l.decision_id AND r.role IN ('answers', 'about')
-               AND json_extract(rm.body_json, '$.unsent') IS NULL
-               AND (COALESCE(rm.created_at, q.resolved_at), COALESCE(rm.rowid, 0)) > (m.created_at, m.rowid))
-         ORDER BY m.created_at, m.rowid`,
-      )
-      .all() as Array<MessageRow & { decision_id: string }>;
-    return new Map(rows.map((r) => [r.decision_id, toMessage(r)]));
-  }
-
-  /** When links began to be kept: what an earlier message was about isn't known. */
-  since(): number {
-    return (
-      this.db
-        .prepare("SELECT applied_at AS at FROM schema_migrations WHERE name = '026_message_links.sql'")
-        .get() as { at: number }
-    ).at;
-  }
-}
-
 /** How far into an agent's chat the majordomo has been told, or needn't be: it came before the agent's task. */
 export interface PassedOn {
   /** The last message of the person's, and the last reply of the agent's. */
@@ -2488,8 +2157,6 @@ export interface LeadNews {
   from: string;
   workerIds: string[];
   delegationIds: string[];
-  /** What it leaves to the person, the decision that asks them, and the last they'd written to the agent by then. */
-  asks?: { id: string; decision: Decision; wrote: string | null };
   /** What the majordomo's chat says if it can't be told. */
   failed?: string;
 }
@@ -2846,11 +2513,9 @@ export interface Repos {
   threadLinks: ThreadLinkRepo;
   approvals: ApprovalRepo;
   devServers: DevServerRepo;
-  needsYou: NeedsYouRepo;
   delegations: DelegationRepo;
   issueTime: IssueTimeRepo;
   leadNews: LeadNewsRepo;
-  links: MessageLinkRepo;
   personTime: PersonTimeRepo;
   workQueue: WorkQueueRepo;
   namePool: NamePoolRepo;
@@ -2872,11 +2537,9 @@ export function createRepos(db: Db): Repos {
     delegations: new DelegationRepo(db),
     issueTime: new IssueTimeRepo(db),
     leadNews: new LeadNewsRepo(db),
-    links: new MessageLinkRepo(db),
     personTime: new PersonTimeRepo(db),
     workQueue: new WorkQueueRepo(db),
     namePool: new NamePoolRepo(db),
-    needsYou: new NeedsYouRepo(db),
     rooms: new RoomRepo(db),
     agents: new AgentRepo(db),
     messages: new MessageRepo(db),
