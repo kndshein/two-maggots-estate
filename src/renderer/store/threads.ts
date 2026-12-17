@@ -24,10 +24,16 @@ export const useThreads = create<ThreadsState>((set) => ({
   set: (threads, waiting) => set({ threads, waiting }),
   setHistory: (history) => set((s) => ({ histories: { ...s.histories, [history.thread.id]: history } })),
   load: async (threadId) => {
+    const asked = (loads[threadId] = (loads[threadId] ?? 0) + 1);
     const history = await estate.invoke('threads.history', { id: threadId });
+    // A later load (after another threads-changed) answered first: this one is older.
+    if (asked !== loads[threadId]) return;
     set((s) => ({ histories: { ...s.histories, [threadId]: history } }));
   },
 }));
+
+/** By thread id, how many loads were asked for, so only the latest one's answer is kept. */
+const loads: Record<string, number> = {};
 
 /** A thread's summary, if it has anything in it. */
 export const selectThread =

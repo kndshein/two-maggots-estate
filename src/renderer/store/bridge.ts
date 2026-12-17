@@ -8,6 +8,7 @@ import { useChat } from './chat';
 import { useNeedsYou } from './needs-you';
 import { useRooms } from './rooms';
 import { useSettings } from './settings';
+import { useThreads } from './threads';
 import { useView } from './view';
 
 export function handleEvent(e: AppEvent): void {
@@ -52,6 +53,21 @@ export function handleEvent(e: AppEvent): void {
     case 'needs-you-changed':
       useNeedsYou.getState().setItems(e.items);
       break;
+    case 'threads-changed': {
+      threadsChanged = true;
+      useThreads.getState().set(e.threads, e.waiting);
+      // The history showing is kept fresh; the rest load again as they're opened.
+      const { panel, threadId } = useView.getState();
+      if (panel === 'thread' && threadId) void attempt(() => useThreads.getState().load(threadId));
+      break;
+    }
+    case 'thread-links-changed':
+      for (const l of e.links) linksChanged.add(l.messageId);
+      useChat.getState().setThreading(e.links);
+      break;
+    case 'show-thread':
+      useView.getState().showThread(e.threadId);
+      break;
     case 'update-status':
       useAppState.getState().setUpdate(e.status);
       break;
@@ -64,9 +80,6 @@ export function handleEvent(e: AppEvent): void {
       break;
     case 'message':
       useChat.getState().upsertMessage(e.message);
-      break;
-    case 'links-changed':
-      useChat.getState().setLinks(e.agentId, e.messageId, e.links);
       break;
     case 'queue-changed':
       useChat.getState().setQueued(e.agentId, e.queued);
@@ -88,10 +101,13 @@ export function handleEvent(e: AppEvent): void {
 
 /** A time change came in while connecting: it's newer than the snapshot being loaded. */
 let timeChanged = false;
+/** The same for the threads. */
+let threadsChanged = false;
 
 /** Subscribes to main's events and loads the initial state. Returns the unsubscribe. */
 export function connect(): () => void {
   timeChanged = false;
+  threadsChanged = false;
   const off = estate.onEvent(handleEvent);
   // On its own, so the bar that says so shows whatever the rest does. It never changes while the app runs.
   void attempt(async () => useAppState.getState().setHold(await estate.invoke('hold.status', {})));
@@ -146,6 +162,14 @@ export function connect(): () => void {
     const linear = await estate.invoke('linear.status', {});
     if (!useAppState.getState().linear) useAppState.getState().setLinear(linear);
   });
+  // On its own, so the rest shows if the threads fail to load.
+  void attempt(async () => {
+    const [threads, waiting] = await Promise.all([
+      estate.invoke('threads.list', {}),
+      estate.invoke('threads.waiting', {}),
+    ]);
+    if (!threadsChanged) useThreads.getState().set(threads, waiting);
+  });
   // On its own: it reads the majordomo's whole transcript, and the rest needn't wait on it.
   void attempt(async () => {
     const messages = await estate.invoke('rooms.messages', {});
@@ -162,11 +186,19 @@ export function connect(): () => void {
 
 export async function loadTranscript(agentId: string): Promise<void> {
   if (useChat.getState().loaded[agentId]) return;
-  const got = await attempt(() =>
-    Promise.all([
-      estate.invoke('agents.messages', { id: agentId }),
-      estate.invoke('agents.links', { id: agentId }),
-    ]),
-  );
-  if (got) useChat.getState().setTranscript(agentId, ...got);
+  const messages = await attempt(() => estate.invoke('agents.messages', { id: agentId }));
+  if (!messages) return;
+  useChat.getState().setTranscript(agentId, messages);
+  // The majordomo's chat groups by thread: where its messages sit, on its own so the chat shows if it fails.
+  if (useAgents.getState().agents.find((a) => a.id === agentId)?.role !== 'lead') return;
+  const ids = messages.slice(-THREAD_LINKS_MAX).map((m) => m.id);
+  linksChanged.clear();
+  const links = await attempt(() => estate.invoke('threads.links', { ids }));
+  // A change that came in meanwhile is newer, a message's links all gone too (which threading no longer holds).
+  if (links) useChat.getState().setThreading(links.filter((l) => !linksChanged.has(l.messageId)));
 }
+
+/** The most messages threads.links takes (its request's limit): the newest are what's drawn first. */
+const THREAD_LINKS_MAX = 5_000;
+/** The messages whose thread links changed since the majordomo's transcript started loading them. */
+const linksChanged = new Set<string>();
