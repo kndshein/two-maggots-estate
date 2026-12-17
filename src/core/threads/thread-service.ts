@@ -233,6 +233,12 @@ export class ThreadService implements IThreadService {
     return this.get(id)!;
   }
 
+  setIssue(threadId: string, issue: IssueRef): Thread {
+    const row = this.deps.threads.setIssue(threadId, issue);
+    this.changed();
+    return this.get(row.id)!;
+  }
+
   raise(agentId: string, threadId: string, payload: AskPayload): Ask {
     const thread = this.deps.threads.get(threadId);
     if (!thread) throw new Error(`No thread ${threadId}.`);

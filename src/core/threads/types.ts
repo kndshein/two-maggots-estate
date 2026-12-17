@@ -135,6 +135,12 @@ export interface IThreadService {
   resolve(target: ThreadTarget): Thread;
   /** The room's crew thread, made if it has none: crew offers are raised in it, and only there. */
   crew(roomId: string): Thread;
+  /**
+   * A thread about no issue gets one (a plan with none yet, linked to work on
+   * an issue): it becomes the issue's thread, merged into it if the issue has
+   * one already. Returns the issue's thread.
+   */
+  setIssue(threadId: string, issue: IssueRef): Thread;
 
   /**
    * Opens an ask in a thread: the majordomo's, the app's, an agent's. An equal

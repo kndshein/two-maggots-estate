@@ -376,6 +376,12 @@ export class FakeThreadService implements IThreadService {
     return this.get(id)!;
   }
 
+  setIssue(threadId: string, issue: IssueRef): Thread {
+    const row = this.threads.setIssue(threadId, issue);
+    this.changed();
+    return this.get(row.id)!;
+  }
+
   raise(agentId: string, threadId: string, payload: AskPayload): Ask {
     const thread = this.threads.get(threadId);
     if (!thread) throw new Error(`No thread ${threadId}.`);
