@@ -6,6 +6,7 @@
 import type { ChatMessage, IssueRef } from '../../shared/models';
 import type {
   Ask,
+  MessageThreads,
   AskPayload,
   AskRow,
   AskWaitsOn,
@@ -124,6 +125,8 @@ export interface IThreadService {
   /** Open asks, worked out (waitsOn, messageId, late, unsent). */
   openAsks(filter?: AskFilter): Ask[];
   get(threadId: string): Thread | undefined;
+  /** Where each of these messages sits; one with no links is left out. */
+  messageThreads(messageIds: readonly string[]): MessageThreads[];
   /** The thread a target names, made if it's an issue's with none yet, or new. Throws for an unknown id. */
   resolve(target: ThreadTarget): Thread;
 
@@ -163,6 +166,9 @@ export interface IThreadService {
   move(messageId: string, from: string, to: string): void;
   dismissError(messageId: string): void;
 
-  /** Called with each change, to publish threads-changed. */
-  onChange(listener: () => void): () => void;
+  /**
+   * Called with each change, to publish threads-changed, with the messages
+   * whose links changed (none if only asks did), to publish thread-links-changed.
+   */
+  onChange(listener: (messageIds: string[]) => void): () => void;
 }

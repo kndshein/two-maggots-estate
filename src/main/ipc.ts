@@ -182,6 +182,7 @@ function handlers(app: App): Handlers {
     'threads.reply': () => notWired('threads.reply'),
     'threads.move': () => notWired('threads.move'),
     'threads.waiting': () => notWired('threads.waiting'),
+    'threads.links': () => notWired('threads.links'),
     'asks.answer': () => notWired('asks.answer'),
     'asks.dismiss': () => notWired('asks.dismiss'),
     'majordomo.dismissError': () => notWired('majordomo.dismissError'),
