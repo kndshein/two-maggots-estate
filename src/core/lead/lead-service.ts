@@ -231,6 +231,8 @@ const PLAN_NOTE = `Plan only, don't do it yet: ${READ_ONLY} Lay out the options,
 const ASK_NOTE = `Answer only: ${READ_ONLY} Keep the answer short and point to file:line. ${NEEDS_ANSWER} (From the majordomo.)`;
 const WORK_NOTE = `(From the majordomo. When you're done, end with a short summary of what you did and anything left open. ${NEEDS_ANSWER} Work you start in the background (a command, a subagent) keeps your task open until it ends, but nothing watches an outside check like CI: don't end a reply waiting on one; wait for it in your turn, or watch it in the background.)`;
 const NOTE: Record<Delegation['phase'], string> = { plan: PLAN_NOTE, ask: ASK_NOTE, work: WORK_NOTE };
+/** Heads the issue as Linear had it, in a task's message. */
+const ISSUE_NOW = 'The issue in Linear as it is now (read it there again for anything newer):';
 /** What a paused task's agent is told when it carries on (resumeDue). */
 const CARRY_ON =
   'Your task was paused (the usage limit, or the person paused it) and can carry on now: pick it up from where you stopped. Any work you ran in the background was stopped at the pause; start it again if you still need it.';
@@ -546,6 +548,11 @@ export class LeadService {
       priority?: (issueId: string) => Promise<number | null>;
       /** The issue's priority as Linear last told it, without asking, for checks that can't wait (blockedBy). */
       knownPriority?: (issueId: string) => number | null;
+      /**
+       * The issue as Linear has it now (description with Agent notes, related issues, comments, capped),
+       * for a task's message; null when Linear can't say (signed out, the sign-in lapsed, failing).
+       */
+      issueBrief?: (issueId: string) => Promise<string | null>;
       /** A helper agent is brought in for urgent work when the crew has none free (the person's setting). */
       urgentHelpers?: () => boolean;
       /** Tests shorten these. */
@@ -2837,6 +2844,8 @@ export class LeadService {
       }
     }
 
+    // Fetched while the worker is still claimed: once its delegation is written, it could be stopped before the send.
+    const issueNote = await this.issueNow(args.issue);
     // A new task: what it says from here belongs to that, not to the one before.
     this.passOwed(worker);
     this.ended.delete(worker.id);
@@ -2867,7 +2876,7 @@ export class LeadService {
     })();
     this.changed();
     try {
-      await agents.send(worker.id, `${args.task}${branchNote}\n\n${NOTE[phase]}`, {
+      await agents.send(worker.id, `${args.task}${branchNote}${issueNote}\n\n${NOTE[phase]}`, {
         from: MAJORDOMO_NAME,
         newIssue,
       });
@@ -3853,13 +3862,22 @@ export class LeadService {
     this.carriedOn.set(d.id, (this.carriedOn.get(d.id) ?? 0) + 1);
     // What it says from here is the task's again.
     this.ended.delete(worker.id);
-    agents
-      .send(
-        worker.id,
-        // The task again: its session may not have it (a fresh one after a reset, say).
-        `${CARRY_ON}${d.issue?.branch && worker.branch === d.issue.branch ? ` You're still on the branch "${worker.branch}".` : ''}\n\nThe task, in case you need it again:\n\n${d.task}\n\n${NOTE[d.phase]}`,
-        { from: MAJORDOMO_NAME },
-      )
+    const branch =
+      d.issue?.branch && worker.branch === d.issue.branch
+        ? ` You're still on the branch "${worker.branch}".`
+        : '';
+    // The issue may have changed while it was paused: it goes with Linear's latest.
+    this.issueNow(d.issue)
+      .then((issueNote) => {
+        // Stopped while Linear was asked: it doesn't carry on after all.
+        if (repos.delegations.get(d.id)?.status !== 'running') return;
+        return agents.send(
+          worker.id,
+          // The task again: its session may not have it (a fresh one after a reset, say).
+          `${CARRY_ON}${branch}\n\nThe task, in case you need it again:\n\n${d.task}${issueNote}\n\n${NOTE[d.phase]}`,
+          { from: MAJORDOMO_NAME },
+        );
+      })
       .catch((err: Error) => {
         // As a hand-out whose send fails (dispatch): it ends, and the majordomo hears why.
         repos.delegations.finish(d.id, 'failed', err.message);
@@ -3869,6 +3887,13 @@ export class LeadService {
         this.changed();
       });
     return true;
+  }
+
+  /** The issue as Linear has it now, to go with a task's message; '' when there's none or Linear can't say. */
+  private async issueNow(issue: { id: string } | null | undefined): Promise<string> {
+    if (!issue || !this.deps.issueBrief) return '';
+    const brief = await this.deps.issueBrief(issue.id).catch(() => null);
+    return brief ? `\n\n${ISSUE_NOW}\n\n${brief}` : '';
   }
 
   /** One message for the tasks that carried on together; `why` starts it. */

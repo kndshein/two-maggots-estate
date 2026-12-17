@@ -2023,7 +2023,7 @@ export class AgentManager {
       if (!room) return Promise.reject(new Error('This agent’s room no longer exists.'));
       cwd = agent.worktreePath ?? room.path;
       const where = agent.branch ? ` on the git branch "${agent.branch}" (its own worktree)` : '';
-      prompt = `You are "${agent.name}", one of several agents working in Two Maggots Estate, in the room "${room.name}"${where}. Tasks may come from the person or from the majordomo, which coordinates the agents. ${NEEDS_ANSWER}`;
+      prompt = `You are "${agent.name}", one of several agents working in Two Maggots Estate, in the room "${room.name}"${where}. Tasks may come from the person or from the majordomo, which coordinates the agents. Read your issue and its comments in Linear when you need them. ${NEEDS_ANSWER}`;
       if (READ_ONLY_ENGINES.has(agent.engine)) prompt += READ_ONLY_PROMPT;
       repoWorktrees = () => this.prepareRepoWorktrees(agent);
       // Engines without app tools have no dev_server to be sent to.

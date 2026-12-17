@@ -190,6 +190,9 @@ describe('AgentManager', () => {
     await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
     expect(engine.started[0]).toMatchObject({ cwd: join(dir, 'repo') });
     expect(engine.started[0]?.systemPromptAppend).toContain('Pip');
+    expect(engine.started[0]?.systemPromptAppend).toContain(
+      'Read your issue and its comments in Linear when you need them.',
+    );
     expect(transcript(agent.id)).toEqual([
       { type: 'user', text: PROMPTS.hello },
       { type: 'assistant', text: 'pong' },

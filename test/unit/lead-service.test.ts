@@ -51,6 +51,8 @@ describe('LeadService (the majordomo’s tools)', () => {
   let wakeMs: number;
   /** The engine's usage limits, as the status bar has them. */
   let limits: UsageLimit[];
+  /** The issue as Linear has it now, for a task's message: none unless a test says. */
+  let issueBrief: (issueId: string) => Promise<string | null>;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'estate-lead-'));
@@ -74,11 +76,13 @@ describe('LeadService (the majordomo’s tools)', () => {
     checkEveryMs = 60_000;
     wakeMs = 30;
     limits = [];
+    issueBrief = async () => null;
     lead = new LeadService({
       agents,
       repos,
       rooms,
       limits: () => limits,
+      issueBrief: (id) => issueBrief(id),
       get checkEveryMs() {
         return checkEveryMs;
       },
@@ -1706,6 +1710,56 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(resetsIn('resets in 2d 3h')).toBe((2 * 24 + 3) * HOUR);
       expect(resetsIn('resets in 15m')).toBe(15 * 60_000);
       expect(resetsIn('Hit a usage limit on your Claude plan.')).toBeUndefined();
+    });
+
+    it("hands out and carries on a task with its issue as Linear has it then, and without when Linear can't say", async () => {
+      const asked: string[] = [];
+      let version = 'Paint it green.';
+      issueBrief = async (id) => {
+        asked.push(id);
+        return `${id}: Limited\n\n${version}`;
+      };
+      const id = await limitedTask();
+      const handOut = transcript(wrenId()).find((b) => b.type === 'user' && b.from === 'Majordomo');
+      expect(handOut).toMatchObject({
+        text: expect.stringContaining(
+          `${FAKE_PROMPTS.limited}\n\nThe issue in Linear as it is now (read it there again for anything newer):\n\nME-9: Limited\n\nPaint it green.\n\n`,
+        ),
+      });
+      version = 'Paint it blue.';
+      due(id);
+      lead.resumePaused();
+      await until(carryOnSent);
+      const carried = transcript(wrenId())
+        .filter((b) => b.type === 'user' && b.from === 'Majordomo')
+        .at(-1);
+      expect(carried).toMatchObject({ text: expect.stringContaining('ME-9: Limited\n\nPaint it blue.') });
+      expect(asked).toEqual(['ME-9', 'ME-9']);
+    });
+
+    it("hands out and carries on a task as before when Linear can't say (signed out, the sign-in lapsed)", async () => {
+      const id = await limitedTask();
+      due(id);
+      lead.resumePaused();
+      await until(carryOnSent);
+      const sent = transcript(wrenId()).filter((b) => b.type === 'user' && b.from === 'Majordomo');
+      expect(sent).toHaveLength(2);
+      for (const m of sent) expect(m).toMatchObject({ text: expect.stringContaining(FAKE_PROMPTS.limited) });
+      for (const m of sent)
+        expect(m).toMatchObject({ text: expect.not.stringContaining('The issue in Linear') });
+    });
+
+    it("doesn't carry a task on that was stopped while Linear was asked for its issue", async () => {
+      const id = await limitedTask();
+      let answer: (brief: string | null) => void = () => {};
+      issueBrief = () => new Promise((r) => (answer = r));
+      due(id);
+      lead.resumePaused();
+      expect(repos.delegations.get(id)?.status).toBe('running');
+      await lead.cancel(id);
+      answer('ME-9: Limited');
+      await new Promise((r) => setTimeout(r, 20));
+      expect(carryOnSent()).toBe(false);
     });
 
     it('carries on with the same agent when due, and tells the majordomo once', async () => {
