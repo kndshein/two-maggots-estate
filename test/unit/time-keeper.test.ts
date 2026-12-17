@@ -3346,6 +3346,17 @@ describe('takeOffs', () => {
     ]);
   });
 
+  it('counts a take-off not reported yet as come off its entry: two in a row ask no more than it has', () => {
+    const had = [
+      { date: '2026-12-01', hours: 0.5, harvestId: 'H-1' },
+      { date: '2026-12-02', hours: -0.4, onto: 'H-1' },
+    ];
+    expect(takeOffs(off(-0.25), had)).toEqual([
+      { date: day, hours: -0.1, onto: 'H-1' },
+      { date: day, hours: -0.15, invoiced: true },
+    ]);
+  });
+
   it('leaves time put on as it is', () => {
     expect(takeOffs(off(0.5), [])).toEqual(off(0.5));
   });

@@ -1582,12 +1582,14 @@ export function takeOffs(lines: readonly DayTime[], had: readonly DayTime[]): Da
     const has = new Map<string, number>();
     const invoiced = new Set<string>();
     for (const x of had) {
-      if (!x.harvestId || x.date.slice(0, 7) !== month) continue;
-      if (x.invoiced) invoiced.add(x.harvestId);
+      // A take-off not reported yet is counted as come off the entry it's aimed at, so two can't ask for more than it has.
+      const id = x.harvestId ?? (x.hours < 0 && !x.invoiced ? x.onto : undefined);
+      if (!id || x.date.slice(0, 7) !== month) continue;
+      if (x.invoiced) invoiced.add(id);
       // Delete first: the map's order is then newest last.
-      const was = has.get(x.harvestId) ?? 0;
-      has.delete(x.harvestId);
-      has.set(x.harvestId, was + (x.invoiced ? 0 : cents(x.hours)));
+      const was = has.get(id) ?? 0;
+      has.delete(id);
+      has.set(id, was + (x.invoiced ? 0 : cents(x.hours)));
     }
     // Only a line that put time on: one taking time off, or kept off as invoiced, adds none there.
     const unknown = had.some(
