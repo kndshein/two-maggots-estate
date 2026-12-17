@@ -646,6 +646,8 @@ interface DelegationRow {
   plan_group: string | null;
   issue_json: string | null;
   draft: string | null;
+  /** Missing until the threads migration (THREADS_MIGRATION) has run. */
+  thread_id?: string | null;
   reported_at: number | null;
   released_at: number | null;
   resume_at: number | null;
@@ -672,6 +674,7 @@ function toDelegation(r: DelegationRow): Delegation & { goalId: string } {
     planGroup: r.plan_group,
     issue: parseIssue(r.issue_json),
     draft: r.draft,
+    threadId: r.thread_id ?? null,
     resultText: r.result_text,
     createdAt: r.created_at,
     finishedAt: r.finished_at,
@@ -694,11 +697,18 @@ export class DelegationRepo {
     issue?: IssueRef;
     /** Only for a plan with no issue. */
     draft?: string;
+    /**
+     * The thread the majordomo named for a task with no issue; one with an
+     * issue is in its issue's. Needs the threads migration (THREADS_MIGRATION).
+     */
+    threadId?: string;
   }): Delegation {
     const id = randomUUID();
+    // thread_id is named only when given, so this works on tables from before the threads migration.
+    const threadId = input.issue ? undefined : input.threadId;
     this.db
       .prepare(
-        "INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at, phase, plan_group, issue_json, draft) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)",
+        `INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at, phase, plan_group, issue_json, draft${threadId ? ', thread_id' : ''}) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?${threadId ? ', ?' : ''})`,
       )
       .run(
         id,
@@ -711,6 +721,7 @@ export class DelegationRepo {
         input.planGroup ?? null,
         input.issue ? JSON.stringify(input.issue) : null,
         input.issue ? null : (input.draft ?? null),
+        ...(threadId ? [threadId] : []),
       );
     return this.get(id) as Delegation;
   }
@@ -2528,6 +2539,7 @@ interface ThreadDbRow {
   issue_id: string | null;
   title: string | null;
   room_id: string | null;
+  crew: number;
   created_at: number;
 }
 
@@ -2536,6 +2548,7 @@ const toThread = (r: ThreadDbRow): ThreadRow => ({
   issueId: r.issue_id,
   title: r.title,
   roomId: r.room_id,
+  crew: r.crew === 1,
   createdAt: r.created_at,
 });
 
@@ -2580,10 +2593,24 @@ export class ThreadRepo implements IThreadRepo {
     return this.get(id) as ThreadRow;
   }
 
+  forCrew(roomId: string): ThreadRow {
+    return this.db.transaction(() => {
+      const had = this.db.prepare('SELECT * FROM threads WHERE crew = 1 AND room_id = ?').get(roomId) as
+        ThreadDbRow | undefined;
+      if (had) return toThread(had);
+      const id = randomUUID();
+      this.db
+        .prepare('INSERT INTO threads (id, room_id, crew, created_at) VALUES (?, ?, 1, ?)')
+        .run(id, roomId, Date.now());
+      return this.get(id) as ThreadRow;
+    })();
+  }
+
   setIssue(threadId: string, issue: IssueRef): ThreadRow {
     return this.db.transaction(() => {
       const thread = this.get(threadId);
       if (!thread) throw new Error(`There's no thread ${threadId}.`);
+      if (thread.crew) throw new Error(`Thread ${threadId} is a room's crew thread, so it's about no issue.`);
       if (thread.issueId === issue.id) return thread;
       if (thread.issueId) throw new Error(`Thread ${threadId} is about ${thread.issueId} already.`);
       this.keepIssue(issue);
@@ -2596,6 +2623,7 @@ export class ThreadRepo implements IThreadRepo {
       }
       // Merges into the issue's thread. A message in both stays in it once.
       this.db.prepare('UPDATE needs_you SET thread_id = ? WHERE thread_id = ?').run(into.id, threadId);
+      this.db.prepare('UPDATE delegations SET thread_id = ? WHERE thread_id = ?').run(into.id, threadId);
       this.db
         .prepare('UPDATE OR IGNORE message_links SET thread_id = ? WHERE thread_id = ?')
         .run(into.id, threadId);

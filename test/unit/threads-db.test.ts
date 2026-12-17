@@ -91,11 +91,104 @@ describe('threads in the database', () => {
       expect(repos.threadLinks.of(both.id)).toHaveLength(1);
     });
 
+    it('makes a room’s crew thread once, with no title or issue, and one for each room', () => {
+      const other = repos.rooms.create({
+        name: 'Sample Kitchen',
+        kind: 'workspace',
+        path: 'C:/sample/kitchen',
+      }).id;
+      const c = repos.threads.forCrew(room);
+      expect(c).toMatchObject({ crew: true, roomId: room, title: null, issueId: null });
+      expect(repos.threads.forCrew(room).id).toBe(c.id);
+      const d = repos.threads.forCrew(other);
+      expect(d.id).not.toBe(c.id);
+      expect(repos.threads.create({ title: 'Seed packets', roomId: room }).crew).toBe(false);
+      expect(repos.threads.forIssue(gate).crew).toBe(false);
+      expect(
+        repos.threads
+          .list()
+          .filter((t) => t.crew)
+          .map((t) => t.id),
+      ).toEqual([c.id, d.id]);
+    });
+
+    it('refuses a second crew thread for a room, or one with a title, an issue or no room', () => {
+      repos.threads.forCrew(room);
+      repos.db
+        .prepare('INSERT INTO issues (id, title, url) VALUES (?, ?, ?)')
+        .run(gate.id, gate.title, gate.url);
+      const add = repos.db.prepare(
+        'INSERT INTO threads (id, issue_id, title, room_id, crew, created_at) VALUES (?, ?, ?, ?, 1, 1)',
+      );
+      expect(() => add.run('again', null, null, room)).toThrow(/UNIQUE/);
+      expect(() => add.run('titled', null, 'Crew', 'room-other')).toThrow(/CHECK/);
+      expect(() => add.run('issued', gate.id, null, null)).toThrow(/CHECK/);
+      expect(() => add.run('roomless', null, null, null)).toThrow(/CHECK/);
+      // Not a crew thread: the room may have others, titled.
+      repos.threads.create({ title: 'Seed packets', roomId: room });
+      expect(repos.threads.list()).toHaveLength(2);
+    });
+
+    it('refuses to give a crew thread an issue', () => {
+      const c = repos.threads.forCrew(room);
+      expect(() => repos.threads.setIssue(c.id, gate)).toThrow(/crew thread/);
+      expect(repos.threads.get(c.id)).toMatchObject({ crew: true, issueId: null });
+    });
+
     it('leaves a thread about its issue as it is, and refuses to give it another', () => {
       const t = repos.threads.forIssue(gate);
       expect(repos.threads.setIssue(t.id, gate).id).toBe(t.id);
       expect(() => repos.threads.setIssue(t.id, { ...gate, id: 'SAMPLE-2' })).toThrow(/about SAMPLE-1/);
       expect(() => repos.threads.setIssue('nope', gate)).toThrow(/no thread/);
+    });
+  });
+
+  describe('delegations’ threads', () => {
+    const task = (input: { issue?: IssueRef; threadId?: string } = {}) =>
+      repos.delegations.create({
+        leadAgentId: lead,
+        workerAgentId: fern,
+        goalId: 'goal',
+        task: 'Plan it.',
+        ...input,
+      });
+
+    it('keeps the thread named for a task with no issue, and none for one with an issue', () => {
+      const t = repos.threads.create({ title: 'Seed packets', roomId: room });
+      const draft = task({ threadId: t.id });
+      expect(draft.threadId).toBe(t.id);
+      expect(repos.delegations.get(draft.id)?.threadId).toBe(t.id);
+      expect(task({ issue: gate, threadId: t.id }).threadId).toBeNull();
+      expect(task().threadId).toBeNull();
+      expect(() => task({ threadId: 'nope' })).toThrow(/FOREIGN KEY/);
+    });
+
+    it('lets the thread go once the task gets its issue', () => {
+      const t = repos.threads.create({ title: 'Seed packets', roomId: room });
+      const draft = repos.delegations.create({
+        leadAgentId: lead,
+        workerAgentId: fern,
+        goalId: 'goal',
+        task: 'Plan it.',
+        phase: 'plan',
+        draft: 'round-1',
+        threadId: t.id,
+      });
+      repos.delegations.giveIssue('round-1', gate);
+      expect(repos.delegations.get(draft.id)).toMatchObject({ issue: gate, threadId: null });
+    });
+
+    it('points a task at the issue’s thread when its own merges into it, and keeps it when its own gets the issue', () => {
+      const issueThread = repos.threads.forIssue(gate);
+      const merged = repos.threads.create({ title: 'Gate colour', roomId: room });
+      const kept = repos.threads.create({ title: 'Jar labels', roomId: room });
+      const a = task({ threadId: merged.id });
+      const b = task({ threadId: kept.id });
+      repos.threads.setIssue(merged.id, gate);
+      expect(repos.delegations.get(a.id)?.threadId).toBe(issueThread.id);
+      repos.threads.setIssue(kept.id, { ...gate, id: 'SAMPLE-2', url: 'https://example.com/SAMPLE-2' });
+      expect(repos.delegations.get(b.id)?.threadId).toBe(kept.id);
+      expect(repos.db.pragma('foreign_key_check')).toEqual([]);
     });
   });
 

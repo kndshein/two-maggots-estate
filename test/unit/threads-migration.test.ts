@@ -267,10 +267,14 @@ describe('migration 031: threads', () => {
       threadId: gateT.id,
       resolvedAt: null,
     });
+    // A crew offer goes to its room's crew thread, the one forCrew finds.
+    const crewT = threads.filter((t) => t.crew);
+    expect(crewT).toMatchObject([{ roomId: garden.id, title: null, issueId: null }]);
+    expect(repos.threads.forCrew(garden.id).id).toBe(crewT[0]?.id);
     expect(ask('c-garden')).toEqual({
       id: 'c-garden',
       agentId: 'lead',
-      threadId: titled(garden.id)?.id,
+      threadId: crewT[0]?.id,
       kind: 'crew',
       agentIds: ['quill'],
       kept: true,
@@ -446,6 +450,14 @@ describe('migration 031: threads', () => {
         expect(db.prepare('SELECT 1 FROM schema_migrations WHERE name = ?').get(THREADS)).toBeUndefined();
         expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'threads'").get()).toBeUndefined();
         expect(repos.needsYou.get('d-gate')?.kind).toBe('decision');
+        const plan = repos.delegations.create({
+          leadAgentId: 'lead',
+          workerAgentId: 'fern',
+          goalId: 'goal',
+          task: 'Plan it.',
+        });
+        expect(plan.threadId).toBeNull();
+        repos.delegations.giveIssue('none', gate);
         const done = repos.needsYou.add('basil', { kind: 'done', summary: 'The jars are labelled.' });
         expect(repos.needsYou.get(done.id)?.kind).toBe('done');
         repos.links.add('m-report2', 'asks', { decisionId: done.id });

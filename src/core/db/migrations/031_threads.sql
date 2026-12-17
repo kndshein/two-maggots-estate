@@ -10,18 +10,34 @@
 
 -- An issue's title and room aren't kept here: they're the issue's (issues, and
 -- where it's in flight or queued). room_id has no foreign key: what a thread
--- was about still holds once its room is gone.
+-- was about still holds once its room is gone. A crew thread (crew = 1) is a
+-- room's, where its crew offers are asked: one per room, with no title of its
+-- own (it's shown from the room's name as it is now) and no issue.
 CREATE TABLE threads (
   id TEXT PRIMARY KEY,
   issue_id TEXT UNIQUE REFERENCES issues(id),
   title TEXT,
   room_id TEXT,
+  crew INTEGER NOT NULL DEFAULT 0 CHECK (crew IN (0, 1)),
   created_at INTEGER NOT NULL,
-  CHECK ((issue_id IS NULL) <> (title IS NULL)),
+  CHECK (CASE WHEN crew = 1
+    THEN issue_id IS NULL AND title IS NULL AND room_id IS NOT NULL
+    ELSE (issue_id IS NULL) <> (title IS NULL) END),
   CHECK (issue_id IS NULL OR room_id IS NULL)
 );
+CREATE UNIQUE INDEX threads_crew ON threads(room_id) WHERE crew = 1;
 
 ALTER TABLE needs_you ADD COLUMN thread_id TEXT;
+
+-- The thread the majordomo named for a task with no issue (a plan with none
+-- yet, a question): one with an issue is in its issue's, so it's not kept
+-- twice, and it goes once the task gets its issue. Old tasks have none.
+ALTER TABLE delegations ADD COLUMN thread_id TEXT REFERENCES threads(id);
+CREATE TRIGGER delegations_issue_takes_thread AFTER UPDATE OF issue_json ON delegations
+  WHEN NEW.issue_json IS NOT NULL AND NEW.thread_id IS NOT NULL
+BEGIN
+  UPDATE delegations SET thread_id = NULL WHERE id = NEW.id;
+END;
 
 -- seq is never used again (AUTOINCREMENT), so a link made in place of one
 -- removed still counts as made later. message_id and under have no foreign

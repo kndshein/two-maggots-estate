@@ -19,8 +19,11 @@ export const BEFORE_THREADS = 'Before threads';
 /** A finished turn may be filed a little after its task: its task still counts for it. */
 const FINISH_SLACK_MS = 60_000;
 
-/** Where a card or link goes: an issue's thread, or the room's "Before threads" (null: about no room). */
-type Where = { issue: IssueRef } | { room: string | null };
+/**
+ * Where a card or link goes: an issue's thread, a room's crew thread (its crew
+ * offers), or the room's "Before threads" (null: about no room).
+ */
+type Where = { issue: IssueRef } | { crew: string } | { room: string | null };
 
 interface OldCard {
   rowid: number;
@@ -111,10 +114,15 @@ export function backfillThreads(db: Db, now = Date.now()): void {
     'INSERT INTO issues (id, title, url) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING',
   );
   const addThread = db.prepare(
-    'INSERT INTO threads (id, issue_id, title, room_id, created_at) VALUES (?, ?, ?, ?, ?)',
+    'INSERT INTO threads (id, issue_id, title, room_id, crew, created_at) VALUES (?, ?, ?, ?, ?, ?)',
   );
   const thread = (where: Where, at: number): string => {
-    const key = 'issue' in where ? `issue:${where.issue.id}` : `room:${where.room ?? ''}`;
+    const key =
+      'issue' in where
+        ? `issue:${where.issue.id}`
+        : 'crew' in where
+          ? `crew:${where.crew}`
+          : `room:${where.room ?? ''}`;
     const had = threads.get(key);
     if (had) {
       had.createdAt = Math.min(had.createdAt, at);
@@ -123,8 +131,9 @@ export function backfillThreads(db: Db, now = Date.now()): void {
     const id = randomUUID();
     if ('issue' in where) {
       addIssue.run(where.issue.id, where.issue.title, where.issue.url);
-      addThread.run(id, where.issue.id, null, null, at);
-    } else addThread.run(id, null, BEFORE_THREADS, where.room, at);
+      addThread.run(id, where.issue.id, null, null, 0, at);
+    } else if ('crew' in where) addThread.run(id, null, null, where.crew, 1, at);
+    else addThread.run(id, null, BEFORE_THREADS, where.room, 0, at);
     threads.set(key, { id, createdAt: at });
     return id;
   };
@@ -227,8 +236,10 @@ export function backfillThreads(db: Db, now = Date.now()): void {
         const agentIds = Array.isArray(p.agentIds)
           ? (p.agentIds.filter((a) => typeof a === 'string') as string[])
           : [];
+        // A crew thread needs its room: with none known, it's kept before threads.
+        const room = roomId(p.room) ?? agentRoom(card.agent_id);
         return {
-          where: { room: roomId(p.room) ?? agentRoom(card.agent_id) },
+          where: room ? { crew: room } : { room: null },
           asks: [
             {
               payload: { kind: 'crew', agentIds, ...(p.kept === true ? { kept: true } : {}) },
