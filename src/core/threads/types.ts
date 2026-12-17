@@ -181,6 +181,8 @@ export interface IThreadService {
    * hears (it shows as unsent wherever it's linked).
    */
   neverWent(messageId: string): void;
+  /** A room was removed, taking its crew thread and its agents' asks (RoomRepo.remove): the window hears. */
+  roomRemoved(): void;
   /** An agent's prompt was answered where it showed (its chat): its ask closes. */
   closePrompt(requestId: string): void;
   /** Closes one unanswered (a crew offer kept). Throws for a live prompt, or an unknown or closed ask. */

@@ -359,7 +359,7 @@ export class AgentManager {
   /** What sends the majordomo back as its turn would end; set once the lead service exists. */
   private leadStopCheck: ((lastText?: string) => string | undefined) | null = null;
   private hooks: WorkerHooks | null = null;
-  private threads: Pick<IThreadService, 'neverWent'> | null = null;
+  private threads: Pick<IThreadService, 'neverWent' | 'roomRemoved'> | null = null;
   private turnListeners: Array<(agentId: string, result: TurnResult) => void> = [];
   private promptListeners: Array<(p: OpenPermission) => void> = [];
   private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
@@ -415,8 +415,8 @@ export class AgentManager {
     this.leadStopCheck = check;
   }
 
-  /** The threads, told when the person's words never went (set before recover, which may find some). */
-  setThreads(threads: Pick<IThreadService, 'neverWent'>): void {
+  /** The threads, told when the person's words never went (set before recover, which may find some) and of a room removed. */
+  setThreads(threads: Pick<IThreadService, 'neverWent' | 'roomRemoved'>): void {
     this.threads = threads;
   }
 
@@ -1636,6 +1636,7 @@ export class AgentManager {
         if (dirty.length === 0) await this.removeWorktree(w.repo, w.path).catch(() => undefined);
       }
       this.deps.rooms.remove(roomId);
+      this.threads?.roomRemoved();
     } finally {
       for (const a of agents) {
         this.archiving.delete(a.id);

@@ -956,7 +956,6 @@ describe('time kept per issue', () => {
       // About a room's spare agents, not their last issue: it waits for what's next.
       use(1);
       time.respondToAsk(askOf(pip, null, { kind: 'crew', agentIds: [pip.id] }), 'dismiss');
-      time.respondToCard('gone');
       expect(held()).toBe(1);
       // An answer to the majordomo's goes as the person's message, counted as it's written.
       use(2);

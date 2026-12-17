@@ -1112,7 +1112,7 @@ describe('AgentManager', () => {
     await m.send(lead.id, PROMPTS.long);
     await until(() => repos.agents.get(lead.id)?.status === 'thinking');
     const neverWent: string[] = [];
-    m.setThreads({ neverWent: (id) => neverWent.push(id) });
+    m.setThreads({ neverWent: (id) => neverWent.push(id), roomRemoved: () => {} });
     const thread = repos.threads.create({ title: 'Shipping', roomId: null });
     const d = repos.asks.add(lead.id, thread.id, { kind: 'question', question: 'Ship?' });
     await m.send(lead.id, 'Ship it.', { answering: d.id });

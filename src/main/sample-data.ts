@@ -142,9 +142,9 @@ function fill(repos: Repos, dir: string): void {
     { type: 'assistant', text: 'The first coat is on:\n\n```css\n.gate {\n  color: green;\n}\n```' },
   );
   say(moss.id, { type: 'user', text: 'What grows by the gate?' });
-  const ivy = say(moss.id, { type: 'assistant', text: 'Mostly ivy, and a little thyme along the path.' });
+  say(moss.id, { type: 'assistant', text: 'Mostly ivy, and a little thyme along the path.' });
   say(basil.id, { type: 'user', text: labels.task, from: lead.name, fromAgentIds: [lead.id] });
-  const labelled = say(basil.id, { type: 'assistant', text: 'All twelve jars have labels.' });
+  say(basil.id, { type: 'assistant', text: 'All twelve jars have labels.' });
   say(quill.id, { type: 'user', text: 'Sort the top shelf by author.' });
   say(quill.id, { type: 'error', message: 'The ladder is missing.' });
 

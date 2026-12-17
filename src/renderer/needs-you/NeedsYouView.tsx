@@ -224,8 +224,8 @@ export function ThreadTitle({ summary: { thread } }: { summary: ThreadSummary })
 }
 
 /** Starts the UAT timer on what the ask is about; with no issue to go on, the palette lists them to pick from. */
-async function timeUat(needsYouId: string): Promise<void> {
-  const started = await attempt(() => estate.invoke('time.uatStart', { needsYouId }));
+async function timeUat(askId: string): Promise<void> {
+  const started = await attempt(() => estate.invoke('time.uatStart', { askId }));
   if (started === null) useView.getState().setPalette(true, 'Time UAT');
 }
 

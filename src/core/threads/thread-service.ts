@@ -356,6 +356,10 @@ export class ThreadService implements IThreadService {
     });
   }
 
+  roomRemoved() {
+    this.changed();
+  }
+
   neverWent(messageId: string) {
     const { asks, links } = this.deps;
     const linked = links.of(messageId).length > 0;

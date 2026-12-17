@@ -180,6 +180,7 @@ export function createApp(opts: {
     peers: lazyPeers,
     message: (id) => repos.messages.get(id),
   });
+  agents.setThreads(threads);
   // The majordomo is always there, and it alone gets the app's tools.
   const needsYou = new NeedsYouService({
     hub,

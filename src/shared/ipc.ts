@@ -15,8 +15,6 @@ import {
   AWAY_STEPS,
   PANELS,
   type Agent,
-  type AskedDecision,
-  type ChatLinks,
   type ChatMessage,
   type Hold,
   type IssueRef,
@@ -25,7 +23,6 @@ import {
   type IssueTime,
   type LongRunningWork,
   type MessageLink,
-  type NeedsYouItem,
   type OwnTime,
   type PermissionContext,
   type QueuedMessage,
@@ -225,9 +222,9 @@ export const schemas = {
   'time.uat': z.object({}),
   /**
    * Starts the UAT timer: on an issue the app keeps time for, or on what a
-   * Needs-you card is about (its decision's issue, else its agent's latest task's).
+   * Needs-you ask is about (TimeKeeper.askIssue).
    */
-  'time.uatStart': z.union([z.object({ issueId: id }), z.object({ needsYouId: id })]),
+  'time.uatStart': z.union([z.object({ issueId: id }), z.object({ askId: id })]),
   'time.uatStop': z.object({}),
   /** Issues the person can put time on (a UAT timer, an unplaced message): in flight, open, then the latest. */
   'time.issues': z.object({}),
@@ -363,7 +360,7 @@ export interface Outputs {
   'time.adjust': void;
   'time.done': void;
   'time.uat': UatRun | null;
-  /** The issue it started on, or null if the card is about none (pick one instead). */
+  /** The issue it started on, or null if the ask is about none (pick one instead). */
   'time.uatStart': IssueRef | null;
   'time.uatStop': void;
   'time.issues': PickIssue[];

@@ -494,12 +494,6 @@ export class TimeKeeper {
     this.publish();
   }
 
-  /** Until ipc passes the ask itself (respondToAsk). */
-  respondToCard(askId: string): void {
-    const ask = this.deps.repos.asks.get(askId);
-    if (ask) this.respondToAsk(ask, 'dismiss');
-  }
-
   /**
    * The person answered an agent's permission prompt or questions: about its
    * issue. The majordomo's is part of the reply under way.
@@ -509,17 +503,6 @@ export class TimeKeeper {
     this.active();
     this.person.toMajordomo(null, this.now(), []);
     this.publish();
-  }
-
-  /**
-   * The person answered an ask from its form. One of the majordomo's or the
-   * app's goes to the majordomo as their message, counted as it's written
-   * (wrote); an agent's is about its issue (askIssue), which waits on them no
-   * more.
-   */
-  respondToQuestion(askId: string): void {
-    const ask = this.deps.repos.asks.get(askId);
-    if (ask) this.respondToAsk(ask, 'answer');
   }
 
   /**

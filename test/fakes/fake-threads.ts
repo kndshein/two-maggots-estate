@@ -562,6 +562,10 @@ export class FakeThreadService implements IThreadService {
     this.changed();
   }
 
+  roomRemoved() {
+    this.changed();
+  }
+
   /** As the real service. */
   neverWent(messageId: string) {
     const linked = this.links.of(messageId).length > 0;

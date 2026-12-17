@@ -747,23 +747,25 @@ describe('issues in flight per room', () => {
       expect(slots()).toEqual([]);
     });
 
-    // Crew offers are asks in the room's crew thread now (ME-224), and createApp doesn't pass
-    // NeedsYouService the threads service yet: back on, reading those asks, once it does.
-    it.skip('offers to archive the agents beyond the crew once the limit drops', async () => {
+    it('offers to archive the agents beyond the crew once the limit drops', async () => {
       app.settings.set('rooms.issueLimit', 1);
-      const crew = () => app.needsYou.list().filter((i) => i.kind === 'crew');
+      const crew = () =>
+        app.threads
+          .openAsks({ threadId: app.threads.crew(garden).id })
+          .flatMap((a) => (a.kind === 'crew' ? [a] : []));
       await until(() => crew().length === 1);
-      expect(crew()[0]).toMatchObject({ room: { id: garden, name: 'Garden' }, agentIds: [pip.id] });
+      expect(crew()[0]).toMatchObject({ waitsOn: 'papa', agentIds: [pip.id] });
       // Pip gets new work (off the card) on an issue it holds in flight: Moss is the one spare now.
       await finished(await work(pip, 1));
       await until(() => crew()[0]?.agentIds.join() === moss.id);
       expect(crew()).toHaveLength(1);
     });
 
-    // Crew offers are asks in the room's crew thread now (ME-224), and createApp doesn't pass
-    // NeedsYouService the threads service yet: back on, reading those asks, once it does.
-    it.skip('offers an agent once its task closes, not at its turn end while the task is still open', async () => {
-      const crew = () => app.needsYou.list().filter((i) => i.kind === 'crew');
+    it('offers an agent once its task closes, not at its turn end while the task is still open', async () => {
+      const crew = () =>
+        app.threads
+          .openAsks({ threadId: app.threads.crew(garden).id })
+          .flatMap((a) => (a.kind === 'crew' ? [a] : []));
       app.settings.set('rooms.issueLimit', 1);
       await until(() => crew().length === 1);
       // New work closes the card; Pip stays busy, so Moss is the one to spare once its task closes.

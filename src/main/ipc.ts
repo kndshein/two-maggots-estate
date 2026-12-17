@@ -173,12 +173,12 @@ function handlers(app: App): Handlers {
     'asks.answer': async (input: { id: string; answer: string | string[] }) => {
       const ask = openAsk(input.id);
       await threads.answer(input.id, input.answer);
-      app.time.respondToAgent(ask.agentId);
+      app.time.respondToAsk(ask, 'answer');
     },
     'asks.dismiss': (input: { id: string }) => {
       const ask = openAsk(input.id);
       threads.dismiss(input.id);
-      if (ask.kind !== 'crew') app.time.respondToAgent(ask.agentId);
+      app.time.respondToAsk(ask, 'dismiss');
     },
     'majordomo.dismissError': (input: { messageId: string }) => threads.dismissError(input.messageId),
     'ui.viewing': (input: {
@@ -215,11 +215,14 @@ function handlers(app: App): Handlers {
     // An agent's questions, answered in its chat: through their ask, so it closes in Needs-you and
     // the thread too. An agent's prompt nobody raised as an ask is answered straight.
     'permissions.answer': async (input: { requestId: string; answers: string[] }) => {
-      const agentId = askedBy(input.requestId);
       const ask = threads.openAsks().find((a) => a.kind === 'permission' && a.requestId === input.requestId);
-      if (ask) await threads.answer(ask.id, input.answers);
-      else agents.answerQuestion(input.requestId, input.answers);
-      // Answered late, it went as a message, which the time counts itself.
+      if (ask) {
+        await threads.answer(ask.id, input.answers);
+        app.time.respondToAsk(ask, 'answer');
+        return;
+      }
+      const agentId = askedBy(input.requestId);
+      agents.answerQuestion(input.requestId, input.answers);
       if (agentId) app.time.respondToAgent(agentId);
     },
     'permissions.context': (input: { requestId: string }) => agents.permissionContext(input.requestId),
@@ -237,8 +240,8 @@ function handlers(app: App): Handlers {
       await app.time.done(input.issueId, 'person');
     },
     'time.uat': () => app.time.uat(),
-    'time.uatStart': (input: { issueId: string } | { needsYouId: string }) =>
-      'issueId' in input ? app.time.startUatOn(input.issueId) : app.time.startUatFor(input.needsYouId),
+    'time.uatStart': (input: { issueId: string } | { askId: string }) =>
+      'issueId' in input ? app.time.startUatOn(input.issueId) : app.time.startUatFor(input.askId),
     'time.uatStop': () => app.time.stopUat(),
     'time.issues': () => app.time.pickable(),
     'time.away': () => app.time.aways(),
