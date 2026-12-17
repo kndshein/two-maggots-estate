@@ -879,7 +879,8 @@ describe('NeedsYouService', () => {
     // Stands in for LeadService.spareIn: the room's agents beyond its crew, by engine.
     let spare: Agent[];
     let surplus: number;
-    const crewCards = () => needsYou.list().filter((i) => i.kind === 'crew');
+    let threads: FakeThreadService;
+    const offers = () => threads.openAsks().filter((a) => a.kind === 'crew');
     const watch = () =>
       needsYou.watchLead({
         rooms: () => repos.rooms.list(),
@@ -894,27 +895,41 @@ describe('NeedsYouService', () => {
     beforeEach(() => {
       spare = [];
       surplus = 1;
+      threads = FakeThreadService.create(
+        fakeThreadPeers({ roomName: (id) => repos.rooms.get(id)?.name }).peers,
+      );
+      needsYou.close();
+      needsYou = startNeedsYou({
+        repos,
+        hub,
+        agents,
+        notify: (n) => notices.push(n),
+        dnd: () => settings.get('notify.dnd'),
+        now: () => now,
+        threads,
+      });
     });
 
-    it('offers, quietly, as many as the room has over its crew, under the first', async () => {
+    it("offers, quietly, as many as the room has over its crew, as the app's ask in the room's crew thread", async () => {
       const pip = await agents.create({ roomId, name: 'Pip' });
       const moss = await agents.create({ roomId, name: 'Moss' });
       spare = [pip, moss];
       await watch();
-      expect(crewCards()).toEqual([
-        expect.objectContaining({
-          agentId: pip.id,
-          room: { id: roomId, name: 'Garden' },
-          agentIds: [pip.id],
-        }),
+      const [offer] = offers();
+      expect(offers()).toEqual([
+        expect.objectContaining({ agentId: APP_SENDER, agentIds: [pip.id], waitsOn: 'papa' }),
       ]);
+      expect(threads.get(offer!.threadId)).toMatchObject({ title: 'Crew: Garden', roomId, crew: true });
+      expect(needsYou.list().filter((i) => i.kind === 'crew')).toEqual([]);
       expect(notices).toEqual([]);
       surplus = 2;
       await needsYou.reviewCrew(true, roomId);
-      expect(crewCards()).toEqual([expect.objectContaining({ agentIds: [pip.id, moss.id] })]);
+      // Added to in place: the same ask, so still one card.
+      expect(offers()).toEqual([expect.objectContaining({ id: offer!.id, agentIds: [pip.id, moss.id] })]);
+      expect(notices).toEqual([]);
     });
 
-    it("only narrows the offer on a change that can't bring one up", async () => {
+    it("only narrows the offer on a change that can't bring one up, and withdraws it once none is left", async () => {
       const pip = await agents.create({ roomId, name: 'Pip' });
       const moss = await agents.create({ roomId, name: 'Moss' });
       await watch();
@@ -922,14 +937,23 @@ describe('NeedsYouService', () => {
       surplus = 2;
       // Made by hand: no offer.
       await needsYou.reviewCrew(false);
-      expect(crewCards()).toEqual([]);
+      expect(offers()).toEqual([]);
       await needsYou.reviewCrew(true);
+      const [offer] = offers();
       spare = [moss, await agents.create({ roomId, name: 'Fern' })];
       await needsYou.reviewCrew(false);
-      expect(crewCards()).toEqual([expect.objectContaining({ agentId: moss.id, agentIds: [moss.id] })]);
+      expect(offers()).toEqual([expect.objectContaining({ id: offer!.id, agentIds: [moss.id] })]);
       spare = [];
       await needsYou.reviewCrew(false);
-      expect(crewCards()).toEqual([]);
+      expect(offers()).toEqual([]);
+      // Withdrawn, not kept: the person never chose, so a later offer of the same agent comes up.
+      const [closed] = threads.history(offer!.threadId).asks;
+      expect(closed).toMatchObject({ id: offer!.id, agentIds: [moss.id] });
+      expect(closed).not.toHaveProperty('kept');
+      spare = [moss];
+      surplus = 1;
+      await needsYou.reviewCrew(true);
+      expect(offers()).toEqual([expect.objectContaining({ agentIds: [moss.id], threadId: offer!.threadId })]);
     });
 
     it('drops an agent from the offer when it gets new work, not for the nudge after background work', async () => {
@@ -941,12 +965,12 @@ describe('NeedsYouService', () => {
       spare = [];
       events = [];
       await agents.send(pip.id, PROMPTS.hello, { from: 'Majordomo' });
-      expect(crewCards()).toEqual([expect.objectContaining({ agentId: moss.id, agentIds: [moss.id] })]);
-      expect(events.some((e) => e.type === 'needs-you-changed')).toBe(true);
+      expect(offers()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
+      expect(events.some((e) => e.type === 'threads-changed')).toBe(true);
       await agents.send(moss.id, PROMPTS.hello, { from: APP_SENDER });
-      expect(crewCards()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
+      expect(offers()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
       await agents.send(moss.id, PROMPTS.hello);
-      expect(crewCards()).toEqual([]);
+      expect(offers()).toEqual([]);
     });
 
     it("leaves out an agent whose reply or question the person hasn't seen", async () => {
@@ -955,34 +979,68 @@ describe('NeedsYouService', () => {
       repos.needsYou.add(pip.id, { kind: 'done', summary: 'Did it.' });
       spare = [pip, moss];
       await watch();
-      expect(crewCards()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
+      expect(offers()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
     });
 
     it('keeps the agents kept, until another is spare', async () => {
       const pip = await agents.create({ roomId, name: 'Pip' });
       spare = [pip];
       await watch();
-      needsYou.dismiss(crewCards()[0]!.id);
-      expect(crewCards()).toEqual([]);
-      expect(repos.needsYou.lastKeptCrew(roomId)?.agentIds).toEqual([pip.id]);
+      threads.dismiss(offers()[0]!.id);
+      expect(offers()).toEqual([]);
       await needsYou.reviewCrew(true);
-      expect(crewCards()).toEqual([]);
+      expect(offers()).toEqual([]);
       const moss = await agents.create({ roomId, name: 'Moss' });
       spare = [moss];
       await needsYou.reviewCrew(true);
-      expect(crewCards()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
+      expect(offers()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
     });
 
-    it("reviews a room when its limit changes, and closes its offer when it's removed", async () => {
+    it("reviews a room when its limit changes, and withdraws its offer when it's removed", async () => {
       const pip = await agents.create({ roomId, name: 'Pip' });
       await watch();
       spare = [pip];
       repos.rooms.update(roomId, { issueLimit: 1 });
       hub.publish({ type: 'rooms-changed', rooms: repos.rooms.list() });
-      await until(() => crewCards().length === 1);
+      await until(() => offers().length === 1);
       repos.rooms.remove(roomId);
       hub.publish({ type: 'rooms-changed', rooms: repos.rooms.list() });
-      await until(() => crewCards().length === 0);
+      await until(() => offers().length === 0);
+    });
+
+    it('closes crew cards from before crew offers were asks, and offers their agents again as an ask', async () => {
+      const pip = await agents.create({ roomId, name: 'Pip' });
+      repos.needsYou.add(pip.id, { kind: 'crew', room: { id: roomId, name: 'Garden' }, agentIds: [pip.id] });
+      needsYou.close();
+      needsYou = startNeedsYou({
+        repos,
+        hub,
+        agents,
+        notify: (n) => notices.push(n),
+        dnd: () => settings.get('notify.dnd'),
+        now: () => now,
+        threads,
+      });
+      expect(needsYou.list()).toEqual([]);
+      spare = [pip];
+      await watch();
+      expect(offers()).toEqual([expect.objectContaining({ agentIds: [pip.id] })]);
+    });
+
+    it('offers nothing without the threads service', async () => {
+      needsYou.close();
+      needsYou = startNeedsYou({
+        repos,
+        hub,
+        agents,
+        notify: (n) => notices.push(n),
+        dnd: () => settings.get('notify.dnd'),
+        now: () => now,
+      });
+      spare = [await agents.create({ roomId, name: 'Pip' })];
+      await watch();
+      expect(needsYou.list()).toEqual([]);
+      expect(offers()).toEqual([]);
     });
   });
 
