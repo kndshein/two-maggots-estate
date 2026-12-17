@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ClaudeEngine,
   connectorSettings,
+  LINEAR_HEADS_UP,
   personOnly,
   QUICK_MODEL,
   type QueryFn,
@@ -171,6 +172,66 @@ describe('ClaudeEventMapper', () => {
     expect(
       mapper.map(m({ type: 'assistant', ...sub, message: { content: [{ type: 'text', text: 'x' }] } })),
     ).toEqual([]);
+  });
+
+  it('tells of a subagent’s connector calls as they end, and of none of its other calls', () => {
+    const mapper = new ClaudeEventMapper();
+    const sub = { ...base, parent_tool_use_id: 'task1' };
+    const call = (id: string, name: string, input: unknown) =>
+      mapper.map(
+        m({ type: 'assistant', ...sub, message: { content: [{ type: 'tool_use', id, name, input }] } }),
+      );
+    const result = (id: string, text: string, is_error = false) =>
+      mapper.map(
+        m({
+          type: 'user',
+          ...sub,
+          message: { content: [{ type: 'tool_result', tool_use_id: id, content: text, is_error }] },
+        }),
+      );
+    const save = 'mcp__claude_ai_Linear__save_comment';
+    expect(call('s1', save, { issueId: 'QQ-1', body: 'Hi.' })).toEqual([]);
+    expect(call('s2', 'Read', { file_path: 'a.txt' })).toEqual([]);
+    expect(call('s3', save, { issueId: 'QQ-1', body: 'No.' })).toEqual([]);
+    expect(result('s1', 'saved')).toEqual([
+      {
+        kind: 'subagent_connector_call',
+        tool: save,
+        input: { issueId: 'QQ-1', body: 'Hi.' },
+        ok: true,
+        summary: 'saved',
+      },
+    ]);
+    expect(result('s2', 'text')).toEqual([]);
+    expect(result('s3', 'Denied', true)).toEqual([
+      {
+        kind: 'subagent_connector_call',
+        tool: save,
+        input: { issueId: 'QQ-1', body: 'No.' },
+        ok: false,
+        summary: 'Denied',
+      },
+    ]);
+    // Once.
+    expect(result('s1', 'saved')).toEqual([]);
+    // The session's own calls end as tool_end, with a card: never as this too.
+    const own = { ...base };
+    mapper.map(
+      m({
+        type: 'assistant',
+        ...own,
+        message: { content: [{ type: 'tool_use', id: 's4', name: save, input: {} }] },
+      }),
+    );
+    const ended = mapper.map(
+      m({
+        type: 'user',
+        ...own,
+        message: { content: [{ type: 'tool_result', tool_use_id: 's4', content: 'saved' }] },
+      }),
+    );
+    expect(ended.map((e) => e.kind)).not.toContain('subagent_connector_call');
+    expect(ended.map((e) => e.kind)).toContain('tool_end');
   });
 
   it('marks a turn Claude starts by itself as working when it opens with an error', () => {
@@ -857,11 +918,56 @@ describe('ClaudeEngine options', () => {
           return { behavior: 'deny', message: 'No' };
         },
       });
-      const result = await query.calls[0]!.canUseTool!('mcp__claude_ai_Linear__save_comment', {}, ctx);
+      const result = await query.calls[0]!.canUseTool!('mcp__claude_ai_Linear__delete_comment', {}, ctx);
       if (!harvest) expect(result).toEqual({ behavior: 'deny', message: WORKER_LINEAR_WRITE });
     }
     // Only the majordomo's went on to a prompt.
     expect(asked.map((r) => r.agentId)).toEqual(['lead']);
+  });
+
+  it('lets the majordomo comment and attach in Linear without asking, each named, while deletes and the rest still ask', () => {
+    const L = 'mcp__claude_ai_Linear__';
+    const allow = connectorSettings(true).permissions?.allow ?? [];
+    for (const t of [
+      'save_issue',
+      'save_comment',
+      'create_attachment',
+      'create_attachment_from_upload',
+      'prepare_attachment_upload',
+      'prepare_file_upload',
+    ])
+      expect(allow).toContain(`${L}${t}`);
+    for (const t of [
+      'delete_comment',
+      'delete_attachment',
+      'delete_status_update',
+      'unshare_issue',
+      'unshare_document',
+      'share_issue',
+      'retire_issue_label',
+      'merge_diff',
+      'save_project',
+      'save_document',
+    ])
+      expect(allow).not.toContain(`${L}${t}`);
+    // Each by its full name: no server-wide rule or wildcard that could let a delete through.
+    expect(
+      allow.filter(
+        (t) => t.startsWith('mcp__claude_ai_Linear') && !/^mcp__claude_ai_Linear__[a-z_]+$/.test(t),
+      ),
+    ).toEqual([]);
+    expect(LINEAR_HEADS_UP).toEqual([
+      `${L}save_comment`,
+      `${L}create_attachment`,
+      `${L}create_attachment_from_upload`,
+    ]);
+    // Agents are still refused every one of them.
+    const agent = connectorSettings(false);
+    for (const t of LINEAR_HEADS_UP) {
+      expect(agent.permissions?.deny).toContain(t);
+      expect(agent.permissions?.allow).not.toContain(t);
+      expect(workerLinearWrite(t, false)).toBe(true);
+    }
   });
 
   it('serves app tools from an in-process MCP server, allowing only those', async () => {

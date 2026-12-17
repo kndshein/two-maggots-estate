@@ -85,6 +85,12 @@ export type AgentEvent =
       blocked?: string;
       about?: ToolAbout;
     }
+  /**
+   * A connector (MCP) call one of the session's subagents made, now ended. It
+   * gets no card (a subagent's calls stay inside its Task card), but what it
+   * did outside the app may still be news to the person.
+   */
+  | { kind: 'subagent_connector_call'; tool: string; input: unknown; ok: boolean; summary?: string }
   | ({ kind: 'permission_request' } & Omit<PermissionRequest, 'agentId'>)
   /** The engine stopped waiting on a prompt (say, Claude cancelled the call): it can't be answered any more. */
   | { kind: 'permission_cancelled'; requestId: string }

@@ -73,7 +73,17 @@ export const FAKE_PROMPTS = {
 
 /** A turn FAKE_PROMPTS.script plays: its app tool calls, in order, then its reply. */
 export interface FakeScript {
-  tools?: Array<{ name: string; args?: Record<string, unknown> }>;
+  /**
+   * App tools by name, run. One with `result` is a connector's, by its full
+   * name (like mcp__claude_ai_Linear__save_comment): it isn't run, it just ends so.
+   * With `bySubagent` too, a subagent made it: no card, just its end.
+   */
+  tools?: Array<{
+    name: string;
+    args?: Record<string, unknown>;
+    result?: { ok: boolean; summary?: string };
+    bySubagent?: boolean;
+  }>;
   say?: string;
   /** What it does if the turn is sent back as it would end (StartOptions.onStop). */
   sentBack?: FakeScript;
@@ -466,7 +476,19 @@ export class FakeSession implements AgentSession {
   }
 
   private async play(script: FakeScript): Promise<void> {
-    for (const t of script.tools ?? []) await this.callTool(t.name, t.args ?? {});
+    for (const t of script.tools ?? []) {
+      if (!t.result) {
+        await this.callTool(t.name, t.args ?? {});
+        continue;
+      }
+      if (t.bySubagent) {
+        this.emit({ kind: 'subagent_connector_call', tool: t.name, input: t.args ?? {}, ...t.result });
+        continue;
+      }
+      const toolUseId = `tool-${randomUUID()}`;
+      this.emit({ kind: 'tool_start', toolUseId, tool: t.name, input: t.args ?? {} });
+      this.emit({ kind: 'tool_end', toolUseId, ...t.result });
+    }
     if (script.say) this.emit({ kind: 'assistant_text', text: script.say });
   }
 

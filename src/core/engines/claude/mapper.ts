@@ -105,10 +105,14 @@ export class ClaudeEventMapper {
   private taskCalls = new Map<string, string>();
   /**
    * Tool calls under way, the session's and its subagents', by id: the
-   * subagent's call each was made in (null: the session's own), and the
-   * command it waits on, for a foreground shell call.
+   * subagent's call each was made in (null: the session's own), the
+   * command it waits on, for a foreground shell call, and, for a subagent's
+   * connector call, the call itself (subagent_connector_call).
    */
-  private open = new Map<string, { parent: string | null; command?: string }>();
+  private open = new Map<
+    string,
+    { parent: string | null; command?: string; connector?: { tool: string; input: unknown } }
+  >();
   /** The shell commands the turn waits on now, when it does nothing else. */
   holding: BackgroundTask[] = [];
   /**
@@ -352,6 +356,7 @@ export class ClaudeEventMapper {
     this.open.set(toolUseId, {
       parent,
       ...(text !== undefined && foreground ? { command: text } : {}),
+      ...(parent !== null && tool.startsWith('mcp__') ? { connector: { tool, input } } : {}),
     });
     if (text === undefined) return;
     this.commands.set(toolUseId, { text, foreground });
@@ -439,8 +444,20 @@ export class ClaudeEventMapper {
   private mapUser(msg: Extract<SDKMessage, { type: 'user' }>): AgentEvent[] {
     const content = msg.message.content;
     if (typeof content === 'string') return [];
-    for (const block of content) if (block.type === 'tool_result') this.callEnded(block.tool_use_id);
-    const out = this.checkWaits();
+    const connectorCalls: AgentEvent[] = [];
+    for (const block of content) {
+      if (block.type !== 'tool_result') continue;
+      const connector = this.open.get(block.tool_use_id)?.connector;
+      if (connector)
+        connectorCalls.push({
+          kind: 'subagent_connector_call',
+          ...connector,
+          ok: block.is_error !== true,
+          summary: summarise(block.content),
+        });
+      this.callEnded(block.tool_use_id);
+    }
+    const out = [...connectorCalls, ...this.checkWaits()];
     if (msg.parent_tool_use_id !== null) return out;
     let ended = false;
     for (const block of content) {

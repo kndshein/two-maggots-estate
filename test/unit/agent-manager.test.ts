@@ -12,7 +12,7 @@ import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import type { AppEvent } from '../../src/shared/ipc';
 import { roleForBody } from '../../src/shared/models';
 import type { EffortLevel } from '../../src/shared/settings';
-import { FAKE_PROMPTS, FAKE_REVIEWER, FAKE_SERVER, FakeEngine } from '../fakes/fake-engine';
+import { FAKE_PROMPTS, FAKE_REVIEWER, FAKE_SERVER, FakeEngine, type FakeScript } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
@@ -566,6 +566,105 @@ describe('AgentManager', () => {
     expect(engine.started[0]?.permissionMode).toBe('plan');
     await manager.setPermissionMode(agent.id, 'acceptEdits');
     expect(engine.sessions[0]?.modes).toEqual(['acceptEdits']);
+  });
+
+  it('gives the person a heads-up, in the issue’s thread, for each Linear write the majordomo makes without asking', async () => {
+    const url = 'https://linear.app/sample/issue/QQ-7/sample-widget';
+    const thread = repos.threads.forIssue({ id: 'QQ-7', title: 'Sample widget', url });
+    const L = 'mcp__claude_ai_Linear__';
+    const script: FakeScript = {
+      tools: [
+        {
+          name: `${L}save_comment`,
+          args: { issueId: 'qq-7', body: 'Merged.' },
+          result: { ok: true, summary: `{"id":"c1","url":"${url}#comment-c1"}` },
+        },
+        // The result's link was cut short: the issue's is given.
+        {
+          name: `${L}create_attachment_from_upload`,
+          args: { issue: 'QQ-7', assetUrl: 'https://uploads.linear.app/sample', title: 'Screenshot' },
+          result: { ok: true, summary: `{"url":"https://linear.app/sample/iss…` },
+        },
+        {
+          name: `${L}save_comment`,
+          args: { projectId: 'Sample project', body: 'Hi.' },
+          result: { ok: true },
+        },
+        // A subagent of the majordomo's: allowed the same, so told the same.
+        {
+          name: `${L}save_comment`,
+          args: { issueId: 'qq-7', body: 'From a subagent.' },
+          result: { ok: true },
+          bySubagent: true,
+        },
+        // An issue given by its UUID: no thread has that, so it's said plainly.
+        {
+          name: `${L}save_comment`,
+          args: { issueId: '0b7e3c1a-5d2f-4c8e-9a61-2f4d8b0c7e15', body: 'Hi.' },
+          result: { ok: true },
+        },
+        // Refused, or not one of those: no heads-up.
+        {
+          name: `${L}save_comment`,
+          args: { issueId: 'QQ-7', body: 'No.' },
+          result: { ok: false, summary: 'Denied' },
+        },
+        { name: `${L}save_issue`, args: { id: 'QQ-7', state: 'Done' }, result: { ok: true } },
+        { name: `${L}delete_comment`, args: { id: 'c1' }, result: { ok: true } },
+      ],
+      say: 'Done.',
+    };
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    try {
+      await m.send(lead.id, `${FAKE_PROMPTS.script}${JSON.stringify(script)}`);
+      await until(() => transcript(lead.id).some((b) => b.type === 'turn_end'));
+    } finally {
+      await m.shutdown();
+    }
+    const notes = repos.messages.list(lead.id).filter((m) => m.body.type === 'note');
+    expect(notes.map((m) => m.body)).toEqual([
+      {
+        type: 'note',
+        text: 'Heads-up: Majordomo commented on QQ-7 in Linear.',
+        link: { url: `${url}#comment-c1`, label: 'Open in Linear' },
+      },
+      {
+        type: 'note',
+        text: 'Heads-up: Majordomo attached “Screenshot” to QQ-7 in Linear.',
+        link: { url, label: 'Open in Linear' },
+      },
+      { type: 'note', text: 'Heads-up: Majordomo commented on project Sample project in Linear.' },
+      {
+        type: 'note',
+        text: 'Heads-up: Majordomo commented on QQ-7 in Linear.',
+        link: { url, label: 'Open in Linear' },
+      },
+      { type: 'note', text: 'Heads-up: Majordomo commented on an issue in Linear.' },
+    ]);
+    expect(notes.map((m) => repos.threadLinks.of(m.id).map((l) => [l.role, l.threadId]))).toEqual([
+      [['in', thread.id]],
+      [['in', thread.id]],
+      [],
+      [['in', thread.id]],
+      [],
+    ]);
+
+    // An agent's never does: its writes are refused, and go through the majordomo.
+    const agent = await manager.create({ roomId, name: 'Pip' });
+    await manager.send(
+      agent.id,
+      `${FAKE_PROMPTS.script}${JSON.stringify({ tools: [script.tools![0], script.tools![3]] })}`,
+    );
+    await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
+    expect(transcript(agent.id).filter((b) => b.type === 'note')).toEqual([]);
   });
 
   describe('agents of a read-only engine', () => {
