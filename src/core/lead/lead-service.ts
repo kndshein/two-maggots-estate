@@ -37,13 +37,16 @@
 // person's was about the issue's latest plan (planChosen), to its planner or
 // another agent (or for a short, direct command). Antigravity only plans and
 // researches. The person can approve an issue's later steps (merge, release)
-// ahead: decided records that (issue_approvals), and list_rooms shows it, so
-// the majordomo goes on without asking again.
+// ahead: place_message records that (issue_approvals) when their words settle
+// one of the majordomo's asks, and list_rooms shows it, so the majordomo goes
+// on without asking again.
 //
-// The majordomo says what each message of the person's is about (about_issue)
-// and which decisions it settles (decided), and that's kept (message_links): an
-// agent whose issue still waits on a decision gets nothing from a message about
-// something else (checkInstructs).
+// Threads (ME-224): every question for the person waits as an ask in a thread
+// (an issue's, a plan's with no issue yet, or one the majordomo opens), and
+// every message to or from the person is placed in the threads it's about
+// (tell_papa, place_message). An agent whose thread waits on the person gets
+// nothing from a message of theirs that isn't placed there, nor their words
+// placed in another thread (checkInstructs).
 
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -55,9 +58,8 @@ import {
   type OpenPermission,
   type TurnResult,
 } from '../agents/agent-manager';
-import { answeredQuestion } from '../agents/chat-text';
 import { turnFailed } from '../../shared/agent-events';
-import type { LeadNews, Repos, StoredNews } from '../db';
+import { DISMISSED_ERROR_KEY, type LeadNews, type Repos, type StoredNews } from '../db';
 import type { DevServerService } from '../dev/dev-servers';
 import type { AppTool, EngineId, ToolCall, UsageLimit } from '../engines/types';
 import { AVAILABLE_ENGINES } from '../../shared/agent-events';
@@ -71,12 +73,9 @@ import {
   type Agent,
   type ApprovalStep,
   type ChatMessage,
-  type Decision,
   type Delegation,
   type InFlightIssue,
   type IssueRef,
-  type LinkTarget,
-  type NeedsYouItem,
   type QueuedArgs,
   type QueuedWork,
   type Room,
@@ -88,14 +87,13 @@ import { NEEDS_ANSWER, needsAnswer } from '../../shared/needs-answer';
 import { crewSize, DEFAULT_ROOM_LIMIT, issueLimitOf } from '../../shared/settings';
 import type { Question } from '../../shared/questions';
 import { senderLabel, senders } from '../../shared/senders';
-import type { AskedBy } from '../notify/needs-you';
 import type { TimeKeeper } from '../time/time-keeper';
 import { writtenAt } from '../../shared/replied';
 import { DEFAULT_LIMIT, MAX_LIMIT, chatPage, readMessage, searchChats, type Chat } from './chat-reader';
 import { BackgroundWatch, CHECK_EVERY_MS, type LongRunningWork } from '../agents/background-watch';
 import { asksPerson } from './asks-person';
 import type { IThreadService, ThreadPeers } from '../threads/types';
-import type { AskRow, AskSettle, Thread } from '../../shared/threads';
+import type { Ask, AskPayload, AskRow, AskSettle, Thread } from '../../shared/threads';
 
 export const MAX_AGENTS_PER_GOAL = 5;
 /** Tasks per goal before the majordomo has to check with the person: stops hand-off loops. */
@@ -142,7 +140,7 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /** Linear's priority for Urgent. */
 const URGENT_PRIORITY = 1;
-/** How a step of an issue is named, in the person's words or the decision's question, to be approved. */
+/** How a step of an issue is named, in the person's words or the ask's question, to be approved. */
 const STEP_NAMED: Record<ApprovalStep, RegExp> = { merge: /\bmerg/i, release: /\brelease/i };
 
 /** How long the engine's error says until its limit resets ("Resets in 41h36m"), in ms. */
@@ -182,10 +180,21 @@ const wordsOf = (t: string) => {
 /** Whether words (wordsOf) are enough to be told apart from anyone's: "yes, go ahead" is said of anything. */
 const distinct = (words: string) => words.trim().split(' ').length >= 4;
 
-/** Whether `quote` is, word for word, in one of these messages of the person's. */
-const quotedFrom = (theirs: ChatMessage[], quote: string): boolean => {
-  const quoted = wordsOf(quote);
-  return !!quoted && theirs.some((m) => wordsOf((m.body as { text: string }).text).includes(quoted));
+/**
+ * Where the person's words `quote` are in their message's text, [start, end),
+ * so a thread shows only those: exactly, else word for word, whatever the
+ * case, spacing and punctuation between them.
+ */
+const partOf = (text: string, quote: string): [number, number] | undefined => {
+  const q = quote.trim();
+  if (!q) return undefined;
+  const at = text.indexOf(q);
+  if (at !== -1) return [at, at + q.length];
+  const words = q.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  if (!words.length) return undefined;
+  const escaped = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const m = new RegExp(escaped.join('[^\\p{L}\\p{N}]+'), 'iu').exec(text);
+  return m ? [m.index, m.index + m[0].length] : undefined;
 };
 
 /**
@@ -227,6 +236,27 @@ const issueInput = z
   .optional()
   .describe('The Linear issue this is for, from get_issue. The app keeps its time.');
 
+/** A thread, as the majordomo names one: its id, an issue (its thread is made if it has none), or a new one. */
+const threadInput = z.union([
+  z.string().min(1).max(100).describe("A thread's id, from list_threads."),
+  z
+    .object({
+      issueId: z.string().min(1).max(40).describe('Like GRN-42.'),
+      title: z.string().min(1).max(500).optional(),
+      url: z.string().url().max(500).optional(),
+    })
+    .describe(
+      "An issue's thread: made if it has none yet. One not handed out or queued needs its title and url, from get_issue.",
+    ),
+  z
+    .object({
+      new: z.string().min(1).max(200).describe("The new thread's title, in a few words."),
+      room: z.string().min(1).max(200).optional().describe('Name or id of the room it is about, if one.'),
+    })
+    .describe('A new thread, for something on no issue and no open thread.'),
+]);
+type ThreadArg = z.infer<typeof threadInput>;
+
 const READ_ONLY =
   "don't edit files, run commands that change anything, or create or change anything in Linear or GitHub. Reading code, searching and research are fine.";
 const PLAN_NOTE = `Plan only, don't do it yet: ${READ_ONLY} Lay out the options, check whether each is viable and what it affects downstream, and recommend one. End with your recommended plan as a numbered list. (From the majordomo: the person chooses before any work starts.)`;
@@ -243,8 +273,6 @@ const FREE_PAUSED = 'cancel it to free the agent';
 /** What a hand-out of each phase is called. */
 const NOUN: Record<Delegation['phase'], string> = { plan: 'plan', ask: 'question', work: 'task' };
 const json = (v: unknown) => JSON.stringify(v, null, 2);
-/** Setting: the majordomo's error the person dismissed (ThreadPeers.dismissError), by its message id. */
-const DISMISSED_ERROR = 'threads.dismissedError';
 const iso = (at: number | null) => (at === null ? null : new Date(at).toISOString());
 
 /** Finds a room or agent by id, or by a name only one has. `describe` tells apart ones that share it. */
@@ -297,42 +325,38 @@ interface DelegateArgs {
   direct?: boolean;
   /** Set by `plan` for the agents it asks together. */
   planGroup?: string;
+  /** The thread it's handed out in: with no issue, where its plan or answer belongs (threadOfTask). */
+  threadId?: string;
 }
 
 /** What the majordomo said in its turn under way (LeadService.said). */
 interface Said {
-  message: Set<string>;
-  also: Set<string>;
-  quotes: Array<{ words: string; about: Set<string> }>;
-  /** The messages tell_papa made: they aren't the reply's own text, and their decisions cover its questions (with no decision, one about a room the app marks a card for, like plans compared, queued work or an agent's question, is on that card). */
+  /** The messages tell_papa made: they aren't the reply's own text. */
   told: Set<string>;
-  /** What its tell_papa calls with no decision said, and about which room: a question there may have no card either. */
-  undecided: Array<{ text: string; roomId?: string }>;
+  /** By thread, the last message tell_papa made there: the reports it read this turn fold under it (toldAll). */
+  toldIn: Map<string, string>;
+  /** What its tell_papa calls with no asks said, and where: a question there is on no card unless its thread has one waiting on the person. */
+  unasked: Array<{ text: string; threadId: string }>;
+  /** A tell_papa this turn raised or asked again an ask. */
+  asked: boolean;
   /** stopCheck sent it back once already. */
   sentBack: boolean;
 }
 
+/** Where a report says to tell the person: in its task's thread, where toldAll places the report. */
+const TELL_IN = ' with tell_papa in its thread';
+
 const nothingSaid = (): Said => ({
-  message: new Set(),
-  also: new Set(),
-  quotes: [],
   told: new Set(),
-  undecided: [],
+  toldIn: new Map(),
+  unasked: [],
+  asked: false,
   sentBack: false,
 });
 
-/** What stopCheck sends the majordomo back with, when its reply asks the person something no card holds. */
+/** What stopCheck sends the majordomo back with, when its reply asks the person something no ask holds. */
 export const ASK_ON_A_CARD =
-  "Your reply asks the person something, but you opened no decision this turn (a card the app marks, like plans compared, queued work or an agent's question, holds only what you told about its room, not your reply), so it isn't in Needs-you. Ask it now with tell_papa and a decision: for its room, or with no room when it's about no room. If it asks an open decision again, give that one's id as updates. Keep tell_papa's text to the question, and end after it without another word: your reply already says the rest. If your reply asks them nothing that's still to ask (a question you quoted or answered, or one already seen to, say), end now without another word.";
-
-/** What a tell_papa call says of the decision it leaves to the person. */
-interface AskedInChat {
-  question: string;
-  issueId?: string;
-  updates?: string;
-  queuedId?: string;
-  separate?: boolean;
-}
+  "Your reply asks the person something, but you raised no ask this turn, so it waits nowhere they'd answer it. Ask it now with tell_papa in its thread, with asks: a question each, or updates (with its id) for one of your open questions there it asks again, or forAsk for an agent's or the app's ask you put to them. Keep tell_papa's text to the question, and end after it without another word: your reply already says the rest. If your reply asks them nothing that's still to ask (a question you quoted or answered, or one already waiting on them, say), end now without another word.";
 
 interface CheckOpts {
   /** The goal queued work was handed out under. */
@@ -369,6 +393,8 @@ interface Telling {
   newsId: string;
   ids: string[];
   read: boolean;
+  /** The message it reached the majordomo as: placed in its tasks' threads (toldAll). */
+  messageId?: string;
 }
 
 interface Checked {
@@ -475,9 +501,7 @@ export class LeadService {
   /**
    * What the majordomo is being told of tasks that ended (by delegation), one for
    * each message, as a task can end twice (see finished): `read` once it reaches
-   * it, and gone, with the news it holds, when the turn it started ends. Work on
-   * them isn't over for the person until then (see workingOn): the majordomo may
-   * follow it up.
+   * it, and gone, with the news it holds, when the turn it started ends (toldAll).
    */
   private telling = new Set<Telling>();
   /** The last news sent to the majordomo didn't reach it. */
@@ -491,47 +515,20 @@ export class LeadService {
    * their next task (passOwed) or on the next start (passOwedBefore).
    */
   private owing = new Map<string, NodeJS.Timeout | undefined>();
-  /**
-   * In the majordomo's turn under way, as inFlightKey: what it last said the
-   * person's latest message is about (about_issue), what else they said in it
-   * is about (an ask_papa answer, a decision it closed), and the words it
-   * closed decisions with, by what those were about. See checkInstructs.
-   */
+  /** What the majordomo told the person in its turn under way, and whether it asked anything: see stopCheck. */
   private said: Said = nothingSaid();
+  /** Issues the majordomo named a thread by with their title (threadInput), for threads made before they're handed out. */
+  private namedIssues = new Map<string, IssueRef>();
+  /** By ask, the person's words answer_agent quoted: the agent's chat shows them as passed on (threadPeers' toAgent). */
+  private relayQuotes = new Map<string, string>();
 
   constructor(
     private readonly deps: {
       agents: AgentManager;
       repos: Repos;
       rooms: RoomRegistry;
-      /**
-       * Asks the person (Needs-you item + notification), about `rooms` if any;
-       * resolves with the answer. `messageId`: the asking call's card in the chat.
-       * `issues`: what answering it counts time on.
-       */
-      ask?: (
-        agentId: string,
-        question: string,
-        options?: string[],
-        rooms?: RoomTag[],
-        messageId?: string,
-        issues?: IssueRef[],
-      ) => Promise<string>;
       /** Keeps the time per issue. */
       time?: TimeKeeper;
-      /** Needs-you's decisions: what the majordomo's replies leave to the person. */
-      decisions?: {
-        /** The agent's reply under way leaves this to the person (NeedsYouService.decisionComing): its id. */
-        coming: (agentId: string, d: Decision, by: AskedBy) => string;
-        /** What it leaves to them so far (NeedsYouService.decisionsComing). */
-        asking: (agentId: string) => Array<Decision & { id: string }>;
-        /** Whether these messages of its own, or what's about this room, still leave any to them (NeedsYouService.hasDecisionComing). */
-        hasComing: (agentId: string, by: { messageIds?: ReadonlySet<string>; roomId?: string }) => boolean;
-        open: () => Array<NeedsYouItem & { kind: 'decision' }>;
-        decided: (ids: string[], wroteAt: number) => void;
-      };
-      /** What a message in the agent's chat is about changed (publishLinks). */
-      linked?: (agentId: string, messageId: string) => void;
       /** The default limit on issues in flight per room (the person's setting). */
       issueLimit?: () => number;
       /** Issues in flight, a queue or space for it may have changed. */
@@ -577,8 +574,9 @@ export class LeadService {
     });
     deps.agents.onTurnEnd((agentId, result) => {
       if (agentId === deps.agents.lead()?.id) {
-        this.said = nothingSaid();
+        // Before what it said this turn is forgotten: the reports it read fold under it.
         this.toldAll();
+        this.said = nothingSaid();
         // It's working: what couldn't reach it before may now.
         if (result === 'success') this.resendNews();
       }
@@ -606,7 +604,7 @@ export class LeadService {
       {
         name: 'list_rooms',
         description:
-          'Lists the rooms: each is a git repo or a workspace folder, with the agents in it (helpers: each helper agent brought in for an urgent issue, and that issue), the issues in flight there (inFlight: each from its first plan or work there until issue_done or release_issue, and plans with no issue yet), the later steps of each the person has approved ahead (approved: like {"GRN-42": ["merge"]}; see decided), its limit on them (limit, null for none) and how many wait in its queue (queued).',
+          'Lists the rooms: each is a git repo or a workspace folder, with the agents in it (helpers: each helper agent brought in for an urgent issue, and that issue), the issues in flight there (inFlight: each from its first plan or work there until issue_done or release_issue, and plans with no issue yet), the later steps of each the person has approved ahead (approved: like {"GRN-42": ["merge"]}; see place_message: approves), its limit on them (limit, null for none) and how many wait in its queue (queued).',
         input: {},
         run: async () => json(this.listRooms()),
       },
@@ -672,7 +670,7 @@ export class LeadService {
       {
         name: 'list_agents',
         description:
-          'Lists the agents (not you) with their room, engine, status, git branch, the start of the last task you gave them (task), its delegation id while it runs (runningDelegationId, for check and collect), the delegation id of its paused task and when that carries on by itself (pausedDelegationId, resumesAt: see pause_task, resume_task), what it runs in the background (background: while its status is waiting_background, it waits on that; stop_background stops it), any tool permission prompts waiting on an answer (permissionPrompts), and whether it gets no tasks because its last few failed (blocked; see release_tasks). Also lists the engines agents can run on and whether each is ready.',
+          'Lists the agents (not you) with their room, engine, status, git branch, the start of the last task you gave them (task), its delegation id while it runs (runningDelegationId, for check and collect), the delegation id of its paused task and when that carries on by itself (pausedDelegationId, resumesAt: see pause_task, resume_task), what it runs in the background (background: while its status is waiting_background, it waits on that; stop_background stops it), any tool permission prompts waiting on an answer (permissionPrompts), and whether it gets no tasks because its last few failed (blocked; see release_tasks), and what it asks that is still open (asks: answer with answer_agent if the person already said, else put it to them with tell_papa forAsk). Also lists the engines agents can run on and whether each is ready.',
         input: {},
         run: async () => json({ agents: this.listAgents(), engines: this.deps.agents.engines() }),
       },
@@ -684,13 +682,25 @@ export class LeadService {
           task: z.string().min(1).max(20_000).describe('What to plan, with enough context to do it alone.'),
           room: z.string().max(200).describe('Room id or name.'),
           issue: issueInput,
+          thread: threadInput
+            .optional()
+            .describe('The thread it is in. Required with no issue (an issue is its own thread).'),
         },
-        run: async (a, call) => this.plan(a as Parameters<LeadService['plan']>[0], { call }),
+        run: async (a, call) =>
+          this.plan(
+            {
+              task: String(a.task),
+              room: String(a.room),
+              ...(a.issue ? { issue: a.issue as IssueRef } : {}),
+              ...(a.thread ? { threadId: this.threadOf(a.thread as ThreadArg).id } : {}),
+            },
+            { call },
+          ),
       },
       {
         name: 'delegate',
         description:
-          "Hands a task to an agent. `phase: 'ask'` asks it a question about its room, to answer without changing anything (any engine, no issue; never counted toward a room's limit or queued). `phase: 'plan'` asks it to plan (any engine), or asks the agent that planned a question about its plan: it joins that plan. `phase: 'work'` (the default) has it do the work: Claude agents only, and only after the person has replied to the issue's latest plan (for work with no issue, the agent's own latest plan), or with `direct: true` for a short, direct command from the person. Any Claude agent in the room may do it: the agent that planned it has the plan, so give it that one (or just `room`, which picks it first) if it's free; any other needs the chosen plan in full in `task`. Give `agent` to use an existing one in its own room, or just `room` to have the app pick a free agent of that room's crew: one already on the issue's branch or that worked on the issue first. Each room keeps a crew of a Claude agent per issue it may have in flight and one Antigravity agent; the app makes a new one only while the crew is short, and refuses if none is free: wait, or ask the person whether to add one. For an issue that's Urgent in Linear it brings in a helper agent instead, outside the crew (if the person's setting allows): it takes tasks on that issue only, and is archived once the issue is done or released. Pass `name` (with `room`) to make a new agent anyway: only when the person asks for one. Agents stay in the room they were created in and never move: for another room, use an agent there or create one, and put what it needs to know in `task` (read_chat shows what was said in another agent's chat). Answering the person, give it only the part of their message about its own issue; it's refused for an issue with an open decision until about_issue, decided or ask_papa says their words are about it. Returns a delegation id. You get a message when the agent finishes. A plan or work on a new issue (or a plan with no issue) for a room that's full (its limit on issues in flight) is queued instead, unless the issue is Urgent in Linear (never over an engine's cap, though): the reply says which. A plan with no issue to an agent whose last plan had none counts as that plan; once the person replied to it, name the issue on the follow-up plan or work, and it counts as that issue from then.",
+          "Hands a task to an agent. `phase: 'ask'` asks it a question about its room, to answer without changing anything (any engine, no issue; never counted toward a room's limit or queued). `phase: 'plan'` asks it to plan (any engine), or asks the agent that planned a question about its plan: it joins that plan. `phase: 'work'` (the default) has it do the work: Claude agents only, and only after the person has replied to the issue's latest plan (for work with no issue, the agent's own latest plan), or with `direct: true` for a short, direct command from the person. Any Claude agent in the room may do it: the agent that planned it has the plan, so give it that one (or just `room`, which picks it first) if it's free; any other needs the chosen plan in full in `task`. Give `agent` to use an existing one in its own room, or just `room` to have the app pick a free agent of that room's crew: one already on the issue's branch or that worked on the issue first. Each room keeps a crew of a Claude agent per issue it may have in flight and one Antigravity agent; the app makes a new one only while the crew is short, and refuses if none is free: wait, or ask the person whether to add one. For an issue that's Urgent in Linear it brings in a helper agent instead, outside the crew (if the person's setting allows): it takes tasks on that issue only, and is archived once the issue is done or released. Pass `name` (with `room`) to make a new agent anyway: only when the person asks for one. Agents stay in the room they were created in and never move: for another room, use an agent there or create one, and put what it needs to know in `task` (read_chat shows what was said in another agent's chat). Answering the person, give it only the part of their message about its own thread; it's refused while its thread waits on the person until place_message puts their message there. With no issue, give `thread`: where its plan or answer belongs (a follow-up plan to an agent whose last plan had none stays in that plan's thread). Returns a delegation id. You get a message when the agent finishes. A plan or work on a new issue (or a plan with no issue) for a room that's full (its limit on issues in flight) is queued instead, unless the issue is Urgent in Linear (never over an engine's cap, though): the reply says which. A plan with no issue to an agent whose last plan had none counts as that plan; once the person replied to it, name the issue on the follow-up plan or work, and it counts as that issue from then.",
         input: {
           task: z.string().min(1).max(20_000).describe('What to do, with enough context to do it alone.'),
           room: z.string().max(200).optional().describe('Room id or name.'),
@@ -714,8 +724,14 @@ export class LeadService {
             .boolean()
             .optional()
             .describe('Work without a plan: only for a short, direct command from the person.'),
+          thread: threadInput
+            .optional()
+            .describe('The thread it is in. Required with no issue, unless it follows up a plan with none.'),
         },
-        run: async (a, call) => this.delegate(a as unknown as DelegateArgs, call),
+        run: async (a, call) => {
+          const { thread, ...rest } = a as unknown as DelegateArgs & { thread?: ThreadArg };
+          return this.delegate({ ...rest, ...(thread ? { threadId: this.threadOf(thread).id } : {}) }, call);
+        },
       },
       {
         name: 'check',
@@ -815,7 +831,8 @@ export class LeadService {
           }
           const worker = this.deps.agents.get(d.workerAgentId);
           if (!worker) throw new Error(`Delegation ${d.id}'s agent is gone.`);
-          this.checkInstructs(d, worker.id, String(a.text));
+          const thread = this.threadOfTask(d) ?? this.inFlightThread(worker.id);
+          if (thread) this.checkInstructs(thread.id, String(a.text));
           await this.deps.agents.send(worker.id, String(a.text), { from: MAJORDOMO_NAME });
           // The task can end while this is sent: then the agent reads it as a turn of its own.
           if (this.deps.repos.delegations.get(d.id)?.status !== 'running')
@@ -848,84 +865,7 @@ export class LeadService {
         },
       },
       ...this.devServerTools(),
-      {
-        name: 'about_issue',
-        description:
-          "Says what the person's latest message is about, so the time they spent on it counts there. Call it for every message of theirs, before anything else: with the Linear issues it's about (look them up with get_issue first), the clients when it's about a client's work but no issue (that's the client's Business Operations), or none: true when it's about neither (their own Business Operations). About several, name them all: they share the time evenly. What you name replaces what the app would work out itself (from plan and delegate with issue, or a decision it answers). It also matches the message to what you told them before, so your chat dims only what it replies to: decisions, the open ones (list_decisions) it answers or replies to, each of them and no others, whether or not it settles them; rooms, when it's about a room and none of its issues there. Your earlier news about the rooms of those issues and decisions dims, and the decisions you name no longer show as waiting on them. If you can't tell what it's about, or which decision, give only unclear: true (not none) and ask them: nothing dims then. Calling it again replaces what you said it replies to, but the issues and clients you named still share its time. With message, it's about an earlier message of theirs the app asked you about.",
-        input: {
-          issues: z.array(issueInput.unwrap()).max(20).optional(),
-          clients: z
-            .array(z.string().trim().min(1).max(200))
-            .max(10)
-            .optional()
-            .describe(
-              'Client names, as Linear names their initiatives. A client needs no room here. The same name every time.',
-            ),
-          none: z.boolean().optional().describe("It's about no issue and no client."),
-          unclear: z.boolean().optional().describe("You can't tell what it's about, so you'll ask."),
-          decisions: z
-            .array(z.string().min(1).max(100))
-            .max(20)
-            .optional()
-            .describe(
-              'Ids of the open decisions (list_decisions) it answers or replies to. Not for an answer from a Needs-you card: that already counts for its own.',
-            ),
-          rooms: z
-            .array(z.string().min(1).max(200))
-            .max(10)
-            .optional()
-            .describe("Rooms (by name or id) it's about, besides those of its issues and decisions."),
-          message: z
-            .string()
-            .min(1)
-            .max(100)
-            .optional()
-            .describe('Only for a message the app asked you about: its id. Leave it out for the latest one.'),
-        },
-        run: async (a) => {
-          const clients = (a.clients as string[] | undefined) ?? [];
-          const none = a.none === true;
-          const rooms = ((a.rooms as string[] | undefined) ?? []).map((r) => this.findRoom(r));
-          const m = this.personsMessage(a.message as string | undefined);
-          if (a.unclear === true) {
-            if (
-              none ||
-              [a.issues, a.clients, a.rooms, a.decisions].some((x) => (x as unknown[] | undefined)?.length)
-            )
-              throw new Error('Give unclear on its own, or what the message is about. Nothing was noted.');
-            if (m) this.linkAbout(m, null);
-            return "Noted: it isn't clear what the person's message is about, so it dims nothing. Ask them, and instruct no agent from it.";
-          }
-          const ds = this.repliedTo(m, [...new Set((a.decisions as string[] | undefined) ?? [])]);
-          // A message about a decision is about its issue.
-          const issues = [
-            ...new Map(
-              [...((a.issues as IssueRef[] | undefined) ?? []), ...ds.flatMap((d) => d.issue ?? [])].map(
-                (i) => [i.id, i],
-              ),
-            ).values(),
-          ];
-          // First, as it refuses one that says nothing.
-          this.requireTime().saysAbout({ issues, clients, none, messageId: a.message as string | undefined });
-          const open = m ? this.linkAbout(m, { issues, rooms, decisions: ds }) : [];
-          const what = [
-            ...issues.map((i) => i.id),
-            ...clients.map((c) => `${c}'s Business Operations`),
-            ...(none ? ['no issue or client'] : []),
-          ];
-          return [
-            `Noted: the person's message is about ${what.join(', ')}.`,
-            ...(ds.length
-              ? [`It replies to ${ds.map((d) => `"${clip(d.question, 120)}"`).join(', ')}.`]
-              : []),
-            ...(open.length
-              ? [
-                  `Still waiting on them there: ${open.map((d) => `decision ${d.id} ("${clip(d.question, 120)}")`).join(', ')}. If it replies to any of these, call this again with them in decisions; close what it settles with decided.`,
-                ]
-              : []),
-          ].join(' ');
-        },
-      },
+      ...this.threadTools(),
       {
         name: 'issue_done',
         description:
@@ -934,48 +874,9 @@ export class LeadService {
         run: async (a) => this.requireTime().done(String(a.issueId), 'majordomo'),
       },
       {
-        name: 'ask_papa',
-        description:
-          'Asks the person a question and waits for the answer. They get a notification, so use it when you need a decision to go on, for example mid-way through a goal. Only for that: any other question goes in tell_papa with a decision. Offer short options when the choice is clear. Their answer is their own words: it may also settle open decisions (list_decisions), as a chat message can; close those with decided. It counts as being about the rooms you give.',
-        input: {
-          question: z.string().min(1).max(2_000),
-          options: z.array(z.string().min(1).max(200)).max(6).optional().describe('Choices to offer.'),
-          rooms: z
-            .array(z.string().min(1).max(200))
-            .max(10)
-            .optional()
-            .describe('Rooms (by name or id) the question is about: they show it waits on the person.'),
-          issues: z
-            .array(issueInput.unwrap())
-            .max(20)
-            .optional()
-            .describe('The Linear issues it is about: the time the person spends answering counts on them.'),
-        },
-        run: async (a, call) => {
-          const lead = this.deps.agents.lead();
-          if (!lead || !this.deps.ask)
-            throw new Error("Can't reach the person from here: ask with tell_papa and a decision instead.");
-          const rooms = ((a.rooms as string[] | undefined) ?? []).map((r) => this.findRoom(r));
-          if (rooms.length) call.about({ roomIds: rooms.map((r) => r.id) });
-          // Its card, so Needs-you can show the question in the chat.
-          const card = call.toolUseId ? await this.deps.agents.toolStarted(call.toolUseId) : undefined;
-          const answer = await this.deps.ask(
-            lead.id,
-            String(a.question),
-            a.options as string[] | undefined,
-            rooms.map(tagOf),
-            card?.id,
-            a.issues as IssueRef[] | undefined,
-          );
-          for (const i of (a.issues as IssueRef[] | undefined) ?? []) this.said.also.add(i.id);
-          return `The person answered: ${answer}`;
-        },
-      },
-      ...this.decisionTools(),
-      {
         name: 'answer_permission',
         description:
-          "Answers a tool permission prompt for the person, on work you handed out to an agent in auto mode (list_agents and check show open prompts, with the auto-mode classifier's reason; onlyThePerson says why one isn't yours to answer). Allow only what is clearly part of the task the person gave; deny, or leave it to the person, when it's risky, irreversible or outside it. It refuses plans (an agent asking to go ahead with its plan, or a planner's tools), agents only answering a question (phase: 'ask'), agents' questions to the person (see pass_on_answer), the person's own ask rules, Linear and Harvest actions, and agents set to ask the person. The agent's chat notes that you answered.",
+          "Answers a tool permission prompt for the person, on work you handed out to an agent in auto mode (list_agents and check show open prompts, with the auto-mode classifier's reason; onlyThePerson says why one isn't yours to answer). Allow only what is clearly part of the task the person gave; deny, or leave it to the person, when it's risky, irreversible or outside it. It refuses plans (an agent asking to go ahead with its plan, or a planner's tools), agents only answering a question (phase: 'ask'), agents' questions to the person (see answer_agent), the person's own ask rules, Linear and Harvest actions, and agents set to ask the person. The agent's chat notes that you answered.",
         input: {
           requestId: z.string().min(1).max(100).describe('From the prompt in list_agents or check.'),
           allow: z.boolean(),
@@ -987,7 +888,7 @@ export class LeadService {
           if (open) this.aboutAgent(call, open.agentId);
           if (open?.questions) {
             throw new Error(
-              "That's a question for the person: pass their answer on with pass_on_answer if they gave it to you, or leave it to them.",
+              "That's a question for the person: if they gave you their answer, pass it on with answer_agent (its ask id is in list_threads); else put it to them with tell_papa forAsk.",
             );
           }
           const notYours = open && this.notYours(open);
@@ -1006,31 +907,6 @@ export class LeadService {
           return `${a.allow ? 'Allowed' : 'Denied'} ${p.agentName}'s ${p.tool}.`;
         },
       },
-      {
-        name: 'pass_on_answer',
-        description:
-          "Passes the person's answer on to an agent's questions (list_agents and check show them, with their options), when the person gave you that answer in chat. Never answer from your own judgment: if they haven't said, tell them the agent is waiting. quote: the person's own words, word for word, from one message they sent you, from the one that led to the agent's task (or to its question, for an agent not on a task) on; it must contain every answer. Each answer is the label of one of the question's options (several joined with \", \" where it allows more than one), or else the person's own words. The agent's chat shows the quote.",
-        input: {
-          requestId: z.string().min(1).max(100).describe('From the question in list_agents or check.'),
-          answers: z
-            .array(z.string().min(1).max(2_000))
-            .min(1)
-            .max(10)
-            .describe('One per question, in the order asked.'),
-          quote: z
-            .string()
-            .min(1)
-            .max(2_000)
-            .describe("The person's words that give the answer, word for word."),
-        },
-        run: async (a, call) => {
-          const requestId = String(a.requestId);
-          const open = this.deps.agents.openPermissions().find((p) => p.requestId === requestId);
-          if (open) this.aboutAgent(call, open.agentId);
-          const p = this.passOnAnswer(requestId, a.answers as string[], String(a.quote));
-          return `Passed the person's answer on to ${p.agentName}.`;
-        },
-      },
     ];
   }
 
@@ -1039,605 +915,639 @@ export class LeadService {
     return this.deps.repos.delegations.list({ workerAgentId: agentId, status: 'running' })[0];
   }
 
+  /** The threads service, for a tool that can't do without it. */
+  private requireThreads(): IThreadService {
+    const threads = this.threads;
+    if (!threads) throw new Error('There are no threads here.');
+    return threads;
+  }
+
+  /** The thread the majordomo names (threadInput): made if it's an issue's with none yet, or a new one. */
+  private threadOf(arg: ThreadArg): Thread {
+    const threads = this.requireThreads();
+    if (typeof arg === 'string') return threads.resolve({ id: arg });
+    if ('issueId' in arg) return threads.resolve({ issueId: this.issueNamed(arg).id });
+    return threads.resolve({ new: arg.new, ...(arg.room ? { room: this.findRoom(arg.room).id } : {}) });
+  }
+
   /**
-   * Answers an agent's questions with what the person told the majordomo, so
-   * only the person's answer gets through. The quote must be in what the
-   * person wrote the majordomo (a message, or an ask_papa answer), word for
-   * word, from the one that led to the agent's task (or question) on; each
-   * answer, an option's label too, must be in the quote.
+   * The issue of an issue's thread the majordomo names. One not handed out or
+   * queued needs its title and url: without them its thread would have no
+   * issue, so the person's time there would go on none.
    */
-  private passOnAnswer(requestId: string, answers: string[], quote: string): OpenPermission {
-    const { agents } = this.deps;
-    const p = agents.openPermissions().find((o) => o.requestId === requestId);
-    if (!p) throw new Error('That question is no longer open. list_agents shows the open ones.');
-    const questions = p.questions;
-    const task = this.runningDelegation(p.agentId);
-    if (questions && task) this.checkInstructs(task, task.workerAgentId, quote);
-    if (!questions)
-      throw new Error(`That's ${p.agentName}'s ${p.tool} prompt, not a question: see answer_permission.`);
-    const lead = agents.lead();
-    if (!lead) throw new Error('There is no majordomo to have heard the person.');
-    if (p.agentId === lead.id) throw new Error('That question is your own, and only the person answers it.');
-    const since = task?.createdAt ?? p.openedAt;
-    const theirs = this.theirMessages(lead.id);
-    const after = theirs.findIndex((m) => m.createdAt >= since);
-    // From the person's last message before the task (or question): it's what led to it, and may answer it.
-    const start = Math.max(0, (after === -1 ? theirs.length : after) - 1);
-    const quoted = wordsOf(quote);
-    if (!quotedFrom(theirs.slice(start), quote)) {
+  private issueNamed(arg: { issueId: string; title?: string; url?: string }): IssueRef {
+    const known = this.knownIssue(arg.issueId);
+    if (known) return known;
+    // As handed out, whatever case the majordomo typed: an issue has one thread.
+    const id = arg.issueId.toUpperCase();
+    if (!arg.title || !arg.url)
       throw new Error(
-        `The person didn't write "${clip(quote.trim(), 200)}" to you, word for word, since the message that led to ${p.agentName}'s task: ask them, or tell them it's waiting.`,
+        `${id} isn't handed out or queued, so the app doesn't know it: give its title and url too (get_issue). Nothing was done.`,
       );
-    }
-    // Each answer has to be in the quote, so the quote is what answers it.
-    answers.forEach((answer, i) => {
-      const q = questions[i];
-      // Several choices may mix options with the person's words: each is checked.
-      const parts = q?.multiSelect ? answer.split(',') : [answer];
-      const inQuote = (t: string) => !!wordsOf(t) && quoted.includes(wordsOf(t));
-      if (q && !inQuote(answer) && !parts.every(inQuote)) {
-        throw new Error(
-          `"${clip(answer.trim(), 200)}" isn't in your quote: quote the person's words that give each answer (an option's label, or their own words).`,
-        );
-      }
-    });
-    return agents.answerQuestion(requestId, answers, { quote });
+    const issue = { id, title: arg.title, url: arg.url };
+    this.namedIssues.set(id, issue);
+    return issue;
   }
 
-  /**
-   * What the person wrote the majordomo, oldest first (not reports, nor the app's messages): their messages, and
-   * their answers to its ask_papa questions (each as of when they answered),
-   * which are their own words to it as much as a message is.
-   */
-  private theirMessages(leadId: string): ChatMessage[] {
-    const said = this.deps.agents.messages(leadId).filter((m) => m.body.type === 'user' && !m.body.from);
-    const answered: ChatMessage[] = this.deps.repos.needsYou.answered(leadId).map((q) => ({
-      id: q.id,
-      agentId: leadId,
-      role: 'user',
-      body: { type: 'user', text: q.answer },
-      createdAt: q.resolvedAt,
-    }));
-    return [...said, ...answered].sort((a, b) => a.createdAt - b.createdAt);
+  /** Whether the thread the majordomo names is an issue's, without making it. */
+  private namesIssue(arg: ThreadArg): boolean {
+    if (typeof arg !== 'string') return 'issueId' in arg && !!this.issueNamed(arg);
+    return !!this.requireThreads().resolve({ id: arg }).issue;
   }
 
-  /** What the person wrote to agents on what the decision is about, oldest first, as NeedsYouService linked it. */
-  private toAgentsAbout(decisionId: string): ChatMessage[] {
-    const lead = this.deps.agents.lead();
-    return this.deps.repos.links
-      .thread(decisionId)
-      .filter((m) => m.agentId !== lead?.id && m.body.type === 'user' && !m.body.from);
+  /** The thread of what the agent last planned or worked on that's still in flight, if any. */
+  private inFlightThread(workerId: string): Thread | undefined {
+    const d = this.latestInFlight(workerId);
+    return d && this.threadOfTask(d);
   }
 
-  /**
-   * As the majordomo's turn is about to end (the engine's Stop hook, on every
-   * turn, quiet ones too): what to send it back with, if its reply or a
-   * tell_papa with no decision asks the person something while it opened no
-   * decision of its own this turn (tell_papa with one, or asking an open one
-   * again), so the question may be on no Needs-you card. Those the app marks
-   * (plans compared, queued work, an agent's question) and ones open from
-   * before ask something else, so they don't count; nor does an ask_papa
-   * question: it's answered by now. One exception: a tell_papa with no
-   * decision about a room the app marks one for this turn is what that card
-   * points at (plans compared, told with no decision as asked), so its
-   * question is on it: the last such tell_papa about the room only, as the
-   * card links just that one. Once a turn: if it still opens none, the turn ends.
-   * `lastText`: the reply's last words, which may not be saved yet.
-   */
-  stopCheck(lastText?: string): string | undefined {
-    const { agents, repos, decisions } = this.deps;
-    const lead = agents.lead();
-    if (!lead || !decisions || this.said.sentBack) return undefined;
-    const reply = repos.messages
-      .thisTurn(lead.id)
-      .flatMap((m) => (m.body.type === 'assistant' && !this.said.told.has(m.id) ? [m.body.text] : []));
-    // The card links only the last of them about its room (NeedsYouService's aboutRoom), so only that one is on it.
-    const unasked = this.said.undecided.filter(
-      ({ roomId }, i, all) =>
-        !roomId ||
-        all.findLastIndex((u) => u.roomId === roomId) !== i ||
-        !decisions.hasComing(lead.id, { roomId }),
-    );
-    const words = [...reply, ...(lastText ? [lastText] : []), ...unasked.map((u) => u.text)];
-    if (!words.some(asksPerson) || decisions.hasComing(lead.id, { messageIds: this.said.told }))
-      return undefined;
-    this.said.sentBack = true;
-    return ASK_ON_A_CARD;
-  }
-
-  /** For the majordomo: telling the person about a room, what that leaves to them, and passing on their decisions. */
-  private decisionTools(): AppTool[] {
-    const decisions = this.deps.decisions;
-    return [
-      {
-        name: 'tell_papa',
-        description:
-          "Tells the person something, as your own message in the chat: each room's news (a report on its work, plans compared, a question about it) in its own call, one room per call, labelled with that room and shown on its page as its latest message. Don't repeat it in your reply. Every question for the person goes in a call with a decision (or to ask_papa, when you can't go on until they answer), never only in your reply or a call with none, which put it on no card: one about no room goes in a call without a room. decision: what it leaves the person to decide (a question at the end of a report, options, an approval), so it's listed in Needs-you, where they can answer it, and the room shows it waits on them, until they decide (close it with decided once their words settle it; an answer in chat may settle several at once). Asking again about one still open, or adding to it (an answer to their question about it, another choice on it, the links you promised), updates it: give its id as updates, with the question as it now stands, and its card stays one. Plans you compare, and queued work the app asks about, are marked already: give those no decision. Not for ask_papa's questions.",
-        input: {
-          text: z
-            .string()
-            .min(1)
-            .max(20_000)
-            .describe('The message, in Markdown, as you would write a reply.'),
-          room: z
-            .string()
-            .min(1)
-            .max(200)
-            .optional()
-            .describe('Name or id of the room it is about; leave out for none.'),
-          decision: z
-            .object({
-              question: z.string().min(1).max(300).describe('What the person decides, in one line.'),
-              issueId: z
-                .string()
-                .min(1)
-                .max(40)
-                .optional()
-                .describe(
-                  'The issue it is about, in flight or queued in that room, like GRN-42. It also closes once that is done, released or dropped from the queue, but not when more work on it is handed out.',
-                ),
-              updates: z
-                .string()
-                .min(1)
-                .max(100)
-                .optional()
-                .describe('The id of the open decision (list_decisions) this asks again, in its room.'),
-              queuedId: z
-                .string()
-                .min(1)
-                .max(100)
-                .optional()
-                .describe(
-                  "Only with updates: the queued work this now asks to start (its queued id), in place of the app's own ask for it.",
-                ),
-              separate: z
-                .boolean()
-                .optional()
-                .describe(
-                  'It is another question than the open ones in its room that may be the same (on its issue, or either on none): the person could answer it fully without them, and it repeats no part of them. Not with updates.',
-                ),
-            })
-            .optional(),
-        },
-        run: async (a, call) => {
-          const lead = this.deps.agents.lead();
-          if (!lead) throw new Error('There is no majordomo.');
-          const room = a.room ? this.findRoom(String(a.room)) : undefined;
-          if (room) call.about({ roomIds: [room.id] });
-          const decision = a.decision as AskedInChat | undefined;
-          if (decision && !decisions)
-            throw new Error("Decisions can't be kept here: ask with ask_papa instead.");
-          const asks = decision && this.decisionToAsk(lead.id, decision, room);
-          // After the text the reply had before this call, so the chat keeps the order it was written in.
-          if (call.toolUseId) await this.deps.agents.toolStarted(call.toolUseId);
-          const message = this.deps.agents.tell(lead.id, String(a.text), room?.id);
-          this.said.told.add(message.id);
-          if (!asks) this.said.undecided.push({ text: String(a.text), roomId: room?.id });
-          const id =
-            asks && decisions?.coming(lead.id, asks, { messageId: message.id, updates: decision.updates });
-          const where = room ? ` about ${room.name}` : '';
-          return id
-            ? `Shown to the person${where}. Once your reply ends, ${room ? `${room.name} waits` : 'it waits'} on their decision (${id}).`
-            : `Shown to the person${where}.`;
-        },
-      },
-      ...(decisions ? this.decisionsKept(decisions) : []),
-    ];
-  }
-
-  /** Listing and closing the decisions waiting on the person. */
-  private decisionsKept(decisions: NonNullable<LeadService['deps']['decisions']>): AppTool[] {
-    return [
-      {
-        name: 'list_decisions',
-        description:
-          "Lists the decisions waiting on the person (tell_papa's, plans to choose from, queued work to start), with each one's room, when it was last asked, and when the person last replied to it since, if they did (repliedAt: from its card, or as you said with about_issue). When the person writes, check which of these their words are about and which they settle: one message can settle several, across rooms, or none. An answer from a Needs-you card is for that card's decision only.",
-        input: {},
-        run: async () => {
-          const lead = this.deps.agents.lead();
-          const open = decisions.open();
-          const { links } = this.deps.repos;
-          const replied = links.answeredAt();
-          const shown = (i: Decision & { id: string }) => ({
-            decisionId: i.id,
-            room: i.room?.name ?? null,
-            question: i.question,
-            issue: i.issue?.id ?? null,
-          });
-          const coming = (lead ? decisions.asking(lead.id) : []).filter(
-            (c) => !open.some((i) => i.id === c.id),
-          );
-          if (!open.length && !coming.length) return 'Nothing waits on a decision.';
-          return JSON.stringify([
-            ...open.map((i) => ({
-              ...shown(i),
-              askedAt: iso(this.askedAt(i)),
-              ...(replied.has(i.id) ? { repliedAt: iso(replied.get(i.id)!) } : {}),
-            })),
-            ...coming.map((c) => ({ ...shown(c), askedAt: 'once this reply ends' })),
-          ]);
-        },
-      },
-      {
-        name: 'decided',
-        description:
-          "Closes decisions (list_decisions) the person has made, in chat or from Needs-you. Never from your own judgment. However the person answers is up to them: work out which open decisions their words settle. One message may settle several (across rooms), part of one, or none: close only those it settles, all with one call if one quote settles them, and leave the rest open. quote: the person's own words, word for word, from one message they wrote you (or one ask_papa answer) after the reply that asked it ended, or one they wrote to the agent on the decision's issue after it asked (as its message to you quotes it), that make the decision (not the app's note of which decision an answer is to). An answer from a Needs-you card answers that card's decision only: it can't close another. approves: the later steps of each decision's issue the person approved ahead with these words (like \"merge it when CI passes\"), each named in the quote or the decision's question; each decision needs an issue in flight (tell_papa's issueId). list_rooms shows them until the issue is done or released: go ahead with those steps without asking again.",
-        input: {
-          decisionIds: z.array(z.string().min(1).max(100)).min(1).max(20),
-          quote: z.string().min(1).max(2_000).describe("The person's words that decide them, word for word."),
-          approves: z
-            .array(z.enum(APPROVAL_STEPS))
-            .max(APPROVAL_STEPS.length)
-            .optional()
-            .describe(
-              "Steps of the decisions' issues the person approved ahead, only when their words say so.",
-            ),
-        },
-        run: async (a, call) => {
-          const lead = this.deps.agents.lead();
-          const open = decisions.open();
-          const ids = [...new Set(a.decisionIds as string[])];
-          // What an agent asked that this reply is still to ask: their words to the agent can answer it first.
-          const early = (lead ? decisions.asking(lead.id) : []).filter(
-            (c) => ids.includes(c.id) && !open.some((i) => i.id === c.id),
-          );
-          const gone = ids.filter((id) => ![...open, ...early].some((i) => i.id === id));
-          if (!lead || gone.length)
-            throw new Error(
-              `${gone.length > 1 ? 'Those decisions are' : 'That decision is'} no longer open (${gone.join(', ')}): list_decisions shows the open ones. Nothing was closed.`,
-            );
-          const ds = open.filter((i) => ids.includes(i.id));
-          const roomIds = [...new Set(ds.flatMap((d) => (d.room ? [d.room.id] : [])))];
-          if (roomIds.length) call.about({ roomIds });
-          const quote = String(a.quote);
-          const unanswered = early.find((c) => !quotedFrom(this.wroteSince(c.id), quote));
-          if (unanswered)
-            throw new Error(
-              `"${clip(unanswered.question, 120)}" is asked only once this reply ends, and the person hasn't written "${clip(quote.trim(), 200)}", word for word, to the agent since it asked. Nothing was closed.`,
-            );
-          const approves = [...new Set((a.approves as ApprovalStep[] | undefined) ?? [])];
-          if (approves.length) {
-            if (early[0])
-              throw new Error(
-                `"${clip(early[0].question, 120)}" hasn't been asked yet, so it can't approve steps: leave out approves. Nothing was closed.`,
-              );
-            // Approvals are listed only while the issue is in flight in its room (list_rooms), from when it started.
-            const bare = ds.find((d) => !d.issue || !d.room || !this.inFlightIn(d.room.id).has(d.issue.id));
-            if (bare)
-              throw new Error(
-                `"${clip(bare.question, 120)}" isn't about an issue in flight, so it can't approve its steps: leave out approves, or ask again with tell_papa's issueId. Nothing was closed.`,
-              );
-            // Only a sanity check that the words are about that step: the majordomo still reads them.
-            for (const d of ds) {
-              const unnamed = approves.filter(
-                (s) => !STEP_NAMED[s].test(quote) && !STEP_NAMED[s].test(d.question),
-              );
-              if (unnamed.length)
-                throw new Error(
-                  `Neither the person's words nor "${clip(d.question, 120)}" name ${unnamed.join(' or ')}: only approve what they approved. Nothing was closed.`,
-                );
-            }
-          }
-          const toLead = this.theirMessages(lead.id);
-          const answers = (m: ChatMessage) => this.deps.repos.links.answering(m.id);
-          const found = ds.map((d) => {
-            const theirs = [...this.toAgentsAbout(d.id), ...toLead];
-            // Written after it was asked: one typed while the reply was still being written doesn't count.
-            const after = theirs.filter((m) => this.sinceAsked(m, d));
-            // A Needs-you answer goes with its own card's decision only.
-            const m = after.findLast((x) => (!answers(x) || answers(x) === d.id) && quotedFrom([x], quote));
-            if (m) return { d, m };
-            const other = after.findLast((x) => quotedFrom([x], quote));
-            const otherQ = other && answeredQuestion(this.deps.repos, other.id);
-            throw new Error(
-              otherQ
-                ? `"${clip(quote.trim(), 200)}" is the person's answer from Needs-you to "${clip(otherQ, 120)}": it answers only that decision, not "${clip(d.question, 120)}", which still waits on them. Nothing was closed.`
-                : `The person didn't write "${clip(quote.trim(), 200)}" to you, word for word, since you asked "${clip(d.question, 120)}": it still waits on them. Nothing was closed.`,
-            );
-          });
-          // Before closing: the approval holds even if closing fails partway.
-          if (approves.length)
-            this.deps.repos.approvals.add(
-              found.flatMap(({ d, m }) =>
-                approves.map((step) => ({
-                  step,
-                  decisionId: d.id,
-                  messageId: m.id,
-                })),
-              ),
-              Date.now(),
-            );
-          for (const { d, m } of found) this.deps.repos.links.add(m.id, 'settles', { decisionId: d.id });
-          this.heard([...ds, ...early], quote);
-          decisions.decided(ids, Math.min(...found.map(({ m }) => writtenAt(m))));
-          // Not what this reply asks anew, or what an agent has asked since that it's still to read,
-          // even word for word: it can be about something else, or another agent's. Better asked twice than lost.
-          const asking = new Set(decisions.asking(lead.id).map((c) => c.id));
-          const read = new Set([...this.telling].flatMap((t) => (t.read ? [t.newsId] : [])));
-          for (const { id, asks } of this.deps.repos.leadNews.list())
-            if (asks && read.has(id) && ids.includes(asks.id) && !asking.has(asks.id))
-              this.deps.repos.leadNews.settled(id);
-          for (const m of new Set(found.map((f) => f.m))) this.deps.linked?.(m.agentId, m.id);
-          // Their message was about each decision's issue (one answered from Needs-you, or to an agent on it, counted already).
-          const about = new Map<ChatMessage, IssueRef[]>();
-          for (const { d, m } of found)
-            if (d.issue && !answers(m) && m.agentId === lead.id)
-              about.set(m, [...(about.get(m) ?? []), d.issue]);
-          for (const [m, issues] of about) this.deps.time?.decided(m, issues);
-          const ok = approves.length
-            ? ` The person approved ${approves.join(' and ')} for ${[...new Set(ds.map((d) => (d.issue as IssueRef).id))].join(', ')}: go ahead with ${approves.length === 1 ? 'it' : 'them'} when the time comes, without asking again.`
-            : '';
-          return `Closed: ${[...ds, ...early].map((d) => `"${clip(d.question, 120)}"`).join(', ')}.${ok}`;
-        },
-      },
-    ];
-  }
-
-  /**
-   * Whether the person could be replying to the decision as last asked: they
-   * wrote it since, or it's their answer from its card that waited while it was
-   * asked again, or their reply to the agent whose question it is, from before
-   * the majordomo asked it. Those are to this decision whatever the words of the
-   * question were, and it shows as answered (MessageLinkRepo.answeredAt).
-   */
-  private sinceAsked(m: ChatMessage, d: { id: string; createdAt: number }): boolean {
-    return writtenAt(m) >= this.askedAt(d) || this.answersAsLastAsked(m, d.id);
-  }
-
-  /** Whether the message is the answer from the decision's card, or one to the agent on it, linked after it was last asked. */
-  private answersAsLastAsked(m: ChatMessage, decisionId: string): boolean {
-    const { links } = this.deps.repos;
-    const asked = links.asked(decisionId);
-    const toAgent = m.agentId !== this.deps.agents.lead()?.id;
-    return (
-      !!asked &&
-      links
-        .of(m.id)
-        .some(
-          (l) =>
-            (l.role === 'answers' || (toAgent && l.role === 'about')) &&
-            l.decisionId === decisionId &&
-            l.seq > asked.seq,
-        )
-    );
-  }
-
-  /** When the decision was last asked: what the person wrote before isn't about it. */
-  private askedAt(d: { id: string; createdAt: number }): number {
-    return this.deps.repos.links.asked(d.id)?.at ?? d.createdAt;
-  }
-
-  /** What a decision is about, as inFlightKey, if an issue or a plan with none yet. */
-  private keyOf(d: Pick<Decision, 'issue' | 'handOut'>): string | undefined {
+  /** What an ask is about, as inFlightKey, if an issue or a plan with none yet. */
+  private keyOf(d: { issue?: IssueRef | null; handOut?: string }): string | undefined {
     if (d.issue) return d.issue.id;
     const f = d.handOut ? this.deps.repos.delegations.get(d.handOut) : undefined;
     return f && (f.issue || f.draft) ? inFlightKey(f) : undefined;
   }
 
   /**
-   * The decision a tell_papa call asks. A new one is refused while one open in
-   * its room may be the same question (see sameQuestionOpen), unless the
-   * majordomo says which: asked again (updates), or another question
-   * (separate). A second question mustn't take the first one's place
-   * unanswered, nor sit on a second card beside it.
+   * How the majordomo's question in a thread settles by itself (AskSettle):
+   * with its issue's work in its room, in flight or queued, or with the plan
+   * on no issue the thread is about. Else it waits for the person's answer.
    */
-  private decisionToAsk(leadId: string, asked: AskedInChat, room: Room | undefined): Decision {
-    const { decisions, repos } = this.deps;
-    if (asked.updates && asked.separate)
-      throw new Error(
-        `Give updates (this asks decision ${asked.updates} again, on its card) or separate: true (another question, on a card of its own), not both. Nothing was shown.`,
-      );
-    const asking = decisions?.asking(leadId) ?? [];
-    const waiting = [
-      ...asking,
-      ...(decisions?.open() ?? []).filter((i) => !asking.some((c) => c.id === i.id)),
-    ];
-    const updated = asked.updates ? waiting.find((d) => d.id === asked.updates) : undefined;
-    if (asked.updates && !updated)
-      throw new Error(
-        `Decision ${asked.updates} isn't open: list_decisions shows the open ones. To ask a new one, leave updates out.`,
-      );
-    if (asked.queuedId) {
-      const q = room && repos.workQueue.list(room.id).find((x) => x.id === asked.queuedId);
-      if (!updated || !q || q.args.issue?.id !== updated.issue?.id)
-        throw new Error(
-          `queuedId is for asking one of your own open decisions again (updates) to start the work queued on its issue in that room. Otherwise the app has marked the decision: give none. Nothing was shown.`,
-        );
+  private settleFor(thread: Thread): AskSettle | undefined {
+    const room = thread.roomId ? this.deps.rooms.get(thread.roomId) : undefined;
+    if (!room) return undefined;
+    const { delegations, workQueue } = this.deps.repos;
+    const inFlight = delegations.issuesInFlight(room.id);
+    if (thread.issue) {
+      const { id } = thread.issue;
+      const f = inFlight.find((x) => x.issue?.id === id);
+      if (f?.issue) return { room: tagOf(room), issue: f.issue, handOut: f.delegationId };
+      const q = workQueue.list(room.id).find((x) => x.args.issue?.id === id);
+      return q?.args.issue ? { room: tagOf(room), issue: q.args.issue } : undefined;
     }
-    if (updated && updated.room?.id !== room?.id)
-      throw new Error(
-        `"${clip(updated.question, 120)}" is about ${updated.room ? updated.room.name : 'no room'}: ask it again there.`,
-      );
-    let about: Pick<Decision, 'issue' | 'handOut'> = {};
-    const issueId = asked.issueId?.trim();
-    if (asked.issueId !== undefined && !issueId)
-      throw new Error('issueId is blank: give the issue, or leave issueId out. Nothing was shown.');
-    if (issueId) {
-      if (!room) throw new Error('An issue is in flight in a room: give the room too.');
-      // As Linear writes it, whatever case the majordomo typed: the checks below compare that.
-      const named = (ref: IssueRef | null | undefined) => ref?.id.toUpperCase() === issueId.toUpperCase();
-      const f = repos.delegations.issuesInFlight(room.id).find((x) => named(x.issue));
-      const queued = repos.workQueue.list(room.id).find((q) => named(q.args.issue));
-      if (f?.issue) about = { issue: f.issue, handOut: f.delegationId };
-      else if (queued) about = { issue: queued.args.issue };
-      else throw new Error(`${issueId} isn't in flight or queued in ${room.name}: leave issueId out.`);
-    }
-    if (updated) {
-      const { room: where, issue, handOut, plan } = updated;
-      const queuedId = asked.queuedId ?? updated.queuedId;
-      return {
-        room: where,
-        question: asked.question,
-        ...(issue ? { issue } : {}),
-        ...(handOut ? { handOut } : {}),
-        ...(queuedId ? { queuedId } : {}),
-        ...(plan ? { plan } : {}),
-        ...about,
-      };
-    }
-    const key = about.issue?.id;
-    const same = waiting.filter((d) => this.sameQuestionOpen(d, room, key));
-    if (same.length && !asked.separate) {
-      // Each open one with its own issue: one on none may be what's refused, whatever this one names.
-      const where = room ? `in ${room.name}` : 'about no room';
-      const those = same.length > 1 ? 'one of those' : 'that';
-      throw new Error(
-        `Already waiting on the person ${where}: ${same.map((d) => `decision ${d.id} (${d.issue ? d.issue.id : 'on no issue'}, "${clip(d.question, 120)}")`).join(', ')}. If this asks ${those} again or adds to it (another choice on it, a follow-up, its links), give its id as updates, with the question as it now stands (or no decision, if nothing about it changed). Only if the person could answer this fully without ${those}, and it repeats no part of ${those}, give separate: true. Nothing was shown.`,
-      );
-    }
-    return { room: room ? tagOf(room) : null, question: asked.question, ...about };
+    const f = inFlight.find((x) => !x.issue && x.threadId === thread.id);
+    return f ? { room: tagOf(room), handOut: f.delegationId } : undefined;
   }
 
   /**
-   * Whether an open decision may ask what a new one in `room` about issue `key`
-   * would: one in the same room (or both in none) on the same issue, or where
-   * either is on none, as a question about the room may be about any of its work.
+   * As the majordomo's turn is about to end (the engine's Stop hook, on every
+   * turn, quiet ones too): what to send it back with, if its reply, or a
+   * tell_papa with no asks, asks the person something while no tell_papa this
+   * turn asked anything, so the question may wait nowhere they'd answer it. A
+   * tell_papa with no asks in a thread already waiting on the person is what
+   * that thread's asks show with, so it doesn't count. Once a turn: if it
+   * still asks nothing, the turn ends. `lastText`: the reply's last words,
+   * which may not be saved yet.
    */
-  private sameQuestionOpen(d: Decision, room: Room | undefined, key: string | undefined): boolean {
-    if ((d.room?.id ?? null) !== (room?.id ?? null)) return false;
-    const theirs = this.keyOf(d);
-    return theirs === undefined || key === undefined || theirs === key;
-  }
-
-  /** A message of the person's by id (or the one an ask_papa question's card stands for), else their latest. */
-  private personsMessage(id?: string): ChatMessage | undefined {
-    const lead = this.deps.agents.lead();
-    if (!lead) return undefined;
-    const { messages, needsYou } = this.deps.repos;
-    if (!id) return messages.latest(lead.id, 'fromPerson');
-    const asked = needsYou.answered(lead.id).find((q) => q.messageId === id);
-    return this.theirMessages(lead.id).find((m) => m.id === (asked?.id ?? id));
-  }
-
-  /** The open decisions the message may be matched to, throwing for any it can't be a reply to. */
-  private repliedTo(m: ChatMessage | undefined, ids: string[]): Array<NeedsYouItem & { kind: 'decision' }> {
-    if (!ids.length) return [];
-    if (!m) throw new Error('There is no message of the person’s to match to a decision.');
-    const answering = this.deps.repos.links.answering(m.id);
-    return ids.map((id) => {
-      const d = this.deps.decisions?.open().find((i) => i.id === id);
-      if (!d)
-        throw new Error(`Decision ${id} isn't open: list_decisions shows the open ones. Nothing was noted.`);
-      if (answering && answering !== id)
-        throw new Error(
-          `The person's message is their answer from Needs-you to "${clip(answeredQuestion(this.deps.repos, m.id) ?? 'another decision', 120)}": it's about that decision only, not "${clip(d.question, 120)}". Nothing was noted.`,
-        );
-      if (!this.sinceAsked(m, d))
-        throw new Error(
-          `The person wrote that before you asked "${clip(d.question, 120)}", so it isn't about it. Nothing was noted.`,
-        );
-      return d;
-    });
-  }
-
-  /**
-   * Keeps what the person's message is about (about_issue): the decisions it
-   * replies to, and the rooms given or where its issues are. With none of
-   * these, about nothing in particular; but an issue in no room it knows of
-   * leaves it unsaid, as does null (it isn't clear). Returns the decisions
-   * still waiting on them on those issues that it wasn't matched to.
-   */
-  private linkAbout(
-    m: ChatMessage,
-    given: { issues: IssueRef[]; rooms: Room[]; decisions: Array<Decision & { id: string }> } | null,
-  ): Array<NeedsYouItem & { kind: 'decision' }> {
-    const { repos } = this.deps;
-    const about = given ?? { issues: [], rooms: [], decisions: [] };
-    const ids = new Set(about.issues.map((i) => i.id));
-    // An answer from a Needs-you card counts for that card only.
-    const answering = repos.links.answering(m.id);
-    if (!answering) {
-      const rooms = new Set([
-        ...about.rooms.map((r) => r.id),
-        ...repos.delegations
-          .issuesInFlight()
-          .flatMap((f) => (f.issue && ids.has(f.issue.id) ? [f.roomId] : [])),
-        ...repos.workQueue
-          .list()
-          .flatMap((q) => (q.args.issue && ids.has(q.args.issue.id) ? [q.roomId] : [])),
-      ]);
-      const to: LinkTarget[] = [
-        ...about.decisions.map((d) => ({ decisionId: d.id })),
-        ...[...rooms].map((roomId) => ({ roomId })),
-      ];
-      repos.links.setAbout(m.id, to.length || ids.size || !given ? to : [{}]);
-      this.deps.linked?.(m.agentId, m.id);
-      const keys = new Set([...ids, ...about.decisions.flatMap((d) => this.keyOf(d) ?? [])]);
-      const latest = repos.messages.latest(m.agentId, 'fromPerson');
-      // Said again: it replaces what was said. An older message is in no agent's instructions now.
-      if (m.id === latest?.id) this.said.message = keys;
-      else if (!latest || m.createdAt > latest.createdAt) for (const k of keys) this.said.also.add(k);
-    }
-    const replied = repos.links.answeredAt();
-    return (this.deps.decisions?.open() ?? []).filter(
-      (d) => !answering && d.issue && ids.has(d.issue.id) && !replied.has(d.id),
-    );
-  }
-
-  /** These words of the person's closed these decisions. */
-  private heard(decisions: Decision[], quote: string): void {
-    const about = new Set(decisions.flatMap((d) => this.keyOf(d) ?? []));
-    for (const key of about) this.said.also.add(key);
-    this.said.quotes.push({ words: wordsOf(quote), about });
-  }
-
-  /**
-   * Before the majordomo instructs an agent on an issue (or a plan with none
-   * yet), answering the person: one they still have a decision to make on gets
-   * nothing from a message that isn't about it, and none gets their words about
-   * another's decision. A task on neither (a question, a small command) may
-   * go to an agent that waits on a decision, or be the person's own question to
-   * it, so only their words are checked, against what the agent has in flight,
-   * if anything. Not in a turn a report or the app started.
-   */
-  private checkInstructs(
-    task: Pick<Delegation, 'issue' | 'draft'>,
-    workerId: string | undefined,
-    text: string,
-  ): void {
-    const { agents, repos, decisions } = this.deps;
+  stopCheck(lastText?: string): string | undefined {
+    const { agents, repos } = this.deps;
     const lead = agents.lead();
-    if (!lead || !decisions) return;
-    const m = agents.messages(lead.id).findLast((x) => x.body.type === 'user');
+    const threads = this.threads;
+    if (!lead || !threads || this.said.sentBack || this.said.asked) return undefined;
+    const reply = repos.messages
+      .thisTurn(lead.id)
+      .flatMap((m) => (m.body.type === 'assistant' && !this.said.told.has(m.id) ? [m.body.text] : []));
+    const unasked = this.said.unasked.filter(
+      (u) => !threads.openAsks({ threadId: u.threadId, waitsOn: 'papa' }).length,
+    );
+    const words = [...reply, ...(lastText ? [lastText] : []), ...unasked.map((u) => u.text)];
+    if (!words.some(asksPerson)) return undefined;
+    this.said.sentBack = true;
+    return ASK_ON_A_CARD;
+  }
+
+  /** For the majordomo: telling the person in threads, placing their messages there, and passing on their answers. */
+  private threadTools(): AppTool[] {
+    return [
+      {
+        name: 'tell_papa',
+        description:
+          "Tells the person something, as your own message in the chat, in its thread (an issue's, one from list_threads, or a new one): each thread's news (a report on its work, plans compared, a question about it) in its own call. Don't repeat it in your reply. Every question for the person is an ask, given in asks: never only in your text or your reply, which put it nowhere they'd answer it. Each ask is one of: a new question of yours (question, with options when the choice is clear); one of your open questions in that thread asked again or added to (updates: its id, with the question as it now stands), so it stays one card; or an agent's or the app's open ask in that thread you put to the person as it is (forAsk: its id), your text explaining it. Asks show in Needs-you and their thread until the person answers them there, or you settle them with place_message. Plans you compare and queued work to start are the app's asks already: put those to the person with forAsk, not a question of your own.",
+        input: {
+          text: z
+            .string()
+            .min(1)
+            .max(20_000)
+            .describe('The message, in Markdown, as you would write a reply.'),
+          thread: threadInput,
+          asks: z
+            .array(
+              z.object({
+                question: z
+                  .string()
+                  .min(1)
+                  .max(300)
+                  .optional()
+                  .describe('A new question, or with updates the question as it now stands, in one line.'),
+                options: z
+                  .array(z.string().min(1).max(200))
+                  .max(6)
+                  .optional()
+                  .describe('Choices to offer, with question.'),
+                updates: z
+                  .string()
+                  .min(1)
+                  .max(100)
+                  .optional()
+                  .describe('The id of your open question in this thread that this asks again.'),
+                forAsk: z
+                  .string()
+                  .min(1)
+                  .max(100)
+                  .optional()
+                  .describe(
+                    "The id of an agent's or the app's open ask in this thread, to put to the person.",
+                  ),
+              }),
+            )
+            .max(10)
+            .optional(),
+        },
+        run: async (a, call) => {
+          const threads = this.requireThreads();
+          const lead = this.deps.agents.lead();
+          if (!lead) throw new Error('There is no majordomo.');
+          const thread = this.threadOf(a.thread as ThreadArg);
+          const open = threads.openAsks({ threadId: thread.id });
+          const settle = this.settleFor(thread);
+          type Asked = { question?: string; options?: string[]; updates?: string; forAsk?: string };
+          // All checked before anything is shown: a refused call leaves no message without its asks.
+          type Vetted = { put: string } | { update?: string; payload: AskPayload };
+          const asks = ((a.asks as Asked[] | undefined) ?? []).map((x): Vetted => {
+            if (x.forAsk) {
+              if (x.updates || x.question || x.options)
+                throw new Error(
+                  'Give forAsk on its own: the ask is put to the person as it is. Nothing was shown.',
+                );
+              const o = open.find((y) => y.id === x.forAsk);
+              if (!o || o.kind === 'crew' || o.agentId === lead.id)
+                throw new Error(
+                  `${x.forAsk} isn't an agent's or the app's open ask in "${thread.title}": list_threads shows them. Nothing was shown.`,
+                );
+              return { put: o.id };
+            }
+            if (!x.question) throw new Error('Each ask needs a question, or forAsk. Nothing was shown.');
+            const payload = {
+              kind: 'question' as const,
+              question: x.question,
+              ...(x.options?.length ? { options: x.options } : {}),
+            };
+            if (x.updates) {
+              const o = open.find((y) => y.id === x.updates);
+              if (o?.kind !== 'question' || o.agentId !== lead.id)
+                throw new Error(
+                  `${x.updates} isn't one of your open questions in "${thread.title}": list_threads shows them. To ask a new one, leave updates out. Nothing was shown.`,
+                );
+              // It settles as it did when first asked (the queued work or plan it was about).
+              const kept = o.settle ?? settle;
+              return { update: o.id, payload: { ...payload, ...(kept ? { settle: kept } : {}) } };
+            }
+            return { payload: { ...payload, ...(settle ? { settle } : {}) } };
+          });
+          // After the text the reply had before this call, so the chat keeps the order it was written in.
+          if (call.toolUseId) await this.deps.agents.toolStarted(call.toolUseId);
+          const message = this.deps.agents.tell(lead.id, String(a.text), thread.roomId ?? undefined);
+          this.said.told.add(message.id);
+          this.said.toldIn.set(thread.id, message.id);
+          threads.place(message.id, [{ threadId: thread.id }]);
+          const asked: string[] = [];
+          const again: string[] = [];
+          for (const x of asks) {
+            if ('put' in x) asked.push(x.put);
+            else if (x.update) {
+              threads.update(x.update, x.payload);
+              again.push(x.update);
+            } else asked.push(threads.raise(lead.id, thread.id, x.payload).id);
+          }
+          if (asked.length) threads.asked(message.id, asked);
+          if (again.length) threads.asked(message.id, again, true);
+          if (asks.length) this.said.asked = true;
+          else this.said.unasked.push({ text: String(a.text), threadId: thread.id });
+          if (thread.roomId) call.about({ roomIds: [thread.roomId] });
+          const mine = [...asked, ...again];
+          const others = threads.openAsks({ threadId: thread.id }).filter((x) => !mine.includes(x.id));
+          return [
+            `Shown to the person in "${thread.title}" (thread ${thread.id}).`,
+            ...(mine.length
+              ? [
+                  `It asks ${mine.join(', ')}: ${mine.length > 1 ? 'they wait' : 'it waits'} on the person until they answer, or you settle ${mine.length > 1 ? 'them' : 'it'} with place_message.`,
+                ]
+              : []),
+            ...(others.length
+              ? [`Also open in this thread: ${JSON.stringify(others.map((x) => this.shownAsk(x)))}`]
+              : []),
+          ].join(' ');
+        },
+      },
+      {
+        name: 'place_message',
+        description:
+          "Places the person's message in the threads it's about, so it shows there and the time they spent on it counts there. Call it for every message of theirs in your chat, before anything else (an answer from an ask's or a thread's own form is placed already). threads: each thread it's about (an issue's, one from list_threads, or a new one), with quote, their words about that thread word for word, when it's about several. An issue's thread puts their time on the issue; with a thread on no issue, name the clients when it's about a client's work (their Business Operations), or none: true (the person's own). settles: the asks (yours, or the app's) their words settle, each with the quote that settles it, word for word, written after it was asked: one message may settle several, part of one, or none. Settle only what their words settle, never from your own judgment; its thread is placed too. approves: the later steps of a settled ask's issue the person approved ahead with those words (like \"merge it when CI passes\"), each named in the quote or the ask's question, while the issue is in flight in its room. list_rooms shows them until it's done or released: go ahead with them then without asking again. An agent's ask is answered with answer_agent, not settled. If you can't tell what the message is about, give only unclear: true and ask them; instruct no agent from it. With message, it's about an earlier message of theirs the app asked you about.",
+        input: {
+          message: z
+            .string()
+            .min(1)
+            .max(100)
+            .optional()
+            .describe('Only for a message the app asked you about: its id. Leave it out for the latest one.'),
+          threads: z
+            .array(
+              z.object({
+                thread: threadInput,
+                quote: z
+                  .string()
+                  .min(1)
+                  .max(2_000)
+                  .optional()
+                  .describe(
+                    'Their words about this thread, word for word, when the message is about several.',
+                  ),
+              }),
+            )
+            .max(20)
+            .optional(),
+          settles: z
+            .array(
+              z.object({
+                ask: z.string().min(1).max(100).describe('Its id, from list_threads.'),
+                quote: z
+                  .string()
+                  .min(1)
+                  .max(2_000)
+                  .describe("The person's words that settle it, word for word."),
+                approves: z
+                  .array(z.enum(APPROVAL_STEPS))
+                  .max(APPROVAL_STEPS.length)
+                  .optional()
+                  .describe('Steps of its issue the person approved ahead, only when their words say so.'),
+              }),
+            )
+            .max(20)
+            .optional(),
+          clients: z
+            .array(z.string().trim().min(1).max(200))
+            .max(10)
+            .optional()
+            .describe(
+              'Client names, as Linear names their initiatives, for a thread on no issue. The same name every time.',
+            ),
+          none: z
+            .boolean()
+            .optional()
+            .describe("A thread it's in is about no issue and no client: the person's own time."),
+          unclear: z.boolean().optional().describe("You can't tell what it's about, so you'll ask."),
+        },
+        run: async (a, call) => {
+          const threads = this.requireThreads();
+          const { agents, repos } = this.deps;
+          const lead = agents.lead();
+          if (!lead) throw new Error('There is no majordomo.');
+          const m = a.message
+            ? repos.messages.get(String(a.message))
+            : repos.messages.latest(lead.id, 'fromPerson');
+          if (!m || m.agentId !== lead.id || m.body.type !== 'user' || m.body.from)
+            throw new Error(
+              a.message
+                ? `${String(a.message)} isn't a message of the person's in your chat. Nothing was noted.`
+                : 'There is no message of the person’s to place.',
+            );
+          const text = m.body.text;
+          const placing = (a.threads as Array<{ thread: ThreadArg; quote?: string }> | undefined) ?? [];
+          type Settling = { ask: string; quote: string; approves?: ApprovalStep[] };
+          const settling = (a.settles as Settling[] | undefined) ?? [];
+          const clients = (a.clients as string[] | undefined) ?? [];
+          const none = a.none === true;
+          if (a.unclear === true) {
+            if (none || placing.length || settling.length || clients.length)
+              throw new Error('Give unclear on its own, or what the message is about. Nothing was noted.');
+            return "Noted: it isn't clear what the person's message is about. Ask them, and instruct no agent from it.";
+          }
+          const quoted = (quote: string) => {
+            const part = partOf(text, quote);
+            if (!part)
+              throw new Error(
+                `The person didn't write "${clip(quote.trim(), 200)}" in that message, word for word. Nothing was noted.`,
+              );
+            return part;
+          };
+          const open = threads.openAsks();
+          const settled = settling.map((s) => {
+            const ask = open.find((x) => x.id === s.ask);
+            if (!ask)
+              throw new Error(
+                `Ask ${s.ask} isn't open: list_threads shows the open ones. Nothing was noted.`,
+              );
+            if (ask.kind === 'crew')
+              throw new Error(
+                `Ask ${ask.id} offers agents to spare: the person archives or keeps them from its card. Nothing was noted.`,
+              );
+            if (ask.agentId !== lead.id && ask.agentId !== APP_SENDER)
+              throw new Error(`Ask ${ask.id} is an agent's: answer it with answer_agent. Nothing was noted.`);
+            // Written after it was asked: one typed while the reply that asked it was still being written doesn't count.
+            if (writtenAt(m) < ask.createdAt)
+              throw new Error(
+                `The person wrote that before ask ${ask.id} was asked, so it doesn't settle it. Nothing was noted.`,
+              );
+            const part = quoted(s.quote);
+            const approves = [...new Set(s.approves ?? [])];
+            const question = ask.kind === 'question' ? ask.question : '';
+            if (approves.length) {
+              const on = ask.kind === 'question' ? ask.settle : undefined;
+              // Approvals are listed only while the issue is in flight in its room (list_rooms), from when it started.
+              if (!on?.issue || !this.inFlightIn(on.room.id).has(on.issue.id))
+                throw new Error(
+                  `Ask ${ask.id} isn't about an issue in flight, so it can't approve its steps: leave out approves. Nothing was noted.`,
+                );
+              // Only a sanity check that the words are about that step: the majordomo still reads them.
+              const unnamed = approves.filter(
+                (st) => !STEP_NAMED[st].test(s.quote) && !STEP_NAMED[st].test(question),
+              );
+              if (unnamed.length)
+                throw new Error(
+                  `Neither the person's words nor "${clip(question, 120)}" name ${unnamed.join(' or ')}: only approve what they approved. Nothing was noted.`,
+                );
+            }
+            return { ask, part, approves };
+          });
+          const parts = placing.map((p) => (p.quote === undefined ? undefined : quoted(p.quote)));
+          const bare =
+            placing.some((p) => !this.namesIssue(p.thread)) ||
+            settled.some(({ ask }) => !threads.get(ask.threadId)?.issue);
+          if (!placing.length && !settled.length && !clients.length && !none)
+            throw new Error(
+              'Give the threads it is about (or the asks it settles), the clients, or none: true. Nothing was noted.',
+            );
+          if (bare && !clients.length && !none)
+            throw new Error(
+              'A thread it is in is about no issue: say whose time it is too, with clients or none: true. Nothing was noted.',
+            );
+          // Only now, every check passed: a new thread isn't made for a call that's refused.
+          const placements = new Map<string, [number, number] | undefined>();
+          placing.forEach((p, i) => placements.set(this.threadOf(p.thread).id, parts[i]));
+          for (const { ask, part } of settled)
+            if (!placements.has(ask.threadId)) placements.set(ask.threadId, part);
+          const placed = [...placements.keys()].flatMap((id) => threads.get(id) ?? []);
+          const issues = [
+            ...new Map(placed.flatMap((t) => (t.issue ? [[t.issue.id, t.issue] as const] : []))).values(),
+          ];
+          // First, as it refuses a message with no time left to place.
+          this.deps.time?.saysAbout({
+            issues,
+            clients,
+            none,
+            ...(a.message ? { messageId: String(a.message) } : {}),
+          });
+          threads.place(
+            m.id,
+            [...placements].map(([threadId, part]) => ({ threadId, ...(part ? { part } : {}) })),
+          );
+          // Before settling: the approval holds even if settling fails partway.
+          const approvals = settled.flatMap(({ ask, approves }) =>
+            approves.map((step) => ({ step, decisionId: ask.id, messageId: m.id })),
+          );
+          if (approvals.length) repos.approvals.add(approvals, Date.now());
+          if (settled.length)
+            threads.settle(
+              m.id,
+              settled.map(({ ask }) => ask.id),
+            );
+          const roomIds = [...new Set(placed.flatMap((t) => (t.roomId ? [t.roomId] : [])))];
+          if (roomIds.length) call.about({ roomIds });
+          const what = [
+            ...issues.map((i) => i.id),
+            ...clients.map((c) => `${c}'s Business Operations`),
+            ...(none ? ['no issue or client'] : []),
+          ];
+          const approved = settled.filter((s) => s.approves.length);
+          const still = threads
+            .openAsks({ waitsOn: 'papa' })
+            .filter((x) => placements.has(x.threadId) && x.kind !== 'crew' && x.agentId !== APP_SENDER);
+          return [
+            placed.length
+              ? `Placed in ${placed.map((t) => `"${t.title}" (${t.id})`).join(', ')}; its time is on ${what.join(', ')}.`
+              : `Noted: its time is on ${what.join(', ')}.`,
+            ...(settled.length ? [`Settled: ${settled.map(({ ask }) => ask.id).join(', ')}.`] : []),
+            ...approved.map(
+              (s) =>
+                `The person approved ${s.approves.join(' and ')} for ${(s.ask.kind === 'question' && s.ask.settle?.issue?.id) || 'its issue'}: go ahead with ${s.approves.length === 1 ? 'it' : 'them'} when the time comes, without asking again.`,
+            ),
+            ...(still.length
+              ? [
+                  `Still waiting on them there: ${JSON.stringify(still.map((x) => this.shownAsk(x)))}. If their words settle any of these, call this again with them in settles.`,
+                ]
+              : []),
+          ].join(' ');
+        },
+      },
+      {
+        name: 'list_threads',
+        description:
+          "Lists the threads with asks open, newest first: each ask's id, who asked it, and whether it waits on the person or on you (an agent's question waits on you until you answer it with answer_agent, or put it to the person with tell_papa forAsk). With all: true, every thread, with its latest message. When the person writes, check which of these their words settle (place_message's settles) or answer (answer_agent).",
+        input: { all: z.boolean().optional().describe('Every thread, not only those with asks open.') },
+        run: async (a) => {
+          const all = a.all === true;
+          const shown = this.requireThreads()
+            .summaries()
+            .filter((s) => all || s.asks.length)
+            .map((s) => ({
+              threadId: s.thread.id,
+              title: s.thread.title,
+              issue: s.thread.issue?.id ?? null,
+              room: s.thread.roomId ? (this.deps.rooms.get(s.thread.roomId)?.name ?? null) : null,
+              asks: s.asks.map((x) => this.shownAsk(x)),
+              ...(all && s.latest
+                ? {
+                    latest: {
+                      messageId: s.latest.messageId,
+                      from: s.latest.from,
+                      at: iso(s.latest.at),
+                      text: clip(s.latest.text, 300),
+                    },
+                  }
+                : {}),
+            }));
+          if (shown.length) return json(shown);
+          return all
+            ? 'There are no threads yet.'
+            : 'Nothing waits in any thread. With all: true, it lists every thread.';
+        },
+      },
+      {
+        name: 'read_thread',
+        description:
+          "Reads a thread's history from every chat, oldest first: the person's messages (only their words about it, in a message about several), yours, agents' answers, and how many reports are folded under each of your messages (details: read_chat reads them). With its asks, open and closed.",
+        input: {
+          thread: z.string().min(1).max(100).describe("A thread's id, from list_threads."),
+          limit: z
+            .number()
+            .int()
+            .min(1)
+            .max(200)
+            .optional()
+            .describe('The latest entries at most. Default 30.'),
+        },
+        run: async (a) => {
+          const threads = this.requireThreads();
+          const h = threads.history(threads.resolve({ id: String(a.thread) }).id);
+          const limit = (a.limit as number | undefined) ?? 30;
+          const entries = h.entries.slice(-limit).map((e) => {
+            const body = e.message.body;
+            const words = body.type === 'user' || body.type === 'assistant' ? body.text : `(${body.type})`;
+            return {
+              messageId: e.message.id,
+              from: this.fromOf(e.message),
+              at: iso(e.message.createdAt),
+              role: e.role,
+              text: e.part ? words.slice(...e.part) : clip(words, 2_000),
+              ...(e.askIds.length ? { asks: e.askIds } : {}),
+              ...(e.details.length ? { details: e.details.length } : {}),
+            };
+          });
+          return json({
+            threadId: h.thread.id,
+            title: h.thread.title,
+            issue: h.thread.issue?.id ?? null,
+            ...(h.entries.length > limit ? { earlier: h.entries.length - limit } : {}),
+            entries,
+            asks: h.asks.map((x) => ({
+              ...this.shownAsk(x),
+              ...(x.resolvedAt !== null
+                ? {
+                    closedAt: iso(x.resolvedAt),
+                    ...(x.kind !== 'crew' && x.answer ? { answer: clip(x.answer, 600) } : {}),
+                  }
+                : {}),
+            })),
+          });
+        },
+      },
+      {
+        name: 'answer_agent',
+        description:
+          "Answers an agent's ask (list_threads, list_agents) with what the person told you, so only their answer gets through: its question, or its AskUserQuestion prompt (answers: one per question, in order; an option's label, or the person's own words). quote: the person's words that answer it, word for word, from a message of theirs in its thread, or one to you from the message that led to the ask on. Each answer must be in the quote; with no answers, the quote is the answer. Not for tool prompts (answer_permission) or what only the person may answer, like a plan to approve: put those to them with tell_papa forAsk.",
+        input: {
+          ask: z.string().min(1).max(100).describe('Its id, from list_threads or list_agents.'),
+          answers: z.array(z.string().min(1).max(2_000)).min(1).max(10).optional(),
+          quote: z.string().min(1).max(2_000).describe("The person's words that answer it, word for word."),
+        },
+        run: async (a, call) => {
+          const threads = this.requireThreads();
+          const { agents, repos } = this.deps;
+          const lead = agents.lead();
+          if (!lead) throw new Error('There is no majordomo to have heard the person.');
+          const ask = threads.openAsks().find((x) => x.id === String(a.ask));
+          if (!ask) throw new Error(`Ask ${String(a.ask)} isn't open: list_threads shows the open ones.`);
+          if (ask.agentId === lead.id)
+            throw new Error('That ask is your own, and only the person answers it.');
+          if (ask.agentId === APP_SENDER || ask.kind === 'crew')
+            throw new Error(
+              "That isn't an agent's ask: settle it with place_message once the person's words do.",
+            );
+          this.aboutAgent(call, ask.agentId);
+          const name = repos.agents.get(ask.agentId)?.name ?? 'The agent';
+          if (ask.kind === 'permission' && !ask.questions)
+            throw new Error(`That's ${name}'s ${ask.tool} prompt, not a question: see answer_permission.`);
+          if (ask.kind === 'permission' && (ask.plan || ask.personOnly))
+            throw new Error(
+              `Only the person answers that${ask.personOnly ? ` (${ask.personOnly})` : ''}: put it to them with tell_papa forAsk.`,
+            );
+          const quote = String(a.quote);
+          const theirs = (m: ChatMessage): m is ChatMessage & { body: { type: 'user'; text: string } } =>
+            m.body.type === 'user' && !m.body.from;
+          const inThread = threads.history(ask.threadId).entries.flatMap((e) =>
+            theirs(e.message)
+              ? [
+                  {
+                    m: e.message,
+                    text: e.part ? e.message.body.text.slice(...e.part) : e.message.body.text,
+                  },
+                ]
+              : [],
+          );
+          const toLead = agents.messages(lead.id).filter(theirs);
+          const after = toLead.findIndex((m) => writtenAt(m) >= ask.createdAt);
+          // From the person's last message before the ask: it's what led to it, and may answer it.
+          const start = Math.max(0, (after === -1 ? toLead.length : after) - 1);
+          const words = wordsOf(quote);
+          const found = [...inThread, ...toLead.slice(start).map((m) => ({ m, text: m.body.text }))].findLast(
+            (c) => !!words && wordsOf(c.text).includes(words),
+          );
+          if (!found)
+            throw new Error(
+              `The person didn't write "${clip(quote.trim(), 200)}", word for word, in its thread or to you since the message that led to it: put it to them with tell_papa forAsk, or tell them it's waiting.`,
+            );
+          const questions = ask.kind === 'permission' ? ask.questions : undefined;
+          const answers = (a.answers as string[] | undefined) ?? (questions ? undefined : [quote]);
+          if (!answers) throw new Error('Give answers: one per question, in order.');
+          // Each answer has to be in the quote, so the quote is what answers it.
+          answers.forEach((answer, i) => {
+            const q = questions?.[i];
+            if (questions && !q) return;
+            // Several choices may mix options with the person's words: each is checked.
+            const each = q?.multiSelect ? answer.split(',') : [answer];
+            const inQuote = (t: string) => !!wordsOf(t) && words.includes(wordsOf(t));
+            if (!inQuote(answer) && !each.every(inQuote))
+              throw new Error(
+                `"${clip(answer.trim(), 200)}" isn't in your quote: quote the person's words that give each answer (an option's label, or their own words).`,
+              );
+          });
+          this.checkInstructs(ask.threadId, quote);
+          this.relayQuotes.set(ask.id, quote);
+          try {
+            await threads.relay(ask.id, answers.length === 1 ? answers[0]! : answers, found.m.id);
+          } finally {
+            this.relayQuotes.delete(ask.id);
+          }
+          return `Passed the person's answer on to ${name}.`;
+        },
+      },
+    ];
+  }
+
+  /** Who wrote a message, as the majordomo reads a thread. */
+  private fromOf(m: ChatMessage): string {
+    const lead = this.deps.agents.lead();
+    if (m.body.type === 'user') return m.body.from ?? 'the person';
+    if (m.agentId === lead?.id) return 'you';
+    return this.deps.repos.agents.get(m.agentId)?.name ?? 'an archived agent';
+  }
+
+  /**
+   * Before the majordomo instructs an agent in a thread, answering the
+   * person: one whose thread waits on them gets nothing from a message of
+   * theirs that isn't placed there (place_message), and none gets their words
+   * placed only in another thread. Not in a turn a report or the app started:
+   * the latest message in its chat is then theirs, with `from`.
+   */
+  private checkInstructs(threadId: string, text: string): void {
+    const threads = this.threads;
+    const lead = this.deps.agents.lead();
+    if (!threads || !lead) return;
+    const m = this.deps.agents.messages(lead.id).findLast((x) => x.body.type === 'user');
     if (m?.body.type !== 'user' || m.body.from) return;
-    const names = Boolean(task.issue || task.draft);
-    const on = names ? task : workerId ? this.latestInFlight(workerId) : undefined;
-    const key = on && inFlightKey(on);
-    if (!on || !key) return;
-    const name = on.issue?.id ?? 'that plan';
-    const about = new Set([...this.said.message, ...this.said.also]);
-    for (const l of repos.links.of(m.id)) {
-      const d = l.decisionId ? repos.needsYou.get(l.decisionId) : undefined;
-      const k = d?.kind === 'decision' ? this.keyOf(d) : undefined;
-      if (k) about.add(k);
-    }
-    const waiting = decisions.open().find((d) => this.keyOf(d) === key);
-    const open = names ? waiting : undefined;
-    if (open && !about.has(key)) {
-      const waits = `"${clip(open.question, 120)}" (decision ${open.id}) still waits on the person, and`;
-      const other = answeredQuestion(repos, m.id);
+    const said = m.body.text;
+    const here = threads.messageThreads([m.id])[0]?.threadIds ?? [];
+    const title = threads.get(threadId)?.title;
+    const name = title ? `"${title}"` : 'its thread';
+    if (!here.includes(threadId) && threads.openAsks({ threadId, waitsOn: 'papa' }).length)
       throw new Error(
-        other
-          ? `${waits} their message is their answer from Needs-you to "${clip(other, 120)}", about that only: send nothing on ${name} from it. Nothing was sent.`
-          : `${waits} you haven't said their message is about ${name}. If it is, say so first with about_issue (with that decision in decisions, if it replies to it). If it isn't, send nothing on ${name} from it. Nothing was sent.`,
+        `${name} waits on the person, and you haven't placed their message there. If it's about that thread, say so first with place_message; if it isn't, send nothing on it from it. Nothing was sent.`,
       );
-    }
+    // Their words as placed in a thread: the part about it, or the whole message.
+    const wordsIn = (id: string) =>
+      threads
+        .history(id)
+        .entries.filter((e) => e.message.id === m.id)
+        .map((e) => wordsOf(e.part ? said.slice(...e.part) : said));
+    const mine = here.includes(threadId) ? wordsIn(threadId) : [];
     const words = wordsOf(text);
-    const whole = wordsOf(m.body.text);
-    const { quotes } = this.said;
-    // The same words may have closed this one's decision too, in a call of their own.
-    const its = (q: string) => quotes.some((x) => x.words === q && x.about.has(key));
-    const others =
-      quotes.some((q) => q.about.size > 0 && !its(q.words) && distinct(q.words) && words.includes(q.words)) ||
-      // The whole message, when it's about something else too.
-      ((names || !!waiting) &&
-        [...about].some((k) => k !== key) &&
-        !its(whole) &&
-        distinct(whole) &&
-        words.includes(whole));
+    const others = here
+      .filter((id) => id !== threadId)
+      .flatMap(wordsIn)
+      .some((w) => distinct(w) && words.includes(w) && !mine.some((x) => x.includes(w)));
     if (others)
       throw new Error(
-        `That has the person's words about something else than ${name}: give this agent only the part about its own issue, in your own words if one part is about several. Nothing was sent.`,
+        `That has the person's words placed in another thread than ${name}: give this agent only the part about its own thread, in your own words if one part is about several. Nothing was sent.`,
       );
   }
 
@@ -1651,26 +1561,18 @@ export class LeadService {
   }
 
   /**
-   * A decision that no longer waits on the person (Needs-you closes it),
-   * worked out from things as they stand, so it holds across a restart. Its
-   * room was removed; the queued work it asks to start left the queue (started
-   * or dropped) or the room is full; or what it's about was done or released,
-   * or is neither in flight nor queued there any more. Handing out more work
-   * on it doesn't settle it, as that isn't the person's answer, except that
-   * once they've replied to a plan's decision, handing out the work does.
-   * Without `id`, it's still being asked.
-   */
-  decisionSettled(d: Decision & { id?: string }): boolean {
-    const { id } = d;
-    return this.settledBy(d, id === undefined ? undefined : () => this.deps.repos.links.answeredAt().has(id));
-  }
-
-  /**
-   * decisionSettled's rules, for a decision or an ask's AskSettle. `replied`:
-   * whether the person has answered it; undefined while it's still being asked.
+   * Whether an ask the app or the majordomo asked settled by itself, by its
+   * AskSettle, worked out from things as they stand, so it holds across a
+   * restart. Its room was removed; the queued work it asks to start left the
+   * queue (started or dropped) or the room is full; or what it's about was
+   * done or released, or is neither in flight nor queued there any more.
+   * Handing out more work on it doesn't settle it, as that isn't the person's
+   * answer, except that once they've replied to a plan's ask, handing out the
+   * work does. `replied`: whether the person has answered it; undefined while
+   * it's still being asked.
    */
   private settledBy(
-    d: Pick<Decision, 'issue' | 'handOut' | 'queuedId' | 'plan'> & { room: RoomTag | null },
+    d: Pick<AskSettle, 'issue' | 'handOut' | 'queuedId' | 'plan'> & { room: RoomTag | null },
     replied: (() => boolean) | undefined,
   ): boolean {
     if (!d.room) return false;
@@ -1699,53 +1601,6 @@ export class LeadService {
     return latest?.phase === 'work' && replied();
   }
 
-  /**
-   * Whether work the person's answer to the decision is for is under way, as far
-   * as they're concerned: a task on what it's about, in its room, that's running,
-   * paused (it carries on by itself), still finishing in the background, or whose
-   * end the majordomo hasn't dealt with yet. What isn't on an issue or plan (a
-   * question to an agent, a small command) is for the decisions the message of
-   * theirs it was handed out from replies to, or with none, for the issue its
-   * agent is on. Their latest message isn't what it was handed out from when a
-   * report came in since: then only that issue counts, as a card back too soon
-   * is better than one hidden by work that isn't for it. A decision on no issue
-   * or plan has only that message to go by, even for work that names an issue.
-   */
-  workingOn(d: Decision & { id: string }): boolean {
-    const { agents, delegations, links, messages } = this.deps.repos;
-    const held = [...this.holding.values()].flatMap((h) => (h.reported ? [h.delegationId] : []));
-    const live = [
-      ...delegations.list({ status: 'running' }),
-      ...delegations.list({ status: 'paused' }),
-      ...[...new Set([...held, ...[...this.telling].flatMap((t) => t.ids)])].flatMap(
-        (id) => delegations.get(id) ?? [],
-      ),
-    ];
-    if (!live.length) return false;
-    const key = this.keyOf(d);
-    return live.some((t) => {
-      if (d.room && agents.get(t.workerAgentId)?.roomId !== d.room.id) return false;
-      if (key && (t.issue || t.draft)) return inFlightKey(t) === key;
-      const repliedTo = links.repliesTo(t.goalId);
-      if (repliedTo.length && messages.lastSentBy(t.goalId, t.createdAt)) return repliedTo.includes(d.id);
-      const on = key && this.latestInFlight(t.workerAgentId);
-      return !!on && inFlightKey(on) === key;
-    });
-  }
-
-  /** The majordomo's open decisions on the issue or plan an agent is on: what the person writes to it is about those. */
-  decisionsOn(agentId: string): string[] {
-    const on = this.latestInFlight(agentId);
-    const key = on && inFlightKey(on);
-    if (!key) return [];
-    const roomId = this.deps.agents.get(agentId)?.roomId;
-    return this.deps.repos.needsYou
-      .open()
-      .flatMap((i) =>
-        i.kind === 'decision' && i.room?.id === roomId && this.keyOf(i) === key ? [i.id] : [],
-      );
-  }
-
   /** The threads service, once there is one. */
   private get threads(): IThreadService | undefined {
     return this.deps.threads?.();
@@ -1758,7 +1613,7 @@ export class LeadService {
     return (
       delegations.list().find((d) => d.issue?.id.toUpperCase() === id)?.issue ??
       workQueue.list().find((q) => q.args.issue?.id.toUpperCase() === id)?.args.issue ??
-      undefined
+      this.namedIssues.get(id)
     );
   }
 
@@ -1791,7 +1646,9 @@ export class LeadService {
 
   /** An agent's open prompt, as an ask: who alone may answer it is kept with it, so it holds once the prompt is late. */
   private promptAsk(p: OpenPermission) {
-    const personOnly = p.questions ? this.deps.agents.onlyThePerson(p) : this.notYours(p);
+    // A question is only ever answered with the person's own words (answer_agent quotes them), so
+    // the majordomo may pass them on whatever the agent's mode; its own questions are refused by agent.
+    const personOnly = p.questions ? undefined : this.notYours(p);
     return {
       kind: 'permission' as const,
       requestId: p.requestId,
@@ -1832,12 +1689,20 @@ export class LeadService {
       settled: (ask) => this.askSettled(ask),
       toAgent: async (ask, answer) => {
         const answers = Array.isArray(answer) ? answer : [answer];
+        // answer_agent's: the chat shows the person's words as passed on by the majordomo.
+        const quote = this.relayQuotes.get(ask.id);
+        this.relayQuotes.delete(ask.id);
         const p = live(ask);
         if (p?.questions) {
-          agents.answerQuestion(p.requestId, answers);
+          agents.answerQuestion(p.requestId, answers, quote ? { quote } : undefined);
+          // The person answered it themselves: the majordomo hears what, as it does of their answer in its chat.
+          if (!quote) this.personAnswered(p.agentId, p.questions, answers);
           return;
         }
-        if (p) throw new Error(`That's ${p.agentName}'s ${p.tool} prompt: answer it there, allowing or denying it.`);
+        if (p)
+          throw new Error(
+            `That's ${p.agentName}'s ${p.tool} prompt: answer it there, allowing or denying it.`,
+          );
         const asked =
           ask.kind === 'question'
             ? `"${ask.question}"`
@@ -1852,7 +1717,9 @@ export class LeadService {
       toMajordomo: (text, to) => {
         const lead = agents.lead();
         if (!lead) return Promise.reject(new Error('There is no majordomo.'));
-        const ask = to.answering ? this.threads?.history(to.threadId).asks.find((a) => a.id === to.answering) : undefined;
+        const ask = to.answering
+          ? this.threads?.history(to.threadId).asks.find((a) => a.id === to.answering)
+          : undefined;
         const asked = ask?.kind === 'question' ? ask.question : undefined;
         const title = this.threads?.get(to.threadId)?.title;
         return new Promise<ChatMessage>((resolve, reject) => {
@@ -1872,18 +1739,20 @@ export class LeadService {
         if (!lead) return null;
         const m = agents
           .messages(lead.id)
-          .findLast((x) => x.body.type === 'error' || (x.body.type === 'assistant' && x.role === 'assistant'));
-        if (m?.body.type !== 'error' || repos.settings.get(DISMISSED_ERROR) === m.id) return null;
+          .findLast(
+            (x) => x.body.type === 'error' || (x.body.type === 'assistant' && x.role === 'assistant'),
+          );
+        if (m?.body.type !== 'error' || repos.settings.get(DISMISSED_ERROR_KEY) === m.id) return null;
         return { messageId: m.id, message: m.body.message, at: m.createdAt };
       },
-      dismissError: (messageId) => repos.settings.set(DISMISSED_ERROR, messageId),
+      dismissError: (messageId) => repos.settings.set(DISMISSED_ERROR_KEY, messageId),
     };
   }
 
   /**
    * An ask that settled by itself (ThreadPeers.settled): an agent's once the
    * agent is gone, as nobody can answer it then; a question the app or the
-   * majordomo asked by the rules of its AskSettle (decisionSettled), where
+   * majordomo asked by the rules of its AskSettle (settledBy), where
    * the person's reply is anything they wrote in its thread since it was asked.
    */
   private askSettled(ask: AskRow): boolean {
@@ -1898,9 +1767,7 @@ export class LeadService {
       const history = this.threads?.history(ask.threadId);
       return !!history?.entries.some(
         (e) =>
-          e.message.body.type === 'user' &&
-          !e.message.body.from &&
-          writtenAt(e.message) >= ask.createdAt,
+          e.message.body.type === 'user' && !e.message.body.from && writtenAt(e.message) >= ask.createdAt,
       );
     });
   }
@@ -1920,7 +1787,9 @@ export class LeadService {
           ? { crew: a.agentIds.map((id) => this.deps.repos.agents.get(id)?.name ?? id) }
           : {
               tool: a.tool,
-              ...(a.questions ? { questions: a.questions } : { input: clip(JSON.stringify(a.input) ?? '', 600) }),
+              ...(a.questions
+                ? { questions: a.questions }
+                : { input: clip(JSON.stringify(a.input) ?? '', 600) }),
               ...(a.personOnly ? { onlyThePerson: a.personOnly } : {}),
               ...(a.plan ? { onlyThePerson: 'a plan to approve' } : {}),
             };
@@ -2045,7 +1914,7 @@ export class LeadService {
       tool: p.tool,
       ...(p.title ? { title: p.title } : {}),
       ...(p.reason ? { reason: p.reason } : {}),
-      // Questions are answered with the person's words (pass_on_answer), never by the rules for tool prompts.
+      // Questions are answered with the person's words (answer_agent), never by the rules for tool prompts.
       ...(p.questions ? { questions: p.questions } : { input: clip(JSON.stringify(p.input) ?? '', 1500) }),
       ...((n) => (n ? { onlyThePerson: n } : {}))(p.questions ? undefined : this.notYours(p)),
     }));
@@ -2098,7 +1967,7 @@ export class LeadService {
     });
   }
 
-  /** By issue in flight, the later steps the person approved ahead since it was first handed out (decided). */
+  /** By issue in flight, the later steps the person approved ahead since it was first handed out (place_message). */
   private approvedIn(inFlight: InFlightIssue[]): Record<string, ApprovalStep[]> {
     return Object.fromEntries(
       inFlight.flatMap((f) => {
@@ -2188,28 +2057,35 @@ export class LeadService {
     const { agents } = this.deps;
     const lead = agents.lead();
     if (!lead) return;
-    // The majordomo's own questions on that issue: only it can tell whether one asks this.
-    const { decisions } = this.deps;
-    const own = [...(decisions?.open() ?? []), ...(decisions?.asking(lead.id) ?? [])].filter(
-      (d, i, all) =>
-        !d.queuedId &&
-        !!d.issue &&
-        d.issue.id === next.args.issue?.id &&
-        d.room?.id === room.id &&
-        all.findIndex((x) => x.id === d.id) === i,
-    );
+    const question = `Start ${this.queuedName(next, true)} in ${room.name}?`;
+    const threads = this.threads;
+    // Its issue's thread, else the one it was handed out in (a plan with no issue yet), else its own.
+    const thread =
+      threads &&
+      (next.args.issue
+        ? threads.resolve({ issueId: next.args.issue.id })
+        : ((next.args.threadId ? threads.get(next.args.threadId) : undefined) ??
+          threads.resolve({ new: question, room: room.id })));
+    // The majordomo's own questions there: only it can tell whether one asks this.
+    const own =
+      thread && threads
+        ? threads
+            .openAsks({ threadId: thread.id, agentId: lead.id })
+            .flatMap((a) => (a.kind === 'question' ? [a] : []))
+        : [];
     const text = [
       `A slot is free in ${room.name}: ${this.queuedName(next, true)} is next in its queue${next.position > 1 ? ' that can start' : ''} (queued id ${next.id})`,
       more ? `, and ${more} more ${more === 1 ? 'is' : 'are'} queued` : '',
       why ? `. ${why.replace(/\.$/, '')}` : '',
-      `. Ask the person whether to start it, with tell_papa for ${room.name} (the app has marked the decision already: give it none), and call start_queued only if they say yes.`,
+      thread
+        ? `. The app asks the person "${question}" in "${thread.title}" (thread ${thread.id}): put it to them with tell_papa in that thread (forAsk: the app's ask there, in list_threads), and call start_queued only if they say yes.`
+        : '. Ask the person whether to start it, and call start_queued only if they say yes.',
       own.length
-        ? ` You already ask them about it: ${own.map((d) => `decision ${d.id} ("${clip(d.question, 120)}")`).join(', ')}. If that's whether to start it, ask that one again instead (its id as the decision's updates, and this queued id as its queuedId), so it stays one card.`
+        ? ` You already ask them there: ${own.map((d) => `${d.id} ("${clip(d.question, 120)}")`).join(', ')}. If one of yours asks the same, settle it with place_message together with the app's once they answer.`
         : '',
     ].join('');
-    const ask: Decision = {
+    const settle: AskSettle = {
       room: tagOf(room),
-      question: `Start ${this.queuedName(next, true)} in ${room.name}?`,
       ...(next.args.issue ? { issue: next.args.issue } : {}),
       queuedId: next.id,
     };
@@ -2217,8 +2093,10 @@ export class LeadService {
       .send(lead.id, text, {
         from: APP_SENDER,
         fromRoomIds: [room.id],
-        // Its reply asks the person.
-        onDeliver: (m) => this.deps.decisions?.coming(lead.id, ask, { raisedBy: m.id }),
+        // Once it reaches the majordomo, so the person isn't asked of work it never heard of.
+        onDeliver: () => {
+          if (thread && threads) threads.raise(APP_SENDER, thread.id, { kind: 'question', question, settle });
+        },
       })
       .catch(() => {
         // Not delivered (the app is closing, say): tell it on the next re-check.
@@ -2280,7 +2158,15 @@ export class LeadService {
       const how = { goalId: q.args.goalId, queued: q, anyway: opts.anyway, call: opts.call };
       out =
         q.args.tool === 'plan'
-          ? await this.plan({ task: q.args.task, room: q.roomId, issue: q.args.issue }, how)
+          ? await this.plan(
+              {
+                task: q.args.task,
+                room: q.roomId,
+                issue: q.args.issue,
+                ...(q.args.threadId ? { threadId: q.args.threadId } : {}),
+              },
+              how,
+            )
           : await this.dispatch(this.argsOf(q.roomId, q.args), how);
       // Its queue changed: the majordomo hears about what's next now, even if it heard of it before.
       this.announced.delete(q.roomId);
@@ -2555,13 +2441,19 @@ export class LeadService {
       );
     }
 
-    // Only decided closes these when the person answers: a fresh session wouldn't know to.
-    const decisions = this.deps.decisions?.open() ?? [];
-    if (decisions.length) {
+    // A fresh session wouldn't know to look for these, nor that it settles them.
+    const waiting = this.threads?.summaries().filter((s) => s.asks.length) ?? [];
+    if (waiting.length) {
       lines.push(
-        'Waiting on the person to decide (close each with decided once they have):',
-        ...decisions.map(
-          (d) => `- decision ${d.id}${d.room ? ` (${d.room.name})` : ''}: ${clip(d.question, 200)}`,
+        "Asks open in threads (list_threads lists them; place_message settles yours and the app's once the person's words do, answer_agent answers an agent's):",
+        ...waiting.map(
+          (s) =>
+            `- "${clip(s.thread.title, 80)}" (thread ${s.thread.id}): ${s.asks
+              .map(
+                (a) =>
+                  `${a.id}${a.waitsOn === 'papa' ? '' : ' (waits on you)'}${a.kind === 'question' ? ` "${clip(a.question, 120)}"` : a.kind === 'crew' ? ' agents to spare' : ` ${a.tool} prompt`}`,
+              )
+              .join('; ')}`,
         ),
       );
     }
@@ -2590,16 +2482,48 @@ export class LeadService {
   }
 
   /**
+   * The thread a hand-out is in: its issue's, else the one it names, else
+   * `last` (what it follows on). The majordomo must say which (its plan or
+   * answer shows there, and its instructions come from the person's words
+   * there); work queued before threads were kept, or handed out by the app,
+   * gets one of its own, titled with its task.
+   */
+  private handOutThread(
+    args: { task: string; issue?: IssueRef; threadId?: string },
+    given: CheckOpts,
+    roomId: string | null,
+    last: () => string | undefined,
+  ): string {
+    const threads = this.requireThreads();
+    if (args.issue) return threads.resolve({ issueId: args.issue.id }).id;
+    const named = args.threadId ?? last();
+    if (named) return threads.resolve({ id: named }).id;
+    if (given.call && !given.queued)
+      throw new Error(
+        'Say which thread it is in (thread): with no issue, what comes of it belongs in one, so the person sees it there. Nothing was handed out.',
+      );
+    return threads.resolve({ new: gist(args.task), ...(roomId ? { room: roomId } : {}) }).id;
+  }
+
+  /**
    * `delegate`, and starting queued work: that keeps the goal it was handed out
    * under, isn't queued again, and with `anyway` goes over the room's limit.
    */
   private async dispatch(args: DelegateArgs, given: CheckOpts): Promise<string> {
-    if (given.call) {
+    if (this.threads) {
       const worker = args.agent ? this.findWorker(args.agent) : undefined;
-      // A plan with no issue may be a follow-up on the agent's last one (countedAs).
-      const last = worker && args.phase === 'plan' && !args.issue ? this.latestPlanOf(worker.id) : undefined;
-      const draft = last && !last.issue ? last.draft : null;
-      this.checkInstructs({ issue: args.issue ?? null, draft }, worker?.id, args.task);
+      const threadId = this.handOutThread(
+        args,
+        given,
+        worker?.roomId ?? (args.room ? this.findRoom(args.room).id : null),
+        () => {
+          // With no issue, a hand-out to an agent whose last plan had none stays in that plan's thread (countedAs).
+          const last = worker && this.latestPlanOf(worker.id);
+          return last && !last.issue ? (last.threadId ?? undefined) : undefined;
+        },
+      );
+      if (given.call) this.checkInstructs(threadId, args.task);
+      if (!args.issue) args = { ...args, threadId };
     }
     const opts = { ...given, urgent: given.urgent ?? (await this.urgent(args.issue)) };
     // Checked and reserved with no await between: a second delegate can't slip in.
@@ -2617,6 +2541,7 @@ export class LeadService {
           ...(ok.phase === 'plan' ? { phase: 'plan' as const } : {}),
           ...(args.issue ? { issue: args.issue } : {}),
           ...(args.direct ? { direct: true } : {}),
+          ...(args.threadId && !args.issue ? { threadId: args.threadId } : {}),
           goalId: ok.goalId,
         },
         {
@@ -2773,7 +2698,7 @@ export class LeadService {
       }
       if (!args.direct && !this.planChosen(lead.id, args.issue, existing, room)) {
         throw new Error(
-          `Work starts only once the person has seen a plan and replied (${args.issue ? `to ${args.issue.id}'s latest plan, by any agent of the room` : "to that agent's latest plan"}): use plan first, report back, then hand out the work after they answer (say which decision their message replies to, with about_issue), to the Claude agent that planned it if it's free (any other needs the chosen plan in full). For a short, direct command from the person, pass direct: true.`,
+          `Work starts only once the person has seen a plan and replied (${args.issue ? `to ${args.issue.id}'s latest plan, by any agent of the room` : "to that agent's latest plan"}): use plan first, report back, then hand out the work after they answer (place their message in its thread first, with place_message), to the Claude agent that planned it if it's free (any other needs the chosen plan in full). For a short, direct command from the person, pass direct: true.`,
         );
       }
     }
@@ -2991,6 +2916,7 @@ export class LeadService {
       phase: a.phase ?? 'work',
       issue: a.issue,
       direct: a.direct,
+      ...(a.threadId ? { threadId: a.threadId } : {}),
     };
   }
 
@@ -3069,8 +2995,15 @@ export class LeadService {
     // Queued work leaves the queue as its delegation is written: a quit between can't leave both.
     const d = repos.db.transaction(() => {
       if (ctx.queued) repos.workQueue.remove(ctx.queued.id);
-      // The plan with no issue this work follows: from its hand-out on, it's this issue.
-      if (ctx.counted?.link && args.issue) repos.delegations.giveIssue(ctx.counted.link, args.issue);
+      // The plan with no issue this work follows: from its hand-out on, it's this issue, and so is its thread.
+      if (ctx.counted?.link && args.issue) {
+        const link = ctx.counted.link;
+        repos.delegations.giveIssue(link, args.issue);
+        const threads = this.threads;
+        const planThread = repos.delegations.list().find((x) => x.draft === link && x.threadId)?.threadId;
+        if (threads && planThread && !threads.get(planThread)?.issue)
+          threads.setIssue(planThread, args.issue);
+      }
       return repos.delegations.create({
         leadAgentId: lead.id,
         workerAgentId: worker.id,
@@ -3079,6 +3012,8 @@ export class LeadService {
         phase,
         planGroup: args.planGroup,
         issue: args.issue,
+        // An issue's thread follows from the issue; only work with none keeps one of its own.
+        ...(args.issue ? {} : args.threadId ? { threadId: args.threadId } : {}),
         // A plan round's hand-outs aren't counted here (countedAs): its draft is its group.
         draft: phase === 'plan' && !args.issue ? (ctx.counted?.draft ?? args.planGroup) : undefined,
       });
@@ -3141,10 +3076,17 @@ export class LeadService {
    * Asks a Claude and an Antigravity agent in the room to plan the task, each
    * on its own: free agents of its crew (crewAgent).
    */
-  async plan(args: { task: string; room: string; issue?: IssueRef }, given: CheckOpts = {}): Promise<string> {
+  async plan(
+    args: { task: string; room: string; issue?: IssueRef; threadId?: string },
+    given: CheckOpts = {},
+  ): Promise<string> {
     const room = this.findRoom(args.room);
     given.call?.about({ roomIds: [room.id] });
-    if (given.call) this.checkInstructs({ issue: args.issue ?? null, draft: null }, undefined, args.task);
+    if (this.threads) {
+      const threadId = this.handOutThread(args, given, room.id, () => undefined);
+      if (given.call) this.checkInstructs(threadId, args.task);
+      if (!args.issue) args = { ...args, threadId };
+    }
     const opts = { ...given, urgent: given.urgent ?? (await this.urgent(args.issue)) };
     const planGroup = randomUUID();
     // The round counts once in the room: as its issue, or as a draft (its group) with none.
@@ -3170,7 +3112,7 @@ export class LeadService {
         {
           tool: 'plan',
           task: args.task,
-          ...(args.issue ? { issue: args.issue } : {}),
+          ...(args.issue ? { issue: args.issue } : args.threadId ? { threadId: args.threadId } : {}),
           goalId: opts.goalId ?? (lead ? this.goalId(lead.id) : 'none'),
         },
         { room, who: 'planners', full: wait === 'full' },
@@ -3201,7 +3143,7 @@ export class LeadService {
   }
 
   private async askAll(
-    args: { task: string; issue?: IssueRef },
+    args: { task: string; issue?: IssueRef; threadId?: string },
     room: Room,
     planGroup: string,
     out: string[],
@@ -3241,7 +3183,15 @@ export class LeadService {
         try {
           out.push(
             await this.dispatch(
-              { task: args.task, room: room.id, engine, phase: 'plan', issue: args.issue, planGroup },
+              {
+                task: args.task,
+                room: room.id,
+                engine,
+                phase: 'plan',
+                issue: args.issue,
+                planGroup,
+                ...(args.threadId ? { threadId: args.threadId } : {}),
+              },
               { ...opts, planner },
             ),
           );
@@ -3549,24 +3499,20 @@ export class LeadService {
   /**
    * The plan is done (for a plan group, any of them: the issue's latest plan
    * may be the other planner's, which failed or paused), and the person has
-   * written to the majordomo since its
-   * reply about it (for a plan group, the comparison of all of them) ended, so
-   * they could have read it: a message typed while it was still writing
-   * doesn't count, except an answer from the plan's own card (answersAsLastAsked).
-   * Or they've written to one of its planners since, while its decision waited. The
-   * message must be about this plan: it answers or replies to the plan's
-   * decision (its card, about_issue, decided). Once that's closed (they
-   * dismissed it, say), one about its room will do, or about its issue, as
-   * the majordomo said this turn. What a message from before links were kept
-   * was about isn't known, so any counts. An ask_papa answer counts only if it
-   * closed the plan's decision: else it may be about something else (like which
-   * Harvest project).
+   * since answered it: in its thread (the issue's, or the one it was handed
+   * out in), they wrote after the reply that showed the plans ended (one typed
+   * while it was still writing can't have been about them, wherever it was
+   * written: Needs-you, the inbox, a planner's chat), or the majordomo settled
+   * the plan's ask with their words (place_message).
    */
   private planAnswered(leadId: string, planned: Delegation): boolean {
     const { repos } = this.deps;
     const group = planned.planGroup ? repos.delegations.group(planned.planGroup) : [planned];
     if (!group.some((g) => g.status === 'done')) return false;
     if (group.some((g) => g.reportedAt === null)) return false;
+    const thread = this.threadOfTask(planned);
+    const threads = this.threads;
+    if (!thread || !threads) return false;
     const reached = Math.max(...group.map((g) => g.reportedAt ?? Infinity));
     // In transcript order, not by time: a report can arrive in the same
     // millisecond the reply before it ends. It starts a reply of its own, or
@@ -3579,50 +3525,25 @@ export class LeadService {
     const replied = msgs.findIndex((m, i) => i > report && m.body.type === 'turn_end');
     if (report < 0 || replied < 0) return false;
     const shown = msgs[replied]!.createdAt;
-    // The plan's decision: asked about one of these plans as handed out, or about its issue in its room.
-    const roomId = repos.agents.get(planned.workerAgentId)?.roomId;
-    const aboutThis = (decisionId: string) => {
-      const d = repos.needsYou.get(decisionId);
-      if (d?.kind !== 'decision') return false;
-      if (d.handOut && group.some((g) => g.id === d.handOut)) return true;
-      return d.room?.id === roomId && !!d.issue && d.issue.id === planned.issue?.id;
-    };
-    const waiting = this.deps.decisions?.open().some((d) => aboutThis(d.id));
-    const latest = repos.messages.latest(leadId, 'fromPerson')?.id;
-    const said = !waiting && this.said.message.has(inFlightKey(planned));
-    const since = repos.links.since();
-    if (
-      repos.links
-        .forAgent(leadId)
-        .some((l) => l.role === 'settles' && l.at >= shown && !!l.decisionId && aboutThis(l.decisionId))
-    )
-      return true;
-    // Said to a planner instead, in its own chat.
-    const planners = new Set(group.map((g) => g.workerAgentId));
-    if (
-      [...planners].some((id) =>
-        repos.links
-          .forAgent(id)
-          .some((l) => l.role !== 'asks' && l.at >= shown && !!l.decisionId && aboutThis(l.decisionId)),
-      )
-    )
-      return true;
-    // Written after it was shown: one queued while it was still writing arrives later, but doesn't count.
-    return msgs.slice(replied + 1).some((m) => {
-      if (m.body.type !== 'user' || m.body.from) return false;
-      const links = repos.links.of(m.id);
-      if (
-        writtenAt(m) < shown &&
-        !links.some(
-          (l) => !!l.decisionId && aboutThis(l.decisionId) && this.answersAsLastAsked(m, l.decisionId),
+    const history = threads.history(thread.id);
+    const handOuts = new Set(group.map((g) => g.id));
+    const planAsks = new Set(
+      history.asks
+        .filter(
+          (a) =>
+            a.kind === 'question' && a.settle?.plan && !!a.settle.handOut && handOuts.has(a.settle.handOut),
         )
-      )
-        return false;
-      if (links.some((l) => (l.decisionId ? aboutThis(l.decisionId) : !waiting && l.roomId === roomId)))
-        return true;
-      if (links.some((l) => l.role === 'answers')) return false;
-      return m.createdAt < since || (said && m.id === latest);
-    });
+        .map((a) => a.id),
+    );
+    // An answer to another ask in the thread (from its card) is about that ask, not the plans.
+    return history.entries.some(
+      (e) =>
+        ((e.role === 'answers' || e.role === 'settles') && e.askIds.some((id) => planAsks.has(id))) ||
+        (e.role !== 'answers' &&
+          e.message.body.type === 'user' &&
+          !e.message.body.from &&
+          writtenAt(e.message) >= shown),
+    );
   }
 
   /** Whether the issue is Urgent in Linear (deps.priority); not when Linear can't say. */
@@ -3800,11 +3721,13 @@ export class LeadService {
   }
 
   /**
-   * A worker on a task you handed out waits on a tool prompt the majordomo
-   * may answer: tell it. Others wait for the person (see notYours).
+   * Every agent's prompt is an ask in Needs-you and its thread (the task's,
+   * else one of its own). A worker on a task you handed out waits on a tool
+   * prompt the majordomo may answer: tell it. Others wait for the person (see notYours).
    */
   private promptOpened(p: OpenPermission): void {
-    if (p.questions) return this.questionAsked(p, p.questions);
+    const ask = this.promptRaised(p);
+    if (p.questions) return this.questionAsked(p, p.questions, ask);
     const { agents } = this.deps;
     if (this.notYours(p)) return;
     const d = this.runningDelegation(p.agentId);
@@ -3821,11 +3744,36 @@ export class LeadService {
     this.tellLead({ id: p.agentId, name: p.agentName }, text, lead.id);
   }
 
+  /** The prompt's ask; none without threads (tests), or if it couldn't be raised (its agent went). */
+  private promptRaised(p: OpenPermission): Ask | undefined {
+    const threads = this.threads;
+    const agent = this.deps.agents.get(p.agentId);
+    if (!threads || !agent) return undefined;
+    try {
+      // Asked again (its turn ended, and it asks the same in a new one): the late ask is this one now, not a second card.
+      const again = p.questions && JSON.stringify(p.questions.map((q) => q.question));
+      if (again)
+        for (const a of threads.openAsks({ agentId: p.agentId }))
+          if (
+            a.kind === 'permission' &&
+            a.late &&
+            a.questions &&
+            JSON.stringify(a.questions.map((q) => q.question)) === again
+          )
+            threads.withdraw(a.id);
+      const label = p.questions?.[0]?.question ?? p.title ?? p.tool;
+      return threads.raise(p.agentId, this.agentThread(agent, label).id, this.promptAsk(p));
+    } catch (err) {
+      console.warn(`[lead] ${p.agentName}'s prompt couldn't be raised:`, err);
+      return undefined;
+    }
+  }
+
   /**
    * A worker on a task asks the person questions: the majordomo hears them as
    * they're asked, so it can pass on an answer the person already gave it.
    */
-  private questionAsked(p: OpenPermission, questions: Question[]): void {
+  private questionAsked(p: OpenPermission, questions: Question[], ask: Ask | undefined): void {
     const d = this.runningDelegation(p.agentId);
     const lead = d && this.deps.agents.get(d.leadAgentId);
     if (!d || !lead) return;
@@ -3835,10 +3783,13 @@ export class LeadService {
         .join(', ');
       return `${i + 1}. ${q.question}${options ? `\n   Options${q.multiSelect ? ' (any that apply)' : ''}: ${options}` : ''}`;
     });
+    const thread = ask && this.threads?.get(ask.threadId);
     const text = [
-      `${p.agentName} asks the person ${questions.length > 1 ? 'these questions' : 'a question'} in delegation ${d.id} (request id ${p.requestId}):`,
+      `${p.agentName} asks the person ${questions.length > 1 ? 'these questions' : 'a question'} in delegation ${d.id}${ask ? ` (ask ${ask.id}${thread ? `, in the thread "${thread.title}"` : ''})` : ` (request id ${p.requestId})`}:`,
       ...asked,
-      "If the person already answered it in what they told you (in the message that led to the task or since), pass their answer on with pass_on_answer, quoting their words. Otherwise tell them it's waiting on their answer (they can answer in the app); don't answer it yourself.",
+      ask
+        ? `If the person already answered it in what they told you (in the message that led to the task or since), pass their answer on with answer_agent (ask ${ask.id}), quoting their words. Otherwise tell them it's waiting on their answer, with tell_papa in its thread (forAsk ${ask.id}); don't answer it yourself.`
+        : "Tell the person it's waiting on their answer (they can answer in the app); don't answer it yourself.",
     ].join('\n');
     this.tellLead({ id: p.agentId, name: p.agentName }, text, lead.id);
   }
@@ -4353,12 +4304,11 @@ export class LeadService {
         reply ? reported(reply, TASK_REPORT_MAX) : '(It said nothing after that report.)',
         ...(worker.branch ? [`Branch: ${worker.branch}`] : []),
         ...theirs,
-        ...(asks ? [asks.text] : []),
+        ...(asks ? [asks] : []),
       ].join('\n\n'),
       from: worker.name,
       workerIds: [worker.id],
       delegationIds: [d.id],
-      asks,
       failed: `${worker.name} finished ${what}, but the majordomo couldn't be told`,
     });
   }
@@ -4478,11 +4428,10 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
     this.caughtUp(worker.id);
     this.pass({
       kind: 'more',
-      text: [text, ...theirs, ...(asks ? [asks.text] : [])].join('\n\n'),
+      text: [text, ...theirs, ...(asks ? [asks] : [])].join('\n\n'),
       from: worker.name,
       workerIds: [worker.id],
       delegationIds: d ? [d.id] : [],
-      asks,
     });
   }
 
@@ -4494,7 +4443,7 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
    * so a reply of the majordomo's that only takes note of it raises no card.
    */
   private exchanged(worker: Agent, result: TurnResult): void {
-    const { agents, repos } = this.deps;
+    const { agents } = this.deps;
     const on = this.latestInFlight(worker.id);
     if (!on) return;
     const theirs = this.personsWords(worker.id);
@@ -4505,17 +4454,23 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
         : result === 'interrupted'
           ? `${worker.name} was stopped before it finished answering${reply ? `, having said:\n\n${reported(reply, TASK_REPORT_MAX)}` : '.'}`
           : `${worker.name} ${result === 'limited' ? 'hit the usage limit' : 'hit an error'}: ${agents.turnError(worker.id) ?? 'The turn ended with an error.'}`;
-    const questions = new Map(
-      this.decisionsOn(worker.id).flatMap((id) => {
-        const i = repos.needsYou.get(id);
-        return i?.kind === 'decision' ? [[id, i.question] as const] : [];
-      }),
-    );
-    // What it asked that the majordomo hasn't asked them yet, and they may have answered here.
-    for (const { asks, workerIds } of repos.leadNews.list())
-      if (asks && workerIds[0] === worker.id && !repos.needsYou.get(asks.id)?.resolvedAt)
-        questions.set(asks.id, asks.decision.question);
-    const open = [...questions].map(([id, question]) => `decision ${id} ("${clip(question, 120)}")`);
+    // What their words to it may settle: what it asks, and the majordomo's own questions in its task's thread.
+    const threads = this.threads;
+    const thread = this.threadOfTask(on);
+    const lead = agents.lead();
+    const asks = threads
+      ? [
+          ...threads.openAsks({ agentId: worker.id }),
+          ...(thread && lead ? threads.openAsks({ agentId: lead.id, threadId: thread.id }) : []),
+        ].flatMap((a) =>
+          a.kind === 'question'
+            ? [{ id: a.id, question: a.question }]
+            : a.kind === 'permission' && a.questions
+              ? [{ id: a.id, question: a.questions.map((q) => q.question).join(' / ') }]
+              : [],
+        )
+      : [];
+    const open = asks.map((a) => `ask ${a.id} ("${clip(a.question, 120)}")`);
     const name = on.issue ? `${on.issue.id} "${on.issue.title}"` : 'its plan';
     const text = [
       theirs
@@ -4525,8 +4480,8 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
       replied,
       `They have this in ${worker.name}'s chat and Needs-you, so don't tell them again. ${
         open.length
-          ? `If their words to it settle ${open.join(' or ')}, close it with decided, quoting them; if this changes what it asks, ask it again (tell_papa, its id as updates).`
-          : 'None of your open decisions is on it.'
+          ? `If their words to it settle ${open.join(' or ')}, close it with place_message (settles), quoting them; if this changes one of your questions, ask it again (tell_papa, its id as updates).`
+          : 'Nothing it or you asked is open.'
       } If that leaves nothing for you to do, end your reply in a few words.`,
     ].join('\n\n');
     this.caughtUp(worker.id);
@@ -4544,19 +4499,11 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
    * messages, and their answers to what it asked mid-turn.
    */
   private personsWords(workerId: string): string | undefined {
-    const { links, messages, needsYou } = this.deps.repos;
+    const { messages } = this.deps.repos;
     const passed = this.deps.repos.agents.passedOn(workerId);
-    const wrote = messages.fromPersonAfter(workerId, messages.seq(passed.wrote)).map(({ id, text }) => {
-      // What it had asked mid-turn and this cleared, from the card or by writing in its chat.
-      const asked = links.cleared(id).flatMap((card) => {
-        const item = needsYou.get(card);
-        return (item?.kind === 'permission' && item.questions) || [];
-      });
-      const how = asked.length
-        ? `After it asked ${asked.map((q) => `"${q.question}"`).join(', ')}, they wrote`
-        : 'They wrote';
-      return `${how}:\n\n${reported(text, TASK_REPORT_MAX)}`;
-    });
+    const wrote = messages
+      .fromPersonAfter(workerId, messages.seq(passed.wrote))
+      .map(({ text }) => `They wrote:\n\n${reported(text, TASK_REPORT_MAX)}`);
     const all = [...passed.answered, ...wrote];
     return all.length ? all.join('\n\n') : undefined;
   }
@@ -4608,46 +4555,38 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
 
   /**
    * What an agent's reply on a task leaves to the person (its "Needs an answer"
-   * line), as a decision of the majordomo's: `text` tells it so, and the
-   * decision is raised once that reaches it (sendNews), so it's asked when its
-   * reply ends even if that doesn't. Asked again, not twice, if the person has
-   * answered it before (or it's the same question still open), so it joins that
-   * exchange. Not for plans, which have a decision of their own.
+   * line), raised as the agent's ask, in its task's thread, and what tells the
+   * majordomo so. Asked again with the same words, it's the same ask (raise).
+   * Not for plans, which the app asks the person to choose from (planAsk).
    */
-  private asksOf(
-    d: Delegation & { goalId: string },
-    reply: string | null | undefined,
-  ): { text: string; id: string; decision: Decision } | undefined {
-    const { agents, decisions, repos, rooms } = this.deps;
+  private asksOf(d: Delegation & { goalId: string }, reply: string | null | undefined): string | undefined {
+    const { agents, repos, rooms } = this.deps;
+    const threads = this.threads;
     const question = d.phase === 'plan' || !reply ? undefined : needsAnswer(reply);
-    if (!question || !decisions) return undefined;
-    const roomId = agents.get(d.workerAgentId)?.roomId;
-    const room = roomId ? rooms.get(roomId) : undefined;
-    const f =
-      d.issue &&
-      repos.delegations.issuesInFlight(roomId ?? undefined).find((x) => x.issue?.id === d.issue?.id);
-    const about: Decision = {
-      room: room ? tagOf(room) : null,
-      question,
-      // An issue no longer in flight would close it at once.
-      ...(d.issue && f ? { issue: d.issue, handOut: f.delegationId } : {}),
-    };
-    const key = this.keyOf(about);
-    const replied = repos.links.answeredAt();
-    const from = repos.links.repliesTo(d.goalId);
-    const same = decisions.open().filter((i) => {
-      if (i.plan || i.queuedId || i.room?.id !== about.room?.id || this.keyOf(i) !== key) return false;
-      return i.question === question || (replied.has(i.id) && (key !== undefined || from.includes(i.id)));
-    });
-    // Several could be the one: a card too many is better than one that loses its question.
-    const id =
-      (same.find((i) => i.question === question) ?? (same.length === 1 ? same[0] : undefined))?.id ??
-      randomUUID();
-    return {
-      text: `It needs an answer from the person: "${question}". The app asks them, as decision ${id}, so give that no decision of its own: tell them about this with tell_papa giving its id as updates. If they answered it already in what they told you, send the agent their answer instead, and it isn't asked.`,
-      id,
-      decision: about,
-    };
+    const worker = agents.get(d.workerAgentId);
+    if (!question || !threads || !worker) return undefined;
+    const room = worker.roomId ? rooms.get(worker.roomId) : undefined;
+    const f = d.issue && repos.delegations.issuesInFlight(room?.id).find((x) => x.issue?.id === d.issue?.id);
+    let ask: Ask;
+    try {
+      ask = threads.raise(worker.id, (this.threadOfTask(d) ?? this.agentThread(worker, question)).id, {
+        kind: 'question',
+        question,
+        // Closes by itself once its issue is no longer in flight (settleMoot); an issue that isn't already would close it at once.
+        ...(room
+          ? {
+              settle: {
+                room: tagOf(room),
+                ...(d.issue && f ? { issue: d.issue, handOut: f.delegationId } : {}),
+              },
+            }
+          : {}),
+      });
+    } catch (err) {
+      console.warn(`[lead] ${worker.name}'s question couldn't be raised:`, err);
+      return undefined;
+    }
+    return `It needs an answer from the person: "${question}". It's ask ${ask.id}, in Needs-you and its thread already. If they answered it already in what they told you, pass that on with answer_agent (ask ${ask.id}), quoting them; else put it to them with tell_papa in its thread (forAsk ${ask.id}).`;
   }
 
   /**
@@ -4736,11 +4675,10 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
           const theirs = who ? this.meanwhile(who) : [];
           return [`## ${name} (delegation ${g.id})`, reported(body, PLAN_REPORT_MAX), ...theirs].join('\n\n');
         }),
-        `Compare them for the person now${this.tellIn(d.workerAgentId)}, as your instructions say, then wait for their decision.`,
+        `Compare them for the person now${TELL_IN}, as your instructions say, putting the app's ask to choose one to them (forAsk: list_threads shows it), then wait for their answer.`,
       ];
     } else {
       ended = [d];
-      const tellIn = this.tellIn(d.workerAgentId);
       if (!opts.quiet) {
         parts = [
           `${from} ${what(d.status)} the ${NOUN[d.phase]} (delegation ${d.id}).`,
@@ -4753,9 +4691,9 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
           ...(worker?.branch ? [`Branch: ${worker.branch}`] : []),
           ...this.meanwhile({ id: d.workerAgentId, name: from }),
           d.phase === 'plan' && d.status === 'done'
-            ? `Show it to the person${tellIn}, then wait for their decision.`
-            : `Tell the person about it${tellIn}, giving it a decision if it leaves one to them.`,
-          ...(asks ? [asks.text] : []),
+            ? `Show it to the person${TELL_IN}, putting the app's ask to go ahead with it to them (forAsk: list_threads shows it), then wait for their answer.`
+            : `Tell the person about it${TELL_IN}, with asks for what it leaves to them.`,
+          ...(asks ? [asks] : []),
         ];
       }
     }
@@ -4773,7 +4711,6 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
       from: sender,
       workerIds: [...new Set(ended.map((e) => e.workerAgentId))],
       delegationIds: ids,
-      asks,
       failed: d.planGroup
         ? `The plans from ${sender} are in, but the majordomo couldn't be told`
         : `${from} ${what(d.status)} its ${NOUN[d.phase]}, but the majordomo couldn't be told`,
@@ -4784,22 +4721,14 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
    * Tells the majordomo, once the agent is caught up with (caughtUp): kept until
    * the turn in which it read it ends (toldAll), so it's told even if this fails.
    */
-  private pass({
-    asks,
-    ...news
-  }: Omit<LeadNews, 'asks'> & { asks?: ReturnType<LeadService['asksOf']> }): void {
-    const { agents, leadNews } = this.deps.repos;
-    const wrote = news.workerIds[0] ? agents.passedOn(news.workerIds[0]).wrote : null;
-    leadNews.add({
-      ...news,
-      ...(asks ? { asks: { id: asks.id, decision: asks.decision, wrote } } : {}),
-    });
+  private pass(news: Omit<LeadNews, 'asks'>): void {
+    this.deps.repos.leadNews.add(news);
     // After any that couldn't reach it before, so it hears things in the order they happened.
     this.resendNews();
   }
 
   private sendNews(news: StoredNews): void {
-    const { agents, repos, time, decisions } = this.deps;
+    const { agents, repos, time } = this.deps;
     const lead = agents.lead();
     if (!lead) return;
     const isReport = news.kind === 'report';
@@ -4816,12 +4745,11 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
         // issues next, and the majordomo's reply to it is about them.
         onDeliver: (m) => {
           telling.read = true;
+          telling.messageId = m.id;
           if (isReport || news.kind === 'finished')
             for (const d of about) if (d.issue) time?.waitsOnPerson(d.issue);
           // Reports queue, so the reply this starts is the one that shows the plans.
-          const plan = isReport ? this.planDecision(about) : undefined;
-          if (plan) decisions?.coming(lead.id, plan, { raisedBy: m.id });
-          if (news.asks) this.raise(lead.id, news, m);
+          if (isReport) this.planAsk(about);
         },
       })
       .then(() => {
@@ -4846,48 +4774,33 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
   }
 
   /**
-   * What the agent's reply asks is the majordomo's to ask once its reply ends.
-   * Not if the majordomo gave the agent something to go on with in this reply,
-   * from what the person said before. What they write to the agent themselves
-   * meanwhile may answer it or not, so it's asked, as one they've replied to.
+   * The turn in which the majordomo read its news is over: it needn't be told
+   * that again. Each report goes in its task's thread: folded under what the
+   * majordomo told the person there this turn, else on its own.
    */
-  private raise(leadId: string, news: StoredNews, m: ChatMessage): void {
-    const { decisions, repos } = this.deps;
-    const [workerId] = news.workerIds;
-    if (!workerId || !news.asks) return;
-    const latest = () => repos.delegations.list({ workerAgentId: workerId })[0]?.id;
-    const before = latest();
-    decisions?.coming(leadId, news.asks.decision, {
-      raisedBy: m.id,
-      updates: news.asks.id,
-      moot: () => latest() !== before,
-      replies: () => this.repliesTo(news).map((r) => r.id),
-    });
-  }
-
-  /** What the person wrote to the agent since it asked what the news leaves to them. */
-  private repliesTo({ asks, workerIds: [workerId], createdAt }: StoredNews): ChatMessage[] {
-    const { messages } = this.deps.repos;
-    if (!asks || !workerId) return [];
-    return messages
-      .fromPersonAfter(workerId, messages.seq(asks.wrote))
-      .flatMap(({ id }) => messages.get(id) ?? [])
-      .filter((m) => writtenAt(m) >= createdAt);
-  }
-
-  /** repliesTo, for a decision the majordomo hasn't asked yet. */
-  private wroteSince(decisionId: string): ChatMessage[] {
-    return this.deps.repos.leadNews
-      .list()
-      .flatMap((n) => (n.asks?.id === decisionId ? this.repliesTo(n) : []));
-  }
-
-  /** The turn in which the majordomo read its news is over: it needn't be told that again. */
   private toldAll(): void {
+    const { repos } = this.deps;
+    const threads = this.threads;
     for (const t of this.telling) {
       if (!t.read) continue;
       this.telling.delete(t);
-      this.deps.repos.leadNews.remove(t.newsId);
+      repos.leadNews.remove(t.newsId);
+      if (!threads || !t.messageId) continue;
+      const placed = new Set(
+        t.ids.flatMap((id) => {
+          const d = repos.delegations.get(id);
+          return (d && this.threadOfTask(d)?.id) ?? [];
+        }),
+      );
+      try {
+        for (const threadId of placed) {
+          const under = this.said.toldIn.get(threadId);
+          if (under) threads.fold([t.messageId], under);
+          else threads.place(t.messageId, [{ threadId }]);
+        }
+      } catch (err) {
+        console.warn("[lead] A report couldn't be placed in its thread:", err);
+      }
     }
   }
 
@@ -4911,23 +4824,32 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
 
   /**
    * The person's choice a plan report leaves them (a group's, or one plan's,
-   * asked again, say): none if no plan came in.
+   * asked again, say), as the app's ask in the plan's thread: none if no plan came in.
    */
-  private planDecision(ended: Delegation[]): Decision | undefined {
+  private planAsk(ended: Delegation[]): void {
+    const threads = this.threads;
     const d = ended.find((e) => e.phase === 'plan' && e.status === 'done');
     const roomId = d && this.deps.agents.get(d.workerAgentId)?.roomId;
     const room = roomId ? this.deps.rooms.get(roomId) : undefined;
-    if (!d || !room) return undefined;
+    const thread = d && this.threadOfTask(d);
+    if (!d || !room || !threads || !thread) return;
     const f = this.deps.repos.delegations
       .issuesInFlight()
       .find((x) => x.roomId === room.id && inFlightKey(x) === inFlightKey(d));
-    return {
-      plan: true,
-      room: tagOf(room),
-      question: `Choose a plan for ${d.issue ? `${d.issue.id} "${clip(d.issue.title, 120)}"` : `"${clip(d.task, 120)}"`}`,
-      ...(d.issue ? { issue: d.issue } : {}),
-      ...(f ? { handOut: f.delegationId } : {}),
-    };
+    try {
+      threads.raise(APP_SENDER, thread.id, {
+        kind: 'question',
+        question: `Choose a plan for ${d.issue ? `${d.issue.id} "${clip(d.issue.title, 120)}"` : `"${clip(d.task, 120)}"`}`,
+        settle: {
+          room: tagOf(room),
+          plan: true,
+          ...(d.issue ? { issue: d.issue } : {}),
+          ...(f ? { handOut: f.delegationId } : {}),
+        },
+      });
+    } catch (err) {
+      console.warn("[lead] A plan's ask couldn't be raised:", err);
+    }
   }
 
   /**
@@ -4968,13 +4890,6 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
 
   private workers(): Agent[] {
     return this.deps.agents.list().filter((a) => a.role !== 'lead');
-  }
-
-  /** " with tell_papa for <room>", for the agent's room, for a report to say where to tell it. */
-  private tellIn(agentId: string): string {
-    const worker = this.deps.agents.get(agentId);
-    const room = worker && this.deps.agents.roomOf(worker);
-    return room ? ` with tell_papa for ${room.name}` : '';
   }
 
   private roomName(agent: Agent): string {
@@ -5020,9 +4935,21 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
         self: agent.name,
         sender: (b) => senderLabel(b.from, b.fromAgentIds, all, rooms, b.fromRoomIds),
         roomName: (id) => rooms.find((r) => r.id === id)?.name,
-        question: (m) => answeredQuestion(this.deps.repos, m.id),
+        question: (m) => this.answeredAsk(m.id),
       },
     };
+  }
+
+  /** What the question the person's message answers asked (from Needs-you or its thread), if it answers one. */
+  private answeredAsk(messageId: string): string | undefined {
+    const threads = this.threads;
+    const where = threads?.messageThreads([messageId])[0];
+    if (!threads || where?.role !== 'answers') return undefined;
+    for (const threadId of where.threadIds) {
+      const ask = threads.history(threadId).asks.find((a) => where.askIds.includes(a.id));
+      if (ask?.kind === 'question') return ask.question;
+    }
+    return undefined;
   }
 
   /** read_chat: reads, and never writes to, the chats it's given. */
