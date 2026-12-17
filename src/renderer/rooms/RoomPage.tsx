@@ -1,5 +1,6 @@
-// A room's page (ME-101): what waits on the person there, its issues in flight
-// and queued, and its Linear issues up next. Linear is read by the app itself
+// A room's page (ME-101): its threads (ME-224), those waiting on the person
+// first as Needs-you shows them, its issues in flight and queued, and its
+// Linear issues up next. Linear is read by the app itself
 // (signed in once); without it, the page shows in flight and queued only.
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -11,13 +12,16 @@ import {
   type PrLink,
   type RoomIssues,
 } from '../../shared/linear';
-import { inFlightKey, waitsIn, type InFlightIssue, type QueuedWork, type Room } from '../../shared/models';
+import { inFlightKey, type InFlightIssue, type QueuedWork, type Room } from '../../shared/models';
+import { papaAsks, roomThreads, waitsOnPapa, type ThreadSummary } from '../../shared/threads';
+import { summaryLine } from '../chat/report';
 import { estate } from '../estate';
-import { NeedsYouCard } from '../needs-you/NeedsYouView';
+import { NeedsYouRows, ThreadTitle } from '../needs-you/NeedsYouView';
 import { useAgents } from '../store/agents';
 import { attempt, useAppState } from '../store/app';
-import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
+import { useThreads } from '../store/threads';
+import { useView } from '../store/view';
 import { LatestFromMajordomo } from './RoomMessage';
 import { useLinearNames } from '../store/linear-names';
 
@@ -287,6 +291,29 @@ function QueuedRow({
   );
 }
 
+/** A thread of the room's that waits on nobody: its title and latest word, to open it. */
+function ThreadLine({ summary }: { summary: ThreadSummary }) {
+  const showThread = useView((s) => s.showThread);
+  const waitsOnMajordomo = summary.asks.length > 0;
+  return (
+    <li className="rp-row">
+      <div className="rp-main">
+        <ThreadTitle summary={summary} />
+        {summary.latest && <span className="rp-meta">{summaryLine(summary.latest.text, 160)}</span>}
+        <span className="rp-meta">
+          {waitsOnMajordomo ? 'An agent waits on the majordomo · ' : ''}
+          {new Date(summary.lastAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}
+        </span>
+      </div>
+      <div className="rp-actions">
+        <button className="btn small" onClick={() => showThread(summary.thread.id)}>
+          Open thread
+        </button>
+      </div>
+    </li>
+  );
+}
+
 function UpNextRow({ room, issue }: { room: Room; issue: LinearIssue }) {
   const [busy, run] = useBusy();
   const [asked, setAsked] = useState(false);
@@ -346,21 +373,19 @@ export function RoomPage({ roomId }: { roomId: string }) {
   const room = useRooms((s) => s.rooms.find((r) => r.id === roomId));
   const load = useRooms((s) => s.load[roomId]);
   const linearState = useAppState((s) => s.linear?.state);
-  const agentIds = useAgents(useShallow((s) => s.agents.filter((a) => a.roomId === roomId).map((a) => a.id)));
-  const waiting = useNeedsYou(
-    useShallow((s) =>
-      s.items.filter(
-        (i) =>
-          agentIds.includes(i.agentId) ||
-          (i.kind === 'crew' && i.room.id === roomId) ||
-          waitsIn(i).includes(roomId),
-      ),
-    ),
+  // Needs-you's rows, filed under the room their thread is about (ME-182).
+  const waiting = useThreads(
+    useShallow((s) => s.waiting.filter((r) => r.kind === 'thread' && r.summary.thread.roomId === roomId)),
   );
-  // The latest message is a decision's or question's here: its card below shows it already.
+  const allThreads = useThreads((s) => s.threads);
+  const others = useMemo(
+    () => roomThreads(roomId, allThreads).filter((t) => !waitsOnPapa(t)),
+    [roomId, allThreads],
+  );
+  // The latest message asks something here: its row below shows it already.
   const latestId = useRooms((s) => s.messages?.[roomId]?.messageId);
   const latestWaits = waiting.some(
-    (i) => (i.kind === 'decision' || i.kind === 'question') && i.messageId === latestId,
+    (r) => r.kind === 'thread' && papaAsks(r.summary).some((a) => a.messageId === latestId),
   );
   // What was fetched, and for which source and sign-in: a change shows Loading until the next comes.
   const [fetched, setFetched] = useState<{ key: string; issues: RoomIssues } | null>(null);
@@ -440,8 +465,19 @@ export function RoomPage({ roomId }: { roomId: string }) {
           <>
             <h3>Waiting on you</h3>
             <ul className="ny-list rp-waiting">
-              {waiting.map((i) => (
-                <NeedsYouCard key={i.id} item={i} />
+              <NeedsYouRows rows={waiting} hideRoom />
+            </ul>
+          </>
+        )}
+
+        {others.length > 0 && (
+          <>
+            <h3>
+              Threads <span className="rp-count">{others.length}</span>
+            </h3>
+            <ul className="rp-list">
+              {others.map((t) => (
+                <ThreadLine key={t.thread.id} summary={t} />
               ))}
             </ul>
           </>

@@ -1,27 +1,39 @@
-// The Needs-you panel: everything waiting on the person, in a box per room, oldest first.
-// Permission prompts here work the same as in chat.
+// Needs-you (ME-224): a view of the threads, never a store of its own. One row
+// per thread waiting on the person, listing its asks that wait on them, and the
+// majordomo's error. Answering a row's ask closes it everywhere (asks.answer),
+// as the same ask in the thread or the chat would.
 
 import { useState } from 'react';
-import { agentWorktrees, type Agent, type NeedsYouItem } from '../../shared/models';
+import { agentWorktrees, type NeedsYouItem } from '../../shared/models';
+import {
+  papaAsks,
+  type Ask,
+  type MajordomoError,
+  type NeedsYouRow,
+  type ThreadSummary,
+} from '../../shared/threads';
+import { describePermission } from '../chat/permission-format';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
 import { QuestionForm } from '../chat/QuestionForm';
+import { Foldable } from './Foldable';
 import { archiveAgent } from '../chat/agent-actions';
 import { estate } from '../estate';
 import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
-import { useNeedsYou } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
-import { useView } from '../store/view';
 import { saveSetting, useSettings } from '../store/settings';
+import { useThreads } from '../store/threads';
+import { useView } from '../store/view';
 import { showInChat } from '../rooms/RoomMessage';
 import { NamePill } from '../rooms/AgentPill';
-import { DecisionThread } from './DecisionThread';
-import { Foldable } from './Foldable';
 import { ReplyBox } from './ReplyBox';
-import { groupByRoom, groupRoom } from './grouping';
 import { crewAgents } from './crew';
+import '../styles-needsyou.css';
 
-/** The majordomo's question (ask_papa): its options are plain labels. */
+/**
+ * The majordomo's question from the old card list (ask_papa), for the
+ * majordomo's chat until the threads are wired in.
+ */
 export function QuestionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'question' }> }) {
   return (
     <QuestionForm
@@ -50,35 +62,101 @@ function DoNotDisturbSwitch() {
   );
 }
 
-const KIND_LABEL: Record<NeedsYouItem['kind'], string> = {
-  permission: 'Wants permission',
-  question: 'Has a question',
-  error: 'Hit an error',
-  done: 'Finished',
-  decision: 'Waits on your decision',
-  crew: 'Agents to spare',
-};
+const LATE_NOTE = 'Its turn has ended since, so your answer goes to it as a message.';
 
-/** A room has agents beyond its crew: archive them, or keep them. */
-function CrewCard({ item }: { item: Extract<NeedsYouItem, { kind: 'crew' }> }) {
+const answer = (id: string, a: string | string[]) =>
+  attempt(() => estate.invoke('asks.answer', { id, answer: a }));
+const dismiss = (id: string) => attempt(() => estate.invoke('asks.dismiss', { id }));
+
+/** A question in words: options to pick (or type over), or a box to answer in. */
+function QuestionAsk({ ask, to }: { ask: Ask & { kind: 'question' }; to: string }) {
+  if (!ask.options?.length)
+    return (
+      <>
+        {/* Folded when tall, so one long question doesn't push the rest of the list away. */}
+        <div className="ny-question">
+          <Foldable text={ask.question} />
+        </div>
+        <ReplyBox ask={ask} to={to} label={`Your answer: ${ask.question}`} />
+      </>
+    );
+  return (
+    <>
+      <QuestionForm
+        questions={[{ question: ask.question, options: ask.options.map((label) => ({ label })) }]}
+        onAnswer={async ([a]) => void (await answer(ask.id, a!))}
+      />
+      {ask.unsent && (
+        <p className="muted">
+          Your last answer wasn&apos;t sent ({ask.unsent.reason}). It was: “{ask.unsent.text}”
+        </p>
+      )}
+    </>
+  );
+}
+
+/**
+ * An agent's prompt. Its questions are answered through asks.answer (late or
+ * not); a tool or plan to allow, while live, through the chat's own prompt
+ * (its ask closes as it's answered); once late, in words.
+ */
+function PermissionAsk({ ask, to }: { ask: Ask & { kind: 'permission' }; to: string }) {
+  if (ask.questions)
+    return (
+      <QuestionForm
+        questions={ask.questions}
+        onAnswer={async (answers) => void (await answer(ask.id, answers))}
+        onSkip={async () =>
+          void (await attempt(() =>
+            ask.late
+              ? estate.invoke('asks.dismiss', { id: ask.id })
+              : estate.invoke('permissions.respond', {
+                  requestId: ask.requestId,
+                  decision: { behavior: 'deny', message: 'The person skipped the question.' },
+                }),
+          ))
+        }
+        note={ask.late && LATE_NOTE}
+      />
+    );
+  if (!ask.late) return <PermissionPrompt p={ask} />;
+  return (
+    <>
+      <p className="ny-question">
+        It asked: <strong>{describePermission(ask.tool, ask.input, null).summary}</strong>{' '}
+        <span className="muted">({ask.tool})</span>
+      </p>
+      <ReplyBox ask={ask} to={to} label={`Your answer to ${to}`} note={LATE_NOTE} />
+      <div className="ny-actions">
+        <button className="link" data-intent="danger" onClick={() => void dismiss(ask.id)}>
+          Dismiss
+        </button>
+      </div>
+    </>
+  );
+}
+
+/** A room has agents beyond its crew: archive them, or keep them (ME-156: says which room). */
+function CrewAsk({ ask, roomName }: { ask: Ask & { kind: 'crew' }; roomName: string | null }) {
   const all = useAgents((s) => s.agents);
-  const agents = crewAgents(item, all);
+  const agents = crewAgents(ask, all);
   const [busy, setBusy] = useState(false);
   const one = agents.length === 1;
   // One by one: an agent with uncommitted changes still asks on its own. Main
-  // closes the card once none of them is left to offer.
+  // closes the ask once none of them is left to offer.
   const archiveAll = async () => {
     setBusy(true);
     for (const a of agents) await archiveAgent(a, { confirmed: true });
     setBusy(false);
   };
   if (agents.length === 0) {
-    return <p className="ny-body">None of them is free to archive now: they're archived or working.</p>;
+    return <p>None of them is free to archive now: they&apos;re archived or working.</p>;
   }
   return (
-    <div className="ny-body">
+    <>
       <p>
-        {item.room.name} has more agents than its crew needs. Archive {agents.map((a) => a.name).join(', ')}?{' '}
+        {roomName ?? 'This room'} has more agents than its crew needs. Archive{' '}
+        {agents.map((a) => a.name).join(', ')}?{' '}
         {/* No worktree, nothing to say goes: a workspace agent before any repo was attached, say. */}
         {!agents.some((a) => agentWorktrees(a).length)
           ? one
@@ -94,122 +172,102 @@ function CrewCard({ item }: { item: Extract<NeedsYouItem, { kind: 'crew' }> }) {
         <button className="btn small" data-intent="danger" disabled={busy} onClick={() => void archiveAll()}>
           Archive {one ? 'it' : 'them'}
         </button>
-        <button
-          className="btn small"
-          disabled={busy}
-          onClick={() => void attempt(() => estate.invoke('needsYou.dismiss', { id: item.id }))}
-        >
+        <button className="btn small" disabled={busy} onClick={() => void dismiss(ask.id)}>
           Keep {one ? 'it' : 'them'}
         </button>
       </div>
-    </div>
+    </>
   );
 }
 
-const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-/** What was said about the decision, and a box to answer the majordomo. */
-function DecisionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'decision' }> }) {
-  return (
-    <div className="ny-body">
-      <p className="ny-question">{item.question}</p>
-      {item.thread?.length ? <DecisionThread messages={item.thread} /> : null}
-      <ReplyBox
-        item={item}
-        to="the majordomo"
-        label={`Your answer: ${item.question}`}
-        note={
-          item.answeredAt
-            ? 'You answered this, but it’s still open and nobody is working on it.'
-            : 'Or reply in the majordomo’s chat.'
-        }
-      />
-    </div>
-  );
-}
-
-/** What an agent said as it finished (with what that asks first), or its error, and a box to reply to it. */
-function ReportCard({
-  item,
-  agent,
-}: {
-  item: Extract<NeedsYouItem, { kind: 'done' | 'error' }>;
-  /** None once it's archived: then there's nobody to reply to. */
-  agent: Agent | undefined;
-}) {
-  const to = agent?.role === 'lead' ? 'the majordomo' : agent?.name;
-  return (
-    <div className="ny-body">
-      {item.kind === 'error' ? (
-        // Error messages come from the app and engines, not Markdown: shown as written.
-        <p className="ny-error-text msg-error">{item.message}</p>
-      ) : (
-        <>
-          {item.asks && <p className="ny-question">{item.asks}</p>}
-          <Foldable text={item.summary ?? 'Finished.'} />
-        </>
-      )}
-      {to && (
-        <ReplyBox item={item} to={to} label={`Your reply to ${to}`} note={`Or reply in ${to}’s chat.`} />
-      )}
-    </div>
-  );
-}
-
-/** The room an item is about: a decision names its own (the majordomo has none); else its agent's. */
-const itemRoomId = (item: NeedsYouItem, agent: Agent | undefined): string | null | undefined =>
-  item.kind === 'decision' ? item.room?.id : agent?.roomId;
-
-/** One item, as the Needs-you panel and a room's page show it. */
-export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
-  const agent = useAgents((s) => s.agents.find((a) => a.id === item.agentId));
-  // As the room is now, if it's still there.
-  const roomId = itemRoomId(item, agent);
-  const room = useRooms((s) => s.rooms.find((r) => r.id === roomId));
-  const select = useAgents((s) => s.select);
-  const name = agent?.name ?? 'An agent';
-  return (
-    <li className={`ny-item ny-${item.kind}`}>
-      <div className="ny-head">
-        {agent ? <NamePill agent={agent} /> : <strong>{name}</strong>}
-        {room && <span className="ny-room">{room.name}</span>}
-        <span className="ny-kind">
-          {item.kind === 'permission' && item.questions
-            ? KIND_LABEL.question
-            : item.kind === 'done' && item.asks
-              ? 'Needs an answer'
-              : KIND_LABEL[item.kind]}
-        </span>
-        <span className="ny-time">{clock(item.createdAt)}</span>
-      </div>
-      {item.kind === 'permission' && <PermissionPrompt p={item} lateId={item.late && item.id} />}
-      {item.kind === 'question' && <QuestionCard item={item} />}
-      {(item.kind === 'error' || item.kind === 'done') && <ReportCard item={item} agent={agent} />}
-      {item.kind === 'crew' && <CrewCard item={item} />}
-      {item.kind === 'decision' && <DecisionCard item={item} />}
-      <div className="ny-actions">
-        {(item.kind === 'decision' || item.kind === 'question') && item.messageId ? (
-          <button className="link" onClick={() => showInChat(item.messageId as string)}>
-            Show in the majordomo&apos;s chat
-          </button>
-        ) : (
-          agent && (
-            <button className="link" onClick={() => select(agent.id)}>
-              Open {name}
-            </button>
-          )
-        )}
-        <button className="link" onClick={() => void timeUat(item.id)}>
-          Time UAT
-        </button>
-        {(item.kind === 'done' || item.kind === 'error' || item.kind === 'decision') && (
-          <button
-            className="link"
-            data-intent="danger"
-            title={item.kind === 'decision' ? 'Closes this card without sending an answer' : undefined}
-            onClick={() => void attempt(() => estate.invoke('needsYou.dismiss', { id: item.id }))}
-          >
+/** One ask waiting on the person, with who asked it when it's an agent's. */
+function AskView({ ask, roomName }: { ask: Ask; roomName: string | null }) {
+  const agent = useAgents((s) => s.agents.find((a) => a.id === ask.agentId));
+  // Agents lists only those not archived: an ask whose agent is missing has
+  // nobody to take an answer, so it can only go (an archived agent's prompt isn't live).
+  if (!agent && ask.kind !== 'crew')
+    return (
+      <li className="nyt-ask">
+        <p className="muted">The agent that asked this is archived, so there&apos;s nobody to answer.</p>
+        <div className="ny-actions">
+          <button className="btn small" onClick={() => void dismiss(ask.id)}>
             Dismiss
+          </button>
+        </div>
+      </li>
+    );
+  const fromAgent = agent && agent.role !== 'lead' && ask.kind !== 'crew';
+  const to = fromAgent ? agent.name : 'the majordomo';
+  return (
+    <li className="nyt-ask">
+      {fromAgent && (
+        <div className="nyt-from">
+          <NamePill agent={agent} /> <span className="muted">asks</span>
+        </div>
+      )}
+      {ask.kind === 'question' && <QuestionAsk ask={ask} to={to} />}
+      {ask.kind === 'permission' && <PermissionAsk ask={ask} to={to} />}
+      {ask.kind === 'crew' && <CrewAsk ask={ask} roomName={roomName} />}
+    </li>
+  );
+}
+
+const when = (at: number) => {
+  const d = new Date(at);
+  return d.toDateString() === new Date().toDateString()
+    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
+};
+
+/** The thread's title: its issue's (linked), or its own (a plan with no issue's short one, ME-201). */
+export function ThreadTitle({ summary: { thread } }: { summary: ThreadSummary }) {
+  return (
+    <span className="nyt-title">
+      {thread.issue && (
+        <a href={thread.issue.url} target="_blank" rel="noreferrer">
+          {thread.issue.id}
+        </a>
+      )}{' '}
+      {thread.title}
+    </span>
+  );
+}
+
+/** Starts the UAT timer on what the ask is about; with no issue to go on, the palette lists them to pick from. */
+async function timeUat(needsYouId: string): Promise<void> {
+  const started = await attempt(() => estate.invoke('time.uatStart', { needsYouId }));
+  if (started === null) useView.getState().setPalette(true, 'Time UAT');
+}
+
+/**
+ * A thread waiting on the person: its title, its room (`hideRoom` on that
+ * room's own page, ME-170), and each ask of its that waits on them.
+ */
+export function ThreadRow({ summary, hideRoom }: { summary: ThreadSummary; hideRoom?: boolean }) {
+  const asks = papaAsks(summary);
+  const roomId = summary.thread.roomId;
+  const roomName = useRooms((s) => s.rooms.find((r) => r.id === roomId)?.name ?? null);
+  const showThread = useView((s) => s.showThread);
+  const first = asks[0];
+  return (
+    <li className="ny-item nyt-row">
+      <div className="ny-head">
+        <ThreadTitle summary={summary} />
+        {roomName && !hideRoom && <span className="ny-room">{roomName}</span>}
+        {first && <span className="ny-time">{when(first.createdAt)}</span>}
+      </div>
+      <ul className="nyt-asks">
+        {asks.map((a) => (
+          <AskView key={a.id} ask={a} roomName={hideRoom ? null : roomName} />
+        ))}
+      </ul>
+      <div className="ny-actions">
+        <button className="link" onClick={() => showThread(summary.thread.id, first?.messageId)}>
+          Open thread
+        </button>
+        {first && (
+          <button className="link" onClick={() => void timeUat(first.id)}>
+            Time UAT
           </button>
         )}
       </div>
@@ -217,68 +275,72 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
   );
 }
 
-/** Starts the UAT timer on what the card is about; with no issue to go on, the palette lists them to pick from. */
-async function timeUat(needsYouId: string): Promise<void> {
-  const started = await attempt(() => estate.invoke('time.uatStart', { needsYouId }));
-  if (started === null) useView.getState().setPalette(true, 'Time UAT');
+/** The majordomo's latest turn ended in an error. */
+export function ErrorRow({ error }: { error: MajordomoError }) {
+  const lead = useAgents((s) => s.agents.find((a) => a.id === error.agentId));
+  return (
+    <li className="ny-item ny-error nyt-row">
+      <div className="ny-head">
+        {lead ? <NamePill agent={lead} /> : <strong>The majordomo</strong>}
+        <span className="ny-kind">Hit an error</span>
+        <span className="ny-time">{when(error.at)}</span>
+      </div>
+      {/* Error messages come from the app and engines, not Markdown: shown as written. */}
+      <p className="ny-error-text msg-error">{error.message}</p>
+      <div className="ny-actions">
+        <button className="link" onClick={() => showInChat(error.messageId)}>
+          Show in the majordomo&apos;s chat
+        </button>
+        <button
+          className="link"
+          data-intent="danger"
+          onClick={() =>
+            void attempt(() => estate.invoke('majordomo.dismissError', { messageId: error.messageId }))
+          }
+        >
+          Dismiss
+        </button>
+      </div>
+    </li>
+  );
+}
+
+/** Needs-you's rows, in the order main lists them. */
+export function NeedsYouRows({ rows, hideRoom }: { rows: NeedsYouRow[]; hideRoom?: boolean }) {
+  return (
+    <>
+      {rows.map((r) =>
+        r.kind === 'error' ? (
+          <ErrorRow key={`error:${r.error.messageId}`} error={r.error} />
+        ) : (
+          <ThreadRow key={r.summary.thread.id} summary={r.summary} hideRoom={hideRoom} />
+        ),
+      )}
+    </>
+  );
 }
 
 export function NeedsYouView() {
-  const items = useNeedsYou((s) => s.items);
+  const rows = useThreads((s) => s.waiting);
   return (
     <section className="needs-you">
       <header className="chat-header">
         <div>
           <h2>Needs you</h2>
-          <div className="chat-sub">
-            Prompts, questions, decisions to make, errors, finished work and agents to spare, oldest first
-          </div>
+          <div className="chat-sub">Each thread waiting on your answer, and the majordomo&apos;s errors</div>
         </div>
         <DoNotDisturbSwitch />
       </header>
-      {items.length === 0 ? (
+      {rows.length === 0 ? (
         <div className="empty">
           <p>Nothing needs you right now.</p>
-          <p className="hint">You'll get a notification when something does.</p>
+          <p className="hint">You&apos;ll get a notification when something does.</p>
         </div>
       ) : (
-        <RoomGroups items={items} />
+        <ul className="ny-list nyt-list">
+          <NeedsYouRows rows={rows} />
+        </ul>
       )}
     </section>
-  );
-}
-
-/** A box per room, its items as rows inside it. */
-function RoomGroups({ items }: { items: NeedsYouItem[] }) {
-  const agents = useAgents((s) => s.agents);
-  const rooms = useRooms((s) => s.rooms);
-  const groups = groupByRoom(items, (i) =>
-    groupRoom(
-      i,
-      agents.find((a) => a.id === i.agentId),
-    ),
-  );
-  // A removed room goes by the name its item kept.
-  const groupName = (roomId: string | null, first: NeedsYouItem | undefined) =>
-    rooms.find((r) => r.id === roomId)?.name ??
-    (first?.kind === 'decision' || first?.kind === 'crew'
-      ? first.room?.name
-      : first?.kind === 'question'
-        ? first.rooms?.[0]?.name
-        : undefined) ??
-    'Not about a room';
-  return (
-    <ul className="ny-list ny-groups">
-      {groups.map((g) => (
-        <li key={g.roomId ?? ''} className="ny-group">
-          <h3>{groupName(g.roomId, g.items[0])}</h3>
-          <ul>
-            {g.items.map((i) => (
-              <NeedsYouCard key={i.id} item={i} />
-            ))}
-          </ul>
-        </li>
-      ))}
-    </ul>
   );
 }

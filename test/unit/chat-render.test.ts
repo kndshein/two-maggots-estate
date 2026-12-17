@@ -3,8 +3,6 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { sendKey } from '../../src/renderer/chat/composer-keys';
 import { Markdown } from '../../src/renderer/chat/Markdown';
-import { DecisionThread } from '../../src/renderer/needs-you/DecisionThread';
-import type { ChatMessage, MessageBody } from '../../src/shared/models';
 import { COLLAPSE_AT, isLong, Report, summaryLine } from '../../src/renderer/chat/report';
 import {
   firstDrawn,
@@ -28,39 +26,6 @@ describe('message box keys', () => {
 
   it('lets Enter finish a character being composed (IME) instead of sending', () => {
     expect(sendKey({ key: 'Enter', shiftKey: false, isComposing: true })).toBeNull();
-  });
-});
-
-describe('a decision’s thread', () => {
-  const thread = (...bodies: MessageBody[]) =>
-    renderToStaticMarkup(
-      createElement(DecisionThread, {
-        messages: bodies.map((body, i): ChatMessage => ({
-          id: `m${i}`,
-          agentId: 'lead',
-          role: body.type === 'user' ? 'user' : 'assistant',
-          body,
-          createdAt: i,
-        })),
-      }),
-    );
-  const asks: MessageBody = { type: 'assistant', text: 'Merge it?' };
-  const says: MessageBody = { type: 'user', text: 'Not yet' };
-
-  it('names who wrote each message, oldest first', () => {
-    const html = thread({ type: 'user', text: 'The plans are in', from: 'Pip' }, asks, says);
-    expect([...html.matchAll(/class="from[^"]*">([^<]+)</g)].map((m) => m[1])).toEqual([
-      'Pip',
-      'Majordomo',
-      'You',
-    ]);
-    expect(html).not.toContain('earlier messages');
-  });
-
-  it('starts a long one with every message showing, and a way to hide the earlier ones', () => {
-    const html = thread(asks, says, asks, says, asks);
-    expect(html.match(/class="ny-line"/g)).toHaveLength(5);
-    expect(html).toContain('Hide earlier messages');
   });
 });
 

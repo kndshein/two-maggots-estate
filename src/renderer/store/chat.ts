@@ -1,23 +1,25 @@
 import { create } from 'zustand';
 import type { ShownPermission } from '../../shared/agent-events';
-import type { ChatLinks, ChatMessage, MessageLink, QueuedMessage } from '../../shared/models';
+import type { ChatMessage, QueuedMessage } from '../../shared/models';
+import type { MessageThreads } from '../../shared/threads';
+import { withLinks, type ChatThreading } from '../threads/threading';
 
 export type PendingPermission = ShownPermission;
 
 interface ChatState {
   /** Persisted transcript per agent, in order. */
   messages: Record<string, ChatMessage[]>;
-  /** What each message is about, per agent: filled in with its transcript. */
-  links: Record<string, ChatLinks>;
+  /** Where the majordomo's messages sit in threads (ME-224), by message id: its tabs, folded details and what's replied to. */
+  threading: ChatThreading;
   /** Open permission prompts per agent. */
   permissions: Record<string, PendingPermission[]>;
   loaded: Record<string, boolean>;
   /** The majordomo's queue (messages waiting for it to finish its reply). */
   queued: Record<string, QueuedMessage[]>;
 
-  setTranscript(agentId: string, messages: ChatMessage[], links: ChatLinks): void;
-  /** Replaces one message's links. */
-  setLinks(agentId: string, messageId: string, links: MessageLink[]): void;
+  setTranscript(agentId: string, messages: ChatMessage[]): void;
+  /** Adds or replaces these messages' links (threads.links, thread-links-changed). */
+  setThreading(links: MessageThreads[]): void;
   upsertMessage(message: ChatMessage): void;
   addPermission(agentId: string, p: PendingPermission): void;
   removePermission(agentId: string, requestId: string): void;
@@ -26,36 +28,23 @@ interface ChatState {
 
 export const useChat = create<ChatState>((set) => ({
   messages: {},
-  links: {},
+  threading: {},
   permissions: {},
   loaded: {},
   queued: {},
   setQueued: (agentId, queued) => set((s) => ({ queued: { ...s.queued, [agentId]: queued } })),
 
-  setTranscript: (agentId, messages, links) =>
+  setTranscript: (agentId, messages) =>
     set((s) => {
       // Keep anything that arrived live while the transcript was loading.
       const live = (s.messages[agentId] ?? []).filter((m) => !messages.some((x) => x.id === m.id));
       return {
         messages: { ...s.messages, [agentId]: [...messages, ...live] },
-        links: { ...s.links, [agentId]: links },
         loaded: { ...s.loaded, [agentId]: true },
       };
     }),
 
-  setLinks: (agentId, messageId, links) =>
-    set((s) => {
-      const had = s.links[agentId];
-      // Not loaded yet: loading brings these too.
-      if (!had) return s;
-      const others = had.links.filter((l) => l.messageId !== messageId);
-      return {
-        links: {
-          ...s.links,
-          [agentId]: { ...had, links: [...others, ...links].sort((a, b) => a.seq - b.seq) },
-        },
-      };
-    }),
+  setThreading: (links) => set((s) => ({ threading: withLinks(s.threading, links) })),
 
   upsertMessage: (message) =>
     set((s) => {
