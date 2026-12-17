@@ -165,6 +165,20 @@ describe('an ask answered in its thread or on its card', () => {
     expect(said.join('\n')).toContain(answers[0]!);
   });
 
+  it('an agent’s questions whose prompt went: the answer it’s sent closes only that ask', async () => {
+    void app.agents.send(pip.id, FAKE_PROMPTS.question);
+    const ask = await putToPapa();
+    await app.agents.interrupt(pip.id);
+    await until(() => !app.agents.isBusy(pip.id));
+    const other = app.threads.raise(pip.id, ask.threadId, { kind: 'question', question: 'Which gate?' });
+    const questions = (ask as Ask & { kind: 'permission' }).questions!;
+    await call('asks.answer', { id: ask.id, answer: questions.map((q) => q.options[0]!.label) });
+    await until(() => !app.agents.isBusy(pip.id));
+    expect((await inThread(ask)).resolvedAt).not.toBeNull();
+    // An answer to one ask isn't the person writing to it, which would close the others.
+    expect(app.threads.openAsks({ agentId: pip.id }).map((a) => a.id)).toEqual([other.id]);
+  });
+
   it('the same questions answered in the agent’s chat: closed in both', async () => {
     void app.agents.send(pip.id, FAKE_PROMPTS.question);
     const ask = await putToPapa();

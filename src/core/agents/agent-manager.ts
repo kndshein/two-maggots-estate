@@ -224,9 +224,9 @@ export interface SendOptions {
    */
   onDropped?: (err: Error) => void;
   /**
-   * The ask (the majordomo's or the app's) this is the person's answer to,
-   * from its form: linked `answers` to it as it's saved, so one that never
-   * goes can be put back in its box (ThreadPeers.unsent).
+   * The ask this is the person's answer to: linked `answers` to it as it's
+   * saved, so it shows as that answer and isn't taken as the person writing
+   * to the agent (NeedsYou.wroteTo).
    */
   answering?: string;
   /**

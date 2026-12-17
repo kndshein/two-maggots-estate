@@ -152,7 +152,9 @@ export class NeedsYouService {
       hub.publish({ type: 'thread-links-changed', links });
     }
     const before = this.threadsWaiting;
-    this.threadsWaiting = waitingKeys(waiting);
+    // An answer on its way waits on the majordomo till it's delivered; dropped, it waits on them again, as it did, not anew.
+    const inHand = threads.openAsks().filter((a) => a.inHand && before.has(a.id));
+    this.threadsWaiting = new Set([...waitingKeys(waiting), ...inHand.map((a) => a.id)]);
     for (const row of waiting) {
       if (row.kind === 'error') {
         if (before.has(row.error.messageId) || this.isLookingAt(row.error.agentId)) continue;
@@ -245,7 +247,8 @@ export class NeedsYouService {
             false,
           );
       }
-      if (!e.message.body.from) this.wroteTo(agentId);
+      if (!e.message.body.from && !this.deps.threads.messageThreads([e.message.id])[0]?.askIds.length)
+        this.wroteTo(agentId);
       return;
     }
     if (e.type !== 'agent-event') return;

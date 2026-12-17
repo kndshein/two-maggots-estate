@@ -1098,6 +1098,11 @@ export class LeadService {
                 throw new Error(
                   `${x.updates} isn't one of your open questions in "${thread.title}": list_threads shows them. To ask a new one, leave updates out. Nothing was shown.`,
                 );
+              // Else the message would show and the update be refused after it.
+              if (o.inHand)
+                throw new Error(
+                  `The person answered ${x.updates} already: their answer is on its way to you. Nothing was shown.`,
+                );
               // It settles as it did when first asked (the queued work or plan it was about).
               const kept = o.settle ?? settle;
               return { update: o.id, payload: { ...payload, ...(kept ? { settle: kept } : {}) } };
@@ -1707,8 +1712,10 @@ export class LeadService {
               ? ask.questions.map((q) => `"${q.question}"`).join(', ')
               : 'your question';
         // The person's words, as theirs; which question they answer is for the agent only.
+        // Linked as its answer: an answer to one ask isn't the person writing to it, which closes its others.
         await agents.send(ask.agentId, answers.join('\n'), {
           preface: `The person's answer to what you asked, ${asked}:`,
+          answering: ask.id,
         });
       },
       toMajordomo: (text, to) => {
@@ -3771,6 +3778,8 @@ export class LeadService {
           if (
             a.kind === 'permission' &&
             a.late &&
+            // One whose answer is on its way can't be withdrawn: it closes as that answer lands.
+            !a.inHand &&
             a.questions &&
             JSON.stringify(a.questions.map((q) => q.question)) === again
           )

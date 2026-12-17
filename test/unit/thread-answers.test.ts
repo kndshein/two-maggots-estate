@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { Notice } from '../../src/core/notify/needs-you';
 import { createApp, type App } from '../../src/main/app';
 import type { Agent, IssueRef } from '../../src/shared/models';
 import { repliedByThreads } from '../../src/shared/replied';
@@ -40,9 +41,12 @@ describe('what the person’s messages and answers settle', () => {
   let pip: Agent;
   let moss: Agent;
   let tansy: Agent;
+  /** What the person was notified of. */
+  let notices: Notice[] = [];
 
   const open = (data: string) =>
     createApp({
+      notify: (n) => void notices.push(n),
       dataDir: data,
       engines: { claude: engine },
       processes: noProcesses,
@@ -52,6 +56,7 @@ describe('what the person’s messages and answers settle', () => {
   beforeEach(async () => {
     dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'estate-thread-answers-')));
     engine = new FakeEngine();
+    notices = [];
     app = open(join(dir, 'data'));
     await app.refreshLogins();
     const room = (name: string) => {
@@ -319,6 +324,43 @@ describe('what the person’s messages and answers settle', () => {
       await rests();
       await app.threads.answer(merge, 'Merge it after lunch');
       expect(isOpen(merge)).toBe(false);
+    });
+
+    it('isn’t changed by tell_papa meanwhile, and the refused call shows nothing', async () => {
+      const merge = await ask(1, MERGE);
+      await replyEnds();
+      await busy();
+      const sent = app.threads.answer(merge, 'Merge it after lunch');
+      await until(() => app.agents.queued(lead.id).length === 1);
+      await expect(
+        tool('tell_papa', {
+          text: 'Merge it now?',
+          thread: { issueId: 'ME-1' },
+          asks: [{ question: 'Merge it now?', updates: merge }],
+        }),
+      ).rejects.toThrow('on its way');
+      expect(
+        app.repos.messages
+          .list(lead.id)
+          .filter((m) => m.body.type === 'assistant' && m.body.text === 'Merge it now?'),
+      ).toEqual([]);
+      await rests();
+      await sent;
+    });
+
+    it('isn’t notified of again when its answer is taken back', async () => {
+      const merge = await ask(1, MERGE);
+      await replyEnds();
+      const told = () => notices.filter((n) => n.body === MERGE).length;
+      expect(told()).toBe(1);
+      await busy();
+      void app.threads.answer(merge, 'Merge it').catch(() => undefined);
+      await until(() => app.agents.queued(lead.id).length === 1);
+      app.agents.unqueue(lead.id, app.agents.queued(lead.id)[0]!.id);
+      await tick();
+      expect(lists()).toEqual([MERGE]);
+      expect(told()).toBe(1);
+      await rests();
     });
   });
 });
