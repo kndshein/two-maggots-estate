@@ -1093,6 +1093,16 @@ describe('NeedsYouService with threads', () => {
     expect(needsYou.count()).toBe(1);
     error = { messageId: 'e1', message: 'Overloaded', at: 1 };
     expect(needsYou.count()).toBe(2);
+
+    const linked = () => events.filter((e) => e.type === 'thread-links-changed');
+    expect(linked()).toEqual([]);
+    threads.place('p1', [{ threadId: t.id, part: [0, 4] }]);
+    expect(linked()).toEqual([
+      {
+        type: 'thread-links-changed',
+        links: [{ messageId: 'p1', threadIds: [t.id], role: 'in', askIds: [], under: null }],
+      },
+    ]);
   });
 
   it("notifies of the majordomo's new error once", () => {

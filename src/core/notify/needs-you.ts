@@ -229,7 +229,7 @@ export class NeedsYouService {
     if (threads) {
       // What waits already was notified of in the run before.
       this.threadsWaiting = waitingKeys(threads.waiting());
-      this.unsubscribeThreads = threads.onChange(() => this.threadsChanged());
+      this.unsubscribeThreads = threads.onChange((ids) => this.threadsChanged(ids));
     }
     this.timer = setInterval(() => this.flushHeld(), 60_000);
     this.timer.unref?.();
@@ -422,16 +422,26 @@ export class NeedsYouService {
   }
 
   /**
-   * The threads changed: the window hears, and the person is notified of an
+   * The threads changed: the window hears (and where the messages whose links
+   * changed sit now), and the person is notified of an
    * ask that newly waits on them (one notification, of the first such), or a
    * new error of the majordomo's. An agent's ask the majordomo just put to them
    * counts as new: until then it waited on the majordomo.
    */
-  private threadsChanged(): void {
+  private threadsChanged(messageIds: string[]): void {
     const { threads, hub } = this.deps;
     if (!threads || this.closed) return;
     const waiting = threads.waiting();
     hub.publish({ type: 'threads-changed', threads: threads.summaries(), waiting });
+    if (messageIds.length) {
+      const now = new Map(threads.messageThreads(messageIds).map((m) => [m.messageId, m]));
+      // One whose links all went is told too, in no thread.
+      const links = [...new Set(messageIds)].map(
+        (messageId) =>
+          now.get(messageId) ?? { messageId, threadIds: [], role: 'in' as const, askIds: [], under: null },
+      );
+      hub.publish({ type: 'thread-links-changed', links });
+    }
     const before = this.threadsWaiting;
     this.threadsWaiting = waitingKeys(waiting);
     for (const row of waiting) {

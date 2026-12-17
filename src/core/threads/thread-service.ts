@@ -8,6 +8,7 @@ import type {
   Ask,
   AskPayload,
   AskRow,
+  MessageThreads,
   NeedsYouRow,
   NewThreadLink,
   Thread,
@@ -49,7 +50,7 @@ const link = (l: Omit<NewThreadLink, 'threadId' | 'askId' | 'under' | 'part'> & 
   ({ threadId: null, askId: null, under: null, part: null, ...l }) as NewThreadLink;
 
 export class ThreadService implements IThreadService {
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Set<(messageIds: string[]) => void>();
   /** Asks whose answer is on its way: a second answer meanwhile would go twice. */
   private readonly answering = new Set<string>();
 
@@ -236,7 +237,7 @@ export class ThreadService implements IThreadService {
     for (const id of askIds) if (!this.deps.asks.get(id)) throw new Error(`No ask ${id}.`);
     for (const askId of askIds)
       this.deps.links.add(link({ messageId, role: again ? 'updates' : 'asks', askId }));
-    if (askIds.length) this.changed();
+    if (askIds.length) this.changed([messageId]);
   }
 
   place(messageId: string, placements: ReadonlyArray<{ threadId: string; part?: [number, number] }>) {
@@ -244,19 +245,19 @@ export class ThreadService implements IThreadService {
       if (!this.deps.threads.get(p.threadId)) throw new Error(`No thread ${p.threadId}.`);
     for (const p of placements)
       this.deps.links.add(link({ messageId, role: 'in', threadId: p.threadId, part: p.part ?? null }));
-    if (placements.length) this.changed();
+    if (placements.length) this.changed([messageId]);
   }
 
   settle(messageId: string, askIds: readonly string[]) {
     for (const id of askIds) if (!this.deps.asks.get(id)) throw new Error(`No ask ${id}.`);
     for (const askId of askIds) this.deps.links.add(link({ messageId, role: 'settles', askId }));
     this.deps.asks.resolve(askIds);
-    if (askIds.length) this.changed();
+    if (askIds.length) this.changed([messageId]);
   }
 
   fold(reportIds: readonly string[], under: string) {
     for (const messageId of reportIds) this.deps.links.add(link({ messageId, role: 'details', under }));
-    if (reportIds.length) this.changed();
+    if (reportIds.length) this.changed([...reportIds]);
   }
 
   settleMoot() {
@@ -274,18 +275,22 @@ export class ThreadService implements IThreadService {
     return row;
   }
 
-  /** Sends it on while no other answer can, then closes it with the answer kept. If sending throws, it stays open. */
-  private async forward(row: AskRow, answer: string | string[], send: () => Promise<void>) {
+  /**
+   * Sends it on while no other answer can, then closes it with the answer kept.
+   * If sending throws, it stays open. `send` gives the messages it linked.
+   */
+  private async forward(row: AskRow, answer: string | string[], send: () => Promise<string[]>) {
     this.answering.add(row.id);
+    let linked: string[];
     try {
-      await send();
+      linked = await send();
     } finally {
       this.answering.delete(row.id);
     }
-    // The agent answered it, or it settled, while this was on its way: it has the answer anyway.
+    // Closed meanwhile (its prompt answered in its chat): the answer that went is still kept.
     if (row.kind !== 'crew') this.deps.asks.setAnswer(row.id, asText(answer));
     this.deps.asks.resolve([row.id]);
-    this.changed();
+    this.changed(linked);
   }
 
   async answer(askId: string, answer: string | string[]) {
@@ -294,9 +299,13 @@ export class ThreadService implements IThreadService {
       throw new Error('An offer of agents to spare is archived or kept, not answered.');
     const { peers, links } = this.deps;
     await this.forward(row, answer, async () => {
-      if (!this.isMajordomos(row)) return peers.toAgent(row, answer);
+      if (!this.isMajordomos(row)) {
+        await peers.toAgent(row, answer);
+        return [];
+      }
       const m = await peers.toMajordomo(asText(answer), { threadId: row.threadId, answering: askId });
       links.add(link({ messageId: m.id, role: 'answers', askId, at: m.createdAt }));
+      return [m.id];
     });
   }
 
@@ -306,6 +315,7 @@ export class ThreadService implements IThreadService {
     await this.forward(row, answer, async () => {
       await this.deps.peers.toAgent(row, answer);
       this.deps.links.add(link({ messageId: quoting, role: 'settles', askId }));
+      return [quoting];
     });
   }
 
@@ -331,7 +341,7 @@ export class ThreadService implements IThreadService {
     if (!this.deps.threads.get(threadId)) throw new Error(`No thread ${threadId}.`);
     const m = await this.deps.peers.toMajordomo(text, { threadId });
     this.deps.links.add(link({ messageId: m.id, role: 'in', threadId, at: m.createdAt }));
-    this.changed();
+    this.changed([m.id]);
   }
 
   move(messageId: string, from: string, to: string) {
@@ -341,7 +351,7 @@ export class ThreadService implements IThreadService {
     if (!had) throw new Error(`That message isn't in thread ${from}.`);
     this.deps.links.removeIn(messageId, from);
     this.deps.links.add(link({ messageId, role: 'in', threadId: to, part: had.part, at: had.at }));
-    this.changed();
+    this.changed([messageId]);
   }
 
   dismissError(messageId: string) {
@@ -349,12 +359,33 @@ export class ThreadService implements IThreadService {
     this.changed();
   }
 
-  onChange(listener: () => void) {
+  messageThreads(messageIds: readonly string[]): MessageThreads[] {
+    const { links, asks } = this.deps;
+    return [...new Set(messageIds)].flatMap((messageId) => {
+      const own = links.of(messageId);
+      if (!own.length) return [];
+      const threadIds: string[] = [];
+      const askIds: string[] = [];
+      let role: MessageThreads['role'] = 'details';
+      let under: string | null = null;
+      for (const l of own) {
+        const threadId = l.threadId ?? (l.askId ? asks.get(l.askId)?.threadId : undefined);
+        if (threadId && !threadIds.includes(threadId)) threadIds.push(threadId);
+        if (l.askId && !askIds.includes(l.askId)) askIds.push(l.askId);
+        if (l.role === 'details') under = l.under;
+        else if (role === 'details' || RANK[l.role] > RANK[role]) role = l.role;
+      }
+      return [{ messageId, threadIds, role, askIds, under }];
+    });
+  }
+
+  onChange(listener: (messageIds: string[]) => void) {
     this.listeners.add(listener);
     return () => void this.listeners.delete(listener);
   }
 
-  private changed() {
-    for (const l of this.listeners) l();
+  /** `messageIds`: the messages whose links this change added or removed. */
+  private changed(messageIds: string[] = []) {
+    for (const l of this.listeners) l(messageIds);
   }
 }

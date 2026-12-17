@@ -265,36 +265,59 @@ describe.each([
     expect(() => svc.dismiss('nope')).toThrow();
   });
 
-  it('tells each change, for every write', async () => {
+  it('tells each change, for every write, with the messages whose links it changed', async () => {
     const { svc, messages } = make(fakeThreadPeers().peers);
-    const changed = vi.fn();
+    const changed = vi.fn<(ids: string[]) => void>();
     svc.onChange(changed);
-    const count = async (write: () => unknown) => {
+    /** What each call the write made was told. */
+    const told = async (write: () => unknown) => {
       changed.mockClear();
       await write();
-      return changed.mock.calls.length;
+      return changed.mock.calls.map(([ids]) => ids);
     };
     const t = svc.resolve({ new: 'Mill' });
     const u = svc.resolve({ new: 'Weir' });
-    expect(changed).toHaveBeenCalledTimes(2);
+    expect(changed.mock.calls).toEqual([[[]], [[]]]);
     messages.set('p1', said('p1', 'lead', 'Both', 10, 'user'));
     let q!: AskRow;
-    expect(await count(() => (q = svc.raise('Madea', t.id, question('Wheel?'))))).toBeGreaterThan(0);
-    expect(await count(() => svc.asked('m1', [q.id]))).toBeGreaterThan(0);
-    expect(await count(() => svc.place('p1', [{ threadId: t.id }]))).toBeGreaterThan(0);
-    expect(await count(() => svc.move('p1', t.id, u.id))).toBeGreaterThan(0);
-    expect(await count(() => svc.fold(['r1'], 'm1'))).toBeGreaterThan(0);
-    expect(await count(() => svc.reply(t.id, 'Go on'))).toBeGreaterThan(0);
-    expect(await count(() => svc.answer(q.id, 'Yes'))).toBeGreaterThan(0);
+    expect(await told(() => (q = svc.raise('Madea', t.id, question('Wheel?'))))).toEqual([[]]);
+    expect(await told(() => svc.asked('m1', [q.id]))).toEqual([['m1']]);
+    expect(await told(() => svc.place('p1', [{ threadId: t.id }]))).toEqual([['p1']]);
+    expect(await told(() => svc.move('p1', t.id, u.id))).toEqual([['p1']]);
+    expect(await told(() => svc.fold(['r1', 'r2'], 'm1'))).toEqual([['r1', 'r2']]);
+    expect(await told(() => svc.reply(t.id, 'Go on'))).toEqual([['sent-1']]);
+    expect(await told(() => svc.answer(q.id, 'Yes'))).toEqual([[]]);
     const r = svc.raise('lead', t.id, question('Sluice?'));
-    expect(await count(() => svc.settle('p1', [r.id]))).toBeGreaterThan(0);
+    expect(await told(() => svc.answer(r.id, 'No'))).toEqual([['sent-2']]);
+    const v = svc.raise('lead', t.id, question('Leat?'));
+    expect(await told(() => svc.settle('p1', [v.id]))).toEqual([['p1']]);
+    const w = svc.raise('Madea', t.id, question('Spillway?'));
+    expect(await told(() => svc.relay(w.id, 'Yes', 'p1'))).toEqual([['p1']]);
     const s = svc.raise('lead', t.id, question('Race?'));
-    expect(await count(() => svc.dismiss(s.id))).toBeGreaterThan(0);
+    expect(await told(() => svc.dismiss(s.id))).toEqual([[]]);
+    expect(await told(() => svc.dismissError('e1'))).toEqual([[]]);
 
     const gone = vi.fn();
     svc.onChange(gone)();
-    expect(await count(() => svc.resolve({ new: 'Pond' }))).toBe(1);
+    expect(await told(() => svc.resolve({ new: 'Pond' }))).toEqual([[]]);
     expect(gone).not.toHaveBeenCalled();
+  });
+
+  it('tells where each message sits: its threads, strongest role, asks and what it is folded under', () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Orchard' });
+    const u = svc.resolve({ new: 'Vineyard' });
+    const q = svc.raise('lead', u.id, question('Prune now?'));
+    svc.place('p1', [{ threadId: t.id }]);
+    svc.place('m1', [{ threadId: t.id }]);
+    svc.asked('m1', [q.id]);
+    svc.settle('p1', [q.id]);
+    svc.fold(['r1'], 'm1');
+    expect(svc.messageThreads(['p1', 'm1', 'r1', 'none'])).toEqual([
+      { messageId: 'p1', threadIds: [t.id, u.id], role: 'settles', askIds: [q.id], under: null },
+      { messageId: 'm1', threadIds: [t.id, u.id], role: 'asks', askIds: [q.id], under: null },
+      { messageId: 'r1', threadIds: [], role: 'details', askIds: [], under: 'm1' },
+    ]);
   });
 
   it("gives each thread its latest message and when it last moved, newest first, with reports under the majordomo's", () => {
