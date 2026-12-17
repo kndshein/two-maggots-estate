@@ -116,8 +116,6 @@ export const schemas = {
     engine: z.enum(AVAILABLE_ENGINES).optional(),
   }),
   'agents.messages': z.object({ id }),
-  /** What the messages in its chat are about: the majordomo's only, none for other agents. */
-  'agents.links': z.object({ id }),
   /** `now`: to the majordomo mid-reply, straight in (steering) instead of queued. */
   'agents.send': z.object({ id, text: z.string().min(1).max(200_000), now: z.boolean().optional() }),
   'agents.queued': z.object({ id }),
@@ -146,12 +144,6 @@ export const schemas = {
   'devServers.open': z.object({ agentId: id, name: z.string().max(40) }),
   /** How the room's server would start, for its settings. */
   'devServers.setup': z.object({ roomId: id }),
-  'needsYou.list': z.object({}),
-  /** Decisions by id, open or closed: what the person's answers in chat were to. */
-  'needsYou.decisions': z.object({ ids: z.array(id).max(500) }),
-  'needsYou.dismiss': z.object({ id }),
-  'needsYou.answer': z.object({ id, answer: z.string().trim().min(1).max(20_000) }),
-  'needsYou.reply': z.object({ id, text: z.string().trim().min(1).max(20_000) }),
   /** Threads (ME-224): every thread with anything in it, newest first. */
   'threads.list': z.object({}),
   /** A thread's whole history, from every chat. */
@@ -322,7 +314,6 @@ export interface Outputs {
   'issues.release': void;
   'agents.create': Agent;
   'agents.messages': ChatMessage[];
-  'agents.links': ChatLinks;
   'agents.send': void;
   'agents.queued': QueuedMessage[];
   'agents.issue': IssueRef | null;
@@ -345,11 +336,6 @@ export interface Outputs {
   'devServers.logs': string;
   'devServers.open': void;
   'devServers.setup': DevSetupInfo;
-  'needsYou.list': NeedsYouItem[];
-  'needsYou.decisions': Record<string, AskedDecision>;
-  'needsYou.dismiss': void;
-  'needsYou.answer': void;
-  'needsYou.reply': void;
   'threads.list': ThreadSummary[];
   'threads.history': ThreadHistory;
   'threads.reply': void;
@@ -434,8 +420,6 @@ export type AppEvent =
   | { type: 'dev-servers-changed'; servers: DevServerInfo[] }
   /** Background work past a check changed (ME-117). */
   | { type: 'long-running-changed'; work: LongRunningWork[] }
-  /** The open Needs-you items changed. */
-  | { type: 'needs-you-changed'; items: NeedsYouItem[] }
   /** The threads, or what waits on the person in them, changed: all of each, as listed now. */
   | { type: 'threads-changed'; threads: ThreadSummary[]; waiting: NeedsYouRow[] }
   /** These messages' thread links changed: each as it now is (threadIds empty once it has none). */
