@@ -299,15 +299,15 @@ export function ChatView({ agent }: { agent: Agent }) {
   const threads = useThreads((s) => s.threads);
   const threadsLoaded = useThreads((s) => s.loaded);
   const asks = useMemo(() => openAsks(threads), [threads]);
-  // Answered here as well as in Needs-you and the thread: its own questions, and its prompts that are
-  // gone (its turn ended), no longer among `permissions`.
+  // Answered here as well as in Needs-you and the thread: its own questions and notices, and its
+  // prompts that are gone (its turn ended), no longer among `permissions`.
   const waiting = useMemo(
     () =>
       [...asks.values()].filter(
         (a) =>
           a.agentId === agent.id &&
           a.waitsOn === 'papa' &&
-          (a.kind === 'question' || (a.kind === 'permission' && a.late)),
+          (a.kind === 'question' || a.kind === 'notice' || (a.kind === 'permission' && a.late)),
       ),
     [asks, agent.id],
   );

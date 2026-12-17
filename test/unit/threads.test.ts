@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import type { Ask, ThreadSummary } from '../../src/shared/threads';
-import { agentWaitsOn, papaAsks, roomThreads, roomsWaiting, waitsOnPapa } from '../../src/shared/threads';
+import type { Ask, AskPayload, ThreadSummary } from '../../src/shared/threads';
+import {
+  agentWaitsOn,
+  answerOf,
+  papaAsks,
+  roomThreads,
+  roomWaitingAsk,
+  roomsWaiting,
+  waitsOnPapa,
+} from '../../src/shared/threads';
 import { FakeThreadService, fakeThreadPeers } from '../fakes/fake-threads';
 
 const ask = (id: string, agentId: string, waitsOn: Ask['waitsOn']): Ask => ({
@@ -42,6 +50,52 @@ describe('thread helpers', () => {
   it("lists a room's threads newest first, and the rooms waiting", () => {
     expect(roomThreads('hall', [a, b, c]).map((s) => s.thread.id)).toEqual(['b', 'a']);
     expect([...roomsWaiting([a, b, c])]).toEqual(['hall']);
+  });
+});
+
+describe("a room card's way to what waits", () => {
+  const at = (a: Ask, threadId: string, createdAt: number, messageId?: string): Ask => ({
+    ...a,
+    threadId,
+    createdAt,
+    ...(messageId ? { messageId } : {}),
+  });
+  const gate = summary('gate', 'hall', 9, [
+    at(ask('g1', 'Madea', 'majordomo'), 'gate', 1, 'm-g1'),
+    at(ask('g2', 'lead', 'papa'), 'gate', 4, 'm-g2'),
+  ]);
+  const roof = summary('roof', 'hall', 3, [at(ask('r1', 'Madeb', 'papa'), 'roof', 2)]);
+  const loft = summary('loft', 'loft', 5, [at(ask('l1', 'lead', 'papa'), 'loft', 0, 'm-l1')]);
+
+  it("goes to the room's oldest ask waiting on the person, across its threads, with no message when none asked it", () => {
+    expect(roomWaitingAsk('hall', [gate, roof, loft])).toEqual({ threadId: 'roof', askId: 'r1' });
+    expect(roomWaitingAsk('hall', [gate, loft])).toEqual({
+      threadId: 'gate',
+      askId: 'g2',
+      messageId: 'm-g2',
+    });
+  });
+
+  it('is there exactly for the rooms waiting: never for one whose asks wait on the majordomo', () => {
+    const onlyMajordomo = summary('shed', 'yard', 1, [
+      at(ask('s1', 'Madea', 'majordomo'), 'shed', 0, 'm-s1'),
+    ]);
+    const all = [gate, roof, loft, onlyMajordomo];
+    expect(roomWaitingAsk('yard', all)).toBeNull();
+    expect(roomWaitingAsk('nowhere', all)).toBeNull();
+    for (const room of ['hall', 'loft', 'yard', 'nowhere'])
+      expect(roomWaitingAsk(room, all) !== null).toBe(roomsWaiting(all).has(room));
+  });
+
+  it("counts a notice as waiting, and keeps no answer on one, a crew offer's either", () => {
+    const notice: Ask = { ...ask('n1', 'lead', 'papa'), kind: 'notice', notice: 'The paint is back-ordered' };
+    expect(roomWaitingAsk('yard', [summary('paint', 'yard', 1, [notice])])).toMatchObject({ askId: 'n1' });
+    // Even with an answer stored on it by mistake: those kinds aren't answered.
+    expect(answerOf({ ...notice, answer: 'Seen' } as AskPayload)).toBeUndefined();
+    expect(
+      answerOf({ kind: 'crew', agentIds: ['Madea'], kept: true, answer: 'Yes' } as AskPayload),
+    ).toBeUndefined();
+    expect(answerOf({ kind: 'question', question: 'Which?', answer: 'Oak' })).toBe('Oak');
   });
 });
 

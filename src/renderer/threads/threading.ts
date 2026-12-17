@@ -4,7 +4,14 @@
 // show again beside it.
 
 import type { ChatMessage } from '../../shared/models';
-import type { Ask, MessageThreads, ThreadEntry, ThreadHistory, ThreadSummary } from '../../shared/threads';
+import {
+  answerOf,
+  type Ask,
+  type MessageThreads,
+  type ThreadEntry,
+  type ThreadHistory,
+  type ThreadSummary,
+} from '../../shared/threads';
 import type { ThreadSaid } from '../../shared/replied';
 
 /** The majordomo's chat placed in threads, by message id. */
@@ -112,13 +119,15 @@ export function askLine(a: Ask): string {
       return a.title ?? `Allow ${a.tool}?`;
     case 'crew':
       return `Archive ${a.agentIds.length} idle ${a.agentIds.length === 1 ? 'agent' : 'agents'}?`;
+    case 'notice':
+      return a.notice;
   }
 }
 
 /** Its answer, once given. */
 export function askAnswer(a: Ask): string | undefined {
   if (a.kind === 'crew') return a.kept === undefined ? undefined : a.kept ? 'Kept them' : 'Archived';
-  return a.answer;
+  return answerOf(a);
 }
 
 /**

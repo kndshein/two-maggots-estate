@@ -93,7 +93,14 @@ import { DEFAULT_LIMIT, MAX_LIMIT, chatPage, readMessage, searchChats, type Chat
 import { BackgroundWatch, CHECK_EVERY_MS, type LongRunningWork } from '../agents/background-watch';
 import { asksPerson } from './asks-person';
 import type { IThreadService, ThreadPeers } from '../threads/types';
-import type { Ask, AskPayload, AskRow, AskSettle, Thread } from '../../shared/threads';
+import {
+  answerOf,
+  type Ask,
+  type AskPayload,
+  type AskRow,
+  type AskSettle,
+  type Thread,
+} from '../../shared/threads';
 
 export const MAX_AGENTS_PER_GOAL = 5;
 /** Tasks per goal before the majordomo has to check with the person: stops hand-off loops. */
@@ -1007,8 +1014,9 @@ export class LeadService {
     const reply = repos.messages
       .thisTurn(lead.id)
       .flatMap((m) => (m.body.type === 'assistant' && !this.said.told.has(m.id) ? [m.body.text] : []));
+    // A notice there asks nothing: a question in the text would still wait nowhere.
     const unasked = this.said.unasked.filter(
-      (u) => !threads.openAsks({ threadId: u.threadId, waitsOn: 'papa' }).length,
+      (u) => !threads.openAsks({ threadId: u.threadId, waitsOn: 'papa' }).some((x) => x.kind !== 'notice'),
     );
     const words = [...reply, ...(lastText ? [lastText] : []), ...unasked.map((u) => u.text)];
     if (!words.some(asksPerson)) return undefined;
@@ -1022,7 +1030,7 @@ export class LeadService {
       {
         name: 'tell_papa',
         description:
-          "Tells the person something, as your own message in the chat, in its thread (an issue's, one from list_threads, or a new one): each thread's news (a report on its work, plans compared, a question about it) in its own call. Don't repeat it in your reply. Every question for the person is an ask, given in asks: never only in your text or your reply, which put it nowhere they'd answer it. Each ask is one of: a new question of yours (question, with options when the choice is clear); one of your open questions in that thread asked again or added to (updates: its id, with the question as it now stands), so it stays one card; or an agent's or the app's open ask in that thread you put to the person as it is (forAsk: its id), your text explaining it. Asks show in Needs-you and their thread until the person answers them there, or you settle them with place_message. Plans you compare and queued work to start are the app's asks already: put those to the person with forAsk, not a question of your own.",
+          "Tells the person something, as your own message in the chat, in its thread (an issue's, one from list_threads, or a new one): each thread's news (a report on its work, plans compared, a question about it) in its own call. Don't repeat it in your reply. Every question for the person is an ask, given in asks: never only in your text or your reply, which put it nowhere they'd answer it. Each ask is one of: a new question of yours (question, with options when the choice is clear); one of your open questions in that thread asked again or added to (updates: its id, with the question as it now stands), so it stays one card; or an agent's or the app's open ask in that thread you put to the person as it is (forAsk: its id), your text explaining it. Asks show in Needs-you and their thread until the person answers them there, or you settle them with place_message. Plans you compare and queued work to start are the app's asks already: put those to the person with forAsk, not a question of your own. Something they should know that isn't a question (a change of plan they'd want to hear about, something that went wrong they should look at) is a notice: it waits on them, turning its room's card yellow, until they mark it seen. Not for routine reports.",
         input: {
           text: z
             .string()
@@ -1058,6 +1066,14 @@ export class LeadService {
                   .describe(
                     "The id of an agent's or the app's open ask in this thread, to put to the person.",
                   ),
+                notice: z
+                  .string()
+                  .min(1)
+                  .max(300)
+                  .optional()
+                  .describe(
+                    "Not a question: what the person should know, in one line, that waits on them until they've seen it. On its own, without question, options, updates or forAsk.",
+                  ),
               }),
             )
             .max(10)
@@ -1070,12 +1086,18 @@ export class LeadService {
           const thread = this.threadOf(a.thread as ThreadArg);
           const open = threads.openAsks({ threadId: thread.id });
           const settle = this.settleFor(thread);
-          type Asked = { question?: string; options?: string[]; updates?: string; forAsk?: string };
+          type Asked = {
+            question?: string;
+            options?: string[];
+            updates?: string;
+            forAsk?: string;
+            notice?: string;
+          };
           // All checked before anything is shown: a refused call leaves no message without its asks.
           type Vetted = { put: string } | { update?: string; payload: AskPayload };
           const asks = ((a.asks as Asked[] | undefined) ?? []).map((x): Vetted => {
             if (x.forAsk) {
-              if (x.updates || x.question || x.options)
+              if (x.updates || x.question || x.options || x.notice)
                 throw new Error(
                   'Give forAsk on its own: the ask is put to the person as it is. Nothing was shown.',
                 );
@@ -1086,7 +1108,13 @@ export class LeadService {
                 );
               return { put: o.id };
             }
-            if (!x.question) throw new Error('Each ask needs a question, or forAsk. Nothing was shown.');
+            if (x.notice) {
+              if (x.updates || x.question || x.options)
+                throw new Error('Give notice on its own: it asks nothing. Nothing was shown.');
+              return { payload: { kind: 'notice', notice: x.notice } };
+            }
+            if (!x.question)
+              throw new Error('Each ask needs a question, forAsk or notice. Nothing was shown.');
             const payload = {
               kind: 'question' as const,
               question: x.question,
@@ -1117,27 +1145,40 @@ export class LeadService {
           threads.place(message.id, [{ threadId: thread.id }]);
           const asked: string[] = [];
           const again: string[] = [];
+          const notices: string[] = [];
           for (const x of asks) {
             if ('put' in x) asked.push(x.put);
             else if (x.update) {
               threads.update(x.update, x.payload);
               again.push(x.update);
-            } else asked.push(threads.raise(lead.id, thread.id, x.payload).id);
+            } else {
+              const id = threads.raise(lead.id, thread.id, x.payload).id;
+              asked.push(id);
+              if (x.payload.kind === 'notice') notices.push(id);
+            }
           }
           if (asked.length) threads.asked(message.id, asked);
           if (again.length) threads.asked(message.id, again, true);
-          if (asks.length) this.said.asked = true;
+          const mine = [...asked, ...again].filter((id) => !notices.includes(id));
+          // A notice asks nothing: a question in its text still needs an ask.
+          if (mine.length) this.said.asked = true;
           else this.said.unasked.push({ text: String(a.text), threadId: thread.id });
           if (thread.roomId) call.about({ roomIds: [thread.roomId] });
-          const mine = [...asked, ...again];
-          const others = threads.openAsks({ threadId: thread.id }).filter((x) => !mine.includes(x.id));
+          const others = threads
+            .openAsks({ threadId: thread.id })
+            .filter((x) => !mine.includes(x.id) && !notices.includes(x.id));
+          const waits = (ids: string[], verb: string, until: (them: string) => string) => {
+            const them = ids.length > 1 ? 'them' : 'it';
+            return ids.length
+              ? [
+                  `It ${verb} ${ids.join(', ')}: ${ids.length > 1 ? 'they wait' : 'it waits'} on the person until they ${until(them)}, or you settle ${them} with place_message.`,
+                ]
+              : [];
+          };
           return [
             `Shown to the person in "${thread.title}" (thread ${thread.id}).`,
-            ...(mine.length
-              ? [
-                  `It asks ${mine.join(', ')}: ${mine.length > 1 ? 'they wait' : 'it waits'} on the person until they answer, or you settle ${mine.length > 1 ? 'them' : 'it'} with place_message.`,
-                ]
-              : []),
+            ...waits(mine, 'asks', () => 'answer'),
+            ...waits(notices, 'gives notice', (them) => `mark ${them} seen`),
             ...(others.length
               ? [`Also open in this thread: ${JSON.stringify(others.map((x) => this.shownAsk(x)))}`]
               : []),
@@ -1419,7 +1460,7 @@ export class LeadService {
               ...(x.resolvedAt !== null
                 ? {
                     closedAt: iso(x.resolvedAt),
-                    ...(x.kind !== 'crew' && x.answer ? { answer: clip(x.answer, 600) } : {}),
+                    ...(answerOf(x) ? { answer: clip(answerOf(x)!, 600) } : {}),
                   }
                 : {}),
             })),
@@ -1799,14 +1840,16 @@ export class LeadService {
         ? { question: a.question, ...(a.options ? { options: a.options } : {}) }
         : a.kind === 'crew'
           ? { crew: a.agentIds.map((id) => this.deps.repos.agents.get(id)?.name ?? id) }
-          : {
-              tool: a.tool,
-              ...(a.questions
-                ? { questions: a.questions }
-                : { input: clip(JSON.stringify(a.input) ?? '', 600) }),
-              ...(a.personOnly ? { onlyThePerson: a.personOnly } : {}),
-              ...(a.plan ? { onlyThePerson: 'a plan to approve' } : {}),
-            };
+          : a.kind === 'notice'
+            ? { notice: a.notice }
+            : {
+                tool: a.tool,
+                ...(a.questions
+                  ? { questions: a.questions }
+                  : { input: clip(JSON.stringify(a.input) ?? '', 600) }),
+                ...(a.personOnly ? { onlyThePerson: a.personOnly } : {}),
+                ...(a.plan ? { onlyThePerson: 'a plan to approve' } : {}),
+              };
     return {
       askId: a.id,
       from,
@@ -2465,7 +2508,7 @@ export class LeadService {
             `- "${clip(s.thread.title, 80)}" (thread ${s.thread.id}): ${s.asks
               .map(
                 (a) =>
-                  `${a.id}${a.waitsOn === 'papa' ? '' : ' (waits on you)'}${a.kind === 'question' ? ` "${clip(a.question, 120)}"` : a.kind === 'crew' ? ' agents to spare' : ` ${a.tool} prompt`}`,
+                  `${a.id}${a.waitsOn === 'papa' ? '' : ' (waits on you)'}${a.kind === 'question' ? ` "${clip(a.question, 120)}"` : a.kind === 'crew' ? ' agents to spare' : a.kind === 'notice' ? ` notice "${clip(a.notice, 120)}"` : ` ${a.tool} prompt`}`,
               )
               .join('; ')}`,
         ),

@@ -61,12 +61,13 @@ CREATE TABLE message_links_new (
 -- migrate: step
 
 -- Every ask is in a thread now, and is one of these kinds: the majordomo's
--- decisions are questions, errors and finished turns aren't kept as cards.
+-- decisions are questions, what it wants the person to know is a notice, and
+-- errors and finished turns aren't kept as cards.
 CREATE TABLE needs_you_new (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL,
   thread_id TEXT NOT NULL REFERENCES threads(id),
-  kind TEXT NOT NULL CHECK (kind IN ('question', 'permission', 'crew')),
+  kind TEXT NOT NULL CHECK (kind IN ('question', 'permission', 'crew', 'notice')),
   payload_json TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   resolved_at INTEGER

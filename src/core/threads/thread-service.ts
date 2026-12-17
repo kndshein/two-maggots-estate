@@ -5,7 +5,9 @@
 
 import { APP_SENDER, type ChatMessage, type IssueRef } from '../../shared/models';
 import {
+  answerOf,
   crewTitle,
+  isAnswered,
   type Ask,
   type AskPayload,
   type AskRow,
@@ -336,7 +338,7 @@ export class ThreadService implements IThreadService {
     }
     this.answering.delete(row.id);
     // Closed meanwhile (its prompt answered in its chat): the answer that went is still kept.
-    if (row.kind !== 'crew') this.deps.asks.setAnswer(row.id, asText(answer));
+    if (isAnswered(row.kind)) this.deps.asks.setAnswer(row.id, asText(answer));
     this.deps.asks.resolve([row.id]);
     this.changed(linked);
   }
@@ -345,6 +347,7 @@ export class ThreadService implements IThreadService {
     const row = this.openAsk(askId);
     if (row.kind === 'crew')
       throw new Error('An offer of agents to spare is archived or kept, not answered.');
+    if (row.kind === 'notice') throw new Error('A notice is marked seen, not answered.');
     const { peers, links } = this.deps;
     await this.forward(row, answer, async () => {
       if (!this.isMajordomos(row)) {
@@ -380,7 +383,7 @@ export class ThreadService implements IThreadService {
       if (
         !row ||
         row.resolvedAt === null ||
-        (row.kind !== 'crew' && row.answer !== undefined) ||
+        answerOf(row) !== undefined ||
         links.forAsk(askId).some((l) => l.role === 'settles')
       )
         continue;
@@ -419,10 +422,7 @@ export class ThreadService implements IThreadService {
   update(askId: string, payload: AskPayload): Ask {
     const row = this.openAsk(askId);
     if (payload.kind !== row.kind) throw new Error(`That ask is a ${row.kind}, not a ${payload.kind}.`);
-    if (
-      (payload.kind === 'crew' && payload.kept !== undefined) ||
-      (payload.kind !== 'crew' && payload.answer)
-    )
+    if ((payload.kind === 'crew' && payload.kept !== undefined) || answerOf(payload))
       throw new Error('An ask is answered or kept as it closes, not as it changes.');
     if (canonical(payloadOf(row)) === canonical(payload)) return this.shown(row);
     this.deps.asks.update(askId, payload);

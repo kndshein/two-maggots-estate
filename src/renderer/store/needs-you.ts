@@ -1,11 +1,18 @@
 // What waits on the person, for the window. Since ME-224 it's worked out from
-// the threads (useThreads): Needs-you's rows, the pills, the rooms' honey, the
-// taskbar badge.
+// the threads (useThreads): Needs-you's rows, the pills, the rooms' yellow
+// cards, the taskbar badge.
 
 import { useMemo } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { useDrafts } from './drafts';
 import { useThreads } from './threads';
-import { agentWaitsOn, roomsWaiting, type AskWaitsOn, type ThreadSummary } from '../../shared/threads';
+import {
+  agentWaitsOn,
+  roomsWaiting,
+  roomWaitingAsk,
+  type AskWaitsOn,
+  type ThreadSummary,
+} from '../../shared/threads';
 
 /** Drops half-typed answers to asks no longer open. */
 function keepDrafts(): void {
@@ -19,15 +26,19 @@ useThreads.subscribe((s, prev) => {
   if (s.threads !== prev.threads) keepDrafts();
 });
 
-/** The rooms with a thread waiting on the person (their card turns honey, their tile too). */
+/** The rooms with a thread waiting on the person (their card turns yellow, their tile too). */
 export function useRoomsWaiting(): Set<string> {
   const threads = useThreads((s) => s.threads);
   return useMemo(() => roomsWaiting(threads), [threads]);
 }
 
-/** Whether a thread about the room waits on the person. */
-export function useWaitsIn(roomId: string): boolean {
-  return useThreads((s) => roomsWaiting(s.threads).has(roomId));
+/**
+ * The ask a room's card takes the person to, while a thread about the room
+ * waits on them (the card is yellow then); null while nothing does.
+ */
+export function useRoomWaitingAsk(roomId: string): ReturnType<typeof roomWaitingAsk> {
+  // Shallow: a new object for the same ask isn't a change.
+  return useThreads(useShallow((s) => roomWaitingAsk(roomId, s.threads)));
 }
 
 /** How many rows Needs-you shows: the sidebar's count and the taskbar badge. */
@@ -35,7 +46,7 @@ export const useNeedsYouCount = (): number => useThreads((s) => s.waiting.length
 
 /**
  * What the majordomo's pill says it waits on. Its asks in a room's thread are
- * the room's (its card turns honey), so only those about no room count, and
+ * the room's (its card turns yellow), so only those about no room count, and
  * its own live prompts wherever they are (nothing else answers those).
  */
 export function majordomoWaitsOn(leadId: string, threads: readonly ThreadSummary[]): AskWaitsOn | null {

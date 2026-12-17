@@ -285,6 +285,92 @@ describe('tell_papa without an ask', () => {
   });
 });
 
+describe('tell_papa with a notice', () => {
+  const notices = () => app.threads.openAsks().flatMap((a) => (a.kind === 'notice' ? [a] : []));
+
+  it('waits on the person and isn’t sent back when its text asks nothing', async () => {
+    const sent = await plays({
+      tools: [
+        tellPapa({
+          text: 'Moss’s branch was reset: its last hour is gone.',
+          thread: { new: 'Moss', room: 'Garden' },
+          asks: [{ notice: 'Moss’s branch was reset: its last hour is gone.' }],
+        }),
+      ],
+      say: 'Told you about Garden.',
+    });
+    expect(sent).toEqual([]);
+    expect(notices().map((a) => [a.notice, a.waitsOn])).toEqual([
+      ['Moss’s branch was reset: its last hour is gone.', 'papa'],
+    ]);
+  });
+
+  it('doesn’t cover a question in its text: it is sent back', async () => {
+    const sent = await plays({
+      tools: [
+        tellPapa({
+          text: 'Moss’s branch was reset. Shall it start again?',
+          thread: { new: 'Moss', room: 'Garden' },
+          asks: [{ notice: 'Moss’s branch was reset.' }],
+        }),
+      ],
+      say: 'Told you about Garden.',
+    });
+    expect(sent).toEqual([ASK_ON_A_CARD]);
+  });
+
+  it('is given on its own, never with a question', async () => {
+    await plays({ say: 'Hello.' });
+    const tell = app.lead.tools().find((t) => t.name === 'tell_papa')!;
+    await expect(
+      tell.run(
+        {
+          text: 'Moss’s branch was reset.',
+          thread: { new: 'Moss', room: 'Garden' },
+          asks: [{ notice: 'Moss’s branch was reset.', question: 'Start again?' }],
+        },
+        toolCall(),
+      ),
+    ).rejects.toThrow('Give notice on its own');
+    expect(notices()).toEqual([]);
+    expect(app.threads.openAsks()).toEqual([]);
+  });
+
+  it('tells the majordomo it waits until the person marks it seen', async () => {
+    await plays({ say: 'Hello.' });
+    const tell = app.lead.tools().find((t) => t.name === 'tell_papa')!;
+    const out = await tell.run(
+      {
+        text: 'Moss’s branch was reset.',
+        thread: { new: 'Moss', room: 'Garden' },
+        asks: [{ notice: 'Moss’s branch was reset.' }],
+      },
+      toolCall(),
+    );
+    expect(out).toContain(
+      `It gives notice ${notices()[0]!.id}: it waits on the person until they mark it seen`,
+    );
+    expect(out).not.toContain('It asks');
+  });
+
+  it('tells the majordomo which of a call’s asks wait for an answer and which to be marked seen', async () => {
+    await plays({ say: 'Hello.' });
+    const tell = app.lead.tools().find((t) => t.name === 'tell_papa')!;
+    const out = await tell.run(
+      {
+        text: 'Moss’s branch was reset. Shall it start again?',
+        thread: { new: 'Moss', room: 'Garden' },
+        asks: [{ notice: 'Moss’s branch was reset.' }, { question: 'Shall it start again?' }],
+      },
+      toolCall(),
+    );
+    expect(out).toContain(`It asks ${questions()[0]!.id}: it waits on the person until they answer`);
+    expect(out).toContain(
+      `It gives notice ${notices()[0]!.id}: it waits on the person until they mark it seen`,
+    );
+  });
+});
+
 describe('the stop check while the app closes', () => {
   it('sends nothing back', async () => {
     await plays({ say: 'Hello.' });

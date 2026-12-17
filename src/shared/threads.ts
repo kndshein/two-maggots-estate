@@ -47,7 +47,7 @@ export interface Thread {
  */
 export type ThreadTarget = { id: string } | { issueId: string } | { new: string; room?: string };
 
-export const ASK_KINDS = ['question', 'permission', 'crew'] as const;
+export const ASK_KINDS = ['question', 'permission', 'crew', 'notice'] as const;
 export type AskKind = (typeof ASK_KINDS)[number];
 
 /**
@@ -92,7 +92,13 @@ export type AskPayload =
    * archived. Asked only in the room's crew thread. `kept`: the person chose
    * to keep them (set as it closes).
    */
-  | { kind: 'crew'; agentIds: string[]; kept?: boolean };
+  | { kind: 'crew'; agentIds: string[]; kept?: boolean }
+  /**
+   * Something the majordomo wants the person to know, not a question: it waits
+   * on them, turning its room's card yellow, until they mark it seen ("Got it").
+   * `notice`: what to know, in one line; the message that tells it says the rest.
+   */
+  | { kind: 'notice'; notice: string };
 
 /** An ask as stored. `agentId`: whose it is, the majordomo's or the agent's that asked it. */
 export type AskRow = AskPayload & {
@@ -221,6 +227,17 @@ export interface MajordomoError {
 export type NeedsYouRow =
   { kind: 'thread'; summary: ThreadSummary } | { kind: 'error'; error: MajordomoError };
 
+/** The kinds that are answered: a crew offer is kept or not, a notice seen. */
+export const ANSWERED_KINDS = ['question', 'permission'] as const satisfies readonly AskKind[];
+export const isAnswered = (kind: AskKind): kind is (typeof ANSWERED_KINDS)[number] =>
+  (ANSWERED_KINDS as readonly AskKind[]).includes(kind);
+
+/** The answer kept on an ask, of a kind that's answered. */
+export const answerOf = (p: AskPayload): string | undefined =>
+  isAnswered(p.kind)
+    ? (p as Extract<AskPayload, { kind: (typeof ANSWERED_KINDS)[number] }>).answer
+    : undefined;
+
 /** Its asks that wait on the person. */
 export const papaAsks = (s: ThreadSummary): Ask[] => s.asks.filter((a) => a.waitsOn === 'papa');
 
@@ -245,6 +262,29 @@ export function agentWaitsOn(agentId: string, threads: readonly ThreadSummary[])
 /** A room's threads, newest first. */
 export const roomThreads = (roomId: string, threads: readonly ThreadSummary[]): ThreadSummary[] =>
   threads.filter((s) => s.thread.roomId === roomId).sort((a, b) => b.lastAt - a.lastAt);
+
+/**
+ * What a room's card takes the person to while it waits on them: the oldest
+ * of the room's asks that wait on them, in its thread, and the message that
+ * last asked it of them if one did. Null: nothing in the room waits on them.
+ */
+export function roomWaitingAsk(
+  roomId: string,
+  threads: readonly ThreadSummary[],
+): { threadId: string; askId: string; messageId?: string } | null {
+  let first: Ask | null = null;
+  for (const s of threads) {
+    if (s.thread.roomId !== roomId) continue;
+    const a = papaAsks(s)[0];
+    if (a && (!first || a.createdAt < first.createdAt)) first = a;
+  }
+  if (!first) return null;
+  return {
+    threadId: first.threadId,
+    askId: first.id,
+    ...(first.messageId ? { messageId: first.messageId } : {}),
+  };
+}
 
 /** The rooms with a thread waiting on the person. */
 export const roomsWaiting = (threads: readonly ThreadSummary[]): Set<string> =>

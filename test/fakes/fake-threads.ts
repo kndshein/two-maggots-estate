@@ -13,7 +13,9 @@ import type {
 } from '../../src/core/threads/types';
 import { APP_SENDER, type ChatMessage, type IssueRef } from '../../src/shared/models';
 import {
+  answerOf,
   crewTitle,
+  isAnswered,
   type Ask,
   type AskPayload,
   type AskRow,
@@ -113,7 +115,7 @@ export class FakeAskRepo implements IAskRepo {
   }
   setAnswer(id: string, answer: string) {
     const row = this.get(id);
-    if (row && row.kind !== 'crew') row.answer = answer;
+    if (row && isAnswered(row.kind)) (row as { answer?: string }).answer = answer;
   }
   resolve(ids: readonly string[], at = this.now()) {
     let n = 0;
@@ -494,6 +496,7 @@ export class FakeThreadService implements IThreadService {
     const row = this.openAsk(askId);
     if (row.kind === 'crew')
       throw new Error('An offer of agents to spare is archived or kept, not answered.');
+    if (row.kind === 'notice') throw new Error('A notice is marked seen, not answered.');
     await this.forward(row, answer, async () => {
       if (!this.majordomos(row)) {
         await this.peers.toAgent(row, answer);
@@ -542,10 +545,7 @@ export class FakeThreadService implements IThreadService {
   update(askId: string, payload: AskPayload): Ask {
     const row = this.openAsk(askId);
     if (payload.kind !== row.kind) throw new Error(`That ask is a ${row.kind}, not a ${payload.kind}.`);
-    if (
-      (payload.kind === 'crew' && payload.kept !== undefined) ||
-      (payload.kind !== 'crew' && payload.answer)
-    )
+    if ((payload.kind === 'crew' && payload.kept !== undefined) || answerOf(payload))
       throw new Error('An ask is answered or kept as it closes, not as it changes.');
     if (JSON.stringify(strip(row)) === JSON.stringify(payload)) return this.shown(row);
     this.asks.update(askId, payload);
@@ -583,7 +583,7 @@ export class FakeThreadService implements IThreadService {
       if (
         !row ||
         row.resolvedAt === null ||
-        (row.kind !== 'crew' && row.answer !== undefined) ||
+        answerOf(row) !== undefined ||
         this.links.forAsk(askId).some((l) => l.role === 'settles')
       )
         continue;

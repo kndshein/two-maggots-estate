@@ -1120,7 +1120,7 @@ describe('LeadService (the majordomo’s tools)', () => {
         run('tell_papa', { text: 'Ship it?', thread: thread.id, asks: [{ forAsk: 'nope' }] }),
       ).rejects.toThrow(/isn't an agent's or the app's open ask in "Footer".*Nothing was shown/);
       await expect(run('tell_papa', { text: 'Ship it?', thread: thread.id, asks: [{}] })).rejects.toThrow(
-        /needs a question, or forAsk/,
+        /needs a question, forAsk or notice/,
       );
       expect(repos.messages.list(majordomo.id)).toEqual([]);
       const without = new LeadService({ agents, repos, rooms: new RoomRegistry(repos.rooms) });

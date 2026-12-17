@@ -90,6 +90,22 @@ describe.each([
     );
   });
 
+  it('keeps a notice on the person until they mark it seen: never answered, nor sent anywhere', async () => {
+    const { peers, sent } = fakeThreadPeers();
+    const { svc } = make(peers);
+    const t = svc.resolve({ new: 'Gate hinges', room: 'yard' });
+    const n = svc.raise('lead', t.id, { kind: 'notice', notice: 'The hinges came in brass, not green' });
+    expect(n.waitsOn).toBe('papa');
+    expect(roomsWaiting(svc.summaries())).toEqual(new Set(['yard']));
+    await expect(svc.answer(n.id, 'Fine')).rejects.toThrow('seen, not answered');
+    svc.dismiss(n.id);
+    expect(svc.openAsks({ threadId: t.id })).toEqual([]);
+    expect(svc.history(t.id).asks[0]).toMatchObject({ kind: 'notice', resolvedAt: expect.any(Number) });
+    expect(svc.history(t.id).asks[0]).not.toHaveProperty('answer');
+    expect(sent.toMajordomo).toEqual([]);
+    expect(sent.toAgent).toEqual([]);
+  });
+
   it("puts the app's own asks on the person and sends their answers to the majordomo", async () => {
     const { peers, sent } = fakeThreadPeers();
     const { svc } = make(peers);

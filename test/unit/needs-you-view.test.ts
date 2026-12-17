@@ -1,4 +1,4 @@
-// Needs-you as a view of the threads (ME-224), the pills and the rooms' honey
+// Needs-you as a view of the threads (ME-224), the pills and the rooms' yellow cards
 // that agree with it. Rendered on a server, as here, a store's hooks give its
 // first state, so each test seeds that.
 
@@ -359,7 +359,7 @@ describe('a room’s page', () => {
   });
 });
 
-describe('the rooms’ honey', () => {
+describe('the rooms’ yellow cards', () => {
   it('comes from the threads waiting on the person, in the card and the collapsed tiles', () => {
     seed([
       summary('gate', 'hall', [question('q1', 'lead', 'papa')]),
@@ -375,6 +375,82 @@ describe('the rooms’ honey', () => {
     expect(strip).toContain('title="Mossy Hall: waiting on you"');
     expect(strip).not.toContain('title="Fern Loft: waiting on you"');
     expect(strip).toContain('aria-label="Needs you: 1"');
+  });
+
+  it('carry a strip on top going to the oldest ask waiting on the person, in its thread or the majordomo’s chat', () => {
+    seed([
+      summary('gate', 'hall', [question('q1', 'lead', 'papa', { messageId: 'm1', createdAt: 3 })]),
+      summary('roof', 'loft', [question('q2', 'pip', 'majordomo')]),
+    ]);
+    const card = (room: Room) => html(createElement(r.card.RoomCard, { room }));
+    const hall = card(ROOMS[0]!);
+    // First in the card, so it sits on top.
+    expect(hall).toMatch(/^<li class="room-card waits[^"]*"><div class="room-card-waiting">/);
+    expect(hall).toContain('aria-label="Go to it in its thread"');
+    expect(hall).toContain('aria-label="Go to it in the majordomo’s chat"');
+    expect(card(ROOMS[1]!)).not.toContain('room-card-waiting');
+  });
+
+  it('leave the crown off when no message of the majordomo’s asked it: the arrow still opens its thread', () => {
+    seed([summary('gate', 'hall', [toolPrompt])]);
+    const hall = html(createElement(r.card.RoomCard, { room: ROOMS[0]! }));
+    expect(hall).toContain('aria-label="Go to it in its thread"');
+    expect(hall).not.toContain('majordomo’s chat');
+  });
+});
+
+describe('the yellow card’s strip', () => {
+  type El = { type: unknown; props: Record<string, unknown> & { children?: unknown } };
+  /** The elements the strip returns, depth first (it uses no hooks, so it's called as a function). */
+  const all = (node: unknown): El[] => {
+    if (Array.isArray(node)) return node.flatMap(all);
+    if (!node || typeof node !== 'object' || !('props' in node)) return [];
+    const el = node as El;
+    return [el, ...all(el.props.children)];
+  };
+  const strip = (target: { threadId: string; askId: string; messageId?: string }) =>
+    all(r.card.WaitingStrip({ target }));
+  const button = (els: El[], label: string) =>
+    els.find((e) => e.props.label === label || e.props['aria-label'] === label);
+
+  it('opens the message in its thread with the arrow, and in the majordomo’s chat with the crown', () => {
+    const view = r.view_.useView;
+    const before = view.getState();
+    try {
+      const els = strip({ threadId: 'gate', askId: 'q1', messageId: 'm1' });
+      (button(els, 'Go to it in its thread')!.props.onClick as () => void)();
+      expect(view.getState()).toMatchObject({ panel: 'thread', threadId: 'gate', focusMessage: 'm1' });
+
+      view.setState({ panel: 'room', roomId: 'hall', focusMessage: null });
+      (button(els, 'Go to it in the majordomo’s chat')!.props.onClick as () => void)();
+      expect(r.agents.useAgents.getState().selectedId).toBe('lead');
+      expect(view.getState()).toMatchObject({ panel: null, focusMessage: 'm1' });
+    } finally {
+      view.setState(before, true);
+      r.agents.useAgents.setState({ selectedId: null });
+    }
+  });
+
+  it('opens the thread with nothing to scroll to when no message asked it', () => {
+    const view = r.view_.useView;
+    const before = view.getState();
+    try {
+      const els = strip({ threadId: 'gate', askId: 'perm' });
+      expect(button(els, 'Go to it in the majordomo’s chat')).toBeUndefined();
+      (button(els, 'Go to it in its thread')!.props.onClick as () => void)();
+      expect(view.getState()).toMatchObject({ panel: 'thread', threadId: 'gate', focusMessage: null });
+    } finally {
+      view.setState(before, true);
+    }
+  });
+
+  it('keeps its clicks off the card, which would open the room’s page', () => {
+    const go = strip({ threadId: 'gate', askId: 'q1', messageId: 'm1' }).find(
+      (e) => e.props.className === 'room-card-waiting-go',
+    )!;
+    const e = { stopPropagation: vi.fn() };
+    (go.props.onClick as (e: unknown) => void)(e);
+    expect(e.stopPropagation).toHaveBeenCalledOnce();
   });
 });
 

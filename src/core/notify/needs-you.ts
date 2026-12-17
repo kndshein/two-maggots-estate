@@ -175,9 +175,11 @@ export class NeedsYouService {
       const body =
         fresh.kind === 'question'
           ? plainText(fresh.question, 200)
-          : fresh.questions?.length
-            ? plainText(fresh.questions[0]!.question, 200)
-            : `Wants to use ${fresh.tool}. Allow or deny it in the app.`;
+          : fresh.kind === 'notice'
+            ? plainText(fresh.notice, 200)
+            : fresh.questions?.length
+              ? plainText(fresh.questions[0]!.question, 200)
+              : `Wants to use ${fresh.tool}. Allow or deny it in the app.`;
       this.notice({ title: `${thread.title} waits on you`, body, threadId: thread.id });
     }
     // With nothing left open from them, the agents whose last ask closed may be spare.

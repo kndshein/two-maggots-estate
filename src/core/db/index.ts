@@ -42,14 +42,15 @@ import {
   type UatTimer,
   TOKEN_USE_KEEP_DAYS,
 } from '../../shared/models';
-import type {
-  AskKind,
-  AskPayload,
-  AskRow,
-  NewThreadLink,
-  ThreadLink,
-  ThreadLinkRole,
-  ThreadRow,
+import {
+  ANSWERED_KINDS,
+  type AskKind,
+  type AskPayload,
+  type AskRow,
+  type NewThreadLink,
+  type ThreadLink,
+  type ThreadLinkRole,
+  type ThreadRow,
 } from '../../shared/threads';
 import type { IAskRepo, IThreadLinkRepo, IThreadRepo } from '../threads/types';
 
@@ -2375,7 +2376,7 @@ export class AskRepo implements IAskRepo {
   setAnswer(id: string, answer: string): void {
     this.db
       .prepare(
-        `UPDATE needs_you SET payload_json = json_set(payload_json, '$.answer', ?) WHERE id = ? AND kind <> 'crew'`,
+        `UPDATE needs_you SET payload_json = json_set(payload_json, '$.answer', ?) WHERE id = ? AND kind IN (${ANSWERED_KINDS.map((k) => `'${k}'`).join(', ')})`,
       )
       .run(answer, id);
   }

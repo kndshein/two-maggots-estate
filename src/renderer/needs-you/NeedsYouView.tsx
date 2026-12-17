@@ -167,6 +167,20 @@ function CrewAsk({ ask, roomName }: { ask: Ask & { kind: 'crew' }; roomName: str
   );
 }
 
+/** Something the majordomo wants the person to know: closed once they've seen it. */
+function NoticeAsk({ ask }: { ask: Ask & { kind: 'notice' } }) {
+  return (
+    <>
+      <p>{ask.notice}</p>
+      <div className="ny-actions">
+        <button className="btn small" onClick={() => void dismiss(ask.id)}>
+          Got it
+        </button>
+      </div>
+    </>
+  );
+}
+
 /**
  * How to answer an ask waiting on the person, with who asked it when it's an
  * agent's: the same, wherever the ask shows (Needs-you, a thread).
@@ -199,6 +213,7 @@ export function AskAnswer({ ask, roomName }: { ask: Ask; roomName: string | null
       {ask.kind === 'question' && <QuestionAsk ask={ask} to={to} />}
       {ask.kind === 'permission' && <PermissionAsk ask={ask} to={to} />}
       {ask.kind === 'crew' && <CrewAsk ask={ask} roomName={roomName} />}
+      {ask.kind === 'notice' && <NoticeAsk ask={ask} />}
     </>
   );
 }

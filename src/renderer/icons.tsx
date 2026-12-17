@@ -17,6 +17,8 @@ const PATHS = {
   maximize: '<rect x="4" y="4" width="8" height="8" rx="0.5"/>',
   down: '<path d="M4.5 6.25 8 9.75l3.5-3.5"/>',
   right: '<path d="M6.25 4.5 9.75 8l-3.5 3.5"/>',
+  // With a shaft, so it reads as "go to", not as a chevron's "collapse".
+  up: '<path d="M8 12.5v-9M4.5 7 8 3.5 11.5 7"/>',
   menu: '<path d="M2.5 4h11M2.5 8h11M2.5 12h11"/>',
   clock: '<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2 1.3"/>',
   logs: '<path d="M3 4h10M3 8h10M3 12h6"/>',
