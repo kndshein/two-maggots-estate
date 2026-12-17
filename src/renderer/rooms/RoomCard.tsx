@@ -14,6 +14,7 @@ import { onRoomCard, useAgents } from '../store/agents';
 import { attempt, useAppState } from '../store/app';
 import { useWaitsIn } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
+import { useThreads } from '../store/threads';
 import { useSettings } from '../store/settings';
 import { useView } from '../store/view';
 import { AgentPill } from './AgentPill';
@@ -159,6 +160,8 @@ export function RoomCard({ room }: { room: Room }) {
   const waits = useWaitsIn(room.id);
   const load = useRooms((s) => s.load[room.id]);
   const count = load && loadText(load);
+  // A string, so a thread changing re-renders the card only when its plans' titles do.
+  const loadTip = useThreads((s) => load && loadTitle(load, s.threads));
   const pageOpen = useView((s) => s.panel === 'room' && s.roomId === room.id);
   const showRoom = useView((s) => s.showRoom);
   const adding = useView((s) => s.adding?.kind === 'agent' && s.adding.roomId === room.id);
@@ -225,7 +228,7 @@ export function RoomCard({ room }: { room: Room }) {
         <TaskLine key={w.agentId} work={w} />
       ))}
       {count && (
-        <div className="load-count" title={loadTitle(load)}>
+        <div className="load-count" title={loadTip ?? undefined}>
           Issues {count}
         </div>
       )}
