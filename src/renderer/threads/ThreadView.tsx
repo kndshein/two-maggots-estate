@@ -21,6 +21,7 @@ import { selectThread, useThreads } from '../store/threads';
 import { useView } from '../store/view';
 import { askAnswer, askLine, historyRows, splitPart } from './threading';
 import { Details } from './ThreadParts';
+import { AskAnswer } from '../needs-you/NeedsYouView';
 
 /** Within this many pixels of the end, the history follows what's added. */
 const NEAR_BOTTOM = 40;
@@ -129,14 +130,24 @@ export function ThreadHistoryView({ history }: { history: ThreadHistory }) {
           )}
           {rows.map((r) =>
             r.kind === 'ask' ? (
-              <AskInline key={`ask-${r.ask.id}`} ask={r.ask} answeredHere={answeredHere.has(r.ask.id)} />
+              <AskInline
+                key={`ask-${r.ask.id}`}
+                ask={r.ask}
+                answeredHere={answeredHere.has(r.ask.id)}
+                roomName={room?.name ?? null}
+              />
             ) : (
               <Fragment key={r.entry.message.id}>
                 <TranscriptRow meta={metaOf.get(r.entry.message.id)!}>
                   <Entry entry={r.entry} threadId={thread.id} asks={asks} />
                 </TranscriptRow>
                 {r.asks.map((a) => (
-                  <AskInline key={`ask-${a.id}`} ask={a} answeredHere={answeredHere.has(a.id)} />
+                  <AskInline
+                    key={`ask-${a.id}`}
+                    ask={a}
+                    answeredHere={answeredHere.has(a.id)}
+                    roomName={room?.name ?? null}
+                  />
                 ))}
               </Fragment>
             ),
@@ -217,9 +228,31 @@ function EntryBody({ m, part }: { m: ChatMessage; part: ThreadEntry['part'] }) {
 /**
  * An ask, inline: what it asks, who it waits on while open, and its answer once
  * given. `answeredHere`: a message of the person's in the thread answers it,
- * which shows the answer already.
+ * which shows the answer already. While it waits on the person it's answered
+ * here as in Needs-you, going by the threads' list (fresher than the history,
+ * which loads again after it).
  */
-export function AskInline({ ask, answeredHere }: { ask: Ask; answeredHere?: boolean }) {
+export function AskInline({
+  ask,
+  answeredHere,
+  roomName,
+}: {
+  ask: Ask;
+  answeredHere?: boolean;
+  roomName: string | null;
+}) {
+  const live = useThreads((s) =>
+    s.threads.find((t) => t.thread.id === ask.threadId)?.asks.find((a) => a.id === ask.id),
+  );
+  if (live?.waitsOn === 'papa')
+    return (
+      <div className="thread-ask waits">
+        <div className="thread-ask-q">
+          <span className="waiting-mark">Waits on you</span>
+        </div>
+        <AskAnswer ask={live} roomName={roomName} />
+      </div>
+    );
   const answer = answeredHere ? null : askAnswer(ask);
   const options = ask.kind === 'question' ? ask.options : undefined;
   const waits = ask.resolvedAt === null && ask.waitsOn === 'papa';

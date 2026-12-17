@@ -9,6 +9,8 @@ interface ThreadsState {
   /** Newest first. */
   threads: ThreadSummary[];
   waiting: NeedsYouRow[];
+  /** Whether `threads` came from main yet: before, an ask not among them isn't closed, only not known. */
+  loaded: boolean;
   /** By thread id, the histories looked up (kept fresh while open, see `load`). */
   histories: Record<string, ThreadHistory>;
   set(threads: ThreadSummary[], waiting: NeedsYouRow[]): void;
@@ -20,8 +22,9 @@ interface ThreadsState {
 export const useThreads = create<ThreadsState>((set) => ({
   threads: [],
   waiting: [],
+  loaded: false,
   histories: {},
-  set: (threads, waiting) => set({ threads, waiting }),
+  set: (threads, waiting) => set({ threads, waiting, loaded: true }),
   setHistory: (history) => set((s) => ({ histories: { ...s.histories, [history.thread.id]: history } })),
   load: async (threadId) => {
     const asked = (loads[threadId] = (loads[threadId] ?? 0) + 1);

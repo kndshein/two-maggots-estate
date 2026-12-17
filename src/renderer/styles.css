@@ -1275,9 +1275,6 @@ code.branch {
 .ny-item.ny-error {
   border-left-color: var(--berry);
 }
-.ny-item.ny-done {
-  border-left-color: var(--leaf);
-}
 .ny-head {
   display: flex;
   align-items: baseline;
