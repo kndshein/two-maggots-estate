@@ -231,6 +231,9 @@ export class NeedsYouService {
       // What waits already was notified of in the run before.
       this.threadsWaiting = waitingKeys(threads.waiting());
       this.unsubscribeThreads = threads.onChange((ids) => this.threadsChanged(ids));
+      // Crew cards from before crew offers were asks: nothing narrows or closes them now,
+      // and the first review (watchLead) offers their agents again, as asks.
+      repos.needsYou.resolve(open.filter((i) => i.kind === 'crew').map((i) => i.id));
     }
     this.timer = setInterval(() => this.flushHeld(), 60_000);
     this.timer.unref?.();
@@ -495,8 +498,9 @@ export class NeedsYouService {
       throw new Error('That needs an answer, not a dismissal.');
     }
     this.resolve([id]);
-    // With nothing left unseen from it, its agent may be spare.
-    this.reviewCrewOf(item.agentId, true);
+    // With nothing left unseen from it, its agent may be spare. (Not an old crew card's:
+    // its agents were offered, and an offer now is the threads service's.)
+    if (item.kind !== 'crew') this.reviewCrewOf(item.agentId, true);
   }
 
   /**
@@ -1296,7 +1300,6 @@ export class NeedsYouService {
   }
 }
 
-/** What waits on the person, by key: each ask's id, and the error's message. */
 /** The agents of the room's latest crew offer the person kept: no new offer until another is spare. */
 function lastKept(threads: IThreadService, crewThreadId: string): string[] {
   let last: CrewAsk | undefined;
@@ -1308,6 +1311,7 @@ function lastKept(threads: IThreadService, crewThreadId: string): string[] {
   return last?.agentIds ?? [];
 }
 
+/** What waits on the person, by key: each ask's id, and the error's message. */
 function waitingKeys(rows: NeedsYouRow[]): Set<string> {
   return new Set(
     rows.flatMap((r) =>
