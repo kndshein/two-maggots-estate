@@ -222,6 +222,8 @@ const RANK: Record<ThreadEntry['role'], number> = { in: 0, updates: 1, asks: 2, 
 export class FakeThreadService implements IThreadService {
   readonly messages = new Map<string, ChatMessage>();
   private readonly listeners = new Set<(messageIds: string[]) => void>();
+  /** Asks whose answer is on its way. */
+  private readonly answering = new Set<string>();
 
   constructor(
     readonly threads: IThreadRepo,
@@ -428,7 +430,7 @@ export class FakeThreadService implements IThreadService {
   }
 
   settleMoot() {
-    const moot = this.asks.open().filter((a) => this.peers.settled(a));
+    const moot = this.asks.open().filter((a) => !this.answering.has(a.id) && this.peers.settled(a));
     if (moot.length) this.asks.resolve(moot.map((a) => a.id));
     if (moot.length) this.changed();
   }
@@ -437,10 +439,19 @@ export class FakeThreadService implements IThreadService {
     const row = this.asks.get(askId);
     if (!row) throw new Error(`No ask ${askId}.`);
     if (row.resolvedAt !== null) throw new Error('That has been answered already.');
+    if (this.answering.has(askId)) throw new Error('An answer to that is on its way already.');
     return row;
   }
 
-  private close(row: AskRow, answer: string | string[], linked: string[]) {
+  /** Sends an answer, then closes the ask with it kept; while it's on its way, the ask is held (answering). */
+  private async forward(row: AskRow, answer: string | string[], send: () => Promise<string[]>) {
+    this.answering.add(row.id);
+    let linked: string[];
+    try {
+      linked = await send();
+    } finally {
+      this.answering.delete(row.id);
+    }
     if (row.kind !== 'crew') this.asks.setAnswer(row.id, Array.isArray(answer) ? answer.join('\n') : answer);
     this.asks.resolve([row.id]);
     this.changed(linked);
@@ -448,22 +459,29 @@ export class FakeThreadService implements IThreadService {
 
   async answer(askId: string, answer: string | string[]) {
     const row = this.openAsk(askId);
-    const linked: string[] = [];
-    if (this.majordomos(row)) {
+    if (row.kind === 'crew')
+      throw new Error('An offer of agents to spare is archived or kept, not answered.');
+    await this.forward(row, answer, async () => {
+      if (!this.majordomos(row)) {
+        await this.peers.toAgent(row, answer);
+        return [];
+      }
       const text = Array.isArray(answer) ? answer.join('\n') : answer;
       const m = await this.peers.toMajordomo(text, { threadId: row.threadId, answering: askId });
       this.messages.set(m.id, m);
       this.links.add({ messageId: m.id, role: 'answers', threadId: null, askId, under: null, part: null });
-      linked.push(m.id);
-    } else await this.peers.toAgent(row, answer);
-    this.close(row, answer, linked);
+      return [m.id];
+    });
   }
 
   async relay(askId: string, answer: string | string[], quoting: string) {
     const row = this.openAsk(askId);
-    await this.peers.toAgent(row, answer);
-    this.links.add({ messageId: quoting, role: 'settles', threadId: null, askId, under: null, part: null });
-    this.close(row, answer, [quoting]);
+    if (row.kind === 'crew' || this.majordomos(row)) throw new Error("That isn't an agent's to answer.");
+    await this.forward(row, answer, async () => {
+      await this.peers.toAgent(row, answer);
+      this.links.add({ messageId: quoting, role: 'settles', threadId: null, askId, under: null, part: null });
+      return [quoting];
+    });
   }
 
   closePrompt(requestId: string) {
@@ -475,7 +493,8 @@ export class FakeThreadService implements IThreadService {
 
   dismiss(askId: string) {
     const row = this.openAsk(askId);
-    if (this.peers.isLive(row)) throw new Error('An open prompt needs an answer.');
+    if (row.kind === 'permission' && this.peers.isLive(row))
+      throw new Error('An open prompt needs an answer.');
     if (row.kind === 'crew') this.asks.update(askId, { kind: 'crew', agentIds: row.agentIds, kept: true });
     this.asks.resolve([askId]);
     this.changed();
@@ -483,6 +502,7 @@ export class FakeThreadService implements IThreadService {
 
   withdraw(askId: string) {
     if (!this.asks.get(askId)) throw new Error(`No ask ${askId}.`);
+    if (this.answering.has(askId)) throw new Error('An answer to that is on its way already.');
     if (this.asks.resolve([askId])) this.changed();
   }
 

@@ -190,9 +190,14 @@ function handlers(app: App): Handlers {
       agentId: string | null;
       panel: Panel | null;
       roomId: string | null;
+      threadId?: string | null;
       focused: boolean;
     }) => {
-      app.needsYou.setViewing(input.agentId, input.focused);
+      app.needsYou.setViewing(
+        input.agentId,
+        input.focused,
+        input.panel === 'thread' ? (input.threadId ?? null) : null,
+      );
       app.time.setViewing(input.agentId, input.focused, input.panel, input.roomId);
     },
     'ui.activity': () => app.time.personActive(),

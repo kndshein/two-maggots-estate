@@ -62,6 +62,7 @@ function useNeedsYouSync() {
   const selectedId = useAgents((s) => s.selectedId);
   const panel = useView((s) => s.panel);
   const roomId = useView((s) => s.roomId);
+  const threadId = useView((s) => s.threadId);
   const count = useNeedsYou((s) => s.items.length);
   const [focused, setFocused] = useState(document.hasFocus());
 
@@ -78,9 +79,9 @@ function useNeedsYouSync() {
 
   useEffect(() => {
     void estate
-      .invoke('ui.viewing', { agentId: panel ? null : selectedId, panel, roomId, focused })
+      .invoke('ui.viewing', { agentId: panel ? null : selectedId, panel, roomId, threadId, focused })
       .catch(() => undefined);
-  }, [selectedId, panel, roomId, focused]);
+  }, [selectedId, panel, roomId, threadId, focused]);
 
   useEffect(() => {
     void estate

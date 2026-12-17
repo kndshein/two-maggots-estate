@@ -428,6 +428,42 @@ describe.each([
     ]);
   });
 
+  it("won't send a second answer while the first is on its way, nor settle, withdraw, narrow or dismiss it meanwhile", async () => {
+    let release!: () => void;
+    const { peers, sent } = fakeThreadPeers({
+      toAgent: (ask, answer) =>
+        new Promise<void>((r) => {
+          sent.toAgent.push({ ask, answer });
+          release = r;
+        }),
+      settled: () => true,
+    });
+    const { svc } = make(peers);
+    const t = svc.resolve({ new: 'Stile' });
+    const q = svc.raise('Madea', t.id, question('Wood?'));
+    const first = svc.answer(q.id, 'Oak');
+    await expect(svc.answer(q.id, 'Ash')).rejects.toThrow('on its way');
+    expect(() => svc.withdraw(q.id)).toThrow('on its way');
+    expect(() => svc.update(q.id, question('Wood or stone?'))).toThrow('on its way');
+    expect(() => svc.dismiss(q.id)).toThrow('on its way');
+    svc.settleMoot();
+    expect(svc.openAsks().map((a) => a.id)).toEqual([q.id]);
+    release();
+    await first;
+    expect(sent.toAgent.map((s) => s.answer)).toEqual(['Oak']);
+    expect(svc.history(t.id).asks[0]).toMatchObject({ answer: 'Oak' });
+  });
+
+  it("won't relay to the majordomo's own ask, nor answer a crew offer", async () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Loft' });
+    const mine = svc.raise('lead', t.id, question('Ladder?'));
+    const crew = svc.raise('Madea', svc.crew('loft').id, { kind: 'crew', agentIds: ['Madea'] });
+    await expect(svc.relay(mine.id, 'Yes', 'p1')).rejects.toThrow();
+    await expect(svc.answer(crew.id, 'Archive')).rejects.toThrow();
+    expect(svc.openAsks()).toHaveLength(2);
+  });
+
   it("gives each thread its latest message and when it last moved, newest first, with reports under the majordomo's", () => {
     const { svc, messages } = make(fakeThreadPeers().peers);
     const t = svc.resolve({ new: 'Orchard' });
@@ -493,39 +529,6 @@ describe('ThreadService', () => {
     expect(
       svc.raise('Madea', t.id, { kind: 'question', question: 'Teak?', options: ['No', 'Yes'] }).id,
     ).not.toBe(q.id);
-  });
-
-  it("won't send a second answer while the first is on its way, nor settle it meanwhile", async () => {
-    let release!: () => void;
-    const { peers, sent } = fakeThreadPeers({
-      toAgent: (ask, answer) =>
-        new Promise<void>((r) => {
-          sent.toAgent.push({ ask, answer });
-          release = r;
-        }),
-      settled: () => true,
-    });
-    const { svc } = real(peers);
-    const t = svc.resolve({ new: 'Stile' });
-    const q = svc.raise('Madea', t.id, question('Wood?'));
-    const first = svc.answer(q.id, 'Oak');
-    await expect(svc.answer(q.id, 'Ash')).rejects.toThrow('on its way');
-    svc.settleMoot();
-    expect(svc.openAsks().map((a) => a.id)).toEqual([q.id]);
-    release();
-    await first;
-    expect(sent.toAgent.map((s) => s.answer)).toEqual(['Oak']);
-    expect(svc.history(t.id).asks[0]).toMatchObject({ answer: 'Oak' });
-  });
-
-  it("won't relay to the majordomo's own ask, nor answer a crew offer", async () => {
-    const { svc } = real(fakeThreadPeers().peers);
-    const t = svc.resolve({ new: 'Loft' });
-    const mine = svc.raise('lead', t.id, question('Ladder?'));
-    const crew = svc.raise('Madea', svc.crew('loft').id, { kind: 'crew', agentIds: ['Madea'] });
-    await expect(svc.relay(mine.id, 'Yes', 'p1')).rejects.toThrow();
-    await expect(svc.answer(crew.id, 'Archive')).rejects.toThrow();
-    expect(svc.openAsks()).toHaveLength(2);
   });
 
   it("checks what it's told to link exists before writing any of it", () => {

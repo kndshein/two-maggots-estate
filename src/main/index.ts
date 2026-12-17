@@ -121,7 +121,12 @@ function run({ folder, sample, legacy }: Extract<FolderChoice, { folder: string 
       // Only an unpackaged dev build may be pointed at a fake Linear: a packaged one always uses the real one.
       linearUrl: app.isPackaged ? undefined : process.env.ESTATE_LINEAR_MCP_URL,
       spawnPty,
-      notify: (notice) => showNotice(notice, (agentId) => core?.hub.publish({ type: 'open-agent', agentId })),
+      notify: (notice) =>
+        showNotice(
+          notice,
+          (agentId) => core?.hub.publish({ type: 'open-agent', agentId }),
+          (threadId) => core?.hub.publish({ type: 'show-thread', threadId }),
+        ),
       terminalData: (id, data) => {
         for (const win of BrowserWindow.getAllWindows()) win.webContents.send(PTY_CHANNEL_PREFIX + id, data);
       },
