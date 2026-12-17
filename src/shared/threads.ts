@@ -52,7 +52,7 @@ export type AskKind = (typeof ASK_KINDS)[number];
 
 /**
  * When a question settles by itself, without an answer (the old Decision's
- * rules, see LeadService.decisionSettled): the hand-out it was asked about is
+ * rules, see LeadService.settledBy): the hand-out it was asked about is
  * done, released or left the room; the queued work it asks to start left the
  * queue (or the room is full); work was handed out on the plan it asks to choose.
  * `room` and `issue` are as they were when it was asked (a thread's own room is
