@@ -388,6 +388,8 @@ export interface IssueEntry {
   completedAt: number;
   days: DayTime[];
   sentAt: number | null;
+  /** The majordomo's Done, waiting for the person's next input to log (TimeKeeper.logHeld): `days` may grow. */
+  held: boolean;
 }
 
 /** A day's Business Operations time for one client (null: the person's own). */

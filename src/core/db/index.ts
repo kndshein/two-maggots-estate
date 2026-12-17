@@ -1060,6 +1060,7 @@ interface EntryRow {
   completed_at: number;
   days_json: string;
   sent_at: number | null;
+  held: 0 | 1;
 }
 
 const toIssue = (r: IssueRow) => ({
@@ -1076,6 +1077,7 @@ const toEntry = (r: EntryRow): IssueEntry => ({
   completedAt: r.completed_at,
   days: JSON.parse(r.days_json) as DayTime[],
   sentAt: r.sent_at,
+  held: r.held === 1,
 });
 
 interface AwayRow {
@@ -1085,6 +1087,7 @@ interface AwayRow {
   answered_at: number | null;
   uat_answered_at: number | null;
   uat_cut_json: string | null;
+  desk_undone_json: string | null;
 }
 
 /** What spans.ts deskTime takes. */
@@ -1197,6 +1200,21 @@ function bySource(rows: readonly ActivityRow[]) {
   };
 }
 
+type TimeRow = ActivityRow & { issue_id: string; kind: string; adjust_ms: number };
+
+/** The time in these rows of an issue (open, or an entry's). */
+function timeOf(r: readonly TimeRow[]): OpenTime {
+  const desk = (x: TimeRow) => x.kind === 'manual' && x.source === 'agent';
+  const deskDays = new Map<string, number>();
+  for (const x of r.filter(desk))
+    deskDays.set(dayOf(x.start_at), (deskDays.get(dayOf(x.start_at)) ?? 0) + x.adjust_ms);
+  return {
+    ...bySource(r.filter((x) => x.kind === 'activity')),
+    adjustMs: r.reduce((t, x) => t + (x.kind === 'manual' && !desk(x) ? x.adjust_ms : 0), 0),
+    deskDays,
+  };
+}
+
 /** A time the person was away from the app (ME-152). */
 export interface AwayRecord {
   id: string;
@@ -1207,6 +1225,8 @@ export interface AwayRecord {
   uatAnsweredAt: number | null;
   /** What their answer took off the UAT timer, for Undo; null: nothing. */
   uatCut: UatCut | null;
+  /** Desk time Undo of "At my desk" took off it, that no answer since has counted (TimeKeeper.answering). */
+  deskUndone: Span[];
 }
 
 /** UAT time an answer to a time away took off (it wasn't testing), and the run it stopped, if it did. */
@@ -1223,6 +1243,7 @@ const toAway = (r: AwayRow): AwayRecord => ({
   answeredAt: r.answered_at,
   uatAnsweredAt: r.uat_answered_at,
   uatCut: r.uat_cut_json ? (JSON.parse(r.uat_cut_json) as UatCut) : null,
+  deskUndone: r.desk_undone_json ? (JSON.parse(r.desk_undone_json) as Span[]) : [],
 });
 
 /** An issue the app keeps time for. */
@@ -1239,6 +1260,29 @@ const OPEN_ISSUE = `waiting_since IS NOT NULL OR EXISTS (SELECT 1 FROM issue_tim
 /** Every issue id given is taken as issueKey has it, the form issues are kept in: "me-4 " finds ME-4's time. */
 export class IssueTimeRepo {
   constructor(private readonly db: Db) {}
+
+  /** Desk rework groups to settle once settledOnce's change is made; null: settled as each changes. */
+  private unsettled: Map<string, DeskGroup> | null = null;
+
+  /**
+   * Makes `change` (desk rework in steps), then settles what it reworked
+   * once, from where it stands: a step's settling would take an in-between
+   * state as final (time put back moved onto a kept entry, say, that a later
+   * step takes off again).
+   */
+  settledOnce<T>(change: () => T): T {
+    if (this.unsettled) return change();
+    return this.db.transaction(() => {
+      const groups = (this.unsettled = new Map());
+      try {
+        const out = change();
+        for (const g of groups.values()) this.settle(g);
+        return out;
+      } finally {
+        this.unsettled = null;
+      }
+    })();
+  }
 
   /** The title can change in Linear after the issue is first seen. */
   upsertIssue(issue: IssueRef): void {
@@ -1293,7 +1337,8 @@ export class IssueTimeRepo {
    * Whether the person's time can go on the issue without being rework: it's
    * kept, and not done (logged, with nothing open on it since). UAT time from
    * before it was done is held for a time away's answer (complete), not work
-   * since: it doesn't make it take time.
+   * since: it doesn't make it take time. Nor does any from before a Done still
+   * held: that entry takes it when it logs (fold).
    */
   takesTime(id: string): boolean {
     id = issueKey(id);
@@ -1304,10 +1349,12 @@ export class IssueTimeRepo {
       this.db
         .prepare(
           `SELECT 1 FROM issues WHERE id = ? AND (waiting_since IS NOT NULL OR EXISTS (SELECT 1 FROM issue_time t
-             WHERE t.issue_id = issues.id AND t.entry_id IS NULL AND NOT (t.source = 'uat' AND t.end_at <= ?)
-               AND NOT ${DESK_REWORK}))`,
+             WHERE t.issue_id = issues.id AND t.entry_id IS NULL AND NOT ${DESK_REWORK}
+               AND NOT (t.source = 'uat' AND t.end_at <= :done)
+               AND NOT COALESCE(t.end_at <= (SELECT MAX(e.completed_at) FROM issue_entries e
+                 WHERE e.issue_id = issues.id AND e.held = 1), 0)))`,
         )
-        .get(id, done),
+        .get(id, { done }),
     );
   }
 
@@ -1470,29 +1517,28 @@ export class IssueTimeRepo {
           .prepare(
             'SELECT issue_id, kind, source, start_at, end_at, exact, adjust_ms FROM issue_time WHERE issue_id IN (SELECT value FROM json_each(?)) AND entry_id IS NULL',
           )
-          .all(JSON.stringify(ids)) as Array<
-          ActivityRow & { issue_id: string; kind: string; adjust_ms: number }
-        >)
+          .all(JSON.stringify(ids)) as TimeRow[])
       : [];
     const of = byIssue(rows);
-    return new Map(
-      ids.map((id) => {
-        const r = of.get(id) ?? [];
-        const desk = (x: { kind: string; source: TimeSource | null }) =>
-          x.kind === 'manual' && x.source === 'agent';
-        const deskDays = new Map<string, number>();
-        for (const x of r.filter(desk))
-          deskDays.set(dayOf(x.start_at), (deskDays.get(dayOf(x.start_at)) ?? 0) + x.adjust_ms);
-        return [
-          id,
-          {
-            ...bySource(r.filter((x) => x.kind === 'activity')),
-            adjustMs: r.reduce((t, x) => t + (x.kind === 'manual' && !desk(x) ? x.adjust_ms : 0), 0),
-            deskDays,
-          },
-        ];
-      }),
-    );
+    return new Map(ids.map((id) => [id, timeOf(of.get(id) ?? [])]));
+  }
+
+  /** An entry's time, as `open` has an issue's, and what its runs billed as desk time as it was logged (desk_json). */
+  entryTime(entryId: string): { time: OpenTime; runDesk: Map<string, number> } {
+    const rows = this.db
+      .prepare(
+        'SELECT issue_id, kind, source, start_at, end_at, exact, adjust_ms FROM issue_time WHERE entry_id = ?',
+      )
+      .all(entryId) as TimeRow[];
+    const { desk_json } = this.db
+      .prepare('SELECT desk_json FROM issue_entries WHERE id = ?')
+      .get(entryId) as {
+      desk_json: string;
+    };
+    return {
+      time: timeOf(rows),
+      runDesk: new Map(Object.entries(JSON.parse(desk_json) as Record<string, number>)),
+    };
   }
 
   /** All the issue's activity, logged or not: what it has counted at any point. */
@@ -1705,7 +1751,8 @@ export class IssueTimeRepo {
     const g = { issueId: issueKey(issueId), at: dayStart(date), key };
     this.db.transaction(() => {
       this.addOpen(g, Math.round(ms), claim && issueKey(claim), null);
-      this.settle(g);
+      if (this.unsettled) this.unsettled.set(`${g.issueId} ${g.at} ${g.key}`, g);
+      else this.settle(g);
     })();
   }
 
@@ -2104,7 +2151,9 @@ export class IssueTimeRepo {
    * later was seen before the clock was set back, so then too: left ahead, the
    * time since would never count, nor what agents ran meanwhile wait for them
    * to say (TimeKeeper.confirmed). seen keeps the latest, as a message
-   * written before can arrive after.
+   * written before can arrive after. A time closed recorded while the clock
+   * was ahead goes back to it too: left dated ahead, time the app is open once
+   * the clock reaches it would be taken off as closed (closedIn).
    */
   ran(at: number): void {
     this.db.transaction(() => {
@@ -2112,6 +2161,8 @@ export class IssueTimeRepo {
         .prepare('INSERT INTO app_ran (id, at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET at = excluded.at')
         .run(at);
       this.db.prepare('UPDATE presence SET last_seen_at = ? WHERE last_seen_at > ?').run(at, at);
+      this.db.prepare('DELETE FROM app_closed WHERE start_at >= ?').run(at);
+      this.db.prepare('UPDATE app_closed SET end_at = ? WHERE end_at > ?').run(at, at);
     })();
   }
 
@@ -2171,6 +2222,13 @@ export class IssueTimeRepo {
         .prepare('SELECT * FROM time_away WHERE answered_at IS NULL ORDER BY start_at, rowid')
         .all() as AwayRow[]
     ).map(toAway);
+  }
+
+  /** The desk time Undo of "At my desk" took off the time away, that no answer since has counted. */
+  setDeskUndone(id: string, spans: readonly Span[]): void {
+    this.db
+      .prepare('UPDATE time_away SET desk_undone_json = ? WHERE id = ?')
+      .run(spans.length ? JSON.stringify(spans) : null, id);
   }
 
   answerAway(id: string, at: number): void {
@@ -2257,7 +2315,8 @@ export class IssueTimeRepo {
    * time on it the person hasn't said was testing (a time away's): it stays
    * open, to go as their answer says. `desk`: what its runs bill as desk time,
    * per day (TimeKeeper's clock has agents at work now in it; by default, from
-   * what's saved).
+   * what's saved). `waits`: the majordomo's Done, held for the person's next
+   * input (setLines logs it).
    */
   complete(
     issueId: string,
@@ -2265,25 +2324,103 @@ export class IssueTimeRepo {
     days: DayTime[],
     held: readonly Span[] = [],
     desk: ReadonlyMap<string, number> = this.runDesk(issueId),
+    waits = false,
   ): IssueEntry {
     issueId = issueKey(issueId);
     const id = randomUUID();
-    this.db.transaction(() => {
+    return this.db.transaction(() => {
       this.db
         .prepare(
-          'INSERT INTO issue_entries (id, issue_id, completed_at, days_json, desk_json) VALUES (?, ?, ?, ?, ?)',
+          "INSERT INTO issue_entries (id, issue_id, completed_at, days_json, desk_json, held) VALUES (?, ?, ?, '[]', ?, ?)",
         )
-        .run(id, issueId, at, JSON.stringify(days), JSON.stringify(Object.fromEntries(desk)));
-      const kept = this.splitUat(issueId, held);
-      this.db
-        .prepare(
-          'UPDATE issue_time SET entry_id = ? WHERE issue_id = ? AND entry_id IS NULL AND id NOT IN (SELECT value FROM json_each(?))',
-        )
-        .run(id, issueId, JSON.stringify(kept));
-      // Harvest has none of it to take off (takeOffs), so it's kept there as soon as it's on the entry.
-      for (const d of days) if (d.invoiced) this.keepInvoiced(id, d);
+        .run(id, issueId, at, JSON.stringify(Object.fromEntries(desk)), waits ? 1 : 0);
+      this.assign(id, issueId, held, null);
+      return this.setLines(id, days, !waits);
     })();
-    return toEntry(this.db.prepare('SELECT * FROM issue_entries WHERE id = ?').get(id) as EntryRow);
+  }
+
+  /**
+   * The time a held entry (complete's `waits`) waited for: what the person's
+   * next input put on its issue up to its Done (hands-on, UAT, what their
+   * runs billed as desk time). Not what's open from after (rework since),
+   * nor `held` (complete).
+   */
+  fold(entryId: string, held: readonly Span[]): void {
+    const { issue_id, completed_at } = this.db
+      .prepare('SELECT issue_id, completed_at FROM issue_entries WHERE id = ?')
+      .get(entryId) as { issue_id: string; completed_at: number };
+    this.db.transaction(() => this.assign(entryId, issue_id, held, completed_at))();
+  }
+
+  /**
+   * Puts the issue's open time on the entry, but `held` (complete). `upTo`:
+   * only what's before then, and desk rework (what logged runs bill, whenever).
+   * Neither is its if an earlier Done of the issue is still held: what's
+   * before that one is that one's, and so is the desk rework, which may be
+   * what bill found for its runs. A stretch across either is cut there, as whatever
+   * put it down (a time away counted, a message placed) needn't have known of
+   * the Done.
+   */
+  private assign(entryId: string, issueId: string, held: readonly Span[], upTo: number | null): void {
+    const kept = this.splitUat(issueId, held);
+    const from = this.db
+      .prepare(
+        `SELECT MAX(e.completed_at) FROM issue_entries e, issue_entries own WHERE own.id = ?
+           AND e.issue_id = own.issue_id AND e.held = 1 AND (e.completed_at, e.rowid) < (own.completed_at, own.rowid)`,
+      )
+      .pluck()
+      .get(entryId) as number | null;
+    for (const at of [from, upTo]) if (at !== null) this.cutAt(issueId, at, kept);
+    this.db
+      .prepare(
+        `UPDATE issue_time SET entry_id = ? WHERE issue_id = ? AND entry_id IS NULL AND id NOT IN (SELECT value FROM json_each(?))
+           AND CASE WHEN ${DESK_REWORK} THEN :from IS NULL
+             ELSE (:upTo IS NULL OR end_at <= :upTo) AND (:from IS NULL OR start_at >= :from) END`,
+      )
+      .run(entryId, issueId, JSON.stringify(kept), { from, upTo });
+  }
+
+  /** Cuts the issue's open stretches across `at` in two, but `kept` (splitUat's), so each side can go on its own entry. */
+  private cutAt(issueId: string, at: number, kept: readonly number[]): void {
+    const across = this.db
+      .prepare(
+        `SELECT id FROM issue_time WHERE issue_id = ? AND kind = 'activity' AND entry_id IS NULL
+           AND start_at < ? AND end_at > ? AND id NOT IN (SELECT value FROM json_each(?))`,
+      )
+      .pluck()
+      .all(issueId, at, at, JSON.stringify(kept)) as number[];
+    const after = this.db.prepare(
+      `INSERT INTO issue_time (issue_id, kind, start_at, end_at, adjust_ms, source, exact, waiting_agent)
+         SELECT issue_id, kind, ?, end_at, adjust_ms, source, exact, waiting_agent FROM issue_time WHERE id = ?`,
+    );
+    const before = this.db.prepare('UPDATE issue_time SET end_at = ? WHERE id = ?');
+    for (const id of across) {
+      after.run(at, id);
+      before.run(at, id);
+    }
+  }
+
+  /** The entry's lines; `logged`: it's no longer held (complete's `waits`), and goes to be logged. */
+  setLines(entryId: string, days: DayTime[], logged: boolean): IssueEntry {
+    return this.db.transaction(() => {
+      this.db
+        .prepare(
+          'UPDATE issue_entries SET days_json = ?, held = CASE WHEN ? THEN 0 ELSE held END WHERE id = ?',
+        )
+        .run(JSON.stringify(days), logged ? 1 : 0, entryId);
+      // Harvest has none of it to take off (takeOffs), so it's kept there as soon as it's logged.
+      if (logged) for (const d of days) if (d.invoiced) this.keepInvoiced(entryId, d);
+      return toEntry(this.db.prepare('SELECT * FROM issue_entries WHERE id = ?').get(entryId) as EntryRow);
+    })();
+  }
+
+  /** Entries held for the person's next input (complete's `waits`), oldest first. */
+  heldEntries(): IssueEntry[] {
+    return (
+      this.db
+        .prepare('SELECT * FROM issue_entries WHERE held = 1 ORDER BY completed_at, rowid')
+        .all() as EntryRow[]
+    ).map(toEntry);
   }
 
   /** Every entry, newest first. */
@@ -2310,11 +2447,17 @@ export class IssueTimeRepo {
    * Harvest entries: kept on the lines, so rework can go onto the same one. A
    * line that takes time off an invoiced entry keeps it there (keepInvoiced).
    * `twiceMs`: per line, what stays billed twice, as both entries are invoiced.
+   * Null: no such entry, or it's held and not yet logged.
    */
   setHarvestIds(
     entryId: string,
     ids: readonly HarvestLine[],
   ): { entry: IssueEntry; twiceMs: Map<number, number> } | null {
+    // A held entry's lines are made again when it logs (logHeld): ids kept on
+    // them now would land on lines that no longer say the same.
+    const row = this.db.prepare('SELECT held FROM issue_entries WHERE id = ?').get(entryId) as
+      Pick<EntryRow, 'held'> | undefined;
+    if (row?.held === 1) return null;
     const twiceMs = new Map<number, number>();
     const set = setHarvestIds(this.db, 'issue_entries', entryId, ids, (line, d) => {
       if (!d.invoiced) return this.unkeep(entryId, d);
@@ -2328,11 +2471,13 @@ export class IssueTimeRepo {
     return { entry, twiceMs };
   }
 
-  /** Entries the majordomo hasn't been handed yet, oldest first. */
+  /** Entries the majordomo hasn't been handed yet, oldest first. Not one held: it isn't to log yet. */
   unsent(): IssueEntry[] {
     return (
       this.db
-        .prepare('SELECT * FROM issue_entries WHERE sent_at IS NULL ORDER BY completed_at, rowid')
+        .prepare(
+          'SELECT * FROM issue_entries WHERE sent_at IS NULL AND held = 0 ORDER BY completed_at, rowid',
+        )
         .all() as EntryRow[]
     ).map(toEntry);
   }
@@ -2592,6 +2737,17 @@ export class PersonTimeRepo {
       messageId: row.message_id,
       on: row.targets_json === null ? null : (JSON.parse(row.targets_json) as Target[]),
     };
+  }
+
+  /** Whether time of theirs from before `at` waits on the majordomo to say what a message was about. */
+  awaitsPlacing(at: number): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 FROM person_time WHERE place = 'held' AND message_id IS NOT NULL AND start_at < ? LIMIT 1",
+        )
+        .get(at),
+    );
   }
 
   /** Takes out the time these messages claimed that's on nothing yet. */

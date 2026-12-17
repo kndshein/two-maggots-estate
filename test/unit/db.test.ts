@@ -116,7 +116,28 @@ describe('database', () => {
       { name: '036_thread_merges.sql' },
       { name: '037_rework_kept.sql' },
       { name: '038_app_ran.sql' },
+      { name: '039_app_closed.sql' },
+      { name: '040_away_desk_undone.sql' },
+      { name: '041_held_done.sql' },
     ]);
+  });
+
+  it.each([
+    ['038 as first made', () => {}],
+    [
+      '038 when it also made app_closed',
+      (db: Database.Database) =>
+        db.exec(`CREATE TABLE app_closed (start_at INTEGER NOT NULL, end_at INTEGER NOT NULL);
+          CREATE INDEX app_closed_end ON app_closed (end_at);`),
+    ],
+  ])('gives a database that ran %s the closed-app table', (_, earlier) => {
+    const old = oldDatabase('039', earlier);
+    migrate(old);
+    const upgraded = createRepos(old);
+    upgraded.issueTime.ran(1000);
+    upgraded.issueTime.started(61000);
+    expect(upgraded.issueTime.closedIn(0, 100000)).toEqual([[1000, 61000]]);
+    old.close();
   });
 
   it("upgrades a database ME-153's fix was run on before its migration: the fix's mark stays, and so does its time", () => {

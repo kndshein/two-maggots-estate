@@ -219,6 +219,10 @@ export class TimeKeeper {
     const left = repos.issueTime.uatTimer();
     if (left) repos.issueTime.stopUat(left.lastSeenAt);
     this.settleAways();
+    // A Done held when the app closed may have been settled by the close itself (PersonTime.close counts
+    // it as input): nothing else would log it until something publishes. Sent by resendUnsent, as
+    // every handover at a start is, once the majordomo is up and logins are known.
+    this.logHeld(false);
     this.saver = setInterval(() => this.save(), SAVE_EVERY_MS);
     this.saver.unref?.();
   }
@@ -864,25 +868,51 @@ export class TimeKeeper {
   /**
    * The person answered a time away with anything but "testing": the UAT
    * timer's time from when they left wasn't testing. It comes off, cut back
-   * to their last input (cutUat).
+   * to their last input (cutUat). What logged runs bill more for it needs no
+   * claim: a claim only says who gives up time taken off (settle).
    */
   private notTesting(a: AwayRecord, now: number): void {
     const { issueTime } = this.deps.repos;
     if (a.uatAnsweredAt !== null) return;
     const t = this.timing(a, now);
-    issueTime.answerUat(a.id, now, t && this.cutUat(a, t.issueId, a.startAt, now));
+    this.rebill(a.startAt, () =>
+      issueTime.answerUat(a.id, now, t && this.cutUat(a, t.issueId, a.startAt, now)),
+    );
   }
 
   /**
-   * An answer to the time away was undone: with nothing else counted from it
-   * any more, the UAT time that answer took off (notTesting) comes back, and
-   * it's asked about again, as before the answer.
+   * An answer to the time away was undone, and nothing else counts from it
+   * any more (the caller knows): the UAT time that answer took off
+   * (notTesting) comes back, and it's asked about again, as before the
+   * answer. What logged runs bill less for it is the UAT issue's claim: with no claim, an invoiced entry keeping those minutes would
+   * bill them with the UAT time too (rule 8).
    */
-  private unanswered(awayId: string, now: number): void {
+  private unanswered(a: AwayRecord, now: number): void {
+    this.rebill(a.startAt, () => this.deps.repos.issueTime.unanswerUat(a.id, now), a.uatCut?.issueId ?? null);
+  }
+
+  /**
+   * Makes an answer to a time away (`change`), billed as if the desk time
+   * Undo of "At my desk" took off it (deskUndone) were still there: logged
+   * entries may keep what that billed (invoiced), so what this answer takes
+   * of those minutes is its claim. Measured from without it, the Undo's
+   * take-off would have no claim, and the minutes would bill twice once an
+   * issue counted them (rule 8). Then `undone` (the Undo's desk time still
+   * not counted after it) comes off again, with no claim, and is kept for
+   * the next answer.
+   */
+  private answering(a: AwayRecord, change: () => void, undone: readonly Span[] = a.deskUndone): void {
     const { issueTime, personTime } = this.deps.repos;
-    const a = this.openAway(awayId);
-    if (issueTime.awayCountedIn(a.startAt, a.endAt) || personTime.deskIn(a.startAt, a.endAt).length) return;
-    issueTime.unanswerUat(a.id, now);
+    // Settled once all of it is made: the desk time put back only to bill it against is no time put back onto a kept entry.
+    issueTime.settledOnce(() => {
+      if (a.deskUndone.length) this.rebill(a.startAt, () => personTime.add(a.deskUndone, { place: 'desk' }));
+      change();
+      if (undone.length)
+        this.rebill(a.startAt, () => {
+          for (const [s, e] of undone) personTime.removeDesk(s, e);
+        });
+      issueTime.setDeskUndone(a.id, undone);
+    });
   }
 
   /**
@@ -930,7 +960,7 @@ export class TimeKeeper {
       if (!steps(lengthMs(t.spans)).includes(minutes))
         throw new Error(`${minutes} minutes can't be kept of the UAT timer's time away.`);
       const kept = firstOf(t.spans, minutes * 60_000);
-      this.rebill(a.startAt, () => this.cutUat(a, t.issueId, kept.at(-1)![1], now));
+      this.answering(a, () => this.rebill(a.startAt, () => this.cutUat(a, t.issueId, kept.at(-1)![1], now)));
     }
     issueTime.answerUat(a.id, now);
     this.publish();
@@ -950,10 +980,16 @@ export class TimeKeeper {
     if (minutes !== undefined && !steps(lengthMs(free)).includes(minutes))
       throw new Error(`${minutes} minutes can't be counted at your desk from that time away.`);
     if (lengthMs(free) < AWAY_MIN_MS) throw new Error("There's none of that time away left to count.");
-    this.rebill(a.startAt, () => {
-      this.notTesting(a, now);
-      personTime.add(minutes === undefined ? free : firstOf(free, minutes * 60_000), { place: 'desk' });
-    });
+    const desk = minutes === undefined ? free : firstOf(free, minutes * 60_000);
+    this.answering(
+      a,
+      () => {
+        this.notTesting(a, now);
+        // What the Undo took off is there already (answering).
+        this.rebill(a.startAt, () => personTime.add(subtract(desk, a.deskUndone), { place: 'desk' }));
+      },
+      subtract(a.deskUndone, desk),
+    );
     this.publish();
   }
 
@@ -966,18 +1002,23 @@ export class TimeKeeper {
   /**
    * Undoes "at my desk" for a time away still asked about, all of it: what
    * logged entries billed of it comes off them now, as rework (bill), so
-   * those minutes can go on another issue and still bill once.
+   * those minutes can go on another issue and still bill once: the next
+   * answer is billed as if it were there still (answering, deskUndone).
    */
   undeskAway(awayId: string): void {
-    const { db, personTime } = this.deps.repos;
+    const { issueTime, personTime } = this.deps.repos;
     const a = this.openAway(awayId);
     const now = this.now();
-    db.transaction(() => {
-      personTime.removeDesk(a.startAt, a.endAt);
-      // Before billing: UAT it puts back is hands-on, which bills logged runs less.
-      this.unanswered(a.id, now);
-      this.bill(a.startAt);
-    })();
+    const counted = issueTime.awayCountedIn(a.startAt, a.endAt);
+    const desk = personTime.deskIn(a.startAt, a.endAt);
+    // The UAT time back first, at the desk still: what it takes of the minutes the desk billed is its claim.
+    this.answering(
+      a,
+      () => {
+        if (!counted) this.unanswered(a, now);
+      },
+      union([...a.deskUndone, ...desk]),
+    );
     this.publish();
   }
 
@@ -1095,32 +1136,30 @@ export class TimeKeeper {
       throw new Error(`${minutes} minutes can't be counted on ${issueId} from that time away.`);
     }
     this.keep(p);
-    // Apart: what the issue's time takes is its claim (reworkDesk), what the UAT timer's gives back isn't.
-    this.deps.repos.db.transaction(() => {
-      this.rebill(a.startAt, () => this.notTesting(a, now));
+    // Apart: what the issue's time takes is its claim (reworkDesk), what the UAT timer's gives back takes nothing.
+    this.answering(a, () => {
+      this.notTesting(a, now);
       this.rebill(
         a.startAt,
         () =>
           issueTime.addAwayTime(issueId, minutes === undefined ? o.can : firstOf(o.can, minutes * 60_000)),
         issueId,
       );
-    })();
+    });
     this.publish();
   }
 
   /** Takes off what was counted on the issue from a time away still asked about (unless it's been logged). */
   uncountAway(awayId: string, issueId: string): void {
     issueId = issueKey(issueId);
+    const { issueTime, personTime } = this.deps.repos;
     const a = this.openAway(awayId);
+    const desk = personTime.deskIn(a.startAt, a.endAt).length > 0;
     // Apart, as countAway: only what the issue's time gave back is its claim's.
-    this.deps.repos.db.transaction(() => {
-      this.rebill(
-        a.startAt,
-        () => this.deps.repos.issueTime.uncountAway(issueId, a.startAt, a.endAt),
-        issueId,
-      );
-      this.rebill(a.startAt, () => this.unanswered(a.id, this.now()));
-    })();
+    this.answering(a, () => {
+      this.rebill(a.startAt, () => issueTime.uncountAway(issueId, a.startAt, a.endAt), issueId);
+      if (!desk && !issueTime.awayCountedIn(a.startAt, a.endAt)) this.unanswered(a, this.now());
+    });
     this.publish();
   }
 
@@ -1128,7 +1167,7 @@ export class TimeKeeper {
   dismissAway(awayId: string): void {
     const a = this.openAway(awayId);
     const now = this.now();
-    this.rebill(a.startAt, () => this.notTesting(a, now));
+    this.answering(a, () => this.notTesting(a, now));
     this.deps.repos.issueTime.answerAway(a.id, now);
     this.publish();
   }
@@ -1321,26 +1360,83 @@ export class TimeKeeper {
     ) {
       return logged;
     }
-    const earlier = repos.issueTime.entriesOf(issueId);
-    const lines = takeOffs(
-      monthLines(clock.days, now),
-      earlier.flatMap((e) => e.days),
-    );
-    const entry = repos.issueTime.complete(issueId, now, lines, held, clock.runDesk);
+    // The majordomo's waits for their next input to say what their time since their last was (logHeld).
+    const waits = by === 'majordomo';
+    // At once: a crash between the two would leave the person's held, to log as the majordomo's.
+    const entry = repos.db.transaction(() => {
+      const made = repos.issueTime.complete(issueId, now, [], held, clock.runDesk, true);
+      return repos.issueTime.setLines(made.id, this.linesOf(made), !waits);
+    })();
     repos.issueTime.setWaiting(issueId, null);
     this.deps.onDone?.(refOf(issue));
     // A worker that keeps going is reworking it. (The majordomo, logging it, isn't.)
     for (const agentId of still) this.startOn(agentId, issueId, now);
     this.publish();
-    const text = logText(issue, entry, by, earlier);
-    if (by === 'majordomo') {
-      repos.issueTime.markSent(entry.id, now);
-      return text;
-    }
+    if (waits)
+      return `${issueId} is done. The app logs its time at the person's next input, which says what their time since their last was: it sends you what to log then. Don't log it now.`;
+    const text = logText(issue, entry, by, this.earlier(entry));
     const lead = agents.lead();
     if (!lead) throw new Error('There is no majordomo to log it.');
     this.send(lead.id, entry.id, text, (at) => repos.issueTime.markSent(entry.id, at));
     return text;
+  }
+
+  /**
+   * Logs each Done held (done) once the person's input since has said what
+   * their time up to it was: hands-on or desk time (PersonTime.input, which
+   * puts what was on it on it), or a time away, once they answer it (any
+   * answer: notTesting or keepUat), and the majordomo's word on what any
+   * message of theirs from before it was about. What that put on it up to its Done goes
+   * in (fold), with what its runs bill now that it's known (bill), so it's
+   * logged once, with all its time, and no rework from that time.
+   */
+  private logHeld(send = true): void {
+    const { repos, agents } = this.deps;
+    const { issueTime } = repos;
+    const seen = issueTime.lastSeen();
+    const lead = agents.lead();
+    const now = this.now();
+    for (const held of issueTime.heldEntries()) {
+      if (seen === null || seen < held.completedAt) continue;
+      const asked = issueTime
+        .openAways()
+        .some((a) => a.uatAnsweredAt === null && a.startAt < held.completedAt && a.endAt > held.completedAt);
+      // Time before the Done that a message of theirs took may be the issue's: known once the majordomo says.
+      if (asked || repos.personTime.awaitsPlacing(held.completedAt)) continue;
+      const issue = issueTime.issue(held.issueId);
+      if (!issue) continue;
+      repos.db.transaction(() => {
+        this.bill(held.completedAt);
+        issueTime.fold(held.id, this.unconfirmedUat(held.issueId, now));
+      })();
+      const entry = issueTime.setLines(held.id, this.linesOf(held), true);
+      const text = logText(issue, entry, 'majordomo', this.earlier(entry));
+      // With no majordomo, or on a start, resendUnsent hands it over once there is one.
+      if (lead && send) this.send(lead.id, entry.id, text, (at) => issueTime.markSent(entry.id, at));
+    }
+  }
+
+  /** The entry's lines (a line per calendar month, monthLines), from its time. */
+  private linesOf(entry: IssueEntry): DayTime[] {
+    const { time, runDesk } = this.deps.repos.issueTime.entryTime(entry.id);
+    const desk = new Map(runDesk);
+    for (const [date, ms] of time.deskDays) desk.set(date, (desk.get(date) ?? 0) + ms);
+    return takeOffs(
+      monthLines(dayMs(time.exactSpans, desk, time.adjustMs, entry.completedAt), entry.completedAt),
+      this.earlier(entry).flatMap((e) => e.days),
+    );
+  }
+
+  /** The issue's entries before this one. */
+  private earlier(entry: IssueEntry): IssueEntry[] {
+    const all = this.deps.repos.issueTime.entriesOf(entry.issueId);
+    return all.slice(
+      0,
+      Math.max(
+        0,
+        all.findIndex((e) => e.id === entry.id),
+      ),
+    );
   }
 
   /**
@@ -1368,10 +1464,7 @@ export class TimeKeeper {
     for (const entry of issueTime.unsent()) {
       const issue = issueTime.issue(entry.issueId);
       if (!issue) continue;
-      const earlier = issueTime
-        .entriesOf(entry.issueId)
-        .filter((e: IssueEntry) => e.completedAt < entry.completedAt);
-      this.send(lead.id, entry.id, logText(issue, entry, 'person', earlier), (at) =>
+      this.send(lead.id, entry.id, logText(issue, entry, null, this.earlier(entry)), (at) =>
         issueTime.markSent(entry.id, at),
       );
     }
@@ -1527,6 +1620,8 @@ export class TimeKeeper {
   }
 
   private publish(): void {
+    // Every input, and every answer to a time away, publishes: a Done held for one logs here.
+    this.logHeld();
     this.deps.hub.publish({
       type: 'time-changed',
       issues: this.list(),
@@ -1578,13 +1673,17 @@ function quoteOf(m: ChatMessage): string {
 function logText(
   issue: IssueRef,
   entry: IssueEntry,
-  by: DoneBy,
+  by: DoneBy | null,
   earlier: readonly IssueEntry[] = [],
 ): string {
+  const closed = `which has closed its time: don't call issue_done for it. Set it to its team's completed status in Linear if it isn't already.`;
+  // Null: sent again after a restart, which doesn't know whose Done it was.
   const head =
     by === 'person'
-      ? `The person marked ${issue.id} "${issue.title}" done in the app, which has closed its time: don't call issue_done for it. Set it to its team's completed status in Linear if it isn't already.`
-      : `${issue.id} is done.`;
+      ? `The person marked ${issue.id} "${issue.title}" done in the app, ${closed}`
+      : by === 'majordomo'
+        ? `${issue.id} is done.`
+        : `${issue.id} "${issue.title}" was marked done in the app, ${closed}`;
   if (!entry.days.length) return `${head} No time was kept for it, so there's nothing to log.`;
   const note = `Each entry's notes: the issue's title, then its URL on the next line.`;
   const what = `${issue.id} "${issue.title}" (${issue.url})`;

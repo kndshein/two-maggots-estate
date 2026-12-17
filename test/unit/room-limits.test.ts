@@ -171,7 +171,7 @@ describe('issues in flight per room', () => {
       adjustMs: 0,
     });
     expect(inFlight()).toEqual(['QQ-4']);
-    expect(await app.time.done('QQ-4', 'majordomo')).toMatch(/No time was kept/);
+    expect(await app.time.done('QQ-4', 'majordomo')).toMatch(/is done/);
     expect(inFlight()).toEqual([]);
     expect(app.repos.issueTime.lastCompletedAt('QQ-4')).not.toBeNull();
     // Done again with nothing since: no second entry.

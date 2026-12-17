@@ -103,6 +103,23 @@ describe('time kept per issue', () => {
       .map((m) => m.body)
       .filter((b): b is Extract<MessageBody, { type: 'user' }> => b.type === 'user' && Boolean(b.from));
 
+  /**
+   * The majordomo's Done, then the person's next input, in the majordomo's
+   * chat, which logs it (logHeld): what the majordomo is sent to log.
+   */
+  const logs = async (issueId: string) => {
+    const had = toMajordomo().length;
+    await time.done(issueId, 'majordomo');
+    time.setViewing(majordomo.id, true);
+    time.personActive();
+    const text = () =>
+      toMajordomo()
+        .slice(had)
+        .find((m) => m.text.includes(`${issueId} `))?.text;
+    await until(() => text() !== undefined);
+    return text()!;
+  };
+
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), 'estate-time-'));
     mkdirSync(join(dir, 'garden'));
@@ -252,7 +269,7 @@ describe('time kept per issue', () => {
     status(pip, 'thinking');
     tick(90 * MIN);
     status(pip, 'idle');
-    const text = await time.done(ISSUE.id, 'majordomo');
+    const text = await logs(ISSUE.id);
     expect(text).toMatch(
       /GRN-42 "Build header" \(https:\/\/linear\.app\/x\/issue\/GRN-42\): a new entry of 1\.5 h on 2026-12-03/,
     );
@@ -270,7 +287,7 @@ describe('time kept per issue', () => {
     tick(30 * MIN);
     status(pip, 'idle');
     expect(minutes()).toBe(30);
-    expect(await time.done(ISSUE.id, 'majordomo')).toMatch(/a new entry of 0\.5 h on 2026-12-04/);
+    expect(await logs(ISSUE.id)).toMatch(/a new entry of 0\.5 h on 2026-12-04/);
   });
 
   it('rework in a month whose Harvest entry is known goes onto that entry', async () => {
@@ -279,14 +296,14 @@ describe('time kept per issue', () => {
     status(pip, 'thinking');
     tick(90 * MIN);
     status(pip, 'idle');
-    await time.done(ISSUE.id, 'majordomo');
+    await logs(ISSUE.id);
     repos.issueTime.setHarvestIds(repos.issueTime.entries()[0]!.id, [{ line: 1, harvestId: 'H-1' }]);
     tick(24 * 60 * MIN);
     atDesk(30);
     status(pip, 'thinking');
     tick(30 * MIN);
     status(pip, 'idle');
-    const text = await time.done(ISSUE.id, 'majordomo');
+    const text = await logs(ISSUE.id);
     expect(text).toMatch(/1\. GRN-42 .*: update Harvest entry H-1 by \+0\.5 h, if it isn't invoiced/);
     expect(text.match(/H-1/g)).toHaveLength(1);
   });
@@ -299,7 +316,7 @@ describe('time kept per issue', () => {
     tick(120 * MIN);
     status(pip, 'idle');
     tick(60 * MIN);
-    const text = await time.done(ISSUE.id, 'majordomo');
+    const text = await logs(ISSUE.id);
     expect(text).toMatch(
       /1\. GRN-42 .*: a new entry of 1 h on 2026-11-30\.\n2\. GRN-42 .*: a new entry of 1 h on 2026-12-01\./,
     );
@@ -404,7 +421,7 @@ describe('time kept per issue', () => {
     task(pip, ISSUE);
     status(pip, 'thinking');
     tick(20 * MIN);
-    expect(await time.done(ISSUE.id, 'majordomo')).toMatch(/0\.33 h/);
+    expect(await logs(ISSUE.id)).toMatch(/0\.33 h/);
     tick(10 * MIN);
     status(pip, 'idle');
     expect(minutes()).toBe(10);
@@ -805,13 +822,13 @@ describe('time kept per issue', () => {
     tick(15 * MIN);
     const h = time.history();
     expect(h.today).toEqual({ date: '2026-12-03', hours: 0.75 });
-    expect(h.entries).toEqual([
-      expect.objectContaining({
-        issue: ISSUE,
-        days: [{ date: '2026-12-03', hours: 0.5 }],
-        sentAt: expect.any(Number),
-      }),
-    ]);
+    // Done, and held for their next input: it shows, as not handed over yet.
+    const entry = { issue: ISSUE, days: [{ date: '2026-12-03', hours: 0.5 }] };
+    expect(h.entries).toEqual([expect.objectContaining({ ...entry, held: true, sentAt: null })]);
+    time.setViewing(majordomo.id, true);
+    time.personActive();
+    await until(() => time.history().entries[0]?.sentAt != null);
+    expect(time.history().entries).toEqual([expect.objectContaining({ ...entry, held: false })]);
   });
 
   it('says when an issue is done, so its agents can be tidied away', async () => {
@@ -839,6 +856,8 @@ describe('time kept per issue', () => {
     time.resendUnsent();
     await until(() => repos.issueTime.unsent().length === 0);
     expect(toMajordomo()[0]?.text).toMatch(/0\.5 h on 2026-12-03/);
+    // Whose Done it was isn't kept: it might have been the majordomo's.
+    expect(toMajordomo()[0]?.text).toMatch(/^GRN-42 "Build header" was marked done in the app, /);
   });
 
   it("rework whose month's first entry isn't reported yet goes onto it, found by its notes: not a second entry", async () => {
@@ -1407,11 +1426,13 @@ describe('time kept per issue', () => {
       time.about(OTHER);
       use(12);
       say('Ship it');
-      expect(await time.done(OTHER.id, 'majordomo')).toMatch(/0\.2 h/);
+      await time.done(OTHER.id, 'majordomo');
       replied();
       expect(time.list()).toEqual([]);
-      // It said the message was about something else: that isn't logged with this one.
+      // Held for their next input, which logs it with the 12 minutes.
       use(6);
+      await until(() => toMajordomo().some((m) => /GRN-43 .*0\.2 h/s.test(m.text)));
+      // It said the message was about something else: that isn't logged with this one.
       say('Moonbeam Pickles renewed. Also ship GRN-42');
       about({ clients: ['Moonbeam Pickles'] });
       expect(await time.done(ISSUE.id, 'majordomo')).toMatch(/nothing to log/);
@@ -1419,22 +1440,101 @@ describe('time kept per issue', () => {
       expect(business('Moonbeam Pickles')).toBe(6);
     });
 
-    it("the majordomo closing it while they read its chat logs only what they're known to have spent: their next input says the rest was theirs, as rework", async () => {
+    it('the majordomo closing it while they read its chat waits for their next input, which says the rest was theirs: logged once, with it all', async () => {
       task(pip, ISSUE);
       time.about(ISSUE);
       use(1, pip);
       tick(5 * MIN); // Reading Pip's chat, no input.
+      const had = toMajordomo().length;
       await time.done(ISSUE.id, 'majordomo');
-      expect(repos.issueTime.entriesOf(ISSUE.id)[0]?.days).toEqual([{ date: '2026-12-03', hours: 0.02 }]);
-      // Their next input, under IDLE_MS on: the 5 were theirs, on it up to its Done, so it's open again with them.
+      // Done, but not handed over to log: what the 5 were isn't known yet.
+      expect(time.list()).toEqual([]);
+      expect(repos.issueTime.entriesOf(ISSUE.id)).toEqual([
+        expect.objectContaining({ held: true, sentAt: null }),
+      ]);
+      expect(
+        toMajordomo()
+          .slice(had)
+          .filter((m) => m.text.includes('GRN-42 ')),
+      ).toEqual([]);
+      // Their next input, under IDLE_MS on: the 5 were theirs, on it up to its Done, so they go in.
       tick(MIN);
       time.personActive();
-      expect([person(), minutes(), held(), time.list().map((l) => l.issue.id)]).toEqual([
-        7,
-        6,
-        0,
-        [ISSUE.id],
+      await until(() =>
+        toMajordomo()
+          .slice(had)
+          .some((m) => m.text.includes('GRN-42 ')),
+      );
+      expect(repos.issueTime.entriesOf(ISSUE.id)).toEqual([
+        expect.objectContaining({ held: false, days: [{ date: '2026-12-03', hours: 0.1 }] }),
       ]);
+      expect(
+        toMajordomo()
+          .slice(had)
+          .filter((m) => m.text.includes('GRN-42 ')),
+      ).toHaveLength(1);
+      // Nothing open again, so no rework: the minute after the Done is looking back at it.
+      expect([person(), held(), time.list()]).toEqual([6, 1, []]);
+    });
+
+    it("a message about it before their next input is that input: it logs the Done once, and the message's time after it is rework", async () => {
+      task(pip, ISSUE);
+      time.about(ISSUE);
+      use(1, pip);
+      tick(3 * MIN); // Reading Pip's chat, no input.
+      const had = toMajordomo().length;
+      await time.done(ISSUE.id, 'majordomo');
+      tick(2 * MIN);
+      time.setViewing(majordomo.id, true);
+      say('One more thing on the header');
+      about({ issues: [ISSUE] });
+      replied();
+      await until(() =>
+        toMajordomo()
+          .slice(had)
+          .some((m) => m.text.includes('GRN-42 ')),
+      );
+      // Their 1 and the 3 up to the Done; the 2 after, writing about it, open it again.
+      expect(repos.issueTime.entriesOf(ISSUE.id)).toEqual([
+        expect.objectContaining({ held: false, days: [{ date: '2026-12-03', hours: 0.07 }] }),
+      ]);
+      expect(
+        toMajordomo()
+          .slice(had)
+          .filter((m) => m.text.includes('GRN-42 ')),
+      ).toHaveLength(1);
+      expect([person(), minutes()]).toEqual([6, 2]);
+    });
+
+    it("a message about it written after the Done in the majordomo's chat: it logs once the majordomo says, with the time before the Done in it", async () => {
+      task(pip, ISSUE);
+      time.about(ISSUE);
+      use(1); // The majordomo's chat: held for the message that follows.
+      tick(3 * MIN);
+      const had = toMajordomo().length;
+      await time.done(ISSUE.id, 'majordomo');
+      tick(2 * MIN);
+      say('The header, once more');
+      await new Promise((r) => setTimeout(r, 20));
+      // Not yet: what the message's time was isn't known.
+      expect(repos.issueTime.entriesOf(ISSUE.id)[0]?.held).toBe(true);
+      about({ issues: [ISSUE] });
+      replied();
+      await until(() =>
+        toMajordomo()
+          .slice(had)
+          .some((m) => m.text.includes('GRN-42 ')),
+      );
+      // Its 6 minutes: the 4 up to the Done go in; the 2 after, writing about it, open it again.
+      expect(repos.issueTime.entriesOf(ISSUE.id)).toEqual([
+        expect.objectContaining({ held: false, days: [{ date: '2026-12-03', hours: 0.07 }] }),
+      ]);
+      expect(
+        toMajordomo()
+          .slice(had)
+          .filter((m) => m.text.includes('GRN-42 ')),
+      ).toHaveLength(1);
+      expect([person(), minutes()]).toEqual([6, 2]);
     });
 
     it('the Done button logs up to when it logs, past any wait for servers: their next input in its chat finds nothing to rework', async () => {
@@ -2403,11 +2503,24 @@ describe('time kept per issue', () => {
       const left = crashAfter(20, 80 * MIN);
       back(MIN);
       expect(time.aways()).toEqual([]);
-      // 21 minutes with no input: desk time, open time only.
-      expect(repos.personTime.deskIn(left, now)).toEqual([
-        [left, left + 20 * MIN],
-        [now - MIN, now],
-      ]);
+      // 21 minutes open with no input: desk time, up to when the app closed.
+      expect(repos.personTime.deskIn(left, now)).toEqual([[left, left + 20 * MIN]]);
+    });
+
+    it('with the app closed between, inputs ten minutes or less apart in open time are hands-on, however long it was closed', () => {
+      const left = crashAfter(2, 38 * MIN); // Input at 10:00, closed 10:02 to 10:40,
+      back(5 * MIN); // and input at 10:45.
+      expect(repos.personTime.deskIn(left, now)).toEqual([]);
+      // Held, as what they had open before isn't known after the restart.
+      expect(repos.personTime.held()).toEqual([[left, left + 2 * MIN]]);
+    });
+
+    it("isn't present from when the app starts until their first input: nothing showed they were there", () => {
+      const left = crashAfter(2, 38 * MIN);
+      const before = own() ?? 0;
+      back(5 * MIN);
+      expect(own() ?? 0).toBe(before);
+      expect(repos.personTime.deskIn(left, now)).toEqual([]);
     });
 
     it('with the clock set back, when the app last ran and the person was last seen follow it: the time closed after is still left out', () => {
@@ -2426,6 +2539,31 @@ describe('time kept per issue', () => {
       const ran = now;
       const left = crashAfter(0, 50 * MIN);
       expect(repos.issueTime.closedIn(left - 60 * MIN, now)).toEqual([[ran, now]]);
+    });
+
+    it("with the clock ahead while the app was closed, once it's set right that time closed doesn't take off open time as the clock reaches it", () => {
+      tick(2 * 60 * MIN);
+      const left = crashAfter(1, 30 * MIN);
+      expect(repos.issueTime.closedIn(left, now)).toEqual([[left + MIN, now]]);
+      tick(-2 * 60 * MIN);
+      time.save();
+      expect(repos.issueTime.closedIn(now - 60 * MIN, now + 3 * 60 * MIN)).toEqual([]);
+      // Their input through the hours the clock had then counts in full, on what they had in front of them.
+      const before = own()!;
+      for (let i = 0; i < 30; i++) back(5 * MIN);
+      expect(own()).toBe(before + 150);
+    });
+
+    it('started again with the clock ahead, once set right the time closed ends there: open time after it counts', () => {
+      // Closed half an hour, but the clock starts again an hour and a half ahead.
+      const left = crashAfter(1, 2 * 60 * MIN);
+      tick(-90 * MIN);
+      time.save();
+      expect(repos.issueTime.closedIn(left, now + 2 * 60 * MIN)).toEqual([[left + MIN, now]]);
+      back(5 * MIN);
+      const before = own()!;
+      for (let i = 0; i < 17; i++) back(5 * MIN);
+      expect(own()).toBe(before + 85);
     });
 
     it("with no agent at work while the person was away, doesn't ask: nothing ran up time to bill", () => {
@@ -2516,7 +2654,7 @@ describe('time kept per issue', () => {
       onIssue();
       backFromWork(60 * MIN);
       tick(5 * MIN);
-      await time.done(ISSUE.id, 'majordomo');
+      await logs(ISSUE.id);
       const [first] = repos.issueTime.entriesOf(ISSUE.id);
       repos.issueTime.setHarvestIds(first!.id, [{ line: 1, harvestId: 'H-1' }]);
       const deskMs = () => time.list().find((x) => x.issue.id === ISSUE.id)?.deskMs;
@@ -2529,7 +2667,7 @@ describe('time kept per issue', () => {
       expect(deskMs()).toBeUndefined();
       expect(only()).toMatchObject({ leftMs: 60 * MIN, desk: { countedMs: 0 } });
       time.deskAway(only().id);
-      const text = await time.done(ISSUE.id, 'majordomo');
+      const text = await logs(ISSUE.id);
       expect(text).toMatch(/1\. GRN-42 .*: update Harvest entry H-1 by \+0\.75 h, if it isn't invoiced/);
     });
 
@@ -2575,6 +2713,51 @@ describe('time kept per issue', () => {
       expect(of(OTHER.id)?.deskMs).toBe(otherFaded);
       expect(only()).toMatchObject({ leftMs: 60 * MIN, desk: { countedMs: 0 } });
     });
+
+    const LATER: IssueRef = { id: 'GRN-45', title: 'Footer', url: 'https://linear.app/x/issue/GRN-45' };
+    it.each([
+      // H-1 keeps the 15 minutes taken off it, and ISSUE's runs bill none of the time once it's LATER's:
+      // ISSUE takes off the fade's 15 still on it, and LATER gives up the 15 kept.
+      ['counted on another issue', (id: string) => time.countAway(id, LATER.id), -15, -15],
+      // Put back by "At my desk" again, the 15 minutes kept stay on H-1 (kept_onto): ISSUE takes off all 30.
+      [
+        '"At my desk" again, then counted on another',
+        (id: string) => {
+          time.deskAway(id);
+          time.undeskAway(id);
+          time.countAway(id, LATER.id);
+        },
+        -30,
+        0,
+      ],
+    ])(
+      'Undo of "At my desk" whose take-off is kept as invoiced, then %s: the minutes the entry kept bill once',
+      async (_, answer, issueDesk, laterDesk) => {
+        onIssue();
+        time.waitsOnPerson(LATER);
+        status(pip, 'thinking');
+        tick(30 * MIN);
+        status(pip, 'idle');
+        task(pip, OTHER);
+        status(pip, 'thinking');
+        back(30 * MIN);
+        status(pip, 'idle');
+        const away = only();
+        const of = (id: string) => time.list().find((x) => x.issue.id === id);
+        time.deskAway(away.id);
+        await logs(ISSUE.id);
+        const [entry] = repos.issueTime.entriesOf(ISSUE.id);
+        expect(entry!.days).toEqual([expect.objectContaining({ hours: 0.5 })]);
+        repos.issueTime.setHarvestIds(entry!.id, [{ line: 1, harvestId: 'H-1' }]);
+        time.undeskAway(away.id);
+        await logs(ISSUE.id);
+        const taking = repos.issueTime.entriesOf(ISSUE.id).at(-1)!;
+        expect(taking.days).toEqual([expect.objectContaining({ hours: -0.25 })]);
+        repos.issueTime.setHarvestIds(taking.id, [{ line: 1, harvestId: 'H-1', invoiced: true }]);
+        answer(away.id);
+        expect([of(ISSUE.id)?.deskMs, of(LATER.id)?.deskMs ?? 0]).toEqual([issueDesk * MIN, laterDesk * MIN]);
+      },
+    );
 
     it('Undo of "At my desk" takes back only its own rework: another time away\'s that day stays', async () => {
       onIssue();
@@ -2649,7 +2832,7 @@ describe('time kept per issue', () => {
         time.waitsOnPerson(OTHER);
         backFromWork(60 * MIN);
         const away = only();
-        await time.done(ISSUE.id, 'majordomo');
+        await logs(ISSUE.id);
         const [first] = repos.issueTime.entriesOf(ISSUE.id);
         expect(first!.days).toEqual([expect.objectContaining({ hours: 0.25 })]);
         repos.issueTime.setHarvestIds(first!.id, [{ line: 1, harvestId: 'H-1' }]);
@@ -2658,7 +2841,7 @@ describe('time kept per issue', () => {
       };
       /** ISSUE's take-off logged, and reported invoiced: H-1 was left as it was. */
       const invoiced = async () => {
-        await time.done(ISSUE.id, 'majordomo');
+        await logs(ISSUE.id);
         const taking = repos.issueTime.entriesOf(ISSUE.id).at(-1)!;
         expect(taking.days).toEqual([expect.objectContaining({ hours: -0.25 })]);
         const logged = repos.issueTime.setHarvestIds(taking.id, [
@@ -2676,12 +2859,12 @@ describe('time kept per issue', () => {
         expect(of(ISSUE.id)).toBeUndefined();
         time.countAway(away.id, OTHER.id);
         expect(of(ISSUE.id)?.deskMs).toBe(-15 * MIN);
-        expect(await time.done(ISSUE.id, 'majordomo')).toMatch(
+        expect(await logs(ISSUE.id)).toMatch(
           /\n1\. GRN-42 .*: take 0\.25 h off Harvest entry H-1, if it isn't invoiced \(is_invoiced in Harvest\); if it is, leave it as it is and report this line as invoiced\.\n/,
         );
         time.uncountAway(away.id, OTHER.id);
         expect(of(OTHER.id)).toMatchObject({ handsOnMs: 0, deskMs: 0 });
-        expect(await time.done(ISSUE.id, 'majordomo')).toMatch(/update Harvest entry H-1 by \+0\.25 h/);
+        expect(await logs(ISSUE.id)).toMatch(/update Harvest entry H-1 by \+0\.25 h/);
       });
 
       it("Undo bills what was still to bill from before with no claim: it isn't the claim's", async () => {
@@ -2733,7 +2916,7 @@ describe('time kept per issue', () => {
         // Reported again, nothing more comes off.
         repos.issueTime.setHarvestIds(taking.id, [{ line: 1, harvestId: 'H-1', invoiced: true }]);
         expect(of(OTHER.id)?.deskMs).toBe(-15 * MIN);
-        expect(await time.done(OTHER.id, 'majordomo')).toMatch(/a new entry of 0\.75 h/);
+        expect(await logs(OTHER.id)).toMatch(/a new entry of 0\.75 h/);
       });
 
       it('Undo once the entry was found invoiced takes the claim off whole, and the first gets none of it again', async () => {
@@ -2755,7 +2938,7 @@ describe('time kept per issue', () => {
         expect(repos.issueTime.entriesOf(ISSUE.id).at(-1)!.days[0]).not.toHaveProperty('invoiced');
         expect(of(ISSUE.id)).toBeUndefined();
         expect(of(OTHER.id)).toMatchObject({ handsOnMs: 60 * MIN, deskMs: 0 });
-        expect(await time.done(OTHER.id, 'majordomo')).toMatch(/a new entry of 1 h/);
+        expect(await logs(OTHER.id)).toMatch(/a new entry of 1 h/);
       });
 
       it('corrected after Undo: the 15 minutes put back, kept on the entry while it was thought invoiced, are logged again', async () => {
@@ -2776,10 +2959,10 @@ describe('time kept per issue', () => {
 
       it('found invoiced after Undo put the 15 minutes back on a newer entry: they come off that one, and none off the claim', async () => {
         const away = await claimed();
-        await time.done(ISSUE.id, 'majordomo');
+        await logs(ISSUE.id);
         const taking = repos.issueTime.entriesOf(ISSUE.id).at(-1)!;
         time.uncountAway(away.id, OTHER.id);
-        await time.done(ISSUE.id, 'majordomo');
+        await logs(ISSUE.id);
         const putBack = repos.issueTime.entriesOf(ISSUE.id).at(-1)!;
         expect(putBack.days).toEqual([expect.objectContaining({ hours: 0.25 })]);
         // H-1 was invoiced, so the 15 minutes went on a new entry, and stayed on H-1 too.
@@ -2787,7 +2970,7 @@ describe('time kept per issue', () => {
         repos.issueTime.setHarvestIds(taking.id, [{ line: 1, harvestId: 'H-1', invoiced: true }]);
         expect(of(OTHER.id)).toMatchObject({ handsOnMs: 0, deskMs: 0 });
         expect(of(ISSUE.id)?.deskMs).toBe(-15 * MIN);
-        expect(await time.done(ISSUE.id, 'majordomo')).toMatch(/: take 0\.25 h off Harvest entry H-2, /);
+        expect(await logs(ISSUE.id)).toMatch(/: take 0\.25 h off Harvest entry H-2, /);
       });
 
       const THIRD: IssueRef = { id: 'GRN-44', title: 'Sidebar', url: 'https://linear.app/x/issue/GRN-44' };
@@ -2798,7 +2981,7 @@ describe('time kept per issue', () => {
         time.waitsOnPerson(THIRD);
         backFromWork(60 * MIN);
         const away = only();
-        await time.done(ISSUE.id, 'majordomo');
+        await logs(ISSUE.id);
         const [first] = repos.issueTime.entriesOf(ISSUE.id);
         repos.issueTime.setHarvestIds(first!.id, [{ line: 1, harvestId: 'H-1' }]);
         // Its first half: the person left only then, so Pip's minutes after it bill GRN-42 more, not less.
@@ -2831,7 +3014,7 @@ describe('time kept per issue', () => {
 
       it('found invoiced after Undo, with the 15 minutes put back not logged yet: they stay on that entry, and nothing is left to log', async () => {
         const away = await claimed();
-        await time.done(ISSUE.id, 'majordomo');
+        await logs(ISSUE.id);
         const taking = repos.issueTime.entriesOf(ISSUE.id).at(-1)!;
         time.uncountAway(away.id, OTHER.id);
         expect(of(ISSUE.id)?.deskMs).toBe(15 * MIN);
@@ -2846,11 +3029,11 @@ describe('time kept per issue', () => {
 
       it("with the claim's own entry invoiced too, it's billed twice: that's reported, and not asked for again", async () => {
         await claimed();
-        await time.done(OTHER.id, 'majordomo');
+        await logs(OTHER.id);
         const [claim] = repos.issueTime.entriesOf(OTHER.id);
         repos.issueTime.setHarvestIds(claim!.id, [{ line: 1, harvestId: 'H-9' }]);
         await invoiced();
-        expect(await time.done(OTHER.id, 'majordomo')).toMatch(/: take 0\.25 h off Harvest entry H-9, /);
+        expect(await logs(OTHER.id)).toMatch(/: take 0\.25 h off Harvest entry H-9, /);
         const giving = repos.issueTime.entriesOf(OTHER.id).at(-1)!;
         const logged = repos.issueTime.setHarvestIds(giving.id, [
           { line: 1, harvestId: 'H-9', invoiced: true },
@@ -3112,6 +3295,38 @@ describe('time kept per issue', () => {
         time.undeskAway(only().id);
         expect(time.uat()).toMatchObject({ issue: OTHER });
         expect(deskMs()).toBeUndefined();
+      });
+
+      it("undoing an answer once the issue is logged: the UAT time put back takes Pip's minutes off, and if that's kept as invoiced, the UAT's issue gives them up", async () => {
+        time.waitsOnPerson(LATER);
+        onIssue();
+        status(pip, 'thinking');
+        time.startUat(OTHER);
+        for (let t = 0; t < 45 * MIN; t += SAVE_EVERY_MS) {
+          tick(SAVE_EVERY_MS);
+          time.save();
+          if (t === 5 * MIN) time.personActive();
+        }
+        back(0);
+        status(pip, 'idle');
+        const of = (id: string) => time.list().find((x) => x.issue.id === id);
+        const away = only();
+        // Not testing: Pip's minutes from when they left bill, as the fade, and ISSUE is logged with them.
+        time.countAway(away.id, LATER.id, 5);
+        const desk = of(ISSUE.id)!.deskMs;
+        expect(desk).toBeGreaterThan(0);
+        await logs(ISSUE.id);
+        const [entry] = repos.issueTime.entriesOf(ISSUE.id);
+        repos.issueTime.setHarvestIds(entry!.id, [{ line: 1, harvestId: 'H-1' }]);
+        time.uncountAway(away.id, LATER.id);
+        // Testing GRN-43 again, so they're no desk time.
+        expect(time.uat()).toMatchObject({ issue: OTHER });
+        expect(of(ISSUE.id)?.deskMs).toBe(-desk);
+        await logs(ISSUE.id);
+        const taking = repos.issueTime.entriesOf(ISSUE.id).at(-1)!;
+        repos.issueTime.setHarvestIds(taking.id, [{ line: 1, harvestId: 'H-1', invoiced: true }]);
+        // H-1 keeps them: GRN-43's UAT time took them, so it gives them up.
+        expect(of(OTHER.id)?.deskMs).toBe(-desk);
       });
 
       it('undoing an answer leaves the UAT time cut while another still counts from the time away', () => {
@@ -3425,6 +3640,184 @@ describe('time kept per issue', () => {
       expect(only().offers).toHaveLength(50);
       expect(time.list()).toHaveLength(50);
       expect(queries(() => time.personActive())).toBe(few);
+    });
+
+    describe("the majordomo's Done, held for their next input", () => {
+      /** What the majordomo was sent to log for the issue. */
+      const sentFor = (id: string) => toMajordomo().filter((m) => m.text.includes(`${id} `));
+      const entriesOf = (id = ISSUE.id) => repos.issueTime.entriesOf(id);
+      /** Time no entry has: open, or rework to log. */
+      const unlogged = () =>
+        repos.db.prepare('SELECT COUNT(*) FROM issue_time WHERE entry_id IS NULL').pluck().get();
+      /** Pip's `min` minutes on its issue, with the person's last input at their start, then the majordomo's Done. */
+      const doneAfter = async (min: number) => {
+        onIssue();
+        status(pip, 'thinking');
+        tick(min * MIN);
+        status(pip, 'idle');
+        await time.done(ISSUE.id, 'majordomo');
+      };
+
+      it("desk time: Pip's minutes in the gap go in, and it logs once, with no rework (rule 8)", async () => {
+        await doneAfter(15);
+        expect(entriesOf()).toEqual([expect.objectContaining({ held: true, sentAt: null })]);
+        expect(time.list()).toEqual([]);
+        // Its lines are made again when it logs: no Harvest entry can be kept on them yet.
+        expect(repos.issueTime.setHarvestIds(entriesOf()[0]!.id, [{ line: 1, harvestId: 'H-1' }])).toBeNull();
+        back(5 * MIN); // 20 minutes since their last input: at the desk.
+        await until(() => sentFor(ISSUE.id).length > 0);
+        expect(entriesOf()).toEqual([
+          expect.objectContaining({ held: false, days: [{ date: '2026-12-03', hours: 0.25 }] }),
+        ]);
+        expect(sentFor(ISSUE.id)).toHaveLength(1);
+        expect([unlogged(), time.list()]).toEqual([0, []]);
+      });
+
+      it('a time away waits for its answer, then logs once with what it says', async () => {
+        await doneAfter(40);
+        back(5 * MIN);
+        const away = only();
+        await new Promise((r) => setTimeout(r, 20));
+        expect(sentFor(ISSUE.id)).toEqual([]);
+        expect(entriesOf()[0]?.held).toBe(true);
+        time.deskAway(away.id); // At the desk: Pip's 40 minutes bill.
+        await until(() => sentFor(ISSUE.id).length > 0);
+        expect(entriesOf()).toEqual([
+          expect.objectContaining({ held: false, days: [{ date: '2026-12-03', hours: 0.67 }] }),
+        ]);
+        expect(sentFor(ISSUE.id)).toHaveLength(1);
+        expect([unlogged(), time.list()]).toEqual([0, []]);
+      });
+
+      it('several at once: each logs once, at the same input', async () => {
+        const bo = await agents.create({ roomId: pip.roomId!, name: 'Bo' });
+        task(bo, OTHER);
+        status(bo, 'thinking');
+        await doneAfter(15);
+        status(bo, 'idle');
+        await time.done(OTHER.id, 'majordomo');
+        expect([entriesOf()[0]?.held, entriesOf(OTHER.id)[0]?.held]).toEqual([true, true]);
+        back(5 * MIN); // At the desk: the 15 minutes both ran split evenly between them.
+        await until(() => sentFor(ISSUE.id).length > 0 && sentFor(OTHER.id).length > 0);
+        for (const id of [ISSUE.id, OTHER.id]) {
+          expect(repos.issueTime.entryTime(entriesOf(id)[0]!.id).time.deskDays).toEqual(
+            new Map([['2026-12-03', 7.5 * MIN]]),
+          );
+          expect(entriesOf(id)).toEqual([
+            expect.objectContaining({ held: false, days: [{ date: '2026-12-03', hours: 0.13 }] }),
+          ]);
+          expect(sentFor(id)).toHaveLength(1);
+        }
+        expect(unlogged()).toBe(0);
+      });
+
+      it('the app closed soon after: closing was their last input, so it logs once it starts again', async () => {
+        await doneAfter(5);
+        tick(MIN);
+        time.save();
+        time.close(); // Under IDLE_MS since their last input: they were here up to it.
+        tick(40 * MIN);
+        time = startTime({ repos, agents, hub, now: clock });
+        expect(entriesOf()[0]?.held).toBe(false); // Logged on the start, and handed over as the app does then:
+        time.resendUnsent();
+        await until(() => sentFor(ISSUE.id).length > 0);
+        expect(entriesOf()).toEqual([
+          expect.objectContaining({ held: false, days: [{ date: '2026-12-03', hours: 0.08 }] }),
+        ]);
+        expect(sentFor(ISSUE.id)).toHaveLength(1);
+        expect([unlogged(), time.list()]).toEqual([0, []]);
+      });
+
+      it('the app closed long after: it stays held through the start, and logs once their next input is answered', async () => {
+        await doneAfter(35);
+        tick(MIN);
+        time.save();
+        time.close(); // Over IDLE_MS since their last input: closing says nothing of them.
+        tick(40 * MIN);
+        time = startTime({ repos, agents, hub, now: clock });
+        time.setViewing(pip.id, true);
+        time.save();
+        await new Promise((r) => setTimeout(r, 20));
+        expect(sentFor(ISSUE.id)).toEqual([]); // Not handed over on the start: it isn't to log yet.
+        expect(entriesOf()[0]?.held).toBe(true);
+        back(MIN); // 37 open minutes since their last input, with the time closed nobody's: a time away.
+        const away = only();
+        await new Promise((r) => setTimeout(r, 20));
+        expect(sentFor(ISSUE.id)).toEqual([]);
+        time.deskAway(away.id);
+        await until(() => sentFor(ISSUE.id).length > 0);
+        expect(entriesOf()).toEqual([
+          expect.objectContaining({ held: false, days: [{ date: '2026-12-03', hours: 0.58 }] }),
+        ]);
+        expect(sentFor(ISSUE.id)).toHaveLength(1);
+        expect([unlogged(), time.list()]).toEqual([0, []]);
+      });
+
+      it('a time away counted on it: what it counts up to the Done goes in, and only the rest is rework', async () => {
+        await doneAfter(40);
+        back(5 * MIN);
+        time.countAway(only().id, ISSUE.id);
+        await until(() => sentFor(ISSUE.id).length > 0);
+        expect(entriesOf()).toEqual([
+          expect.objectContaining({ held: false, days: [{ date: '2026-12-03', hours: 0.67 }] }),
+        ]);
+        expect(sentFor(ISSUE.id)).toHaveLength(1);
+        expect(own()).toBe(5);
+      });
+
+      it('done twice by the majordomo before their next input: each entry gets its own stretch, sent once', async () => {
+        await doneAfter(5);
+        status(pip, 'thinking'); // Rework, then done again.
+        tick(3 * MIN);
+        status(pip, 'idle');
+        await time.done(ISSUE.id, 'majordomo');
+        expect(entriesOf().map((e) => e.held)).toEqual([true, true]);
+        back(MIN); // 9 minutes since their last input: hands-on, on it up to the second Done.
+        await until(() => sentFor(ISSUE.id).length > 1);
+        expect(entriesOf().map((e) => [e.held, e.days])).toEqual([
+          [false, [{ date: '2026-12-03', hours: 0.08 }]],
+          [false, [{ date: '2026-12-03', hours: 0.05 }]],
+        ]);
+        expect(sentFor(ISSUE.id)).toHaveLength(2);
+        expect([unlogged(), time.list()]).toEqual([0, []]);
+      });
+
+      it("done again while the first still waits on a time away: the second logs at once, with none of the first's time", async () => {
+        await doneAfter(40);
+        back(5 * MIN);
+        const away = only(); // Across the first Done: it waits for the answer.
+        status(pip, 'thinking'); // Rework, then done again.
+        tick(3 * MIN);
+        status(pip, 'idle');
+        await time.done(ISSUE.id, 'majordomo');
+        back(MIN); // Past the second Done, with no time away across it.
+        await until(() => sentFor(ISSUE.id).length > 0);
+        expect(entriesOf().map((e) => [e.held, e.days])).toEqual([
+          [true, []],
+          [false, [{ date: '2026-12-03', hours: 0.05 }]],
+        ]);
+        time.deskAway(away.id); // At the desk: Pip's 40 minutes are the first's.
+        await until(() => sentFor(ISSUE.id).length > 1);
+        expect(entriesOf().map((e) => [e.held, e.days])).toEqual([
+          [false, [{ date: '2026-12-03', hours: 0.67 }]],
+          [false, [{ date: '2026-12-03', hours: 0.05 }]],
+        ]);
+        expect([unlogged(), time.list()]).toEqual([0, []]);
+      });
+
+      it('work on it after the Done stays rework: only what came before goes in', async () => {
+        await doneAfter(5);
+        status(pip, 'thinking'); // Started again on it before their next input.
+        tick(3 * MIN);
+        status(pip, 'idle');
+        back(MIN);
+        await until(() => sentFor(ISSUE.id).length > 0);
+        expect(entriesOf()).toEqual([
+          expect.objectContaining({ held: false, days: [{ date: '2026-12-03', hours: 0.08 }] }),
+        ]);
+        expect(time.list().map((t) => t.issue.id)).toEqual([ISSUE.id]);
+        expect(sentFor(ISSUE.id)).toHaveLength(1);
+      });
     });
   });
 

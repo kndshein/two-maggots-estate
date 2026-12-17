@@ -6,7 +6,10 @@
 //   join on the page he's on (person-time.ts).
 // - He's present from one input in the app to the next when they're at most
 //   IDLE_MS apart, and over a gap he says he was at his desk for. Time after
-//   his last input never counts as present.
+//   his last input never counts as present. How far apart inputs are, for
+//   both, is the time the app was open between them: with it closed he can't
+//   have been in it. Nor is he present from when it starts until his first
+//   input after.
 // - A minute with agents running that isn't hands-on bills by agentOnlyMs:
 //   in full while he's present, then a short tail after he leaves (unless he
 //   says he was at his desk), then nothing. It's split evenly across the

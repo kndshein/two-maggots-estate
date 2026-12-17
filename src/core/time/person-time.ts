@@ -103,10 +103,12 @@ export class PersonTime {
   /**
    * The clock reads `now`. An input seen later was seen before the clock was
    * set back: from now on, as the clock has it, or none would count until it
-   * caught up.
+   * caught up. So with what they had in front of them: what they had from
+   * later would count nothing to it until then.
    */
   clockAt(now: number): void {
     if (this.last !== null && this.last > now) this.last = now;
+    for (const v of this.views) if (v.from > now) v.from = now;
   }
 
   /**
@@ -123,15 +125,19 @@ export class PersonTime {
       // restart, or a crash that cut off counting the time since, loses none.
       const from = this.last ?? seen;
       // But for the time the app was closed: they can't have been using it then, nor away from it.
-      const open = from === null ? [] : subtract([[from, at]], issueTime.closedIn(from, at));
+      const closed = from === null ? [] : issueTime.closedIn(from, at);
+      const open = from === null ? [] : subtract([[from, at]], closed);
       const away: Span | null =
         seen !== null && from !== null && lengthMs(open) > IDLE_MS ? [seen, at] : null;
       // What it counts changes what logged runs bill then (an issue done while they were here, say).
       rebilled(db, from ?? at, () =>
         personTime.change(() => {
           if (away) personTime.leave(this.lastQueued(at));
-          // Hands-on or desk by the whole gap since they were last seen: that's what they did.
-          else if (from !== null) for (const [s, e] of open) this.count(s, e, from);
+          // Hands-on or desk by the whole gap since they were last seen, open time only: that's
+          // what they did. Present only until the app closed, though: from when it started again,
+          // nothing showed they were there until now.
+          else if (from !== null && (closed[0]?.[0] ?? at) > from)
+            this.count(from, closed[0]?.[0] ?? at, from, lengthMs(open) > HANDS_ON_JOIN_MS);
           this.placeLeftover();
         }),
       );
@@ -409,13 +415,13 @@ export class PersonTime {
 
   /**
    * Counts the time from `from` to `to` on what they had in front of them, but
-   * for UAT. With the gap since their input before (`since`) over
-   * HANDS_ON_JOIN_MS, it's desk time instead.
+   * for UAT; at the desk instead if the gap since their input before (`since`)
+   * was too long for hands-on.
    */
-  private count(from: number, to: number, since = from): void {
+  private count(from: number, to: number, since: number, desk: boolean): void {
     const { issueTime, personTime } = this.deps.repos;
     const uat = [...issueTime.uatTimeIn(from, to), ...this.deps.liveUat()];
-    if (to - since > HANDS_ON_JOIN_MS) {
+    if (desk) {
       const spans = subtract([[from, to]], uat).filter(([s, e]) => e > s);
       if (spans.length) personTime.add(spans, { place: 'desk' });
       return;
@@ -424,10 +430,11 @@ export class PersonTime {
       const end = Math.min(to, this.views[i + 1]?.from ?? to);
       let spans = subtract([[Math.max(from, start), end]], uat).filter(([s, e]) => e > s);
       if (!spans.length) return;
-      // Up to its Done, an issue done since their last input was what they were on (rework:
-      // logged, it waited for this input to say they were here); after, it's looking back.
+      // Up to its Done, an issue done since their last input (the majordomo's Done) was what they
+      // were on: its entry waits for this input to say they were here (TimeKeeper.logHeld), even
+      // if an agent is at work on it again since; after, it's rework, or looking back.
       const was = this.issueIn(view);
-      const doneAt = was && !this.takesTime(was) ? issueTime.lastCompletedAt(was) : null;
+      const doneAt = was ? issueTime.lastCompletedAt(was) : null;
       if (was && doneAt !== null && doneAt > since) {
         issueTime.addPersonTime(was, intersect(spans, [[since, doneAt]]));
         spans = subtract(spans, [[since, doneAt]]);

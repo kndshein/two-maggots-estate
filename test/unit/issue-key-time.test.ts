@@ -82,8 +82,10 @@ describe('issue ids in the time kept (issueKey)', () => {
     expect(time.pickable([' grn-42 ']).filter((p) => p.issue.id === 'GRN-42')).toHaveLength(1);
 
     // As issue_done hands it on, after the majordomo wrote it its own way.
-    expect(await time.done('grn-42 ', 'majordomo')).toMatch(/0\.42 h/);
-    expect(repos.issueTime.entriesOf('GRN-42')).toHaveLength(1);
+    await time.done('grn-42 ', 'majordomo');
+    expect(repos.issueTime.entriesOf('GRN-42').map((e) => e.days)).toEqual([
+      [{ date: expect.any(String), hours: 0.42 }],
+    ]);
     expect(repos.issueTime.lastCompletedAt('grn-42')).toBe(now);
     expect(minutes()).toBeUndefined();
   });
