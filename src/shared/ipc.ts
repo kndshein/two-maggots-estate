@@ -37,7 +37,7 @@ import {
   type RoomLoad,
   type RoomMessage,
 } from './models';
-import type { NeedsYouRow, ThreadHistory, ThreadSummary } from './threads';
+import type { MessageThreads, NeedsYouRow, ThreadHistory, ThreadSummary } from './threads';
 import { SETTING_KEYS, roomLimitOverride, type SettingKey, type Settings } from './settings';
 import type { IssueSearch, LinearSignIn, LinearSourceOption, PrLink, RoomIssues } from './linear';
 import { roomDevPatch, type DevServerInfo, type DevSetupInfo } from './dev-servers';
@@ -162,6 +162,8 @@ export const schemas = {
   'threads.move': z.object({ messageId: id, from: id, to: id }),
   /** What Needs-you shows: a row per thread waiting on the person, and the majordomo's error. */
   'threads.waiting': z.object({}),
+  /** Where each of these messages of a chat sits (MessageThreads), for grouping it by thread. */
+  'threads.links': z.object({ ids: z.array(id).max(5_000) }),
   /**
    * The person answers one ask (a question's text, or one answer per question
    * of an AskUserQuestion): it closes, and goes to whoever asked.
@@ -353,6 +355,7 @@ export interface Outputs {
   'threads.reply': void;
   'threads.move': void;
   'threads.waiting': NeedsYouRow[];
+  'threads.links': MessageThreads[];
   'asks.answer': void;
   'asks.dismiss': void;
   'majordomo.dismissError': void;
@@ -435,6 +438,8 @@ export type AppEvent =
   | { type: 'needs-you-changed'; items: NeedsYouItem[] }
   /** The threads, or what waits on the person in them, changed: all of each, as listed now. */
   | { type: 'threads-changed'; threads: ThreadSummary[]; waiting: NeedsYouRow[] }
+  /** These messages' thread links changed: each as it now is (threadIds empty once it has none). */
+  | { type: 'thread-links-changed'; links: MessageThreads[] }
   /** Show this thread (a notification about it was clicked). */
   | { type: 'show-thread'; threadId: string }
   /** Show this agent (a notification was clicked). */
