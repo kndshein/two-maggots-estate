@@ -4,7 +4,7 @@
 // with its answer; a box to write in the thread; and a way to move a message
 // the majordomo placed in the wrong one.
 
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ChatMessage } from '../../shared/models';
 import { repliedInThread } from '../../shared/replied';
 import type { Ask, ThreadEntry, ThreadHistory } from '../../shared/threads';
@@ -35,8 +35,15 @@ const draftKey = (threadId: string) => `thread:${threadId}`;
 export function ThreadView() {
   const threadId = useView((s) => s.threadId);
   const history = useThreads((s) => (threadId ? s.histories[threadId] : undefined));
+  // The thread this opening's load is done for: a copy kept from before may lack the message to show.
+  const [loadedFor, setLoadedFor] = useState<string | null>(null);
   useEffect(() => {
-    if (threadId) void attempt(() => useThreads.getState().load(threadId));
+    if (!threadId) return;
+    let current = true;
+    void attempt(() => useThreads.getState().load(threadId)).finally(() => current && setLoadedFor(threadId));
+    return () => {
+      current = false;
+    };
   }, [threadId]);
   if (!threadId) return null;
   if (!history)
@@ -49,11 +56,14 @@ export function ThreadView() {
         </div>
       </section>
     );
-  return <ThreadHistoryView history={history} />;
+  return <ThreadHistoryView history={history} fresh={loadedFor === threadId} />;
 }
 
-/** The history once loaded: what ThreadView shows, and what tests render. */
-export function ThreadHistoryView({ history }: { history: ThreadHistory }) {
+/**
+ * The history once loaded: what ThreadView shows, and what tests render.
+ * `fresh`: loaded since the thread opened, so a message to show that isn't in it isn't in the thread.
+ */
+export function ThreadHistoryView({ history, fresh = true }: { history: ThreadHistory; fresh?: boolean }) {
   const { thread } = history;
   const summary = useThreads(selectThread(thread.id));
   const room = useRooms((s) => s.rooms.find((r) => r.id === thread.roomId));
@@ -94,6 +104,8 @@ export function ThreadHistoryView({ history }: { history: ThreadHistory }) {
     // A report folded as details is found by the message it's under.
     const shown = history.entries.find((e) => e.details.some((d) => d.id === focus))?.message.id ?? focus;
     const target = el.querySelector<HTMLElement>(`[data-msg="${CSS.escape(shown)}"]`);
+    // Not in an older copy: kept until the fresh one is in.
+    if (!target && !fresh) return;
     // Not in this thread: dropped, not left for another view to jump to later.
     useView.getState().setFocusMessage(null);
     if (!target) return;
@@ -102,7 +114,7 @@ export function ThreadHistoryView({ history }: { history: ThreadHistory }) {
     target.classList.add('focused');
     clearTimeout(unfocus.current);
     unfocus.current = setTimeout(() => target.classList.remove('focused'), FOCUS_MS);
-  }, [focus, history, rows]);
+  }, [focus, fresh, history, rows]);
   useEffect(() => () => clearTimeout(unfocus.current), []);
 
   return (

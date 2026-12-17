@@ -4,7 +4,7 @@ import { APP_SENDER } from '../../shared/models';
 import { READ_ONLY_ENGINES } from '../../shared/agent-events';
 import { useTimeNow } from '../issue-time';
 import { useAgents } from '../store/agents';
-import { PermissionAsk } from '../needs-you/NeedsYouView';
+import { AskAnswer } from '../needs-you/NeedsYouView';
 import { attempt, useAppState } from '../store/app';
 import { loadTranscript } from '../store/bridge';
 import { useChat } from '../store/chat';
@@ -299,11 +299,15 @@ export function ChatView({ agent }: { agent: Agent }) {
   const threads = useThreads((s) => s.threads);
   const threadsLoaded = useThreads((s) => s.loaded);
   const asks = useMemo(() => openAsks(threads), [threads]);
-  // Its own prompts that are gone (its turn ended): no longer among `permissions`, answered in words.
-  const late = useMemo(
+  // Answered here as well as in Needs-you: its own questions (the majordomo's ask_papa, which holds its
+  // turn), and its prompts that are gone (its turn ended), no longer among `permissions`.
+  const waiting = useMemo(
     () =>
-      [...asks.values()].flatMap((a) =>
-        a.agentId === agent.id && a.kind === 'permission' && a.late && a.waitsOn === 'papa' ? [a] : [],
+      [...asks.values()].filter(
+        (a) =>
+          a.agentId === agent.id &&
+          a.waitsOn === 'papa' &&
+          (a.kind === 'question' || (a.kind === 'permission' && a.late)),
       ),
     [asks, agent.id],
   );
@@ -426,7 +430,7 @@ export function ChatView({ agent }: { agent: Agent }) {
       return;
     }
     toBottom();
-  }, [pin, toBottom, listed.length, lastListed, start, writing, permissions?.length, late.length]);
+  }, [pin, toBottom, listed.length, lastListed, start, writing, permissions?.length, waiting.length]);
 
   // Opening the chat (it mounts per agent) and coming back from the terminal tab start at the latest.
   useLayoutEffect(() => {
@@ -591,8 +595,8 @@ export function ChatView({ agent }: { agent: Agent }) {
           {permissions?.map((p) => (
             <PermissionPrompt key={p.requestId} p={p} />
           ))}
-          {late.map((a) => (
-            <PermissionAsk key={a.id} ask={a} to={agent.role === 'lead' ? 'the majordomo' : agent.name} />
+          {waiting.map((a) => (
+            <AskAnswer key={a.id} ask={a} roomName={null} />
           ))}
         </div>
         {!view.following && (

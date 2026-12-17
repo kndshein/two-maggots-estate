@@ -163,6 +163,7 @@ describe('a thread’s history', () => {
     // Closed meanwhile: the history's copy shows, with nothing to answer.
     seedThreads([]);
     expect(html()).not.toContain('<form class="question"');
+    Object.assign(r.agents.useAgents.getInitialState(), { agents: [] });
   });
 
   it('keeps links clickable, localhost with a query too (ME-158)', () => {
@@ -350,6 +351,7 @@ describe('the bridge', () => {
   it('tries a failed links load again after a wait, and again on the next change once it gives up', async () => {
     vi.useFakeTimers();
     try {
+      r.agents.useAgents.setState({ agents: [{ id: 'lead', role: 'lead' } as never] });
       r.chat.useChat.setState({ loaded: {}, threading: {} });
       let fail = true;
       invoke.mockReset();

@@ -85,7 +85,7 @@ function QuestionAsk({ ask, to }: { ask: Ask & { kind: 'question' }; to: string 
  * not); a tool or plan to allow, while live, through the chat's own prompt
  * (its ask closes as it's answered); once late, in words.
  */
-export function PermissionAsk({ ask, to }: { ask: Ask & { kind: 'permission' }; to: string }) {
+function PermissionAsk({ ask, to }: { ask: Ask & { kind: 'permission' }; to: string }) {
   if (ask.questions)
     return (
       <QuestionForm
