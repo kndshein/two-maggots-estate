@@ -73,17 +73,22 @@ export function openToRead(file: string): Db {
   return new Database(file, { readonly: true });
 }
 
+export interface OpenOptions {
+  /** Runs the threads migration (THREADS_MIGRATION), which is off unless asked for. */
+  threads?: boolean;
+}
+
 /**
  * Opens (or creates) the app database and brings its schema up to date. A
  * database on disk is backed up beside it first where a migration asks.
  */
-export function openDatabase(file: string): Db {
+export function openDatabase(file: string, opts: OpenOptions = {}): Db {
   const db = new Database(file);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   const inMemory = file === ':memory:' || file === '';
   try {
-    migrate(db, inMemory ? {} : { backUp: (m) => backUp(db, file, m) });
+    migrate(db, inMemory ? opts : { ...opts, backUp: (m) => backUp(db, file, m) });
   } catch (err) {
     db.close();
     throw err;
@@ -111,15 +116,23 @@ const BACK_UP = '-- migrate: back up first';
 /** Where a migration's step in code (STEPS) runs, in its transaction. */
 const STEP = '-- migrate: step';
 
+/**
+ * Skipped unless `threads` is on, so the app and the old needs-you and link
+ * repos keep the tables they work with while the threads work is built.
+ * Integration turns it on for good, and removes this switch, once B and C
+ * (ME-224) have moved off the old repos.
+ */
+const THREADS_MIGRATION = '031_threads.sql';
+
 /** Changes to stored data that SQL alone can't make, each in its migration (at its step line). */
 const STEPS: Record<string, (db: Db) => void> = {
-  '031_threads.sql': (db) => backfillThreads(db),
+  [THREADS_MIGRATION]: (db) => backfillThreads(db),
 };
 
 /** Which majordomo error the person dismissed (its message id), in settings: ThreadPeers.dismissError. */
 export const DISMISSED_ERROR_KEY = 'dismissedMajordomoError';
 
-export interface MigrateOptions {
+export interface MigrateOptions extends OpenOptions {
   /**
    * Backs the database up before a migration with the backup line, unless
    * it's new (nothing to lose). Throwing stops the migration: nothing runs.
@@ -139,7 +152,7 @@ export function migrate(db: Db, opts: MigrateOptions = {}): void {
   );
   const pending = Object.keys(migrations)
     .map((path) => ({ name: path.split('/').pop() as string, sql: migrations[path] as string }))
-    .filter((m) => !applied.has(m.name))
+    .filter((m) => !applied.has(m.name) && (m.name !== THREADS_MIGRATION || opts.threads))
     .sort((a, b) => a.name.localeCompare(b.name));
   for (const m of pending) {
     if (m.sql.includes(BACK_UP) && applied.size > 0) opts.backUp?.(m.name);

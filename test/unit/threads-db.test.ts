@@ -1,5 +1,11 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createRepos, openDatabase, type Repos } from '../../src/core/db';
+import { realFolder } from '../../src/core/rooms/room-registry';
+import { DB_FILE } from '../../src/main/legacy-data';
+import { fillSample } from '../../src/main/sample-data';
 import type { IssueRef } from '../../src/shared/models';
 import type { NewThreadLink } from '../../src/shared/threads';
 
@@ -24,7 +30,7 @@ describe('threads in the database', () => {
   let fern: string;
 
   beforeEach(() => {
-    repos = createRepos(openDatabase(':memory:'));
+    repos = createRepos(openDatabase(':memory:', { threads: true }));
     room = repos.rooms.create({ name: 'Sample Garden', kind: 'workspace', path: 'C:/sample/garden' }).id;
     lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' }).id;
     fern = repos.agents.create({ roomId: room, name: 'Fern', engine: 'claude' }).id;
@@ -233,5 +239,32 @@ describe('threads in the database', () => {
       repos.threadLinks.removeIn(m.id, t.id);
       expect(repos.threadLinks.of(m.id).map((l) => l.role)).toEqual(['answers']);
     });
+  });
+});
+
+describe('sample data with threads', () => {
+  it('has an issue thread, a titled one, an ask on the person and one on the majordomo, and a report as details', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'estate-sample-'));
+    try {
+      fillSample(dir, { threads: true });
+      const repos = createRepos(openDatabase(join(realFolder(dir), DB_FILE), { threads: true }));
+      try {
+        const threads = repos.threads.list();
+        expect(threads.filter((t) => t.issueId).length).toBeGreaterThan(0);
+        expect(threads.map((t) => t.title)).toContain('Seed packets for spring');
+        const lead = repos.agents.list().find((a) => a.role === 'lead');
+        const open = repos.asks.open();
+        expect(open.some((a) => a.agentId === lead?.id)).toBe(true);
+        expect(open.some((a) => a.agentId !== lead?.id)).toBe(true);
+        const details = threads
+          .flatMap((t) => repos.threadLinks.inThread(t.id))
+          .filter((l) => l.role === 'details');
+        expect(details).toHaveLength(1);
+      } finally {
+        repos.db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
