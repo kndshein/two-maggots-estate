@@ -94,6 +94,8 @@ import { writtenAt } from '../../shared/replied';
 import { DEFAULT_LIMIT, MAX_LIMIT, chatPage, readMessage, searchChats, type Chat } from './chat-reader';
 import { BackgroundWatch, CHECK_EVERY_MS, type LongRunningWork } from '../agents/background-watch';
 import { asksPerson } from './asks-person';
+import type { IThreadService, ThreadPeers } from '../threads/types';
+import type { AskRow, AskSettle, Thread } from '../../shared/threads';
 
 export const MAX_AGENTS_PER_GOAL = 5;
 /** Tasks per goal before the majordomo has to check with the person: stops hand-off loops. */
@@ -241,6 +243,8 @@ const FREE_PAUSED = 'cancel it to free the agent';
 /** What a hand-out of each phase is called. */
 const NOUN: Record<Delegation['phase'], string> = { plan: 'plan', ask: 'question', work: 'task' };
 const json = (v: unknown) => JSON.stringify(v, null, 2);
+/** Setting: the majordomo's error the person dismissed (ThreadPeers.dismissError), by its message id. */
+const DISMISSED_ERROR = 'threads.dismissedError';
 const iso = (at: number | null) => (at === null ? null : new Date(at).toISOString());
 
 /** Finds a room or agent by id, or by a name only one has. `describe` tells apart ones that share it. */
@@ -555,6 +559,11 @@ export class LeadService {
       issueBrief?: (issueId: string) => Promise<string | null>;
       /** A helper agent is brought in for urgent work when the crew has none free (the person's setting). */
       urgentHelpers?: () => boolean;
+      /**
+       * The threads (ME-224): where every question waits, and every message to
+       * the person is placed. Lazy, as the service is made with peers from this one.
+       */
+      threads?: () => IThreadService;
       /** Tests shorten these. */
       checkEveryMs?: number;
       wakeMs?: number;
@@ -1399,7 +1408,7 @@ export class LeadService {
   }
 
   /** What a decision is about, as inFlightKey, if an issue or a plan with none yet. */
-  private keyOf(d: Decision): string | undefined {
+  private keyOf(d: Pick<Decision, 'issue' | 'handOut'>): string | undefined {
     if (d.issue) return d.issue.id;
     const f = d.handOut ? this.deps.repos.delegations.get(d.handOut) : undefined;
     return f && (f.issue || f.draft) ? inFlightKey(f) : undefined;
@@ -1652,10 +1661,22 @@ export class LeadService {
    * Without `id`, it's still being asked.
    */
   decisionSettled(d: Decision & { id?: string }): boolean {
+    const { id } = d;
+    return this.settledBy(d, id === undefined ? undefined : () => this.deps.repos.links.answeredAt().has(id));
+  }
+
+  /**
+   * decisionSettled's rules, for a decision or an ask's AskSettle. `replied`:
+   * whether the person has answered it; undefined while it's still being asked.
+   */
+  private settledBy(
+    d: Pick<Decision, 'issue' | 'handOut' | 'queuedId' | 'plan'> & { room: RoomTag | null },
+    replied: (() => boolean) | undefined,
+  ): boolean {
     if (!d.room) return false;
     const room = this.deps.rooms.get(d.room.id);
     if (!room) return true;
-    const { delegations, links, workQueue } = this.deps.repos;
+    const { delegations, workQueue } = this.deps.repos;
     if (d.queuedId) return this.full(room) || !workQueue.get(d.queuedId);
     const inFlight = delegations.issuesInFlight(room.id);
     if (!d.handOut) {
@@ -1673,9 +1694,9 @@ export class LeadService {
     if (!asked || !f || f.since > asked.createdAt) return true;
     if (!d.plan || f.delegationId === d.handOut) return false;
     // The plans were asked again, or the work given, in the reply that was to ask.
-    if (!d.id) return true;
+    if (!replied) return true;
     const latest = delegations.get(f.delegationId);
-    return latest?.phase === 'work' && links.answeredAt().has(d.id);
+    return latest?.phase === 'work' && replied();
   }
 
   /**
@@ -1723,6 +1744,194 @@ export class LeadService {
       .flatMap((i) =>
         i.kind === 'decision' && i.room?.id === roomId && this.keyOf(i) === key ? [i.id] : [],
       );
+  }
+
+  /** The threads service, once there is one. */
+  private get threads(): IThreadService | undefined {
+    return this.deps.threads?.();
+  }
+
+  /** The issue as handed out or queued, for its thread's title and room. */
+  private knownIssue(issueId: string): IssueRef | undefined {
+    const { delegations, workQueue } = this.deps.repos;
+    const id = issueId.toUpperCase();
+    return (
+      delegations.list().find((d) => d.issue?.id.toUpperCase() === id)?.issue ??
+      workQueue.list().find((q) => q.args.issue?.id.toUpperCase() === id)?.args.issue ??
+      undefined
+    );
+  }
+
+  /** The thread a task is in: its issue's, else the one it was handed out in (a plan with no issue yet, a question). */
+  private threadOfTask(d: Pick<Delegation, 'issue'> & { threadId?: string | null }): Thread | undefined {
+    const threads = this.threads;
+    if (!threads) return undefined;
+    if (d.issue) return threads.resolve({ issueId: d.issue.id });
+    return d.threadId ? threads.get(d.threadId) : undefined;
+  }
+
+  /**
+   * The thread an agent's question goes in: that of the task it's on, or of
+   * what it last planned or worked on that's still in flight; with neither, a
+   * new one titled with the question, in its room.
+   */
+  private agentThread(worker: Pick<Agent, 'id' | 'name' | 'roomId'>, question: string): Thread {
+    const threads = this.threads;
+    if (!threads) throw new Error('There are no threads.');
+    const task = this.runningDelegation(worker.id) ?? this.latestInFlight(worker.id);
+    const on = task && this.threadOfTask(task);
+    return (
+      on ??
+      threads.resolve({
+        new: `${worker.name}: ${clip(question.replace(/\s+/g, ' ').trim(), 80)}`,
+        ...(worker.roomId ? { room: worker.roomId } : {}),
+      })
+    );
+  }
+
+  /** An agent's open prompt, as an ask: who alone may answer it is kept with it, so it holds once the prompt is late. */
+  private promptAsk(p: OpenPermission) {
+    const personOnly = p.questions ? this.deps.agents.onlyThePerson(p) : this.notYours(p);
+    return {
+      kind: 'permission' as const,
+      requestId: p.requestId,
+      tool: p.tool,
+      input: p.input,
+      ...(p.title ? { title: p.title } : {}),
+      ...(p.reason ? { reason: p.reason } : {}),
+      ...(p.plan ? { plan: p.plan } : {}),
+      ...(p.questions ? { questions: p.questions } : {}),
+      ...(personOnly ? { personOnly } : {}),
+    };
+  }
+
+  /**
+   * What the threads service needs from the agents and this service. Kept
+   * across restarts: the error the person dismissed (a setting).
+   */
+  threadPeers(): ThreadPeers {
+    const { agents, repos, rooms } = this.deps;
+    const live = (ask: AskRow) =>
+      ask.kind === 'permission'
+        ? agents.openPermissions(ask.agentId).find((p) => p.requestId === ask.requestId)
+        : undefined;
+    return {
+      leadId: () => agents.lead()?.id ?? null,
+      issue: (issueId) => this.knownIssue(issueId),
+      roomName: (roomId) => rooms.get(roomId)?.name,
+      roomOfIssue: (issueId) => {
+        const id = issueId.toUpperCase();
+        return (
+          repos.delegations.issuesInFlight().find((f) => f.issue?.id.toUpperCase() === id)?.roomId ??
+          repos.workQueue.list().find((q) => q.args.issue?.id.toUpperCase() === id)?.roomId ??
+          null
+        );
+      },
+      isLive: (ask) => !!live(ask),
+      onlyThePerson: (ask) => ask.kind === 'permission' && (!!ask.plan || !!ask.personOnly),
+      settled: (ask) => this.askSettled(ask),
+      toAgent: async (ask, answer) => {
+        const answers = Array.isArray(answer) ? answer : [answer];
+        const p = live(ask);
+        if (p?.questions) {
+          agents.answerQuestion(p.requestId, answers);
+          return;
+        }
+        if (p) throw new Error(`That's ${p.agentName}'s ${p.tool} prompt: answer it there, allowing or denying it.`);
+        const asked =
+          ask.kind === 'question'
+            ? `"${ask.question}"`
+            : ask.kind === 'permission' && ask.questions
+              ? ask.questions.map((q) => `"${q.question}"`).join(', ')
+              : 'your question';
+        // The person's words, as theirs; which question they answer is for the agent only.
+        await agents.send(ask.agentId, answers.join('\n'), {
+          preface: `The person's answer to what you asked, ${asked}:`,
+        });
+      },
+      toMajordomo: (text, to) => {
+        const lead = agents.lead();
+        if (!lead) return Promise.reject(new Error('There is no majordomo.'));
+        const ask = to.answering ? this.threads?.history(to.threadId).asks.find((a) => a.id === to.answering) : undefined;
+        const asked = ask?.kind === 'question' ? ask.question : undefined;
+        const title = this.threads?.get(to.threadId)?.title;
+        return new Promise<ChatMessage>((resolve, reject) => {
+          agents
+            .send(lead.id, text, {
+              preface: asked
+                ? `The person's answer to "${asked}"${title ? ` (thread "${title}", ${to.threadId})` : ''}:`
+                : `The person, in thread "${title ?? to.threadId}" (${to.threadId}):`,
+              onDeliver: resolve,
+            })
+            .catch(reject);
+        });
+      },
+      unsent: () => undefined,
+      lastError: () => {
+        const lead = agents.lead();
+        if (!lead) return null;
+        const m = agents
+          .messages(lead.id)
+          .findLast((x) => x.body.type === 'error' || (x.body.type === 'assistant' && x.role === 'assistant'));
+        if (m?.body.type !== 'error' || repos.settings.get(DISMISSED_ERROR) === m.id) return null;
+        return { messageId: m.id, message: m.body.message, at: m.createdAt };
+      },
+      dismissError: (messageId) => repos.settings.set(DISMISSED_ERROR, messageId),
+    };
+  }
+
+  /**
+   * An ask that settled by itself (ThreadPeers.settled): an agent's once the
+   * agent is gone, as nobody can answer it then; a question the app or the
+   * majordomo asked by the rules of its AskSettle (decisionSettled), where
+   * the person's reply is anything they wrote in its thread since it was asked.
+   */
+  private askSettled(ask: AskRow): boolean {
+    const { repos } = this.deps;
+    const lead = this.deps.agents.lead();
+    if (ask.agentId !== APP_SENDER && ask.agentId !== lead?.id) {
+      const agent = repos.agents.get(ask.agentId);
+      if (!agent || agent.archivedAt !== null) return true;
+    }
+    if (ask.kind !== 'question' || !ask.settle) return false;
+    return this.settledBy(ask.settle, () => {
+      const history = this.threads?.history(ask.threadId);
+      return !!history?.entries.some(
+        (e) =>
+          e.message.body.type === 'user' &&
+          !e.message.body.from &&
+          writtenAt(e.message) >= ask.createdAt,
+      );
+    });
+  }
+
+  /** For list_threads: the asks open there, each as the majordomo sees it. */
+  private shownAsk(a: ReturnType<IThreadService['openAsks']>[number]) {
+    const from =
+      a.agentId === APP_SENDER
+        ? 'the app'
+        : a.agentId === this.deps.agents.lead()?.id
+          ? 'you'
+          : (this.deps.repos.agents.get(a.agentId)?.name ?? 'an archived agent');
+    const what =
+      a.kind === 'question'
+        ? { question: a.question, ...(a.options ? { options: a.options } : {}) }
+        : a.kind === 'crew'
+          ? { crew: a.agentIds.map((id) => this.deps.repos.agents.get(id)?.name ?? id) }
+          : {
+              tool: a.tool,
+              ...(a.questions ? { questions: a.questions } : { input: clip(JSON.stringify(a.input) ?? '', 600) }),
+              ...(a.personOnly ? { onlyThePerson: a.personOnly } : {}),
+              ...(a.plan ? { onlyThePerson: 'a plan to approve' } : {}),
+            };
+    return {
+      askId: a.id,
+      from,
+      waitsOn: a.waitsOn === 'papa' ? 'the person' : 'you',
+      ...what,
+      ...(a.late ? { late: true } : {}),
+      askedAt: iso(a.createdAt),
+    };
   }
 
   /** For the majordomo: agents' processes, each in its agent's worktree; the dev script on its room's port. */
