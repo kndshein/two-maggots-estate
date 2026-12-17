@@ -1,0 +1,457 @@
+import { describe, expect, it, vi } from 'vitest';
+import { ThreadService } from '../../src/core/threads/thread-service';
+import type { IThreadService, ThreadPeers } from '../../src/core/threads/types';
+import { APP_SENDER, type ChatMessage } from '../../src/shared/models';
+import type { AskRow } from '../../src/shared/threads';
+import {
+  FakeAskRepo,
+  FakeThreadLinkRepo,
+  FakeThreadRepo,
+  FakeThreadService,
+  fakeClock,
+  fakeThreadPeers,
+} from '../fakes/fake-threads';
+
+type Made = { svc: IThreadService; messages: Map<string, ChatMessage> };
+
+/** The real service over the fake repos; what the majordomo is sent is kept as its chat would. */
+function real(peers: ThreadPeers): Made {
+  const now = fakeClock();
+  const asks = new FakeAskRepo(now);
+  const links = new FakeThreadLinkRepo(asks, now);
+  const threads = new FakeThreadRepo(now);
+  const messages = new Map<string, ChatMessage>();
+  const toMajordomo: ThreadPeers['toMajordomo'] = async (text, to) => {
+    const m = await peers.toMajordomo(text, to);
+    messages.set(m.id, m);
+    return m;
+  };
+  const svc = new ThreadService({
+    threads,
+    asks,
+    links,
+    peers: { ...peers, toMajordomo },
+    message: (id) => messages.get(id),
+  });
+  return { svc, messages };
+}
+
+function fake(peers: ThreadPeers): Made {
+  const svc = FakeThreadService.create(peers);
+  return { svc, messages: svc.messages };
+}
+
+const said = (id: string, agentId: string, text: string, createdAt: number, role: 'assistant' | 'user') =>
+  ({
+    id,
+    agentId,
+    role,
+    body: role === 'assistant' ? { type: 'assistant', text } : { type: 'user', text },
+    createdAt,
+  }) as ChatMessage;
+
+const question = (q: string) => ({ kind: 'question' as const, question: q });
+const prompt = (requestId: string, more: { plan?: true; personOnly?: string } = {}) => ({
+  kind: 'permission' as const,
+  requestId,
+  tool: 'Bash',
+  input: { command: 'ls' },
+  ...more,
+});
+
+describe.each([
+  ['ThreadService', real],
+  ['FakeThreadService', fake],
+])('%s (the contract)', (_name, make) => {
+  it("keeps an agent's ask on the majordomo until it asks the person, then on them", () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Gate colour', room: 'yard' });
+    const q = svc.raise('Madea', t.id, question('Green or grey?'));
+    expect(q.waitsOn).toBe('majordomo');
+    expect(svc.waiting()).toEqual([]);
+    expect(svc.openAsks({ waitsOn: 'majordomo' }).map((a) => a.id)).toEqual([q.id]);
+
+    svc.asked('m1', [q.id]);
+    expect(svc.openAsks({ waitsOn: 'papa' }).map((a) => [a.id, a.messageId])).toEqual([[q.id, 'm1']]);
+    svc.asked('m2', [q.id], true);
+    expect(svc.openAsks()[0]?.messageId).toBe('m2');
+    expect(svc.waiting()).toHaveLength(1);
+  });
+
+  it('puts what only the person may answer, and the majordomo’s own and crew asks, on them', () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Shed' });
+    expect(svc.raise('Madea', t.id, prompt('r1', { plan: true })).waitsOn).toBe('papa');
+    expect(svc.raise('Madea', t.id, prompt('r2', { personOnly: 'Deletes files' })).waitsOn).toBe('papa');
+    expect(svc.raise('Madea', t.id, prompt('r3')).waitsOn).toBe('majordomo');
+    expect(svc.raise('lead', t.id, question('Paint it?')).waitsOn).toBe('papa');
+    expect(svc.raise('Madea', t.id, { kind: 'crew', agentIds: ['Madea'] }).waitsOn).toBe('papa');
+  });
+
+  it('keeps one ask for an equal open one from the same agent in the same thread', () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Hedge' });
+    const u = svc.resolve({ new: 'Pond' });
+    const q = svc.raise('Madea', t.id, question('Trim it?'));
+    expect(svc.raise('Madea', t.id, question('Trim it?')).id).toBe(q.id);
+    expect(svc.raise('Madeb', t.id, question('Trim it?')).id).not.toBe(q.id);
+    expect(svc.raise('Madea', u.id, question('Trim it?')).id).not.toBe(q.id);
+    expect(svc.openAsks()).toHaveLength(3);
+  });
+
+  it('shows one row per thread, with all its asks', () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Porch' });
+    const u = svc.resolve({ new: 'Attic' });
+    svc.raise('lead', t.id, question('Which wood?'));
+    svc.raise('lead', t.id, question('Which stain?'));
+    const theirs = svc.raise('Madea', t.id, question('Screws or nails?'));
+    svc.raise('lead', u.id, question('Insulate?'));
+    const rows = svc.waiting();
+    expect(rows).toHaveLength(2);
+    const porch = rows.find((r) => r.kind === 'thread' && r.summary.thread.id === t.id);
+    expect(porch?.kind === 'thread' && porch.summary.asks.map((a) => a.waitsOn)).toEqual([
+      'papa',
+      'papa',
+      'majordomo',
+    ]);
+    expect(porch?.kind === 'thread' && porch.summary.asks.at(-1)?.id).toBe(theirs.id);
+  });
+
+  it('works out late prompts and unsent answers', () => {
+    const { peers } = fakeThreadPeers({
+      isLive: (a) => a.kind === 'permission' && a.requestId === 'live',
+      unsent: (a) =>
+        a.kind === 'question' ? { text: 'Yes', reason: 'The app closed', createdAt: 5 } : undefined,
+    });
+    const { svc } = make(peers);
+    const t = svc.resolve({ new: 'Roof' });
+    const live = svc.raise('Madea', t.id, prompt('live'));
+    const gone = svc.raise('Madea', t.id, prompt('gone'));
+    const q = svc.raise('lead', t.id, question('Tiles?'));
+    expect(live.late).toBeUndefined();
+    expect(gone.late).toBe(true);
+    expect(q.unsent).toEqual({ text: 'Yes', reason: 'The app closed', createdAt: 5 });
+  });
+
+  it('answers an agent: sent first, then closed everywhere with the answer kept', async () => {
+    const { peers, sent } = fakeThreadPeers();
+    const { svc } = make(peers);
+    const t = svc.resolve({ new: 'Well' });
+    const q = svc.raise('Madea', t.id, question('Deep or shallow?'));
+    svc.asked('m1', [q.id]);
+    await svc.answer(q.id, 'Deep');
+    expect(sent.toAgent.map((s) => [s.ask.id, s.answer])).toEqual([[q.id, 'Deep']]);
+    expect(svc.openAsks()).toEqual([]);
+    expect(svc.waiting()).toEqual([]);
+    expect(svc.summaries().find((s) => s.thread.id === t.id)?.asks ?? []).toEqual([]);
+    expect(svc.history(t.id).asks[0]).toMatchObject({ answer: 'Deep', resolvedAt: expect.any(Number) });
+    await expect(svc.answer(q.id, 'Again')).rejects.toThrow();
+  });
+
+  it("answers the majordomo's ask with a message linked as its answer", async () => {
+    const { peers, sent } = fakeThreadPeers();
+    const { svc } = make(peers);
+    const t = svc.resolve({ new: 'Fence' });
+    const q = svc.raise('lead', t.id, question('Oak or pine?'));
+    await svc.answer(q.id, ['Oak']);
+    expect(sent.toMajordomo).toEqual([{ text: 'Oak', threadId: t.id, answering: q.id }]);
+    const h = svc.history(t.id);
+    expect(h.entries.map((e) => [e.role, e.askIds])).toEqual([['answers', [q.id]]]);
+    expect(h.asks[0]).toMatchObject({ answer: 'Oak' });
+  });
+
+  it("keeps an ask open if its answer couldn't go", async () => {
+    const { peers } = fakeThreadPeers({
+      toAgent: async () => {
+        throw new Error('The agent is gone.');
+      },
+      toMajordomo: async () => {
+        throw new Error('The majordomo is gone.');
+      },
+    });
+    const { svc } = make(peers);
+    const t = svc.resolve({ new: 'Barn' });
+    const theirs = svc.raise('Madea', t.id, question('Red?'));
+    const mine = svc.raise('lead', t.id, question('Big?'));
+    await expect(svc.answer(theirs.id, 'Yes')).rejects.toThrow('gone');
+    await expect(svc.answer(mine.id, 'Yes')).rejects.toThrow('gone');
+    expect(svc.openAsks().map((a) => a.id)).toEqual([theirs.id, mine.id]);
+    expect(svc.history(t.id).entries).toEqual([]);
+  });
+
+  it("relays the person's words to an agent, linking the message they're from", async () => {
+    const { peers, sent } = fakeThreadPeers();
+    const { svc, messages } = make(peers);
+    const t = svc.resolve({ new: 'Path' });
+    const q = svc.raise('Madea', t.id, question('Gravel or slabs?'));
+    messages.set('p1', said('p1', 'lead', 'Slabs, and the path too', 50, 'user'));
+    svc.place('p1', [{ threadId: t.id, part: [0, 5] }]);
+    await svc.relay(q.id, 'Slabs', 'p1');
+    expect(sent.toAgent.map((s) => s.answer)).toEqual(['Slabs']);
+    const h = svc.history(t.id);
+    expect(h.entries).toMatchObject([{ role: 'settles', askIds: [q.id], part: [0, 5] }]);
+    expect(h.asks[0]).toMatchObject({ answer: 'Slabs', resolvedAt: expect.any(Number) });
+  });
+
+  it('settles a decision whose hand-out ended, and leaves the rest', () => {
+    const ended = new Set<string>();
+    const { peers } = fakeThreadPeers({
+      settled: (a) => a.kind === 'question' && !!a.settle?.handOut && ended.has(a.settle.handOut),
+    });
+    const { svc } = make(peers);
+    const t = svc.resolve({ new: 'Kiln' });
+    const room = { id: 'yard', name: 'Yard' };
+    const d = svc.raise('lead', t.id, { ...question('Merge it?'), settle: { room, handOut: 'h1' } });
+    const other = svc.raise('lead', t.id, { ...question('Fire it?'), settle: { room, handOut: 'h2' } });
+    const changed = vi.fn();
+    svc.onChange(changed);
+    svc.settleMoot();
+    expect(changed).not.toHaveBeenCalled();
+    ended.add('h1');
+    svc.settleMoot();
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(svc.openAsks().map((a) => a.id)).toEqual([other.id]);
+    expect(svc.history(t.id).asks.find((a) => a.id === d.id)?.resolvedAt).not.toBeNull();
+  });
+
+  it("shows the majordomo's error first, until it's dismissed", () => {
+    let dismissed: string | null = null;
+    const { peers } = fakeThreadPeers({
+      lastError: () => (dismissed === 'e1' ? null : { messageId: 'e1', message: 'Overloaded', at: 9 }),
+      dismissError: (id) => {
+        dismissed = id;
+      },
+    });
+    const { svc } = make(peers);
+    const t = svc.resolve({ new: 'Gutter' });
+    svc.raise('lead', t.id, question('Clear it?'));
+    expect(svc.waiting().map((r) => r.kind)).toEqual(['error', 'thread']);
+    expect(svc.waiting()[0]).toEqual({
+      kind: 'error',
+      error: { agentId: 'lead', messageId: 'e1', message: 'Overloaded', at: 9 },
+    });
+    const changed = vi.fn();
+    svc.onChange(changed);
+    svc.dismissError('e1');
+    expect(changed).toHaveBeenCalled();
+    expect(svc.waiting().map((r) => r.kind)).toEqual(['thread']);
+  });
+
+  it('closes a prompt answered in its chat by its requestId', () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Drain' });
+    const p = svc.raise('Madea', t.id, prompt('r9'));
+    const q = svc.raise('Madea', t.id, question('Which pipe?'));
+    const changed = vi.fn();
+    svc.onChange(changed);
+    svc.closePrompt('r8');
+    expect(changed).not.toHaveBeenCalled();
+    svc.closePrompt('r9');
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(svc.openAsks().map((a) => a.id)).toEqual([q.id]);
+    expect(svc.history(t.id).asks.find((a) => a.id === p.id)?.resolvedAt).not.toBeNull();
+  });
+
+  it("dismisses a crew offer as kept, and won't dismiss a live prompt", () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Agents to spare', room: 'yard' });
+    const crew = svc.raise('Madea', t.id, { kind: 'crew', agentIds: ['Madea', 'Madeb'] });
+    const p = svc.raise('Madea', t.id, prompt('r1'));
+    svc.dismiss(crew.id);
+    expect(svc.history(t.id).asks.find((a) => a.id === crew.id)).toMatchObject({ kept: true });
+    expect(() => svc.dismiss(p.id)).toThrow();
+    expect(() => svc.dismiss(crew.id)).toThrow();
+    expect(() => svc.dismiss('nope')).toThrow();
+  });
+
+  it('tells each change, for every write, with the messages whose links it changed', async () => {
+    const { svc, messages } = make(fakeThreadPeers().peers);
+    const changed = vi.fn<(ids: string[]) => void>();
+    svc.onChange(changed);
+    /** What each call the write made was told. */
+    const told = async (write: () => unknown) => {
+      changed.mockClear();
+      await write();
+      return changed.mock.calls.map(([ids]) => ids);
+    };
+    const t = svc.resolve({ new: 'Mill' });
+    const u = svc.resolve({ new: 'Weir' });
+    expect(changed.mock.calls).toEqual([[[]], [[]]]);
+    messages.set('p1', said('p1', 'lead', 'Both', 10, 'user'));
+    let q!: AskRow;
+    expect(await told(() => (q = svc.raise('Madea', t.id, question('Wheel?'))))).toEqual([[]]);
+    expect(await told(() => svc.asked('m1', [q.id]))).toEqual([['m1']]);
+    expect(await told(() => svc.place('p1', [{ threadId: t.id }]))).toEqual([['p1']]);
+    expect(await told(() => svc.move('p1', t.id, u.id))).toEqual([['p1']]);
+    expect(await told(() => svc.fold(['r1', 'r2'], 'm1'))).toEqual([['r1', 'r2']]);
+    expect(await told(() => svc.reply(t.id, 'Go on'))).toEqual([['sent-1']]);
+    expect(await told(() => svc.answer(q.id, 'Yes'))).toEqual([[]]);
+    const r = svc.raise('lead', t.id, question('Sluice?'));
+    expect(await told(() => svc.answer(r.id, 'No'))).toEqual([['sent-2']]);
+    const v = svc.raise('lead', t.id, question('Leat?'));
+    expect(await told(() => svc.settle('p1', [v.id]))).toEqual([['p1']]);
+    const w = svc.raise('Madea', t.id, question('Spillway?'));
+    expect(await told(() => svc.relay(w.id, 'Yes', 'p1'))).toEqual([['p1']]);
+    const s = svc.raise('lead', t.id, question('Race?'));
+    expect(await told(() => svc.dismiss(s.id))).toEqual([[]]);
+    expect(await told(() => svc.dismissError('e1'))).toEqual([[]]);
+
+    const gone = vi.fn();
+    svc.onChange(gone)();
+    expect(await told(() => svc.resolve({ new: 'Pond' }))).toEqual([[]]);
+    expect(gone).not.toHaveBeenCalled();
+  });
+
+  it('tells where each message sits: its threads, strongest role, asks and what it is folded under', () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Orchard' });
+    const u = svc.resolve({ new: 'Vineyard' });
+    const q = svc.raise('lead', u.id, question('Prune now?'));
+    svc.place('p1', [{ threadId: t.id }]);
+    svc.place('m1', [{ threadId: t.id }]);
+    svc.asked('m1', [q.id]);
+    svc.settle('p1', [q.id]);
+    svc.fold(['r1'], 'm1');
+    expect(svc.messageThreads(['p1', 'm1', 'r1', 'none'])).toEqual([
+      { messageId: 'p1', threadIds: [t.id, u.id], role: 'settles', askIds: [q.id], under: null },
+      { messageId: 'm1', threadIds: [t.id, u.id], role: 'asks', askIds: [q.id], under: null },
+      { messageId: 'r1', threadIds: [], role: 'details', askIds: [], under: 'm1' },
+    ]);
+  });
+
+  it("gives each thread its latest message and when it last moved, newest first, with reports under the majordomo's", () => {
+    const { svc, messages } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Orchard' });
+    const u = svc.resolve({ new: 'Vineyard' });
+    svc.resolve({ new: 'Empty' });
+    messages.set('p1', said('p1', 'lead', 'Plant apples, and check the vines', 100, 'user'));
+    messages.set('m1', said('m1', 'lead', 'Apples are in.', 200, 'assistant'));
+    messages.set('r1', said('r1', 'Madea', 'Planted twelve apple trees.', 150, 'assistant'));
+    svc.place('p1', [
+      { threadId: t.id, part: [0, 12] },
+      { threadId: u.id, part: [18, 32] },
+    ]);
+    svc.place('m1', [{ threadId: t.id }]);
+    svc.fold(['r1'], 'm1');
+
+    const list = svc.summaries();
+    expect(list.map((s) => s.thread.id)).toEqual([t.id, u.id]);
+    expect(list[0]?.latest).toEqual({ messageId: 'm1', text: 'Apples are in.', at: 200 });
+    expect(list[1]?.latest).toEqual({ messageId: 'p1', text: 'Plant apples, and check the vines', at: 100 });
+    expect(list[0]!.lastAt).toBeGreaterThan(list[1]!.lastAt);
+
+    const h = svc.history(t.id);
+    expect(h.entries.map((e) => [e.message.id, e.role, e.part, e.details.map((d) => d.id)])).toEqual([
+      ['p1', 'in', [0, 12], []],
+      ['m1', 'in', null, ['r1']],
+    ]);
+    expect(svc.history(u.id).entries.map((e) => [e.message.id, e.part])).toEqual([['p1', [18, 32]]]);
+  });
+
+  it("works out an issue thread's title and room from the issue", () => {
+    const { peers } = fakeThreadPeers({
+      issue: (id) =>
+        id === 'SAMPLE-3' ? { id, title: 'Mend the stile', url: 'https://example.com/3' } : undefined,
+      roomOfIssue: (id) => (id === 'SAMPLE-3' ? 'yard' : null),
+    });
+    const { svc } = make(peers);
+    const t = svc.resolve({ issueId: 'SAMPLE-3' });
+    expect(t).toMatchObject({ title: 'Mend the stile', roomId: 'yard', issue: { id: 'SAMPLE-3' } });
+    expect(svc.get(t.id)).toEqual(t);
+    expect(svc.resolve({ issueId: 'SAMPLE-3' }).id).toBe(t.id);
+    expect(svc.resolve({ id: t.id })).toEqual(t);
+    expect(() => svc.resolve({ id: 'nope' })).toThrow();
+    expect(svc.resolve({ new: 'Loose', room: 'loft' })).toMatchObject({
+      title: 'Loose',
+      roomId: 'loft',
+      issue: null,
+    });
+  });
+});
+
+describe('ThreadService', () => {
+  it("puts the app's own asks on the person and sends their answers to the majordomo", async () => {
+    const { peers, sent } = fakeThreadPeers();
+    const { svc } = real(peers);
+    const t = svc.resolve({ new: 'Choose a plan' });
+    const q = svc.raise(APP_SENDER, t.id, question('Which plan?'));
+    expect(q.waitsOn).toBe('papa');
+    await svc.answer(q.id, 'The second');
+    expect(sent.toAgent).toEqual([]);
+    expect(sent.toMajordomo).toEqual([{ text: 'The second', threadId: t.id, answering: q.id }]);
+  });
+
+  it('keeps one ask for an equal payload read back in another order', () => {
+    const { svc } = real(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Bench' });
+    const q = svc.raise('Madea', t.id, { kind: 'question', question: 'Teak?', options: ['Yes', 'No'] });
+    const again = svc.raise('Madea', t.id, {
+      options: ['Yes', 'No'],
+      question: 'Teak?',
+      kind: 'question',
+      settle: undefined,
+    });
+    expect(again.id).toBe(q.id);
+    expect(
+      svc.raise('Madea', t.id, { kind: 'question', question: 'Teak?', options: ['No', 'Yes'] }).id,
+    ).not.toBe(q.id);
+  });
+
+  it("won't send a second answer while the first is on its way, nor settle it meanwhile", async () => {
+    let release!: () => void;
+    const { peers, sent } = fakeThreadPeers({
+      toAgent: (ask, answer) =>
+        new Promise<void>((r) => {
+          sent.toAgent.push({ ask, answer });
+          release = r;
+        }),
+      settled: () => true,
+    });
+    const { svc } = real(peers);
+    const t = svc.resolve({ new: 'Stile' });
+    const q = svc.raise('Madea', t.id, question('Wood?'));
+    const first = svc.answer(q.id, 'Oak');
+    await expect(svc.answer(q.id, 'Ash')).rejects.toThrow('on its way');
+    svc.settleMoot();
+    expect(svc.openAsks().map((a) => a.id)).toEqual([q.id]);
+    release();
+    await first;
+    expect(sent.toAgent.map((s) => s.answer)).toEqual(['Oak']);
+    expect(svc.history(t.id).asks[0]).toMatchObject({ answer: 'Oak' });
+  });
+
+  it("won't relay to the majordomo's own ask, nor answer a crew offer", async () => {
+    const { svc } = real(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Loft' });
+    const mine = svc.raise('lead', t.id, question('Ladder?'));
+    const crew = svc.raise('Madea', t.id, { kind: 'crew', agentIds: ['Madea'] });
+    await expect(svc.relay(mine.id, 'Yes', 'p1')).rejects.toThrow();
+    await expect(svc.answer(crew.id, 'Archive')).rejects.toThrow();
+    expect(svc.openAsks()).toHaveLength(2);
+  });
+
+  it("checks what it's told to link exists before writing any of it", () => {
+    const { svc } = real(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Gate' });
+    const q = svc.raise('Madea', t.id, question('Latch?'));
+    expect(() => svc.asked('m1', [q.id, 'nope'])).toThrow();
+    expect(svc.openAsks()[0]?.waitsOn).toBe('majordomo');
+    expect(() => svc.place('m1', [{ threadId: t.id }, { threadId: 'nope' }])).toThrow();
+    expect(() => svc.raise('Madea', 'nope', question('Hinge?'))).toThrow();
+    expect(() => svc.move('m1', t.id, 'nope')).toThrow();
+    expect(() => svc.move('m1', t.id, t.id)).not.toThrow();
+  });
+
+  it('keeps the person’s words about a thread as they move to another', () => {
+    const { svc, messages } = real(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Pump' });
+    const u = svc.resolve({ new: 'Tank' });
+    messages.set('p1', said('p1', 'lead', 'Fix the tank', 10, 'user'));
+    svc.place('p1', [{ threadId: t.id, part: [0, 12] }]);
+    svc.move('p1', t.id, u.id);
+    expect(svc.history(t.id).entries).toEqual([]);
+    expect(svc.history(u.id).entries.map((e) => [e.message.id, e.part])).toEqual([['p1', [0, 12]]]);
+    expect(() => svc.move('p1', t.id, u.id)).toThrow();
+  });
+});
