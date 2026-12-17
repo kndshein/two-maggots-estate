@@ -2478,6 +2478,27 @@ describe('time kept per issue', () => {
         expect(await time.done(ISSUE.id, 'majordomo')).toMatch(/update Harvest entry H-1 by \+0\.25 h/);
       });
 
+      it("Undo bills what was still to bill from before with no claim: it isn't the claim's", async () => {
+        const away = await claimed();
+        const [first] = repos.issueTime.entriesOf(ISSUE.id);
+        // As a change to their time that didn't bill leaves it: the runs logged with it bill 5 minutes more than it says.
+        const desk = JSON.parse(
+          repos.db.prepare('SELECT desk_json FROM issue_entries WHERE id = ?').pluck().get(first!.id) as string,
+        ) as Record<string, number>;
+        const [date, ms] = Object.entries(desk)[0]!;
+        repos.db
+          .prepare('UPDATE issue_entries SET desk_json = ? WHERE id = ?')
+          .run(JSON.stringify({ ...desk, [date]: ms - 5 * MIN }), first!.id);
+        time.uncountAway(away.id, OTHER.id);
+        expect(
+          repos.db
+            .prepare(
+              "SELECT claim, adjust_ms FROM issue_time WHERE kind = 'manual' AND source = 'agent' AND issue_id = ?",
+            )
+            .all(ISSUE.id),
+        ).toEqual([{ claim: null, adjust_ms: 5 * MIN }]);
+      });
+
       it('"−5m" on it below 0 takes nothing off, and adds nothing', async () => {
         await claimed();
         time.adjust(ISSUE.id, -5);

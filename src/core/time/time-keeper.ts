@@ -476,9 +476,12 @@ export class TimeKeeper {
    * time of issues already logged (rule 8: each minute bills once, and none
    * is lost): `change` makes it, then bill has their logged runs bill it.
    * `claim`: the issue whose counted time the change adds or takes back.
+   * What was still to bill before it (a change that didn't bill) isn't the
+   * claim's: that's billed first, with none.
    */
   private rebill<T>(from: number, change: () => T, claim: string | null = null): T {
     return this.deps.repos.db.transaction(() => {
+      if (claim !== null) this.bill(from);
       const out = change();
       this.bill(from, claim);
       return out;
