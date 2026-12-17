@@ -12,12 +12,21 @@ export interface ThreadRow {
   id: string;
   /** The issue it's about. Set: no title or room of its own. */
   issueId: string | null;
-  /** Its own title, when it's about no issue. */
+  /** Its own title, when it's about no issue and isn't a crew thread. */
   title: string | null;
   /** Its own room, when it's about no issue (null: about no room). */
   roomId: string | null;
+  /**
+   * A room's crew thread, where its crew offers are asked: one per room, with
+   * `roomId` set and no title (it's shown as crewTitle of the room's name as it
+   * is now, so a renamed room's reads right).
+   */
+  crew: boolean;
   createdAt: number;
 }
+
+/** A crew thread's title. */
+export const crewTitle = (roomName: string) => `Crew: ${roomName}`;
 
 /** A thread as shown. */
 export interface Thread {
@@ -27,6 +36,8 @@ export interface Thread {
   title: string;
   /** Its own room, or where its issue is in flight or queued; null: neither. */
   roomId: string | null;
+  /** A room's crew thread (ThreadRow.crew). */
+  crew?: true;
   createdAt: number;
 }
 
@@ -78,7 +89,8 @@ export type AskPayload =
   | ({ kind: 'permission'; personOnly?: string; answer?: string } & ShownPermission)
   /**
    * A room has more agents than its crew needs: these idle ones can be
-   * archived. `kept`: the person chose to keep them (set as it closes).
+   * archived. Asked only in the room's crew thread. `kept`: the person chose
+   * to keep them (set as it closes).
    */
   | { kind: 'crew'; agentIds: string[]; kept?: boolean };
 
