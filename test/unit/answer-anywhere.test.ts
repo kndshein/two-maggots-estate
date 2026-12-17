@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Notice } from '../../src/core/notify/needs-you';
 import { createApp, type App } from '../../src/main/app';
 import type { Agent } from '../../src/shared/models';
 import type { Channel, IpcResult } from '../../src/shared/ipc';
@@ -51,11 +52,15 @@ let app: App;
 let engine: FakeEngine;
 let lead: Agent;
 let pip: Agent;
+/** What the person was notified of. */
+let notices: Notice[];
 
 beforeEach(async () => {
   dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'estate-answer-anywhere-')));
   engine = new FakeEngine();
+  notices = [];
   app = createApp({
+    notify: (n) => void notices.push(n),
     dataDir: join(dir, 'data'),
     engines: { claude: engine },
     processes: noProcesses,
@@ -139,6 +144,10 @@ describe('an ask answered in its thread or on its card', () => {
     });
     await until(() => !app.agents.openPermissions(pip.id).length);
     await closedEverywhere(ask);
+    // One notice for the prompt: the thread's, not another for the agent's prompt as well.
+    expect(notices.filter((n) => /Bash/.test(n.body))).toEqual([
+      expect.objectContaining({ threadId: ask.threadId }),
+    ]);
   });
 
   it('an agent’s questions (AskUserQuestion): closed in both, its answers given to it', async () => {
