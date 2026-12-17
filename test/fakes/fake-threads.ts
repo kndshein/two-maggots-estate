@@ -308,7 +308,12 @@ export class FakeThreadService implements IThreadService {
         ...links.map((l) => l.at),
         ...all.flatMap((a) => (a.resolvedAt === null ? [a.createdAt] : [a.createdAt, a.resolvedAt])),
       );
-      out.push({ thread, asks, latest: m ? { messageId: m.id, text, at: m.createdAt } : null, lastAt });
+      out.push({
+        thread,
+        asks,
+        latest: m ? { messageId: m.id, text, at: m.createdAt, from: lead ? 'majordomo' : 'person' } : null,
+        lastAt,
+      });
     }
     return out.sort((a, b) => b.lastAt - a.lastAt);
   }

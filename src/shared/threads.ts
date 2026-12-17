@@ -158,8 +158,8 @@ export interface ThreadSummary {
   thread: Thread;
   /** Its open asks, oldest first. */
   asks: Ask[];
-  /** Its latest message from the majordomo (or the person's, if there's none). */
-  latest: { messageId: string; text: string; at: number } | null;
+  /** Its latest message from the majordomo (or the person's, if there's none), and whose it is. */
+  latest: { messageId: string; text: string; at: number; from: 'majordomo' | 'person' } | null;
   /** When anything last happened in it. */
   lastAt: number;
 }

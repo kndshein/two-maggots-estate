@@ -39,10 +39,11 @@ export function LatestFromMajordomo({ roomId }: { roomId: string }) {
         {mine.some(waitsOnPapa) && <span className="rp-count rp-waits">Waiting on you</span>}
       </h3>
       <div className="rp-latest">
-        <div className="msg msg-assistant">
+        <div className={latest.from === 'person' ? 'msg msg-user' : 'msg msg-assistant'}>
           <Markdown text={latest.text} />
         </div>
         <div className="rp-latest-meta">
+          <span>{latest.from === 'person' ? 'You' : 'The majordomo'}</span>
           <span>{new Date(latest.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</span>
           <button className="link" onClick={() => showThread(thread.id, latest.messageId)}>
             Open the thread: {thread.title}

@@ -481,8 +481,13 @@ describe.each([
 
     const list = svc.summaries();
     expect(list.map((s) => s.thread.id)).toEqual([t.id, u.id]);
-    expect(list[0]?.latest).toEqual({ messageId: 'm1', text: 'Apples are in.', at: 200 });
-    expect(list[1]?.latest).toEqual({ messageId: 'p1', text: 'Plant apples, and check the vines', at: 100 });
+    expect(list[0]?.latest).toEqual({ messageId: 'm1', text: 'Apples are in.', at: 200, from: 'majordomo' });
+    expect(list[1]?.latest).toEqual({
+      messageId: 'p1',
+      text: 'Plant apples, and check the vines',
+      at: 100,
+      from: 'person',
+    });
     expect(list[0]!.lastAt).toBeGreaterThan(list[1]!.lastAt);
 
     const h = svc.history(t.id);

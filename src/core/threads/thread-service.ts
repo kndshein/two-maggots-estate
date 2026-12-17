@@ -150,7 +150,7 @@ export class ThreadService implements IThreadService {
     }
     const m = mine ?? theirs;
     if (!m || (m.body.type !== 'assistant' && m.body.type !== 'user')) return null;
-    return { messageId: m.id, text: m.body.text, at: m.createdAt };
+    return { messageId: m.id, text: m.body.text, at: m.createdAt, from: mine ? 'majordomo' : 'person' };
   }
 
   waiting(): NeedsYouRow[] {
