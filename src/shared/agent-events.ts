@@ -86,11 +86,10 @@ export type AgentEvent =
       about?: ToolAbout;
     }
   /**
-   * A connector (MCP) call one of the session's subagents made, now ended. It
-   * gets no card (a subagent's calls stay inside its Task card), but what it
-   * did outside the app may still be news to the person.
+   * A Linear write the person hears of (LINEAR_HEADS_UP) went through, made
+   * by the session or any of its subagents.
    */
-  | { kind: 'subagent_connector_call'; tool: string; input: unknown; ok: boolean; summary?: string }
+  | { kind: 'linear_write'; tool: string; input: unknown }
   | ({ kind: 'permission_request' } & Omit<PermissionRequest, 'agentId'>)
   /** The engine stopped waiting on a prompt (say, Claude cancelled the call): it can't be answered any more. */
   | { kind: 'permission_cancelled'; requestId: string }

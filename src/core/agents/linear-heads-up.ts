@@ -29,12 +29,12 @@ const COMMENT_ON: ReadonlyArray<[key: string, label: string]> = [
 ];
 
 /**
- * The heads-up for a call, if it's one of LINEAR_HEADS_UP that went through;
+ * The heads-up for a write that went through, if it's one of LINEAR_HEADS_UP;
  * undefined for any other. Only the call's input says what it wrote: the
- * result is cut short (a tool_end's summary), so it isn't read for that.
+ * result's shape isn't documented, so it isn't read.
  */
-export function linearHeadsUp(tool: string, input: unknown, ok: boolean): HeadsUp | undefined {
-  if (!ok || !LINEAR_HEADS_UP.includes(tool)) return undefined;
+export function linearHeadsUp(tool: string, input: unknown): HeadsUp | undefined {
+  if (!LINEAR_HEADS_UP.includes(tool)) return undefined;
   const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
   if (tool.endsWith('__save_comment')) {
     const on = COMMENT_ON.find(([key]) => str(i[key]));
@@ -53,16 +53,4 @@ export function linearHeadsUp(tool: string, input: unknown, ok: boolean): HeadsU
     what: `attached ${name ? `“${name}”` : 'a file'} to ${issueId ?? 'an issue'} in Linear`,
     ...(issueId ? { issueId } : {}),
   };
-}
-
-const LINEAR_URL = /https:\/\/linear\.app\/[^\s"'<>()[\]{}]+/;
-
-/**
- * A link to what was written: the first Linear link in the result, when the
- * result wasn't cut before the link ended, else the issue's.
- */
-export function headsUpLink(summary: string | undefined, issueUrl: string | undefined): string | undefined {
-  const m = summary ? LINEAR_URL.exec(summary) : null;
-  const whole = m && !(summary!.endsWith('…') && m.index + m[0].length >= summary!.length - 1);
-  return whole ? m[0] : issueUrl;
 }

@@ -540,6 +540,27 @@ function shellGuardHook(guard: (command: string) => string | null): HookCallback
 }
 
 /**
+ * Tells of each LINEAR_HEADS_UP write that went through (PostToolUse fires
+ * only then), whoever in the session made it: the session itself or a
+ * subagent at any depth, in the foreground or the background. A hook, not the
+ * message stream: Claude Code sends only its direct subagents' calls there,
+ * not those of subagents they start (forwardNestedSubagentToolCalls, which
+ * isn't in the SDK's Options), while it runs hooks for every call.
+ */
+function linearWriteHook(emit: (ev: AgentEvent) => void): HookCallbackMatcher {
+  return {
+    matcher: LINEAR_HEADS_UP.join('|'),
+    hooks: [
+      async (input) => {
+        if (input.hook_event_name === 'PostToolUse' && LINEAR_HEADS_UP.includes(input.tool_name))
+          emit({ kind: 'linear_write', tool: input.tool_name, input: input.tool_input });
+        return {};
+      },
+    ],
+  };
+}
+
+/**
  * Keeps a turn going when the check gives a reason, the model told why. Never
  * once the session is stopping, or the hook's call was cancelled.
  */
@@ -642,6 +663,9 @@ class ClaudeSession implements AgentSession {
       },
     };
     if (opts.shellGuard) options.hooks = { PreToolUse: [shellGuardHook(opts.shellGuard)] };
+    // Only the majordomo's writes go through: an agent's are refused.
+    if (opts.harvest)
+      options.hooks = { ...options.hooks, PostToolUse: [linearWriteHook((ev) => this.emit([ev]))] };
     if (opts.onStop)
       options.hooks = {
         ...options.hooks,

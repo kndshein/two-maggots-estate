@@ -341,40 +341,55 @@ function diffPath(header) {
   return p.slice('b/'.length);
 }
 
+/** Takes one of `id` from a count of removed ids, if there's one left: then it isn't new. */
+const take = (removed, id) => {
+  const left = removed.get(id) ?? 0;
+  if (left > 0) removed.set(id, left - 1);
+  return left > 0;
+};
+
 /**
  * The added lines of a diff (DIFF's form) that bring in a real issue id, and
  * the ids: those the same file's removed lines don't take out, so a line
- * edited, rewrapped or moved within its file keeps the id it had.
+ * edited, rewrapped or moved within its file keeps the id it had. Removed
+ * lines go first to the added ones in the same hunk (one change, with DIFF's
+ * -U0), so when an edited line keeps an id that a new line
+ * elsewhere in the file also brings, the new line is the one found.
  */
 function addedIds(diff) {
   const files = [];
   let file = null;
+  let change;
   let header = false;
   let line = 0;
   for (const l of diff.split(/\r?\n/)) {
     if (l.startsWith('diff --git ')) {
-      file = { path: null, added: [], removed: new Map() };
+      file = { path: null, added: [], changes: [] };
       files.push(file);
       header = true;
     } else if (!file) continue;
     else if (header && l.startsWith('+++ ')) file.path = diffPath(l);
     else if (l.startsWith('@@')) {
       header = false;
+      file.changes.push((change = { added: [], removed: new Map() }));
       line = Number(/^@@ -\d+(?:,\d+)? \+(\d+)/.exec(l)?.[1] ?? 0);
     } else if (header) continue;
-    else if (l.startsWith('+')) file.added.push({ line: line++, ids: issueIds(l.slice(1)) });
-    else if (l.startsWith('-'))
-      for (const id of issueIds(l.slice(1))) file.removed.set(id, (file.removed.get(id) ?? 0) + 1);
+    else if (l.startsWith('+')) {
+      const a = { line: line++, ids: issueIds(l.slice(1)) };
+      file.added.push(a);
+      change.added.push(a);
+    } else if (l.startsWith('-'))
+      for (const id of issueIds(l.slice(1))) change.removed.set(id, (change.removed.get(id) ?? 0) + 1);
   }
   const found = [];
-  for (const { path, added, removed } of files) {
+  for (const { path, added, changes } of files) {
     if (!path || SKIP.has(path)) continue;
+    for (const c of changes) for (const a of c.added) a.ids = a.ids.filter((id) => !take(c.removed, id));
+    // What's left of each hunk's removals: moved within the file.
+    const removed = new Map();
+    for (const c of changes) for (const [id, n] of c.removed) removed.set(id, (removed.get(id) ?? 0) + n);
     for (const { line, ids } of added) {
-      const fresh = ids.filter((id) => {
-        const kept = removed.get(id) ?? 0;
-        if (kept > 0) removed.set(id, kept - 1);
-        return kept === 0;
-      });
+      const fresh = ids.filter((id) => !take(removed, id));
       if (fresh.length) found.push({ path, line, ids: fresh });
     }
   }

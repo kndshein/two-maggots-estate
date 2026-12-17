@@ -577,13 +577,12 @@ describe('AgentManager', () => {
         {
           name: `${L}save_comment`,
           args: { issueId: 'qq-7', body: 'Merged.' },
-          result: { ok: true, summary: `{"id":"c1","url":"${url}#comment-c1"}` },
+          result: { ok: true, summary: '{"id":"c1"}' },
         },
-        // The result's link was cut short: the issue's is given.
         {
           name: `${L}create_attachment_from_upload`,
           args: { issue: 'QQ-7', assetUrl: 'https://uploads.linear.app/sample', title: 'Screenshot' },
-          result: { ok: true, summary: `{"url":"https://linear.app/sample/iss…` },
+          result: { ok: true },
         },
         {
           name: `${L}save_comment`,
@@ -634,7 +633,7 @@ describe('AgentManager', () => {
       {
         type: 'note',
         text: 'Heads-up: Majordomo commented on QQ-7 in Linear.',
-        link: { url: `${url}#comment-c1`, label: 'Open in Linear' },
+        link: { url, label: 'Open in Linear' },
       },
       {
         type: 'note',

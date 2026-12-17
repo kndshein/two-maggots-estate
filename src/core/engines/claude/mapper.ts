@@ -106,13 +106,9 @@ export class ClaudeEventMapper {
   /**
    * Tool calls under way, the session's and its subagents', by id: the
    * subagent's call each was made in (null: the session's own), the
-   * command it waits on, for a foreground shell call, and, for a subagent's
-   * connector call, the call itself (subagent_connector_call).
+   * command it waits on, for a foreground shell call.
    */
-  private open = new Map<
-    string,
-    { parent: string | null; command?: string; connector?: { tool: string; input: unknown } }
-  >();
+  private open = new Map<string, { parent: string | null; command?: string }>();
   /** The shell commands the turn waits on now, when it does nothing else. */
   holding: BackgroundTask[] = [];
   /**
@@ -356,7 +352,6 @@ export class ClaudeEventMapper {
     this.open.set(toolUseId, {
       parent,
       ...(text !== undefined && foreground ? { command: text } : {}),
-      ...(parent !== null && tool.startsWith('mcp__') ? { connector: { tool, input } } : {}),
     });
     if (text === undefined) return;
     this.commands.set(toolUseId, { text, foreground });
@@ -444,20 +439,8 @@ export class ClaudeEventMapper {
   private mapUser(msg: Extract<SDKMessage, { type: 'user' }>): AgentEvent[] {
     const content = msg.message.content;
     if (typeof content === 'string') return [];
-    const connectorCalls: AgentEvent[] = [];
-    for (const block of content) {
-      if (block.type !== 'tool_result') continue;
-      const connector = this.open.get(block.tool_use_id)?.connector;
-      if (connector)
-        connectorCalls.push({
-          kind: 'subagent_connector_call',
-          ...connector,
-          ok: block.is_error !== true,
-          summary: summarise(block.content),
-        });
-      this.callEnded(block.tool_use_id);
-    }
-    const out = [...connectorCalls, ...this.checkWaits()];
+    for (const block of content) if (block.type === 'tool_result') this.callEnded(block.tool_use_id);
+    const out = this.checkWaits();
     if (msg.parent_tool_use_id !== null) return out;
     let ended = false;
     for (const block of content) {

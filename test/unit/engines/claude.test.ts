@@ -174,66 +174,6 @@ describe('ClaudeEventMapper', () => {
     ).toEqual([]);
   });
 
-  it('tells of a subagent’s connector calls as they end, and of none of its other calls', () => {
-    const mapper = new ClaudeEventMapper();
-    const sub = { ...base, parent_tool_use_id: 'task1' };
-    const call = (id: string, name: string, input: unknown) =>
-      mapper.map(
-        m({ type: 'assistant', ...sub, message: { content: [{ type: 'tool_use', id, name, input }] } }),
-      );
-    const result = (id: string, text: string, is_error = false) =>
-      mapper.map(
-        m({
-          type: 'user',
-          ...sub,
-          message: { content: [{ type: 'tool_result', tool_use_id: id, content: text, is_error }] },
-        }),
-      );
-    const save = 'mcp__claude_ai_Linear__save_comment';
-    expect(call('s1', save, { issueId: 'QQ-1', body: 'Hi.' })).toEqual([]);
-    expect(call('s2', 'Read', { file_path: 'a.txt' })).toEqual([]);
-    expect(call('s3', save, { issueId: 'QQ-1', body: 'No.' })).toEqual([]);
-    expect(result('s1', 'saved')).toEqual([
-      {
-        kind: 'subagent_connector_call',
-        tool: save,
-        input: { issueId: 'QQ-1', body: 'Hi.' },
-        ok: true,
-        summary: 'saved',
-      },
-    ]);
-    expect(result('s2', 'text')).toEqual([]);
-    expect(result('s3', 'Denied', true)).toEqual([
-      {
-        kind: 'subagent_connector_call',
-        tool: save,
-        input: { issueId: 'QQ-1', body: 'No.' },
-        ok: false,
-        summary: 'Denied',
-      },
-    ]);
-    // Once.
-    expect(result('s1', 'saved')).toEqual([]);
-    // The session's own calls end as tool_end, with a card: never as this too.
-    const own = { ...base };
-    mapper.map(
-      m({
-        type: 'assistant',
-        ...own,
-        message: { content: [{ type: 'tool_use', id: 's4', name: save, input: {} }] },
-      }),
-    );
-    const ended = mapper.map(
-      m({
-        type: 'user',
-        ...own,
-        message: { content: [{ type: 'tool_result', tool_use_id: 's4', content: 'saved' }] },
-      }),
-    );
-    expect(ended.map((e) => e.kind)).not.toContain('subagent_connector_call');
-    expect(ended.map((e) => e.kind)).toContain('tool_end');
-  });
-
   it('marks a turn Claude starts by itself as working when it opens with an error', () => {
     const mapper = new ClaudeEventMapper();
     mapper.setStatus('idle');
@@ -878,6 +818,51 @@ describe('ClaudeEngine options', () => {
     const agent = connectorSettings(false);
     expect(agent.deniedMcpServers).toEqual([{ serverName: 'claude.ai Harvest' }]);
     expect(agent.permissions?.allow?.filter((t) => t.includes('Harvest'))).toEqual([]);
+  });
+
+  it('tells of each of the majordomo’s Linear writes the person hears of, by a hook that sees its subagents’ too', async () => {
+    const query = fakeClaudeQuery();
+    const worker = fakeClaudeQuery();
+    const session = await new ClaudeEngine({ query }).start({
+      agentId: 'lead',
+      cwd: process.cwd(),
+      harvest: true,
+      // As the majordomo has them: the hook goes alongside, not in their place.
+      shellGuard: () => null,
+      onStop: () => undefined,
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    expect(query.calls[0]!.hooks!.PreToolUse).toHaveLength(1);
+    expect(query.calls[0]!.hooks!.Stop).toHaveLength(1);
+    const workerSession = await new ClaudeEngine({ query: worker }).start({
+      agentId: 'a1',
+      cwd: process.cwd(),
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    // An agent's writes are refused: nothing to tell of.
+    expect(worker.calls[0]!.hooks?.PostToolUse).toBeUndefined();
+    await workerSession.stop();
+    const matcher = query.calls[0]!.hooks!.PostToolUse![0]!;
+    expect(matcher.matcher!.split('|')).toEqual([...LINEAR_HEADS_UP]);
+    const after = (tool_name: string, tool_input: unknown, agent_id?: string) =>
+      matcher.hooks[0]!(
+        { hook_event_name: 'PostToolUse', tool_name, tool_input, tool_response: [], agent_id } as never,
+        't1',
+        { signal: new AbortController().signal },
+      );
+    const save = 'mcp__claude_ai_Linear__save_comment';
+    // The session's own, then a subagent's (any depth, foreground or background: the hook fires for each).
+    expect(await after(save, { issueId: 'QQ-1', body: 'Hi.' })).toEqual({});
+    expect(await after(save, { issueId: 'QQ-1', body: 'Deep.' }, 'agent-2')).toEqual({});
+    // Not one of those: nothing.
+    expect(await after('mcp__claude_ai_Linear__save_issue', { id: 'QQ-1' })).toEqual({});
+    await session.stop();
+    const events: AgentEvent[] = [];
+    for await (const e of session.events) events.push(e);
+    expect(events.filter((e) => e.kind === 'linear_write')).toEqual([
+      { kind: 'linear_write', tool: save, input: { issueId: 'QQ-1', body: 'Hi.' } },
+      { kind: 'linear_write', tool: save, input: { issueId: 'QQ-1', body: 'Deep.' } },
+    ]);
   });
 
   it('lets agents read Linear but refuses them every write, without a prompt; the majordomo keeps save_issue', async () => {

@@ -77,6 +77,12 @@ describe('newIssueIds', () => {
     expect(
       at(diffOf('src/a.ts', [[1, [`-// ${key(305)}`, `+// ${key(305)}`, `+// and ${key(305)}`]]])),
     ).toEqual(['src/a.ts:2: new-issue-id']);
+    // A line edited, keeping its id, and a new one with it earlier in the file: the new one is found.
+    const editedAndNew = diffOf('src/a.ts', [
+      [3, [`+// Also ${key(305)}.`]],
+      [50, [`-// See ${key(305)}`, `+// See ${key(305)}.`]],
+    ]);
+    expect(at(editedAndNew)).toEqual(['src/a.ts:3: new-issue-id']);
     // Moved to another file: new there.
     const moved = [
       diffOf('src/a.ts', [[1, [`-// ${key(306)}`]]]),
