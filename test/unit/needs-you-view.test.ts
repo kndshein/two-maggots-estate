@@ -13,6 +13,7 @@ type Renderer = {
   pill: typeof import('../../src/renderer/rooms/AgentPill');
   room: typeof import('../../src/renderer/rooms/RoomPage');
   card: typeof import('../../src/renderer/rooms/RoomCard');
+  work: typeof import('../../src/renderer/rooms/RoomWork');
   sidebar: typeof import('../../src/renderer/rooms/Sidebar');
   store: typeof import('../../src/renderer/store/needs-you');
   threads: typeof import('../../src/renderer/store/threads');
@@ -119,6 +120,7 @@ beforeAll(async () => {
     pill: await import('../../src/renderer/rooms/AgentPill'),
     room: await import('../../src/renderer/rooms/RoomPage'),
     card: await import('../../src/renderer/rooms/RoomCard'),
+    work: await import('../../src/renderer/rooms/RoomWork'),
     sidebar: await import('../../src/renderer/rooms/Sidebar'),
     store: await import('../../src/renderer/store/needs-you'),
     threads: await import('../../src/renderer/store/threads'),
@@ -284,6 +286,69 @@ describe('a room’s page', () => {
     // Another room's isn't here.
     expect(page).not.toContain('Patch the roof');
   });
+
+  it('names a plan with no issue by its thread’s short title (ME-201), or its task’s first line with none', () => {
+    const task =
+      'Plan how to rebuild the potting bench.\n\nIt wobbles, the top has split, and the legs are rotten.';
+    const flying = (draft: string, threadId?: string) => ({
+      issue: null,
+      draft,
+      task,
+      worked: false,
+      roomId: 'hall',
+      delegationId: `d-${draft}`,
+      workerAgentId: 'pip',
+      since: 1,
+      ...(threadId ? { threadId } : {}),
+    });
+    const queued = {
+      id: 'q-1',
+      roomId: 'hall',
+      position: 1,
+      args: {
+        task: 'Plan the cold frame.\n\nGlass from the old shed windows.',
+        engine: 'claude',
+        phase: 'plan',
+      },
+      queuedAt: 1,
+      threadId: 'frame',
+    };
+    seed([summary('bench', 'hall', [], 'Potting bench'), summary('frame', 'hall', [], 'Cold frame')]);
+    const before = r.rooms.useRooms.getInitialState().load;
+    Object.assign(r.rooms.useRooms.getInitialState(), {
+      load: {
+        hall: {
+          roomId: 'hall',
+          limit: null,
+          full: false,
+          inFlight: [flying('a', 'bench'), flying('b', 'long-gone')],
+          queue: [queued],
+          blocked: [],
+          paused: {},
+        },
+      },
+    });
+    try {
+      const page = html(createElement(r.room.RoomPage, { roomId: 'hall' }));
+      expect(page).toContain('Plan with no issue: <button class="link">Potting bench</button>');
+      expect(page).toContain('Plan with no issue: <button class="link">Cold frame</button>');
+      // No thread to go by (or one no longer listed): the task's first line, whole in its tooltip.
+      expect(page).toContain('“Plan how to rebuild the potting bench.”');
+      expect(page).not.toContain('Glass from the old shed windows');
+      expect(page.match(/the legs are rotten/g)).toHaveLength(1);
+      // The room card's tooltip names them the same way.
+      const tip = r.work.loadTitle(
+        r.rooms.useRooms.getInitialState().load.hall!,
+        r.threads.useThreads.getInitialState().threads,
+      );
+      expect(tip).toContain('Plan with no issue: “Potting bench”');
+      expect(tip).toContain('Plan with no issue: “Plan how to rebuild the potting bench.”');
+      expect(tip).not.toContain('It wobbles');
+      expect(tip).toContain('Queued: a plan with no issue (“Cold frame”)');
+    } finally {
+      Object.assign(r.rooms.useRooms.getInitialState(), { load: before });
+    }
+  });
 });
 
 describe('the rooms’ honey', () => {
@@ -316,5 +381,32 @@ describe('half-typed answers', () => {
     expect(drafts[r.drafts.cardDraftKey('open')]).toBe('Still typing');
     expect(drafts[r.drafts.cardDraftKey('closed')]).toBeUndefined();
     expect(drafts.pip).toBe('In its chat');
+  });
+
+  it('fill each question’s own-answer box from its ask’s drafts, and drop them once the ask closes', () => {
+    // Saving what's typed is an effect, which a server render doesn't run: this covers restoring and dropping.
+    const { setDraft } = r.drafts.useDrafts.getState();
+    // The first box is the ask's own key: a reply taken back from the queue lands in it.
+    setDraft(r.drafts.cardDraftKey('pick'), 'Teal, if there’s any left');
+    setDraft(r.drafts.cardDraftKey('form', 1), 'Postgres');
+    setDraft(r.drafts.cardDraftKey('gone', 1), 'Too late');
+    const form: Ask = {
+      ...latePrompt,
+      id: 'form',
+      questions: [
+        { question: 'Which database?', options: [{ label: 'SQLite' }] },
+        { question: 'Which host?', options: [{ label: 'At home' }] },
+      ],
+    };
+    const threads = [summary('gate', 'hall', [question('pick', 'lead', 'papa'), form])];
+    r.threads.useThreads.getState().set(threads, []);
+    expect(r.drafts.useDrafts.getState().drafts[r.drafts.cardDraftKey('gone', 1)]).toBeUndefined();
+    const row = html(createElement(r.view.ThreadRow, { summary: threads[0]! }));
+    expect(row).toContain('value="Teal, if there’s any left"');
+    // Each question of a form its own, in order.
+    expect(row).toMatch(/Which database\?[\s\S]*value=""[\s\S]*Which host\?[\s\S]*value="Postgres"/);
+    r.threads.useThreads.getState().set([], []);
+    const left = Object.keys(r.drafts.useDrafts.getState().drafts).filter((k) => k.startsWith('decision:'));
+    expect(left).toEqual([]);
   });
 });
