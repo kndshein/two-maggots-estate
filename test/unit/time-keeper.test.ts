@@ -1432,7 +1432,7 @@ describe('time kept per issue', () => {
       expect([person(), held(), time.list()]).toEqual([6, 1, []]);
     });
 
-    it("their minutes elsewhere up to the majordomo closing it are known before its runs are logged: none comes off them later with no claim (rule 8)", async () => {
+    it('their minutes elsewhere up to the majordomo closing it are known before its runs are logged: none comes off them later with no claim (rule 8)', async () => {
       task(pip, ISSUE);
       status(pip, 'thinking');
       use(1); // In the majordomo's chat, not Pip's.
@@ -1443,7 +1443,9 @@ describe('time kept per issue', () => {
       // A take-off with no claim, kept by an invoiced entry, would bill those minutes twice.
       expect(
         repos.db
-          .prepare("SELECT claim, adjust_ms FROM issue_time WHERE kind = 'manual' AND source = 'agent' AND issue_id = ?")
+          .prepare(
+            "SELECT claim, adjust_ms FROM issue_time WHERE kind = 'manual' AND source = 'agent' AND issue_id = ?",
+          )
           .all(ISSUE.id),
       ).toEqual([]);
       expect(held()).toBe(7);
@@ -1463,7 +1465,7 @@ describe('time kept per issue', () => {
       expect(repos.issueTime.openAways().map((a) => a.startAt)).toEqual([doneAt]);
     });
 
-    it('what the majordomo closing it counted is seen: after a crash, it isn\'t counted again', async () => {
+    it("what the majordomo closing it counted is seen: after a crash, it isn't counted again", async () => {
       task(pip, ISSUE);
       time.about(ISSUE);
       use(1, pip);
@@ -2543,7 +2545,10 @@ describe('time kept per issue', () => {
         const [first] = repos.issueTime.entriesOf(ISSUE.id);
         // As a change to their time that didn't bill leaves it: the runs logged with it bill 5 minutes more than it says.
         const desk = JSON.parse(
-          repos.db.prepare('SELECT desk_json FROM issue_entries WHERE id = ?').pluck().get(first!.id) as string,
+          repos.db
+            .prepare('SELECT desk_json FROM issue_entries WHERE id = ?')
+            .pluck()
+            .get(first!.id) as string,
         ) as Record<string, number>;
         const [date, ms] = Object.entries(desk)[0]!;
         repos.db

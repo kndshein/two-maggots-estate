@@ -2098,13 +2098,17 @@ export class IssueTimeRepo {
   /** The app is running at `at` (migration 038). */
   ran(at: number): void {
     this.db
-      .prepare('INSERT INTO app_ran (id, at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET at = MAX(at, excluded.at)')
+      .prepare(
+        'INSERT INTO app_ran (id, at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET at = MAX(at, excluded.at)',
+      )
       .run(at);
   }
 
   /** The last moment the app was known to be running, if ever. */
   lastRan(): number | null {
-    return (this.db.prepare('SELECT at FROM app_ran WHERE id = 1').pluck().get() as number | undefined) ?? null;
+    return (
+      (this.db.prepare('SELECT at FROM app_ran WHERE id = 1').pluck().get() as number | undefined) ?? null
+    );
   }
 
   /** When the person last used the app, if ever. */
