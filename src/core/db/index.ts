@@ -825,7 +825,9 @@ export class DelegationRepo {
              MAX(l.phase = 'work') OVER (PARTITION BY l.key) AS worked
            FROM live l
          )
-         SELECT r.id, r.worker_agent_id, r.issue_json, r.draft, r.first_task, r.since, r.worked, a.room_id
+         SELECT r.id, r.worker_agent_id, r.issue_json, r.draft, r.first_task, r.since, r.worked, a.room_id,
+           (SELECT t.thread_id FROM delegations t WHERE r.issue_json IS NULL AND t.draft = r.draft
+              AND t.thread_id IS NOT NULL ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1) AS thread_id
          FROM ranked r JOIN agents a ON a.id = r.worker_agent_id
          WHERE r.n = 1 AND a.room_id IS NOT NULL AND (@room IS NULL OR a.room_id = @room)
          ORDER BY r.since, r.id`,
@@ -839,6 +841,7 @@ export class DelegationRepo {
       since: number;
       worked: number;
       room_id: string;
+      thread_id: string | null;
     }>;
     return rows.flatMap((r) => {
       const issue = parseIssue(r.issue_json);
@@ -853,6 +856,7 @@ export class DelegationRepo {
           delegationId: r.id,
           workerAgentId: r.worker_agent_id,
           since: r.since,
+          threadId: issue ? null : r.thread_id,
         },
       ];
     });
@@ -1947,7 +1951,7 @@ export class WorkQueueRepo {
       id: r.id,
       roomId: r.room_id,
       position: r.position,
-      args: JSON.parse(r.args_json) as QueuedArgs,
+      ...queued(JSON.parse(r.args_json) as QueuedArgs),
       queuedAt: r.queued_at,
     }));
   }

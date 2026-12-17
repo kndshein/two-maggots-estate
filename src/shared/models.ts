@@ -665,8 +665,10 @@ export type QueuedArgs =
       direct?: boolean;
       /** The goal it was handed out under (the person's message then). */
       goalId: string;
+      /** With no issue: the thread it was handed out in. */
+      threadId?: string;
     }
-  | { tool: 'plan'; task: string; issue?: IssueRef; goalId: string };
+  | { tool: 'plan'; task: string; issue?: IssueRef; goalId: string; threadId?: string };
 
 /** Work (or a plan) waiting for space in its room's limit on issues in flight. */
 export interface QueuedWork {
@@ -676,6 +678,8 @@ export interface QueuedWork {
   position: number;
   args: QueuedArgs;
   queuedAt: number;
+  /** A plan with no issue's thread (its args'), for the room's rows to name it by. */
+  threadId: string | null;
 }
 
 /**
@@ -697,6 +701,8 @@ export interface InFlightIssue {
   workerAgentId: string;
   /** Its first hand-out since it was last done or released. */
   since: number;
+  /** A plan with no issue's thread: the one its hand-outs were made in. */
+  threadId: string | null;
 }
 
 /** What counts once in a room: an issue's id, or a plan with no issue's draft. */
