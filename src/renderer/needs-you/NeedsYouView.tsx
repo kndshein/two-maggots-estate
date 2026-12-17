@@ -4,7 +4,7 @@
 // as the same ask in the thread or the chat would.
 
 import { useState } from 'react';
-import { agentWorktrees } from '../../shared/models';
+import { agentWorktrees, APP_SENDER } from '../../shared/models';
 import {
   papaAsks,
   type Ask,
@@ -175,7 +175,8 @@ export function AskAnswer({ ask, roomName }: { ask: Ask; roomName: string | null
   const agent = useAgents((s) => s.agents.find((a) => a.id === ask.agentId));
   // Agents lists only those not archived: an ask whose agent is missing has
   // nobody to take an answer, so it can only go (an archived agent's prompt isn't live).
-  if (!agent && ask.kind !== 'crew')
+  // The app's asks (plans to choose, queued work) are no agent's: the majordomo hears their answers.
+  if (!agent && ask.kind !== 'crew' && ask.agentId !== APP_SENDER)
     return (
       <>
         <p className="muted">The agent that asked this is archived, so there&apos;s nobody to answer.</p>
