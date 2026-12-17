@@ -1,8 +1,9 @@
 // Questions put to the person, the same way wherever they come from: an
 // agent's AskUserQuestion prompt or the majordomo's ask_papa.
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { joinChoices, type Question } from '../../shared/questions';
+import { cardDraftKey, useDrafts } from '../store/drafts';
 import { Markdown } from './Markdown';
 
 interface Pick {
@@ -15,11 +16,15 @@ function answerOf(p: Pick): string {
   return joinChoices([...p.chosen, ...(p.other.trim() ? [p.other.trim()] : [])]);
 }
 
+/** A question's box on an ask: the first shares the ask's own key, where a reply taken back from the queue lands (ChatView). */
+const boxKey = (id: string, i: number) => cardDraftKey(id, i || undefined);
+
 export function QuestionForm({
   questions,
   onAnswer,
   onSkip,
   note,
+  draftId,
 }: {
   questions: Question[];
   /** One answer per question, in order. */
@@ -27,8 +32,24 @@ export function QuestionForm({
   onSkip?: () => Promise<void>;
   /** Shown under the buttons. */
   note?: string;
+  /** The Needs-you ask it answers: what's typed in each question's box is kept as its draft until the ask closes. */
+  draftId?: string;
 }) {
-  const [picks, setPicks] = useState<Pick[]>(() => questions.map(() => ({ chosen: [], other: '' })));
+  const [picks, setPicks] = useState<Pick[]>(() => {
+    const drafts = useDrafts.getState().drafts;
+    return questions.map((_, i) => ({
+      chosen: [],
+      other: (draftId && drafts[boxKey(draftId, i)]) || '',
+    }));
+  });
+  useEffect(() => {
+    if (!draftId) return;
+    const { drafts, setDraft } = useDrafts.getState();
+    picks.forEach((p, i) => {
+      const key = boxKey(draftId, i);
+      if ((drafts[key] ?? '') !== p.other) setDraft(key, p.other);
+    });
+  }, [picks, draftId]);
   const [busy, setBusy] = useState(false);
   // One question with one choice: an option answers it at once, as a button would.
   const oneClick = questions.length === 1 && !questions[0]!.multiSelect;
