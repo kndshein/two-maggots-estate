@@ -29,7 +29,7 @@
 //
 // Threads (ME-224): given the threads service, what waits on the person is
 // worked out there instead (one row per thread). This service then notifies of
-// each ask that newly waits on them, publishes the threads as they change, and
+// each ask that newly waits on them (crew offers aside), publishes the threads as they change, and
 // counts what waits for the badge. The card kinds above go once that's wired in.
 
 import { randomUUID } from 'node:crypto';
@@ -60,7 +60,7 @@ import { inDoNotDisturb } from '../../shared/settings';
 import { turnFailed } from '../../shared/agent-events';
 import { plainText } from './plain-text';
 import type { IThreadService } from '../threads/types';
-import type { NeedsYouRow } from '../../shared/threads';
+import type { Ask, NeedsYouRow } from '../../shared/threads';
 
 /** What the majordomo's question gets when its turn ends unanswered. */
 const noAnswer = (id: string) =>
@@ -423,10 +423,10 @@ export class NeedsYouService {
 
   /**
    * The threads changed: the window hears (and where the messages whose links
-   * changed sit now), and the person is notified of an
-   * ask that newly waits on them (one notification, of the first such), or a
-   * new error of the majordomo's. An agent's ask the majordomo just put to them
-   * counts as new: until then it waited on the majordomo.
+   * changed sit now), and the person is notified of each thread with an ask
+   * that newly waits on them, and of a new error of the majordomo's. An agent's
+   * ask the majordomo just put to them counts as new: until then it waited on
+   * the majordomo. Crew offers wait quietly, as their cards do (see reviewCrew).
    */
   private threadsChanged(messageIds: string[]): void {
     const { threads, hub } = this.deps;
@@ -446,26 +446,28 @@ export class NeedsYouService {
     this.threadsWaiting = waitingKeys(waiting);
     for (const row of waiting) {
       if (row.kind === 'error') {
-        if (before.has(row.error.messageId)) continue;
+        if (before.has(row.error.messageId) || this.isLookingAt(row.error.agentId)) continue;
         const name = this.deps.agents.get(row.error.agentId)?.name ?? 'The majordomo';
-        return this.notice(
+        this.notice(
           { title: `${name} hit an error`, body: oneLine(row.error.message, 200) },
           row.error.agentId,
         );
+        continue;
       }
-      const fresh = row.summary.asks.find((a) => a.waitsOn === 'papa' && !before.has(a.id));
+      const fresh = row.summary.asks.find(
+        (a): a is Exclude<Ask, { kind: 'crew' }> =>
+          a.waitsOn === 'papa' && a.kind !== 'crew' && !before.has(a.id),
+      );
       if (!fresh) continue;
       const { thread } = row.summary;
       if (this.viewing.focused && this.viewing.threadId === thread.id) continue;
       const body =
         fresh.kind === 'question'
           ? plainText(fresh.question, 200)
-          : fresh.kind === 'crew'
-            ? 'Archive the agents it doesn’t need?'
-            : fresh.questions?.length
-              ? plainText(fresh.questions[0]!.question, 200)
-              : `Wants to use ${fresh.tool}. Allow or deny it in the app.`;
-      return this.notice({ title: `${thread.title} waits on you`, body, threadId: thread.id });
+          : fresh.questions?.length
+            ? plainText(fresh.questions[0]!.question, 200)
+            : `Wants to use ${fresh.tool}. Allow or deny it in the app.`;
+      this.notice({ title: `${thread.title} waits on you`, body, threadId: thread.id });
     }
   }
 

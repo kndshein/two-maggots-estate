@@ -1115,6 +1115,28 @@ describe('NeedsYouService with threads', () => {
     expect(notices).toHaveLength(1);
   });
 
+  it('notifies of each new error and thread at once, but not of crew offers nor of an error in the chat being read', () => {
+    const lead = agents.ensureLead();
+    threads.peers.leadId = () => lead.id;
+    const a = threads.resolve({ new: 'Fence' });
+    threads.raise(lead.id, a.id, { kind: 'crew', agentIds: ['x'] });
+    expect(notices).toEqual([]);
+
+    needsYou.setViewing(lead.id, true);
+    error = { messageId: 'e1', message: 'Overloaded', at: 1 };
+    threads.resolve({ new: 'Quiet' });
+    expect(notices).toEqual([]);
+
+    needsYou.setViewing(null, false);
+    const b = threads.resolve({ new: 'Pond' });
+    error = { messageId: 'e2', message: 'Timed out', at: 2 };
+    threads.raise(lead.id, b.id, { kind: 'question', question: 'How deep?' });
+    expect(notices).toEqual([
+      { title: `${lead.name} hit an error`, body: 'Timed out', agentId: lead.id },
+      { title: 'Pond waits on you', body: 'How deep?', threadId: b.id },
+    ]);
+  });
+
   it("doesn't notify of a thread the person is reading, nor of what waited before it started", () => {
     const t = threads.resolve({ new: 'Shed' });
     needsYou.setViewing(null, true, t.id);
