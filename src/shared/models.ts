@@ -470,6 +470,8 @@ export interface Delegation {
    * group, shared by follow-up plans to the same agent.
    */
   draft: string | null;
+  /** The thread of a task with no issue (a plan with none yet, a question): the one the majordomo named. Null when it has an issue (its thread is the issue's). */
+  threadId: string | null;
   resultText: string | null;
   createdAt: number;
   finishedAt: number | null;
