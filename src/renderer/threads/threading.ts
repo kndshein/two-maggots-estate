@@ -24,11 +24,15 @@ export function withLinks(threading: ChatThreading, links: readonly MessageThrea
  * The messages to draw, and the reports folded under each. A report is folded
  * only under a message that's in the chat: one under a message that's gone
  * still shows on its own, so it isn't lost.
+ *
+ * It runs again on every new message and links change; arrays that come out
+ * the same as last time are last time's, so the memoised messages (and what's
+ * worked out from `listed`) don't render again for nothing.
  */
 export function foldDetails(
   messages: readonly ChatMessage[],
   threading: ChatThreading,
-): { listed: ChatMessage[]; details: Map<string, ChatMessage[]> } {
+): { listed: readonly ChatMessage[]; details: Map<string, ChatMessage[]> } {
   const ids = new Set(messages.map((m) => m.id));
   const details = new Map<string, ChatMessage[]>();
   const listed: ChatMessage[] = [];
@@ -37,8 +41,29 @@ export function foldDetails(
     if (under && ids.has(under)) details.set(under, [...(details.get(under) ?? []), m]);
     else listed.push(m);
   }
+  for (const host of listed) {
+    const folded = details.get(host.id);
+    if (!folded) continue;
+    const had = foldedUnder.get(host);
+    if (had && sameItems(had, folded)) details.set(host.id, had);
+    else foldedUnder.set(host, folded);
+  }
+  if (!details.size) return { listed: messages, details };
+  // By the chat's first message, which stays as it grows: a report that just
+  // folded leaves `listed` as it was, though `messages` is new.
+  const chat = messages[0]!;
+  const had = listedIn.get(chat);
+  if (had && sameItems(had, listed)) return { listed: had, details };
+  listedIn.set(chat, listed);
   return { listed, details };
 }
+
+// Keyed by the messages themselves, so a chat closed (or a message replaced) lets them go.
+const foldedUnder = new WeakMap<ChatMessage, ChatMessage[]>();
+const listedIn = new WeakMap<ChatMessage, ChatMessage[]>();
+
+const sameItems = <T>(a: readonly T[], b: readonly T[]) =>
+  a.length === b.length && a.every((x, i) => x === b[i]);
 
 /**
  * Where a header goes: on the majordomo's message that starts a run about one
