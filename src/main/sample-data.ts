@@ -104,13 +104,13 @@ function fill(repos: Repos, dir: string): void {
     type: 'assistant',
     text: 'Fern has the gate and Basil has the jars. I’ll tell you when there’s something to look at.',
   });
-  say(lead.id, {
+  const report = say(lead.id, {
     type: 'user',
     text: 'All twelve jars have labels.',
     from: basil.name,
     fromAgentIds: [basil.id],
   });
-  say(lead.id, {
+  const done = say(lead.id, {
     type: 'assistant',
     text: 'The spice jars are done: **12 of 12** labelled.\n\n| Shelf | Jars |\n| --- | --- |\n| Top | 5 |\n| Bottom | 7 |',
     roomId: kitchen.id,
@@ -142,24 +142,58 @@ function fill(repos: Repos, dir: string): void {
     { type: 'assistant', text: 'The first coat is on:\n\n```css\n.gate {\n  color: green;\n}\n```' },
   );
   say(moss.id, { type: 'user', text: 'What grows by the gate?' });
-  const ivy = say(moss.id, { type: 'assistant', text: 'Mostly ivy, and a little thyme along the path.' });
+  say(moss.id, { type: 'assistant', text: 'Mostly ivy, and a little thyme along the path.' });
   say(basil.id, { type: 'user', text: labels.task, from: lead.name, fromAgentIds: [lead.id] });
-  const labelled = say(basil.id, { type: 'assistant', text: 'All twelve jars have labels.' });
+  say(basil.id, { type: 'assistant', text: 'All twelve jars have labels.' });
   say(quill.id, { type: 'user', text: 'Sort the top shelf by author.' });
   say(quill.id, { type: 'error', message: 'The ladder is missing.' });
 
-  // One of each kind of card.
-  const decision = repos.needsYou.add(lead.id, {
-    kind: 'decision',
-    room: { id: garden.id, name: garden.name },
+  // Threads: what waits, and on whom.
+  const gateThread = repos.threads.forIssue(gate);
+  const decision = repos.asks.add(lead.id, gateThread.id, {
+    kind: 'question',
     question: 'Which green should the gate be?',
-    issue: gate,
-    handOut: paints.id,
+    options: ['Moss green', 'Fern green'],
+    settle: { room: { id: garden.id, name: garden.name }, issue: gate, handOut: paints.id },
   });
-  repos.links.add(asks.id, 'asks', { decisionId: decision.id });
-  repos.needsYou.add(moss.id, { kind: 'done', messageId: ivy.id });
-  repos.needsYou.add(basil.id, { kind: 'done', messageId: labelled.id });
-  repos.needsYou.add(quill.id, { kind: 'error', message: 'The ladder is missing.' });
+  repos.threadLinks.add({
+    messageId: asks.id,
+    role: 'asks',
+    threadId: null,
+    askId: decision.id,
+    under: null,
+    part: null,
+  });
+  // Fern's own question waits on the majordomo, which hasn't asked it of the person.
+  repos.asks.add(fern.id, gateThread.id, { kind: 'question', question: 'Should the hinges be green too?' });
+  // A thread about no issue, with a title of its own.
+  const seeds = repos.threads.create({ title: 'Seed packets for spring', roomId: garden.id });
+  const order = say(lead.id, { type: 'user', text: 'Can we order more seed packets before spring?' });
+  repos.threadLinks.add({
+    messageId: order.id,
+    role: 'in',
+    threadId: seeds.id,
+    askId: null,
+    under: null,
+    part: null,
+  });
+  const jarsThread = repos.threads.forIssue(jars);
+  repos.threadLinks.add({
+    messageId: done.id,
+    role: 'in',
+    threadId: jarsThread.id,
+    askId: null,
+    under: null,
+    part: null,
+  });
+  repos.threadLinks.add({
+    messageId: report.id,
+    role: 'details',
+    threadId: null,
+    askId: null,
+    under: done.id,
+    part: null,
+  });
 
   repos.workQueue.add(garden.id, { task: 'Sweep the path.', engine: 'claude', issue: path, goalId: goal.id });
   repos.workQueue.add(library.id, {

@@ -2,6 +2,8 @@
 
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
+import { backUp } from './backup';
+import { backfillThreads } from './threads-backfill';
 import { JOIN_MS, stretches, subtract, type Span } from '../time/spans';
 import type { Target, View } from '../time/person-time';
 import type { TurnResult } from '../../shared/agent-events';
@@ -47,6 +49,16 @@ import {
   type UatTimer,
   TOKEN_USE_KEEP_DAYS,
 } from '../../shared/models';
+import type {
+  AskKind,
+  AskPayload,
+  AskRow,
+  NewThreadLink,
+  ThreadLink,
+  ThreadLinkRole,
+  ThreadRow,
+} from '../../shared/threads';
+import type { IAskRepo, IThreadLinkRepo, IThreadRepo } from '../threads/types';
 
 type Db = Database.Database;
 
@@ -61,12 +73,21 @@ export function openToRead(file: string): Db {
   return new Database(file, { readonly: true });
 }
 
-/** Opens (or creates) the app database and brings its schema up to date. */
+/**
+ * Opens (or creates) the app database and brings its schema up to date. A
+ * database on disk is backed up beside it first where a migration asks.
+ */
 export function openDatabase(file: string): Db {
   const db = new Database(file);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
-  migrate(db);
+  const inMemory = file === ':memory:' || file === '';
+  try {
+    migrate(db, inMemory ? {} : { backUp: (m) => backUp(db, file, m) });
+  } catch (err) {
+    db.close();
+    throw err;
+  }
   return db;
 }
 
@@ -85,8 +106,28 @@ export function runOnce(db: Db, name: string, fn: () => void): boolean {
 
 /** Put this line in a migration that rebuilds a table. */
 const FOREIGN_KEYS_OFF = '-- migrate: foreign keys off';
+/** Put this line in a migration that reworks stored data: the database is backed up before it runs. */
+const BACK_UP = '-- migrate: back up first';
+/** Where a migration's step in code (STEPS) runs, in its transaction. */
+const STEP = '-- migrate: step';
 
-export function migrate(db: Db): void {
+/** Changes to stored data that SQL alone can't make, each in its migration (at its step line). */
+const STEPS: Record<string, (db: Db) => void> = {
+  '031_threads.sql': (db) => backfillThreads(db),
+};
+
+/** Which majordomo error the person dismissed (its message id), in settings: ThreadPeers.dismissError. */
+export const DISMISSED_ERROR_KEY = 'dismissedMajordomoError';
+
+export interface MigrateOptions {
+  /**
+   * Backs the database up before a migration with the backup line, unless
+   * it's new (nothing to lose). Throwing stops the migration: nothing runs.
+   */
+  backUp?: (migration: string) => void;
+}
+
+export function migrate(db: Db, opts: MigrateOptions = {}): void {
   db.exec(
     'CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)',
   );
@@ -101,6 +142,10 @@ export function migrate(db: Db): void {
     .filter((m) => !applied.has(m.name))
     .sort((a, b) => a.name.localeCompare(b.name));
   for (const m of pending) {
+    if (m.sql.includes(BACK_UP) && applied.size > 0) opts.backUp?.(m.name);
+    const step = STEPS[m.name];
+    const [before, after] = m.sql.split(STEP);
+    if (step && after === undefined) throw new Error(`Migration ${m.name} has no step line for its step.`);
     // A migration that rebuilds a table needs foreign keys off (SQLite can't
     // switch them inside a transaction), and is checked before it commits.
     const rebuild = m.sql.includes(FOREIGN_KEYS_OFF);
@@ -108,7 +153,11 @@ export function migrate(db: Db): void {
     if (rebuild) db.pragma('foreign_keys = OFF');
     try {
       db.transaction(() => {
-        db.exec(m.sql);
+        db.exec(before as string);
+        if (after !== undefined) {
+          step?.(db);
+          db.exec(after);
+        }
         if (rebuild && (db.pragma('foreign_key_check') as unknown[]).length > 0) {
           throw new Error(`Migration ${m.name} broke a foreign key.`);
         }
@@ -2461,8 +2510,293 @@ export class LeadNewsRepo {
   }
 }
 
+interface ThreadDbRow {
+  id: string;
+  issue_id: string | null;
+  title: string | null;
+  room_id: string | null;
+  created_at: number;
+}
+
+const toThread = (r: ThreadDbRow): ThreadRow => ({
+  id: r.id,
+  issueId: r.issue_id,
+  title: r.title,
+  roomId: r.room_id,
+  createdAt: r.created_at,
+});
+
+/** Threads (see 031_threads.sql). */
+export class ThreadRepo implements IThreadRepo {
+  constructor(private readonly db: Db) {}
+
+  get(id: string): ThreadRow | undefined {
+    const row = this.db.prepare('SELECT * FROM threads WHERE id = ?').get(id) as ThreadDbRow | undefined;
+    return row && toThread(row);
+  }
+
+  private ofIssue(issueId: string): ThreadRow | undefined {
+    const row = this.db.prepare('SELECT * FROM threads WHERE issue_id = ?').get(issueId) as
+      ThreadDbRow | undefined;
+    return row && toThread(row);
+  }
+
+  /** The issue's row in `issues`: its title and link as Linear has them now. */
+  private keepIssue(issue: IssueRef): void {
+    new IssueTimeRepo(this.db).upsertIssue(issue);
+  }
+
+  forIssue(issue: IssueRef): ThreadRow {
+    return this.db.transaction(() => {
+      this.keepIssue(issue);
+      const had = this.ofIssue(issue.id);
+      if (had) return had;
+      const id = randomUUID();
+      this.db
+        .prepare('INSERT INTO threads (id, issue_id, created_at) VALUES (?, ?, ?)')
+        .run(id, issue.id, Date.now());
+      return this.get(id) as ThreadRow;
+    })();
+  }
+
+  create(input: { title: string; roomId: string | null }): ThreadRow {
+    const id = randomUUID();
+    this.db
+      .prepare('INSERT INTO threads (id, title, room_id, created_at) VALUES (?, ?, ?, ?)')
+      .run(id, input.title, input.roomId, Date.now());
+    return this.get(id) as ThreadRow;
+  }
+
+  setIssue(threadId: string, issue: IssueRef): ThreadRow {
+    return this.db.transaction(() => {
+      const thread = this.get(threadId);
+      if (!thread) throw new Error(`There's no thread ${threadId}.`);
+      if (thread.issueId === issue.id) return thread;
+      if (thread.issueId) throw new Error(`Thread ${threadId} is about ${thread.issueId} already.`);
+      this.keepIssue(issue);
+      const into = this.ofIssue(issue.id);
+      if (!into) {
+        this.db
+          .prepare('UPDATE threads SET issue_id = ?, title = NULL, room_id = NULL WHERE id = ?')
+          .run(issue.id, threadId);
+        return this.get(threadId) as ThreadRow;
+      }
+      // Merges into the issue's thread. A message in both stays in it once.
+      this.db.prepare('UPDATE needs_you SET thread_id = ? WHERE thread_id = ?').run(into.id, threadId);
+      this.db
+        .prepare('UPDATE OR IGNORE message_links SET thread_id = ? WHERE thread_id = ?')
+        .run(into.id, threadId);
+      this.db.prepare('DELETE FROM message_links WHERE thread_id = ?').run(threadId);
+      this.db
+        .prepare('UPDATE threads SET created_at = MIN(created_at, ?) WHERE id = ?')
+        .run(thread.createdAt, into.id);
+      this.db.prepare('DELETE FROM threads WHERE id = ?').run(threadId);
+      return this.get(into.id) as ThreadRow;
+    })();
+  }
+
+  list(): ThreadRow[] {
+    return (this.db.prepare('SELECT * FROM threads ORDER BY created_at, rowid').all() as ThreadDbRow[]).map(
+      toThread,
+    );
+  }
+}
+
+interface AskDbRow {
+  id: string;
+  agent_id: string;
+  thread_id: string;
+  kind: AskKind;
+  payload_json: string;
+  created_at: number;
+  resolved_at: number | null;
+}
+
+function toAsk(r: AskDbRow): AskRow {
+  return {
+    ...(JSON.parse(r.payload_json) as Omit<AskPayload, 'kind'>),
+    kind: r.kind,
+    id: r.id,
+    agentId: r.agent_id,
+    threadId: r.thread_id,
+    createdAt: r.created_at,
+    resolvedAt: r.resolved_at,
+  } as AskRow;
+}
+
+/** needs_you rows, as asks: each in a thread (see 031_threads.sql). */
+export class AskRepo implements IAskRepo {
+  constructor(private readonly db: Db) {}
+
+  add(agentId: string, threadId: string, payload: AskPayload, id: string = randomUUID()): AskRow {
+    const { kind, ...rest } = payload;
+    this.db
+      .prepare(
+        'INSERT INTO needs_you (id, agent_id, thread_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(id, agentId, threadId, kind, JSON.stringify(rest), Date.now());
+    return this.get(id) as AskRow;
+  }
+
+  get(id: string): AskRow | undefined {
+    const row = this.db.prepare('SELECT * FROM needs_you WHERE id = ?').get(id) as AskDbRow | undefined;
+    return row && toAsk(row);
+  }
+
+  open(): AskRow[] {
+    return (
+      this.db
+        .prepare('SELECT * FROM needs_you WHERE resolved_at IS NULL ORDER BY created_at, rowid')
+        .all() as AskDbRow[]
+    ).map(toAsk);
+  }
+
+  inThread(threadId: string): AskRow[] {
+    return (
+      this.db
+        .prepare('SELECT * FROM needs_you WHERE thread_id = ? ORDER BY created_at, rowid')
+        .all(threadId) as AskDbRow[]
+    ).map(toAsk);
+  }
+
+  update(id: string, payload: AskPayload): void {
+    const { kind, ...rest } = payload;
+    this.db
+      .prepare('UPDATE needs_you SET kind = ?, payload_json = ? WHERE id = ?')
+      .run(kind, JSON.stringify(rest), id);
+  }
+
+  setAnswer(id: string, answer: string): void {
+    this.db
+      .prepare(
+        `UPDATE needs_you SET payload_json = json_set(payload_json, '$.answer', ?) WHERE id = ? AND kind <> 'crew'`,
+      )
+      .run(answer, id);
+  }
+
+  resolve(ids: readonly string[], at: number = Date.now()): number {
+    const stmt = this.db.prepare('UPDATE needs_you SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL');
+    return this.db.transaction(() => ids.reduce((n, id) => n + stmt.run(at, id).changes, 0))();
+  }
+
+  reopen(ids: readonly string[]): void {
+    const stmt = this.db.prepare('UPDATE needs_you SET resolved_at = NULL WHERE id = ?');
+    this.db.transaction(() => {
+      for (const id of ids) stmt.run(id);
+    })();
+  }
+}
+
+interface ThreadLinkDbRow {
+  seq: number;
+  message_id: string;
+  role: ThreadLinkRole;
+  thread_id: string | null;
+  ask_id: string | null;
+  under: string | null;
+  part_start: number | null;
+  part_end: number | null;
+  at: number;
+}
+
+const toThreadLink = (r: ThreadLinkDbRow): ThreadLink => ({
+  seq: r.seq,
+  messageId: r.message_id,
+  role: r.role,
+  threadId: r.thread_id,
+  askId: r.ask_id,
+  under: r.under,
+  part: r.part_start === null || r.part_end === null ? null : [r.part_start, r.part_end],
+  at: r.at,
+});
+
+/** message_links, with threads (see 031_threads.sql). */
+export class ThreadLinkRepo implements IThreadLinkRepo {
+  constructor(private readonly db: Db) {}
+
+  /** `at` left out: when the message was written (before it waited in a queue), else now. */
+  add(link: NewThreadLink): ThreadLink {
+    const key = [link.messageId, link.role, link.threadId ?? '', link.askId ?? '', link.under ?? ''];
+    return this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO message_links (message_id, role, thread_id, ask_id, under, part_start, part_end, at)
+           VALUES (@messageId, @role, @threadId, @askId, @under, @start, @end, COALESCE(@at,
+             (SELECT COALESCE(json_extract(body_json, '$.queuedAt'), created_at) FROM messages WHERE id = @messageId),
+             @now))`,
+        )
+        .run({
+          messageId: link.messageId,
+          role: link.role,
+          threadId: link.threadId,
+          askId: link.askId,
+          under: link.under,
+          start: link.part?.[0] ?? null,
+          end: link.part?.[1] ?? null,
+          at: link.at ?? null,
+          now: Date.now(),
+        });
+      return toThreadLink(
+        this.db
+          .prepare(
+            `SELECT * FROM message_links WHERE message_id = ? AND role = ?
+               AND COALESCE(thread_id, '') = ? AND COALESCE(ask_id, '') = ? AND COALESCE(under, '') = ?`,
+          )
+          .get(...key) as ThreadLinkDbRow,
+      );
+    })();
+  }
+
+  removeIn(messageId: string, threadId: string): void {
+    this.db
+      .prepare("DELETE FROM message_links WHERE message_id = ? AND role = 'in' AND thread_id = ?")
+      .run(messageId, threadId);
+  }
+
+  of(messageId: string): ThreadLink[] {
+    return (
+      this.db
+        .prepare('SELECT * FROM message_links WHERE message_id = ? ORDER BY seq')
+        .all(messageId) as ThreadLinkDbRow[]
+    ).map(toThreadLink);
+  }
+
+  inThread(threadId: string): ThreadLink[] {
+    return (
+      this.db
+        .prepare(
+          `WITH own AS (
+             SELECT * FROM message_links
+             WHERE thread_id = @threadId OR ask_id IN (SELECT id FROM needs_you WHERE thread_id = @threadId))
+           SELECT * FROM own
+           UNION
+           SELECT * FROM message_links WHERE under IN (SELECT message_id FROM own)
+           ORDER BY seq`,
+        )
+        .all({ threadId }) as ThreadLinkDbRow[]
+    ).map(toThreadLink);
+  }
+
+  forAsk(askId: string): ThreadLink[] {
+    return (
+      this.db
+        .prepare('SELECT * FROM message_links WHERE ask_id = ? ORDER BY seq')
+        .all(askId) as ThreadLinkDbRow[]
+    ).map(toThreadLink);
+  }
+
+  lastSeq(): number {
+    const row = this.db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'message_links'").get() as
+      { seq: number } | undefined;
+    return row?.seq ?? 0;
+  }
+}
+
 export interface Repos {
   db: Db;
+  threads: ThreadRepo;
+  asks: AskRepo;
+  threadLinks: ThreadLinkRepo;
   approvals: ApprovalRepo;
   devServers: DevServerRepo;
   needsYou: NeedsYouRepo;
@@ -2483,6 +2817,9 @@ export interface Repos {
 export function createRepos(db: Db): Repos {
   return {
     db,
+    threads: new ThreadRepo(db),
+    asks: new AskRepo(db),
+    threadLinks: new ThreadLinkRepo(db),
     approvals: new ApprovalRepo(db),
     devServers: new DevServerRepo(db),
     delegations: new DelegationRepo(db),
