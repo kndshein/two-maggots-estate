@@ -1118,8 +1118,7 @@ describe('NeedsYouService with threads', () => {
   it('notifies of each new error and thread at once, but not of crew offers nor of an error in the chat being read', () => {
     const lead = agents.ensureLead();
     threads.peers.leadId = () => lead.id;
-    const a = threads.resolve({ new: 'Fence' });
-    threads.raise(lead.id, a.id, { kind: 'crew', agentIds: ['x'] });
+    threads.raise(lead.id, threads.crew('yard').id, { kind: 'crew', agentIds: ['x'] });
     expect(notices).toEqual([]);
 
     needsYou.setViewing(lead.id, true);

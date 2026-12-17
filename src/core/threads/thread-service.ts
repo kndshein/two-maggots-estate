@@ -4,19 +4,20 @@
 // person can show in one place and be missing from another.
 
 import { APP_SENDER, type ChatMessage, type IssueRef } from '../../shared/models';
-import type {
-  Ask,
-  AskPayload,
-  AskRow,
-  MessageThreads,
-  NeedsYouRow,
-  NewThreadLink,
-  Thread,
-  ThreadEntry,
-  ThreadHistory,
-  ThreadLink,
-  ThreadSummary,
-  ThreadTarget,
+import {
+  crewTitle,
+  type Ask,
+  type AskPayload,
+  type AskRow,
+  type MessageThreads,
+  type NeedsYouRow,
+  type NewThreadLink,
+  type Thread,
+  type ThreadEntry,
+  type ThreadHistory,
+  type ThreadLink,
+  type ThreadSummary,
+  type ThreadTarget,
 } from '../../shared/threads';
 import type { AskFilter, IAskRepo, IThreadLinkRepo, IThreadRepo, IThreadService, ThreadPeers } from './types';
 
@@ -70,11 +71,13 @@ export class ThreadService implements IThreadService {
     if (!row) return undefined;
     const { peers } = this.deps;
     const issue = row.issueId ? (peers.issue(row.issueId) ?? null) : null;
+    const crewOf = row.crew && row.roomId ? crewTitle(peers.roomName(row.roomId) ?? row.roomId) : null;
     return {
       id: row.id,
       issue,
-      title: issue?.title ?? row.title ?? row.issueId ?? '',
+      title: issue?.title ?? crewOf ?? row.title ?? row.issueId ?? '',
       roomId: row.issueId ? peers.roomOfIssue(row.issueId) : row.roomId,
+      ...(row.crew ? { crew: true as const } : {}),
       createdAt: row.createdAt,
     };
   }
@@ -221,12 +224,28 @@ export class ThreadService implements IThreadService {
     return this.get(id)!;
   }
 
+  crew(roomId: string): Thread {
+    const { threads } = this.deps;
+    const had = threads.list().some((r) => r.crew && r.roomId === roomId);
+    const id = threads.forCrew(roomId).id;
+    if (!had) this.changed();
+    return this.get(id)!;
+  }
+
   raise(agentId: string, threadId: string, payload: AskPayload): Ask {
-    if (!this.deps.threads.get(threadId)) throw new Error(`No thread ${threadId}.`);
+    const thread = this.deps.threads.get(threadId);
+    if (!thread) throw new Error(`No thread ${threadId}.`);
+    // One place per room for its crew offers, so a narrowed or repeated offer is never a second card elsewhere.
+    if (payload.kind === 'crew' && !thread.crew)
+      throw new Error("A crew offer goes in its room's crew thread.");
     const key = canonical(payload);
-    const same = this.deps.asks
-      .open()
-      .find((a) => a.agentId === agentId && a.threadId === threadId && canonical(payloadOf(a)) === key);
+    const same = this.deps.asks.open().find(
+      (a) =>
+        // A room's crew offer is one card whoever raised it.
+        (a.agentId === agentId || payload.kind === 'crew') &&
+        a.threadId === threadId &&
+        canonical(payloadOf(a)) === key,
+    );
     if (same) return this.shown(same);
     const row = this.deps.asks.add(agentId, threadId, payload);
     this.changed();
@@ -335,6 +354,27 @@ export class ThreadService implements IThreadService {
       this.deps.asks.update(askId, { kind: 'crew', agentIds: row.agentIds, kept: true });
     this.deps.asks.resolve([askId]);
     this.changed();
+  }
+
+  withdraw(askId: string) {
+    if (!this.deps.asks.get(askId)) throw new Error(`No ask ${askId}.`);
+    // Else the answer on its way would be kept on an ask that was withdrawn.
+    if (this.answering.has(askId)) throw new Error('An answer to that is on its way already.');
+    if (this.deps.asks.resolve([askId]) > 0) this.changed();
+  }
+
+  update(askId: string, payload: AskPayload): Ask {
+    const row = this.openAsk(askId);
+    if (payload.kind !== row.kind) throw new Error(`That ask is a ${row.kind}, not a ${payload.kind}.`);
+    if (
+      (payload.kind === 'crew' && payload.kept !== undefined) ||
+      (payload.kind !== 'crew' && payload.answer)
+    )
+      throw new Error('An ask is answered or kept as it closes, not as it changes.');
+    if (canonical(payloadOf(row)) === canonical(payload)) return this.shown(row);
+    this.deps.asks.update(askId, payload);
+    this.changed();
+    return this.shown(this.deps.asks.get(askId)!);
   }
 
   async reply(threadId: string, text: string) {
