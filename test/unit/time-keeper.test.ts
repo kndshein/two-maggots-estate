@@ -1432,6 +1432,23 @@ describe('time kept per issue', () => {
       expect([person(), held(), time.list()]).toEqual([6, 1, []]);
     });
 
+    it("their minutes elsewhere up to the majordomo closing it are known before its runs are logged: none comes off them later with no claim (rule 8)", async () => {
+      task(pip, ISSUE);
+      status(pip, 'thinking');
+      use(1); // In the majordomo's chat, not Pip's.
+      tick(5 * MIN);
+      await time.done(ISSUE.id, 'majordomo');
+      tick(MIN);
+      time.personActive();
+      // A take-off with no claim, kept by an invoiced entry, would bill those minutes twice.
+      expect(
+        repos.db
+          .prepare("SELECT claim, adjust_ms FROM issue_time WHERE kind = 'manual' AND source = 'agent' AND issue_id = ?")
+          .all(ISSUE.id),
+      ).toEqual([]);
+      expect(held()).toBe(7);
+    });
+
     it('what the majordomo closing it counted is seen: a time away after starts from there, not counting it again', async () => {
       task(pip, ISSUE);
       time.about(ISSUE);
