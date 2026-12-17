@@ -1,28 +1,40 @@
 // An agent as a pill: its engine's mark (the majordomo's crown) and its name, the
 // pill's colour saying whether it's working, waiting on the person or stopped.
+// It waits on the person when Needs-you shows an ask of its (ME-224), except the
+// majordomo's questions inside a room's thread (majordomoWaitsOn); an outline says
+// it waits on the majordomo instead.
 
-import { waitsOnMajordomo, type Agent } from '../../shared/models';
+import { agentWaitsOn, type AskWaitsOn } from '../../shared/threads';
+import type { Agent } from '../../shared/models';
 import { ENGINE_ICON } from '../icons';
 import { BUSY_STATUSES, ENGINE_LABEL, STATUS_LABEL } from '../status';
 import { useAgents } from '../store/agents';
-import { useChat } from '../store/chat';
-import { agentNeedsYou, useNeedsYou } from '../store/needs-you';
+import { majordomoWaitsOn } from '../store/needs-you';
+import { useThreads } from '../store/threads';
 import { useView } from '../store/view';
+import '../styles-needsyou.css';
 
-/** Whether the majordomo waits on the person: a prompt, a blocking question, or a decision not about a room. */
-export function useMajordomoNeedsYou(lead: Agent | undefined): boolean {
-  const waiting = useNeedsYou((s) =>
-    Boolean(lead && s.items.some((i) => i.agentId === lead.id && waitsOnMajordomo(i))),
-  );
-  return useChat((s) => Boolean(lead && (s.permissions[lead.id]?.length ?? 0) > 0)) || waiting;
+/** What the majordomo's pill says it waits on (see majordomoWaitsOn). */
+export function useMajordomoWaitsOn(lead: Agent | undefined): AskWaitsOn | null {
+  return useThreads((s) => (lead ? majordomoWaitsOn(lead.id, s.threads) : null));
 }
 
-type PillState = 'idle' | 'working' | 'waiting' | 'error';
+/** What an agent's pill says it waits on. */
+export function useAgentWaitsOn(agentId: string): AskWaitsOn | null {
+  return useThreads((s) => agentWaitsOn(agentId, s.threads));
+}
 
-/** `needsYou`: a prompt or a blocking question of theirs is open. Waiting outranks working. */
-export function pillState(agent: Agent, needsYou: boolean): PillState {
-  if (needsYou || agent.status === 'waiting_permission') return 'waiting';
+type PillState = 'idle' | 'working' | 'waiting' | 'asking' | 'error';
+
+/**
+ * `waitsOn`: what its open asks wait on. The person outranks an error, which
+ * outranks the majordomo, which outranks working. Never yellow from the
+ * agent's status alone: a prompt the majordomo sees to isn't the person's.
+ */
+export function pillState(agent: Agent, waitsOn: AskWaitsOn | null): PillState {
+  if (waitsOn === 'papa') return 'waiting';
   if (agent.status === 'error') return 'error';
+  if (waitsOn === 'majordomo') return 'asking';
   return BUSY_STATUSES.includes(agent.status) ? 'working' : 'idle';
 }
 
@@ -30,6 +42,7 @@ const STATE_WORD: Record<PillState, string | null> = {
   idle: null,
   working: null,
   waiting: 'Needs you',
+  asking: 'Waiting on the majordomo',
   error: 'Stopped with an error',
 };
 
@@ -70,19 +83,17 @@ function Pill({ agent, state }: { agent: Agent; state: PillState }) {
 }
 
 export function AgentPill({ agent }: { agent: Agent }) {
-  const permissions = useChat((s) => s.permissions);
-  const items = useNeedsYou((s) => s.items);
-  return <Pill agent={agent} state={pillState(agent, agentNeedsYou(agent.id, permissions, items))} />;
+  return <Pill agent={agent} state={pillState(agent, useAgentWaitsOn(agent.id))} />;
 }
 
 /** The majordomo's pill. What waits on the person in a room is the room's, not the majordomo's. */
 export function MajordomoPill() {
   const lead = useAgents((s) => s.agents.find((a) => a.role === 'lead'));
-  const needsYou = useMajordomoNeedsYou(lead);
+  const waitsOn = useMajordomoWaitsOn(lead);
   if (!lead) return null;
   return (
     <div className="lead-pill-row">
-      <Pill agent={lead} state={pillState(lead, needsYou)} />
+      <Pill agent={lead} state={pillState(lead, waitsOn)} />
     </div>
   );
 }
