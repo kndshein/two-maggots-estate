@@ -11,15 +11,8 @@ import { LeadService, RESUME_RETRY_MS, resetsIn } from '../../src/core/lead/lead
 import { DEFAULT_ENGINE_CAP } from '../../src/shared/settings';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import { ThreadService } from '../../src/core/threads/thread-service';
-import type {
-  Agent,
-  ChatMessage,
-  Decision,
-  IssueRef,
-  MessageBody,
-  NeedsYouItem,
-  Room,
-} from '../../src/shared/models';
+import type { AskRow } from '../../src/shared/threads';
+import type { Agent, MessageBody, Room } from '../../src/shared/models';
 import type { MessageAbout, TimeKeeper } from '../../src/core/time/time-keeper';
 import type { UsageLimit } from '../../src/core/engines/types';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
@@ -1297,7 +1290,7 @@ describe('LeadService (the majordomo’s tools)', () => {
           handOut: delegationId(plan),
         },
       });
-      const settled = (x: typeof a) => lead.threadPeers().settled(x!);
+      const settled = (x: AskRow | undefined) => lead.threadPeers().settled(x!);
       expect(settled(a)).toBe(false);
       // Handing out more isn't the person's answer.
       const pip = agents.list().find((x) => x.name === 'Pip')!;
@@ -1312,8 +1305,10 @@ describe('LeadService (the majordomo’s tools)', () => {
         question: 'Ship?',
       });
       expect(settled(loose)).toBe(false);
-      expect(settled({ ...loose, settle: { room: { id: garden.id, name: 'Garden' } } })).toBe(false);
-      expect(settled({ ...loose, settle: { room: { id: 'gone', name: 'Shed' } } })).toBe(true);
+      expect(settled({ ...loose, settle: { room: { id: garden.id, name: 'Garden' } } } as AskRow)).toBe(
+        false,
+      );
+      expect(settled({ ...loose, settle: { room: { id: 'gone', name: 'Shed' } } } as AskRow)).toBe(true);
     });
 
     it('says what the person’s message is about: issues, clients, neither, or an earlier message', async () => {
