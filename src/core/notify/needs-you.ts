@@ -24,8 +24,9 @@
 // open. That's worked out from the record each time it's listed, never stored,
 // so nothing answered can stay hidden by mistake across a restart.
 //
-// It also offers, one card per room, to archive the agents a room has beyond
-// its crew (LeadService.spareIn), without a notification: see reviewCrew.
+// It also offers, one ask per room in the room's crew thread, to archive the
+// agents a room has beyond its crew (LeadService.spareIn), without a
+// notification: see reviewCrew. That needs the threads service.
 //
 // Threads (ME-224): given the threads service, what waits on the person is
 // worked out there instead (one row per thread). This service then notifies of
@@ -86,7 +87,7 @@ const cut = (t: string, n: number) => {
   return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 };
 
-type CrewItem = NeedsYouItem & { kind: 'crew' };
+type CrewAsk = Extract<Ask, { kind: 'crew' }>;
 type DoneItem = NeedsYouItem & { kind: 'done' };
 type DecisionItem = NeedsYouItem & { kind: 'decision' };
 /** An agent's questions: asked as a tool prompt, so they block it like one. */
@@ -483,8 +484,8 @@ export class NeedsYouService {
 
   /**
    * Clears a finished, error or decision item, or an agent's questions it no
-   * longer waits on, or keeps a crew's agents (no new offer until another is
-   * spare). Prompts and questions an agent waits on need an answer instead.
+   * longer waits on. Prompts and questions an agent waits on need an answer
+   * instead. (A crew offer is kept through the threads service's dismiss.)
    */
   dismiss(id: string): void {
     const item = this.deps.repos.needsYou.get(id);
@@ -493,17 +494,9 @@ export class NeedsYouService {
     if (waitsOn || item.kind === 'question') {
       throw new Error('That needs an answer, not a dismissal.');
     }
-    if (item.kind === 'crew') {
-      this.deps.repos.needsYou.update(item.id, item.agentId, {
-        kind: 'crew',
-        room: item.room,
-        agentIds: item.agentIds,
-        kept: true,
-      });
-    }
     this.resolve([id]);
     // With nothing left unseen from it, its agent may be spare.
-    if (item.kind !== 'crew') this.reviewCrewOf(item.agentId, true);
+    this.reviewCrewOf(item.agentId, true);
   }
 
   /**
@@ -571,13 +564,13 @@ export class NeedsYouService {
       );
       this.noteLimits(e.rooms);
       for (const r of changed) void this.reviewCrew(true, r.id);
-      for (const i of this.crewItems())
-        if (!e.rooms.some((r) => r.id === i.room.id)) void this.reviewCrew(false, i.room.id);
+      for (const { roomId } of this.crewOffers())
+        if (!e.rooms.some((r) => r.id === roomId)) void this.reviewCrew(false, roomId);
       return;
     }
     if (e.type === 'agents-changed') {
       // Made (by hand, say) or archived: an offer only narrows, so making one never brings one up.
-      for (const id of new Set(this.crewItems().map((i) => i.room.id))) void this.reviewCrew(false, id);
+      for (const { roomId } of this.crewOffers()) void this.reviewCrew(false, roomId);
       // An archived agent can't be answered any more.
       const gone = this.list().filter(
         (i) =>
@@ -617,11 +610,11 @@ export class NeedsYouService {
     // carry on after background work: that's still the old task.
     if (e.type === 'message' && e.message.body.type === 'user' && e.message.body.from !== APP_SENDER) {
       const { agentId } = e.message;
-      for (const item of this.crewItems()) {
-        if (item.agentIds.includes(agentId))
+      for (const { ask, roomId } of this.crewOffers()) {
+        if (ask.agentIds.includes(agentId))
           this.offerCrew(
-            item.room.id,
-            item.agentIds.filter((id) => id !== agentId),
+            roomId,
+            ask.agentIds.filter((id) => id !== agentId),
             false,
           );
       }
@@ -984,11 +977,11 @@ export class NeedsYouService {
 
   /**
    * Checks a room's agents (every room's, without one) against its crew, for
-   * the card offering to archive the ones it can spare (LeadService.spareIn):
+   * the ask offering to archive the ones it can spare (LeadService.spareIn):
    * as many as it has over its crew, clean worktrees first, then the least
    * recently used, leaving out any with something the person hasn't seen yet
-   * (a prompt, question, error or reply). One card per room, under its first
-   * agent. `open`: it may bring the card up or add to it (an issue done or
+   * (a prompt, question, error or reply). One ask per room, in its crew
+   * thread. `open`: it may raise the ask or add to it (an issue done or
    * released, a turn or background work ending, a terminal closing, a limit
    * changing, startup). Otherwise it only narrows or closes one (new work, an
    * agent made or archived, a room removed), so making an agent by hand never
@@ -997,10 +990,10 @@ export class NeedsYouService {
    */
   async reviewCrew(open: boolean, roomId?: string): Promise<void> {
     const crew = this.lead;
-    if (!crew || this.closed) return;
+    if (!crew || !this.deps.threads || this.closed) return;
     const ids = roomId
       ? [roomId]
-      : [...new Set([...crew.rooms().map((r) => r.id), ...this.crewItems().map((i) => i.room.id)])];
+      : [...new Set([...crew.rooms().map((r) => r.id), ...this.crewOffers().map((o) => o.roomId)])];
     await Promise.all(ids.map((id) => this.reviewRoom(crew, id, open)));
   }
 
@@ -1013,9 +1006,9 @@ export class NeedsYouService {
   private async reviewRoom(crew: LeadWatch, roomId: string, open: boolean): Promise<void> {
     if (open) this.crewOpening.add(roomId);
     if (!this.crewOpening.has(roomId)) {
-      // Only narrowing (and no review that may open one is under way): the card's agents
+      // Only narrowing (and no review that may open one is under way): the offer's agents
       // still spare, in its order, with no need to check worktrees again.
-      const current = this.crewItems().find((i) => i.room.id === roomId);
+      const current = this.crewOffers().find((o) => o.roomId === roomId)?.ask;
       if (!current) return;
       const keep = this.spare(crew, roomId).flatMap((g) =>
         current.agentIds.filter((id) => g.agents.some((a) => a.id === id)).slice(0, g.surplus),
@@ -1060,30 +1053,40 @@ export class NeedsYouService {
     return crew.spare(roomId).map((g) => ({ ...g, agents: g.agents.filter((a) => !unseen.has(a.id)) }));
   }
 
-  /** Brings up, changes or closes the room's card to offer these agents. Without `open`, only narrows it. */
+  /**
+   * Raises, narrows or withdraws the room's offer of these agents, in its crew
+   * thread. Without `open`, only narrows it. It's the app's, not an agent's.
+   */
   private offerCrew(roomId: string, agentIds: string[], open: boolean): void {
-    const current = this.crewItems().find((i) => i.room.id === roomId);
+    const { threads } = this.deps;
+    if (!threads) return;
+    const current = this.crewOffers().find((o) => o.roomId === roomId)?.ask;
     const room = this.lead?.rooms().find((r) => r.id === roomId);
     const ids = !room ? [] : open ? agentIds : agentIds.filter((id) => current?.agentIds.includes(id));
-    const [first] = ids;
-    if (!first) {
-      if (current) this.resolve([current.id]);
+    if (!ids.length) {
+      // Its agents all went (or its room did): it no longer applies, and the person never chose.
+      if (current) threads.withdraw(current.id);
       return;
     }
+    // The same ask, narrowed or added to: one card, not notified again. Unchanged, it changes nothing.
     if (current) {
-      if (ids.join() === current.agentIds.join()) return;
-      this.deps.repos.needsYou.update(current.id, first, { kind: 'crew', room: current.room, agentIds: ids });
-      this.publish();
+      threads.update(current.id, { kind: 'crew', agentIds: ids });
       return;
     }
-    const kept = this.deps.repos.needsYou.lastKeptCrew(roomId)?.agentIds ?? [];
-    if (ids.every((id) => kept.includes(id))) return;
-    // Quietly: nothing is waiting on them.
-    this.add(first, { kind: 'crew', room: { id: roomId, name: (room as Room).name }, agentIds: ids }, false);
+    const thread = threads.crew(roomId);
+    if (ids.every((id) => lastKept(threads, thread.id).includes(id))) return;
+    threads.raise(APP_SENDER, thread.id, { kind: 'crew', agentIds: ids });
   }
 
-  private crewItems(): CrewItem[] {
-    return this.open().filter((i): i is CrewItem => i.kind === 'crew');
+  /** The rooms' open crew offers: one per room, in its crew thread. */
+  private crewOffers(): Array<{ ask: CrewAsk; roomId: string }> {
+    const { threads } = this.deps;
+    if (!threads) return [];
+    return threads.openAsks().flatMap((ask) => {
+      if (ask.kind !== 'crew') return [];
+      const roomId = threads.get(ask.threadId)?.roomId;
+      return roomId ? [{ ask, roomId }] : [];
+    });
   }
 
   private noteLimits(rooms: Room[]): void {
@@ -1294,6 +1297,17 @@ export class NeedsYouService {
 }
 
 /** What waits on the person, by key: each ask's id, and the error's message. */
+/** The agents of the room's latest crew offer the person kept: no new offer until another is spare. */
+function lastKept(threads: IThreadService, crewThreadId: string): string[] {
+  let last: CrewAsk | undefined;
+  for (const a of threads.history(crewThreadId).asks) {
+    // Oldest first, so a tie goes to the later one.
+    if (a.kind === 'crew' && a.kept && a.resolvedAt !== null && a.resolvedAt >= (last?.resolvedAt ?? 0))
+      last = a;
+  }
+  return last?.agentIds ?? [];
+}
+
 function waitingKeys(rows: NeedsYouRow[]): Set<string> {
   return new Set(
     rows.flatMap((r) =>
