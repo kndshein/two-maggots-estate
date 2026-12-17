@@ -66,7 +66,7 @@ const plays = async (script: FakeScript, quiet = false) => {
   return session().sentBack.slice(before);
 };
 const tellPapa = (args: Record<string, unknown>) => ({ name: 'tell_papa', args });
-const decisions = () => app.needsYou.list().flatMap((i) => (i.kind === 'decision' ? [i] : []));
+const questions = () => app.threads.openAsks().flatMap((a) => (a.kind === 'question' ? [a] : []));
 
 describe('a question only in the majordomo’s reply', () => {
   it('is sent back once to ask it on a card, and the card it then opens ends the turn', async () => {
@@ -76,14 +76,15 @@ describe('a question only in the majordomo’s reply', () => {
         tools: [
           tellPapa({
             text: 'Which client is ME-9 for?',
-            decision: { question: 'Which client is ME-9 for?' },
+            thread: { new: 'ME-9’s client' },
+            asks: [{ question: 'Which client is ME-9 for?' }],
           }),
         ],
       },
     });
     expect(sent).toEqual([ASK_ON_A_CARD]);
-    expect(decisions()).toEqual([
-      expect.objectContaining({ question: 'Which client is ME-9 for?', room: null }),
+    expect(questions()).toEqual([
+      expect.objectContaining({ question: 'Which client is ME-9 for?', waitsOn: 'papa' }),
     ]);
   });
 
@@ -108,13 +109,19 @@ describe('a question only in the majordomo’s reply', () => {
     expect(await plays({ say: 'Fern is done. Merge it?' }, true)).toEqual([ASK_ON_A_CARD]);
   });
 
-  it('is still sent back after an ask_papa call in the same turn', async () => {
+  it('is still sent back after an ask answered in the same turn', async () => {
     const turn = plays({
-      tools: [{ name: 'ask_papa', args: { question: 'Blue or green?' } }],
+      tools: [
+        tellPapa({
+          text: 'Blue or green?',
+          thread: { new: 'Paint' },
+          asks: [{ question: 'Blue or green?' }],
+        }),
+      ],
       say: 'Green it is. Shall I start the footer too?',
     });
-    await until(() => app.needsYou.list().some((i) => i.kind === 'question'));
-    app.needsYou.answer(app.needsYou.list().find((i) => i.kind === 'question')!.id, 'Green');
+    await until(() => questions().length > 0);
+    void app.threads.answer(questions()[0]!.id, 'Green');
     expect(await turn).toEqual([ASK_ON_A_CARD]);
   });
 });
@@ -134,14 +141,14 @@ describe('what is not sent back', () => {
       say: 'Start ME-4?',
     });
     expect(sent).toEqual([]);
-    expect(decisions()).toHaveLength(1);
+    expect(questions()).toHaveLength(1);
   });
 
   it('a reply question when the turn asks an open decision again (updates)', async () => {
     await plays({
       tools: [tellPapa({ text: 'Start ME-4?', room: 'Garden', decision: { question: 'Start ME-4?' } })],
     });
-    const [open] = decisions();
+    const [open] = questions();
     const sent = await plays({
       tools: [
         tellPapa({
@@ -153,7 +160,7 @@ describe('what is not sent back', () => {
       say: 'Start ME-4 now?',
     });
     expect(sent).toEqual([]);
-    expect(decisions()).toEqual([expect.objectContaining({ id: open!.id, question: 'Start ME-4 now?' })]);
+    expect(questions()).toEqual([expect.objectContaining({ id: open!.id, question: 'Start ME-4 now?' })]);
   });
 
   it('a tell_papa with a decision whose text asks, when the reply asks nothing', async () => {
@@ -195,7 +202,7 @@ describe('decisions that aren’t the majordomo’s own this turn', () => {
   it('plans compared, told with a question, aren’t sent back: their card has it', async () => {
     const sent = await planReport({ tools: [plans], say: 'Pip has a plan for ME-5.' });
     expect(sent).toEqual([]);
-    expect(decisions()).toEqual([PLAN]);
+    expect(questions()).toEqual([PLAN]);
   });
 
   it('plans compared don’t cover another question in the reply: it is sent back', async () => {
@@ -204,7 +211,7 @@ describe('decisions that aren’t the majordomo’s own this turn', () => {
       say: 'Pip has a plan for ME-5. Which Harvest project should it go on?',
     });
     expect(sent).toEqual([ASK_ON_A_CARD]);
-    expect(decisions()).toEqual([PLAN]);
+    expect(questions()).toEqual([PLAN]);
   });
 
   it('nor in a tell_papa about another room', async () => {
@@ -232,7 +239,7 @@ describe('decisions that aren’t the majordomo’s own this turn', () => {
       say: 'Pip has a plan for ME-5.',
     });
     expect(sent).toEqual([]);
-    expect(decisions()).toEqual(
+    expect(questions()).toEqual(
       expect.arrayContaining([PLAN, expect.objectContaining({ question, room: null })]),
     );
   });
@@ -241,7 +248,7 @@ describe('decisions that aren’t the majordomo’s own this turn', () => {
     await plays({
       tools: [tellPapa({ text: 'Start ME-4?', room: 'Garden', decision: { question: 'Start ME-4?' } })],
     });
-    expect(decisions()).toHaveLength(1);
+    expect(questions()).toHaveLength(1);
     expect(await plays({ say: 'Moss is free. Which client is ME-9 for?' })).toEqual([ASK_ON_A_CARD]);
   });
 

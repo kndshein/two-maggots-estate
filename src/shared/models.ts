@@ -114,8 +114,7 @@ export interface QueuedMessage {
   fromAgentIds?: string[];
   /** See the message body's `fromRoomIds`. */
   fromRoomIds?: string[];
-  /** The decision (a Needs-you item's id) the person answered with it, from Needs-you. Once it's sent,
-      its `answers` link says so (see MessageLink). */
+  /** The ask the person answered with it, from its form. Once it's sent, its `answers` link says so (see ThreadLink). */
   answering?: string;
   queuedAt: number;
 }

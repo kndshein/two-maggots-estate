@@ -108,6 +108,7 @@ describe('database', () => {
       { name: '028_dev_server_identity.sql' },
       { name: '029_issue_project.sql' },
       { name: '030_dev_server_names.sql' },
+      { name: '031_threads.sql' },
     ]);
   });
 
@@ -173,18 +174,17 @@ describe('database', () => {
 
     migrate(old);
     migrate(old);
-    const { links, messages, needsYou } = createRepos(old);
-    expect(links.forAgent('lead').map((l) => [l.messageId, l.role, l.decisionId, l.roomId, l.at])).toEqual([
-      ['m1', 'asks', 'merge', 'r1', 9],
-      ['m1', 'asks', 'queued', 'r1', 9],
-      ['m2', 'answers', 'merge', 'r1', 19],
+    // Then on into threads (031): each decision an ask, each link one to its ask.
+    const { asks, threadLinks, messages } = createRepos(old);
+    const linked = (askId: string) => threadLinks.forAsk(askId).map((l) => [l.messageId, l.role, l.at]);
+    expect(linked('merge')).toEqual([
+      ['m1', 'asks', 9],
+      ['m2', 'answers', 19],
+      ['m3', 'answers', 21],
     ]);
-    expect(links.answeredAt()).toEqual(new Map([['merge', 19]]));
-    expect(links.unsentAnswers().get('merge')?.id).toBe('m3');
-    expect(links.asked('merge')).toMatchObject({ messageId: 'm1', at: 10 });
-    // Its card's thread, from what was said before the upgrade: not what never went.
-    expect(links.thread('merge').map((m) => m.id)).toEqual(['m1', 'm2']);
-    expect(links.thread('plan')).toEqual([]);
+    expect(linked('queued')).toEqual([['m1', 'asks', 9]]);
+    expect(linked('plan')).toEqual([]);
+    expect(threadLinks.of('m5')).toEqual([]);
     expect(messages.list('lead').map((m) => m.body)).toEqual([
       { type: 'assistant', text: 'Merge it?', roomId: 'r1' },
       { type: 'user', text: 'Yes', queuedAt: 19 },
@@ -192,16 +192,20 @@ describe('database', () => {
       { type: 'user', text: 'Hello' },
       { type: 'user', text: 'Lost' },
     ]);
-    expect(needsYou.get('merge')).toMatchObject({ question: 'Merge it?', room: { id: 'r1' } });
-    expect(needsYou.get('merge')).not.toHaveProperty('messageId');
-    expect(needsYou.get('merge')).not.toHaveProperty('plan');
-    expect(needsYou.get('plan')).toMatchObject({ plan: true });
-    expect(needsYou.get('queued')).not.toHaveProperty('plan');
-    expect(needsYou.get('done')).not.toHaveProperty('plan');
-    expect(links.since()).toBeGreaterThan(23);
-    expect(old.prepare(`SELECT payload_json FROM needs_you WHERE id = 'torn'`).pluck().get()).toBe(
-      '{"question":"Choose a plan for',
-    );
+    expect(asks.get('merge')).toMatchObject({
+      kind: 'question',
+      question: 'Merge it?',
+      settle: { room: { id: 'r1' } },
+      resolvedAt: null,
+    });
+    expect(asks.get('merge')).not.toHaveProperty('messageId');
+    expect(asks.get('merge')).not.toHaveProperty('settle.plan');
+    expect(asks.get('plan')).toMatchObject({ settle: { plan: true }, resolvedAt: null });
+    expect(asks.get('queued')).toMatchObject({ settle: { queuedId: 'q1' }, resolvedAt: 50 });
+    expect(asks.get('queued')).not.toHaveProperty('settle.plan');
+    expect(threadLinks.lastSeq()).toBeGreaterThan(3);
+    // The torn row is kept, still closed, rather than stopping the upgrade.
+    expect(asks.get('torn')).toMatchObject({ resolvedAt: 15 });
     expect(old.pragma('foreign_key_check')).toEqual([]);
     old.close();
   });
@@ -274,14 +278,18 @@ describe('database', () => {
     });
     try {
       // Nobody is on either now, so both wait on the person.
-      expect(
-        app.needsYou
-          .waiting()
-          .map((i) => i.kind === 'decision' && [i.id, i.answeredAt, i.thread?.map((m) => m.id)]),
-      ).toEqual([
-        ['answered', 20, ['m1', 'm2']],
-        ['new', undefined, ['m3']],
+      const open = app.threads.openAsks({ waitsOn: 'papa' });
+      expect(open.map((a) => a.id)).toEqual(['answered', 'new']);
+      const said = (askId: string) =>
+        app.threads
+          .history(open.find((a) => a.id === askId)!.threadId)
+          .entries.filter((e) => e.askIds.includes(askId))
+          .map((e) => [e.message.id, e.role]);
+      expect(said('answered')).toEqual([
+        ['m1', 'asks'],
+        ['m2', 'answers'],
       ]);
+      expect(said('new')).toEqual([['m3', 'asks']]);
     } finally {
       await app.close();
       rmSync(dir, { recursive: true, force: true });
@@ -358,7 +366,7 @@ describe('database', () => {
     old.close();
   });
 
-  it('keeps finished work, errors and questions from before the upgrade, to be answered', async () => {
+  it('keeps questions from before the upgrade, to be answered, and drops tool prompts that are gone', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'estate-upgrade-'));
     const old = oldDatabase('026', (db) => {
       db.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES ('r1', 'Garden', 'workspace', '${dir}', 1);
@@ -384,19 +392,17 @@ describe('database', () => {
       askModel: fakeNameModel().ask,
     });
     try {
-      // Not the tool prompt: nothing is left to allow.
-      expect(app.needsYou.waiting()).toMatchObject([
-        { id: 'done', kind: 'done', summary: 'Swept the path.' },
-        { id: 'error', kind: 'error', message: 'It broke' },
-        { id: 'asks', kind: 'permission', late: true },
+      // Not the tool prompt: nothing is left to allow. Nor the finished work, or the error: those
+      // were the agents' own news, which the majordomo reads in their chats now.
+      expect(app.threads.openAsks().map((a) => [a.id, a.kind, a.late])).toEqual([
+        ['asks', 'permission', true],
       ]);
+      expect(app.repos.asks.get('error')?.resolvedAt).not.toBeNull();
       await app.refreshLogins();
-      await app.needsYou.reply('done', 'Now the steps');
-      await app.needsYou.answerQuestions('q', ['Front']);
+      await app.threads.answer('asks', ['Front']);
       const sent = (id: string) => app.repos.messages.list(id).map((m) => m.body);
-      expect(sent('pip')).toContainEqual({ type: 'user', text: 'Now the steps' });
-      expect(sent('fern')).toContainEqual({ type: 'user', text: 'Front' });
-      expect(app.needsYou.waiting().map((i) => i.id)).toEqual(['error']);
+      expect(sent('fern')).toContainEqual(expect.objectContaining({ type: 'user', text: 'Front' }));
+      expect(app.threads.openAsks().filter((a) => a.kind !== 'crew')).toEqual([]);
     } finally {
       await app.close();
       rmSync(dir, { recursive: true, force: true });
@@ -476,7 +482,9 @@ describe('database', () => {
 
     migrate(old);
     const upgraded = createRepos(old);
-    expect(upgraded.needsYou.open().map((i) => i.id)).toEqual(['d1']);
+    // Kept closed through threads (031); the finished work left the person nothing to answer.
+    expect(upgraded.asks.get('t1')?.resolvedAt).not.toBeNull();
+    expect(upgraded.asks.open()).toEqual([]);
     upgraded.db.close();
   });
 
@@ -1015,7 +1023,7 @@ describe('database', () => {
     expect(repos.threadLinks.inThread(thread.id)).toEqual([]);
   });
 
-  it('finds an agent’s latest reply about a room, and when each decision was last answered', () => {
+  it('finds an agent’s latest reply about a room', () => {
     const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
     const add = (body: Parameters<typeof repos.messages.add>[1]) => repos.messages.add(lead.id, body);
     const hall = add({ type: 'assistant', text: 'Hall news', roomId: 'r1' });
@@ -1024,89 +1032,6 @@ describe('database', () => {
     expect(repos.messages.latest(lead.id, 'reply', 'r1')?.id).toBe(hall.id);
     expect(repos.messages.latest(lead.id, 'reply')?.id).toBe(last.id);
     expect(repos.messages.latest(lead.id, 'reply', 'r3')).toBeUndefined();
-
-    const decision = () =>
-      repos.needsYou.add(lead.id, { kind: 'decision', room: null, question: 'Ship it?' }).id;
-    const [d1, d2, d3] = [decision(), decision(), decision()];
-    const answer = (decisionId: string, queuedAt?: number) => {
-      const m = add({ type: 'user', text: 'Yes', ...(queuedAt ? { queuedAt } : {}) });
-      repos.links.add(m.id, 'answers', { decisionId });
-      return m;
-    };
-    for (const decisionId of [d1, d2, d3]) repos.links.add(last.id, 'asks', { decisionId });
-    const late = Date.now() + 1000;
-    answer(d1);
-    answer(d1, late);
-    answer(d2, 5);
-    add({ type: 'user', text: 'Not an answer' });
-    expect(repos.links.answeredAt()).toEqual(
-      new Map([
-        [d1, late],
-        [d2, 5],
-      ]),
-    );
-    // Asked again since: what they said before answers the older question.
-    repos.links.add(hall.id, 'updates', { decisionId: d1 });
-    expect([...repos.links.answeredAt().keys()]).toEqual([d2]);
-    repos.needsYou.resolve([d2]);
-    expect(repos.links.answeredAt().size).toBe(0);
-  });
-
-  it('keeps a decision’s thread oldest first, with an answer to a question of the majordomo’s among the messages', () => {
-    const now = vi.spyOn(Date, 'now').mockReturnValue(1);
-    const at = (n: number) => now.mockReturnValue(n);
-    try {
-      const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
-      const decisionId = repos.needsYou.add(lead.id, {
-        kind: 'decision',
-        room: null,
-        question: 'Merge it?',
-      }).id;
-      const say = (role: 'user' | 'assistant', text: string) =>
-        repos.messages.add(lead.id, { type: role, text }).id;
-      const asked = say('assistant', 'Merge it?');
-      at(2);
-      const question = repos.needsYou.add(lead.id, { kind: 'question', question: 'Before lunch?' }).id;
-      at(3);
-      repos.needsYou.update(question, lead.id, {
-        kind: 'question',
-        question: 'Before lunch?',
-        answer: 'After',
-      });
-      repos.needsYou.resolve([question]);
-      at(4);
-      const again = say('assistant', 'Really merge it?');
-      at(5);
-      const reply = say('user', 'Yes');
-      say('user', 'Something else');
-      // Linked out of order, and one twice: the majordomo says what a message is about after it’s read.
-      repos.links.add(reply, 'about', { decisionId });
-      repos.links.add(asked, 'asks', { decisionId });
-      repos.links.add(again, 'updates', { decisionId });
-      repos.links.setAbout(question, [{ decisionId }]);
-      repos.links.add(reply, 'settles', { decisionId });
-      expect(repos.links.thread(decisionId)).toMatchObject([
-        { id: asked, body: { type: 'assistant', text: 'Merge it?' } },
-        { id: question, role: 'user', createdAt: 3, body: { type: 'user', text: 'After' } },
-        { id: again },
-        { id: reply, body: { type: 'user', text: 'Yes' } },
-      ]);
-      expect(repos.links.thread(decisionId)).toHaveLength(4);
-    } finally {
-      now.mockRestore();
-    }
-  });
-
-  it('counts a message said anew to be about a decision as linked later than everything before', () => {
-    const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
-    const ask = (question: string) =>
-      repos.needsYou.add(lead.id, { kind: 'decision', room: null, question }).id;
-    const [merge, gate] = [ask('Merge it?'), ask('Which colour?')];
-    const reply = repos.messages.add(lead.id, { type: 'user', text: 'Green' }).id;
-    repos.links.setAbout(reply, [{ decisionId: merge }]);
-    const before = repos.links.lastSeq();
-    repos.links.setAbout(reply, [{ decisionId: gate }]);
-    expect(repos.links.replies().get(gate)?.seq).toBeGreaterThan(before);
   });
 
   it('runs a one-off data change once, recording it, and not at all if it throws', () => {

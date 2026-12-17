@@ -119,6 +119,8 @@ export type Ask = AskRow & {
   messageId?: string;
   /** An agent's prompt that's gone (its turn ended, the app restarted): the answer goes to it as a message. */
   late?: true;
+  /** The person's answer to it is on its way (queued for the majordomo, say): it closes once that's sent. */
+  inHand?: true;
   /** The person's latest answer that never went (the app closed while it was queued). */
   unsent?: { text: string; reason: string; createdAt: number };
 };

@@ -299,12 +299,15 @@ describe('issues in flight per room', () => {
       .list(app.agents.lead()!.id)
       .find((m) => m.body.type === 'user' && m.body.text.startsWith('A slot is free'))!;
     expect(asked.body).toMatchObject({ from: APP_SENDER, fromRoomIds: [garden] });
-    const waiting = () => app.needsYou.decisions().map((d) => [d.room?.name, d.queuedId]);
+    const queuedAsks = () =>
+      app.threads
+        .openAsks({ waitsOn: 'papa' })
+        .flatMap((a) => (a.kind === 'question' && a.settle?.queuedId ? [a] : []));
+    const waiting = () => queuedAsks().map((a) => [a.settle?.room.name, a.settle?.queuedId]);
     await until(() => waiting().length === 1);
-    expect(app.needsYou.list().find((i) => i.kind === 'decision')).toMatchObject({
-      room: { id: garden, name: 'Garden' },
+    expect(queuedAsks()[0]).toMatchObject({
       question: 'Start ME-2 "Issue 2" in Garden?',
-      issue: { id: 'ME-2' },
+      settle: { room: { id: garden, name: 'Garden' }, issue: { id: 'ME-2' } },
       // The majordomo's reply said nothing tagged with Garden: the app's own ask raised it.
       messageId: asked.id,
     });

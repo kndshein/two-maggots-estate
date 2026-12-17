@@ -1668,10 +1668,7 @@ export class LeadService {
    */
   threadPeers(): ThreadPeers {
     const { agents, repos, rooms } = this.deps;
-    const live = (ask: AskRow) =>
-      ask.kind === 'permission'
-        ? agents.openPermissions(ask.agentId).find((p) => p.requestId === ask.requestId)
-        : undefined;
+    const live = (ask: AskRow) => this.livePrompt(ask);
     return {
       leadId: () => agents.lead()?.id ?? null,
       issue: (issueId) => this.knownIssue(issueId),
@@ -1756,8 +1753,17 @@ export class LeadService {
    * majordomo asked by the rules of its AskSettle (settledBy), where
    * the person's reply is anything they wrote in its thread since it was asked.
    */
+  /** The agent's prompt an ask is, while it's still open. */
+  private livePrompt(ask: AskRow) {
+    return ask.kind === 'permission'
+      ? this.deps.agents.openPermissions(ask.agentId).find((p) => p.requestId === ask.requestId)
+      : undefined;
+  }
+
   private askSettled(ask: AskRow): boolean {
     const { repos } = this.deps;
+    // A tool prompt gone (a restart, its turn cut off) has nothing left to allow; its questions are still answered, late.
+    if (ask.kind === 'permission' && !ask.questions && !this.livePrompt(ask)) return true;
     const lead = this.deps.agents.lead();
     if (ask.agentId !== APP_SENDER && ask.agentId !== lead?.id) {
       const agent = repos.agents.get(ask.agentId);

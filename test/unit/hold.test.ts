@@ -395,7 +395,7 @@ describe('a data folder', () => {
         'devServers.open': { agentId: id, name: 'dev' },
         'devServers.setup': { roomId: room },
         'threads.list': {},
-        'threads.history': { id: 'thread' },
+        'threads.history': { id: app.repos.threads.list()[0]!.id },
         'threads.reply': { id: 'thread', text: 'Yes' },
         'threads.move': { messageId: 'm', from: 'thread', to: 'other' },
         'threads.waiting': {},

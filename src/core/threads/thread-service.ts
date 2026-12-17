@@ -103,6 +103,7 @@ export class ThreadService implements IThreadService {
     const last = asked.at(-1);
     if (last) ask.messageId = last.messageId;
     if (row.kind === 'permission' && !peers.isLive(row)) ask.late = true;
+    if (this.answering.has(row.id)) ask.inHand = true;
     const unsent = peers.unsent(row);
     if (unsent) ask.unsent = unsent;
     return ask;

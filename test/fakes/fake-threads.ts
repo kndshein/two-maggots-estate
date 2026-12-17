@@ -281,6 +281,7 @@ export class FakeThreadService implements IThreadService {
     const last = asked.at(-1);
     if (last) ask.messageId = last.messageId;
     if (row.kind === 'permission' && !this.peers.isLive(row)) ask.late = true;
+    if (this.answering.has(row.id)) ask.inHand = true;
     const unsent = this.peers.unsent(row);
     if (unsent) ask.unsent = unsent;
     return ask;

@@ -226,8 +226,10 @@ export class NeedsYouService {
     }
     if (e.type === 'permission-resolved') {
       // Answered where it showed: in the chat, Needs-you or the thread, it closes in all of them.
-      // Cut off (its turn ended) isn't answered: its ask stays, late, to answer with a message.
+      // Cut off (its turn ended) isn't answered: its questions stay, late, to answer with a message,
+      // and a tool prompt has nothing left to allow (settled by itself).
       if (e.outcome !== 'cancelled') this.deps.threads.closePrompt(e.requestId);
+      else this.deps.threads.settleMoot();
       return;
     }
     // New work for an agent (a task handed out, or the person writing to it): archiving it
@@ -267,8 +269,10 @@ export class NeedsYouService {
     for (const p of agents.openPermissions(agentId))
       if (p.questions?.length)
         agents.respondPermission(p.requestId, { behavior: 'deny', message: ANSWERED_IN_CHAT });
+    // Not one whose answer this may be, on its way: that closes it.
     for (const ask of threads.openAsks({ agentId }))
-      if (ask.kind === 'question' || (ask.kind === 'permission' && ask.late)) threads.dismiss(ask.id);
+      if (!ask.inHand && (ask.kind === 'question' || (ask.kind === 'permission' && ask.late)))
+        threads.dismiss(ask.id);
   }
 
   /**

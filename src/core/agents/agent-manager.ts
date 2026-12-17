@@ -204,12 +204,6 @@ Threads: everything the person and the agents say is in a thread: an issue's (it
 - Answers: an ask the person answers in Needs-you or in its thread goes to whoever asked it, and closes. An answer to one of yours comes to you as their message, placed already: it answers that ask only. An agent's question they answered in what they told you: pass it on with answer_agent, quoting their words; tool prompts are answer_permission's. Your own question their words settle: settle it with place_message (settles). Handing out more work on an issue settles none of its asks: only the person's words do, or the issue being done, released or dropped from the queue. A plan's ask closes once you hand out the work they chose on its issue; the app's queued-work asks close once the work starts or is dropped, or the room fills. So don't end your reply to an answer with its ask simply left: settle it, hand out what it needs, or reply to them with tell_papa giving its id as updates (an answer to their question, what's still missing).
 - Handing out: plan and delegate take the thread with no issue (an issue is its own thread): the plan with no issue yet, or a question's thread, so the plans and the answer show there. Before you instruct an agent from the person's message, place it in the agent's thread with place_message: the app refuses instructions from words placed only in another thread.`;
 
-/** An answer to a decision (a Needs-you item's id) that isn't in the transcript yet, and when the person wrote it. */
-export interface AnswerOnTheWay {
-  decisionId: string;
-  at: number;
-}
-
 export interface SendOptions {
   /** Who sent it when it isn't the person (the majordomo, a worker reporting, the app). */
   from?: string;
@@ -348,8 +342,6 @@ export class AgentManager {
   }> = [];
   /** The person's message that has left `held` and isn't in the transcript yet. */
   private releasing: { opts: SendOptions; queuedAt: number } | null = null;
-  /** The person's answers to decisions being delivered, until they're in the transcript (see answersOnTheWay). */
-  private delivering = new Set<AnswerOnTheWay>();
   /** Agents whose session is open in the terminal: chat can't drive it meanwhile. */
   private inTerminal = new Set<string>();
   /** Branches being switched to, to the agent switching: held from the check until the switch is saved. */
@@ -1286,21 +1278,6 @@ export class AgentManager {
     );
   }
 
-  /**
-   * The person's answers to decisions that aren't in the transcript yet, however
-   * far they've got: queued, leaving the queue, or waiting on the session. One
-   * may be listed twice as it moves from one to the next, and never drops out
-   * before it's saved or has failed.
-   */
-  answersOnTheWay(): AnswerOnTheWay[] {
-    return [
-      ...[...this.held, ...(this.releasing ? [this.releasing] : [])].flatMap(({ opts, queuedAt }) =>
-        !opts.from && opts.answering ? [{ decisionId: opts.answering, at: queuedAt }] : [],
-      ),
-      ...this.delivering,
-    ];
-  }
-
   /** Takes one of the person's queued messages back (to edit it, say). Returns its text. */
   unqueue(agentId: string, id: string): string {
     if (this.deps.repos.agents.get(agentId)?.role !== 'lead')
@@ -1328,24 +1305,6 @@ export class AgentManager {
    * Each still goes in the transcript as its own message.
    */
   private async deliver(agent: Agent, messages: Array<{ text: string; opts: SendOptions }>): Promise<void> {
-    const answers = messages.flatMap(({ opts }) =>
-      !opts.from && opts.answering ? [{ decisionId: opts.answering, at: opts.queuedAt ?? Date.now() }] : [],
-    );
-    const landed = () => answers.forEach((a) => this.delivering.delete(a));
-    for (const a of answers) this.delivering.add(a);
-    try {
-      await this.deliverNow(agent, messages, landed);
-    } finally {
-      landed();
-    }
-  }
-
-  /** deliver, calling `saving` just before the messages go in the transcript. */
-  private async deliverNow(
-    agent: Agent,
-    messages: Array<{ text: string; opts: SendOptions }>,
-    saving: () => void,
-  ): Promise<void> {
     const agentId = agent.id;
     const resetting = this.resets.get(agentId);
     if (resetting) {
@@ -1374,7 +1333,6 @@ export class AgentManager {
       ...(opts.quiet ? { quiet: true as const } : {}),
     });
     const save = () => {
-      saving();
       return messages.map((m) => {
         if (this.releasing?.opts === m.opts) this.releasing = null;
         return this.addMessage(agentId, userMsg(m), m.opts.from ? undefined : m.opts.answering);
