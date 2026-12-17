@@ -1,4 +1,4 @@
--- ME-224: each time the app was closed, as it started again
+-- Each time the app was closed, as it started again
 -- (IssueTimeRepo.started): none of it counts for the person, nor in a time away
 -- they're asked about. Its own migration, and IF NOT EXISTS, because a
 -- database may have applied an earlier form of 038 that already made it, and
