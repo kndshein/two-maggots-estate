@@ -101,4 +101,24 @@ describe('FakeThreadService', () => {
     expect(svc.threads.get(plan.id)).toBeUndefined();
     expect(svc.history(issued.id).asks.map((a) => a.id)).toEqual([q.id]);
   });
+
+  it("tells where each of the majordomo's messages sits, through closed asks too, and which changed", async () => {
+    const { peers } = fakeThreadPeers();
+    const svc = FakeThreadService.create(peers);
+    const changed: string[][] = [];
+    svc.onChange((ids) => changed.push(ids));
+    const shed = svc.resolve({ new: 'Shed' });
+    const gate = svc.resolve({ new: 'Gate' });
+    const q = svc.raise('Madea', gate.id, { kind: 'question', question: 'Latch or bolt?' });
+    svc.place('both', [{ threadId: shed.id }]);
+    svc.asked('both', [q.id]);
+    svc.fold(['report'], 'both');
+    svc.settle('said', [q.id]);
+    expect(changed.slice(3)).toEqual([['both'], ['both'], ['report'], ['said']]);
+    expect(svc.messageThreads(['both', 'report', 'said', 'none'])).toEqual([
+      { messageId: 'both', threadIds: [shed.id, gate.id], role: 'asks', askIds: [q.id], under: null },
+      { messageId: 'report', threadIds: [], role: 'details', askIds: [], under: 'both' },
+      { messageId: 'said', threadIds: [gate.id], role: 'settles', askIds: [q.id], under: null },
+    ]);
+  });
 });
