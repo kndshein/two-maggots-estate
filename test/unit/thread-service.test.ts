@@ -342,6 +342,19 @@ describe.each([
     expect(svc.history(t.id).asks.find((a) => a.id === d.id)?.resolvedAt).not.toBeNull();
   });
 
+  it('keeps a crew offer that settles, by itself or by the person’s words, so it isn’t offered again', () => {
+    const gone = new Set<string>();
+    const { svc } = make(fakeThreadPeers({ settled: (a) => gone.has(a.id) }).peers);
+    const a = svc.raise(APP_SENDER, svc.crew('yard').id, { kind: 'crew', agentIds: ['Madea'] });
+    const b = svc.raise(APP_SENDER, svc.crew('shed').id, { kind: 'crew', agentIds: ['Otto'] });
+    gone.add(a.id);
+    svc.settleMoot();
+    svc.settle('m1', [b.id]);
+    const kept = (id: string, room: string) => svc.history(svc.crew(room).id).asks.find((x) => x.id === id);
+    expect(kept(a.id, 'yard')).toMatchObject({ kept: true, resolvedAt: expect.any(Number) });
+    expect(kept(b.id, 'shed')).toMatchObject({ kept: true, resolvedAt: expect.any(Number) });
+  });
+
   it("shows the majordomo's error first, until it's dismissed", () => {
     let dismissed: string | null = null;
     const { peers } = fakeThreadPeers({

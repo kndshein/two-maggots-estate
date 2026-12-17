@@ -277,8 +277,19 @@ export class ThreadService implements IThreadService {
   settle(messageId: string, askIds: readonly string[]) {
     for (const id of askIds) if (!this.deps.asks.get(id)) throw new Error(`No ask ${id}.`);
     for (const askId of askIds) this.deps.links.add(link({ messageId, role: 'settles', askId }));
-    this.deps.asks.resolve(askIds);
+    this.settled(askIds.map((id) => this.deps.asks.get(id)!));
     if (askIds.length) this.changed([messageId]);
+  }
+
+  /**
+   * Closes asks that settled. A crew offer closed this way is kept, as if the
+   * person had kept it: else the next review would offer the same agents again.
+   */
+  private settled(rows: readonly AskRow[]): number {
+    for (const row of rows)
+      if (row.kind === 'crew' && row.resolvedAt === null && !row.kept)
+        this.deps.asks.update(row.id, { kind: 'crew', agentIds: row.agentIds, kept: true });
+    return this.deps.asks.resolve(rows.map((r) => r.id));
   }
 
   fold(reportIds: readonly string[], under: string) {
@@ -289,7 +300,7 @@ export class ThreadService implements IThreadService {
   settleMoot() {
     const { asks, peers } = this.deps;
     const moot = asks.open().filter((a) => !this.answering.has(a.id) && peers.settled(a));
-    if (moot.length && asks.resolve(moot.map((a) => a.id)) > 0) this.changed();
+    if (moot.length && this.settled(moot) > 0) this.changed();
   }
 
   /** An open ask no answer is on its way to; throws otherwise. */

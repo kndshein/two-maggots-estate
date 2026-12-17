@@ -430,8 +430,16 @@ export class FakeThreadService implements IThreadService {
   settle(messageId: string, askIds: readonly string[]) {
     for (const askId of askIds)
       this.links.add({ messageId, role: 'settles', threadId: null, askId, under: null, part: null });
-    this.asks.resolve(askIds);
+    this.settled(askIds.flatMap((id) => this.asks.get(id) ?? []));
     this.changed([messageId]);
+  }
+
+  /** As the real service: a crew offer that settles is kept. */
+  private settled(rows: readonly AskRow[]) {
+    for (const row of rows)
+      if (row.kind === 'crew' && row.resolvedAt === null && !row.kept)
+        this.asks.update(row.id, { kind: 'crew', agentIds: row.agentIds, kept: true });
+    this.asks.resolve(rows.map((r) => r.id));
   }
 
   fold(reportIds: readonly string[], under: string) {
@@ -442,7 +450,7 @@ export class FakeThreadService implements IThreadService {
 
   settleMoot() {
     const moot = this.asks.open().filter((a) => !this.answering.has(a.id) && this.peers.settled(a));
-    if (moot.length) this.asks.resolve(moot.map((a) => a.id));
+    if (moot.length) this.settled(moot);
     if (moot.length) this.changed();
   }
 

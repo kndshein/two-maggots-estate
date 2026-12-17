@@ -153,11 +153,11 @@ export interface IThreadService {
   asked(messageId: string, askIds: readonly string[], again?: boolean): void;
   /** Places a message in threads (`in`), the person's words about each as `part`. */
   place(messageId: string, placements: ReadonlyArray<{ threadId: string; part?: [number, number] }>): void;
-  /** The person's words (`messageId`) close these, as the majordomo said. */
+  /** The person's words (`messageId`) close these, as the majordomo said. A crew offer closed so is kept. */
   settle(messageId: string, askIds: readonly string[]): void;
   /** Agents' reports, folded under the majordomo's message about them. */
   fold(reportIds: readonly string[], under: string): void;
-  /** Closes what settled by itself (ThreadPeers.settled). */
+  /** Closes what settled by itself (ThreadPeers.settled). A crew offer closed so is kept: else it's offered again. */
   settleMoot(): void;
 
   /**
