@@ -27,11 +27,13 @@ export interface IThreadRepo {
   forIssue(issue: IssueRef): ThreadRow;
   /** A thread about no issue. */
   create(input: { title: string; roomId: string | null }): ThreadRow;
+  /** The room's crew thread, made if it has none: found by the room, so there's only ever one. */
+  forCrew(roomId: string): ThreadRow;
   /**
    * A thread about no issue gets one (a plan with no issue got its issue): its
    * own title and room go. If the issue has a thread already, this one merges
    * into it (its asks and links move there, and it's removed), so an issue
-   * never has two. The thread kept.
+   * never has two. The thread kept. Throws for a crew thread.
    */
   setIssue(threadId: string, issue: IssueRef): ThreadRow;
   /** Every thread, oldest first. */
@@ -78,6 +80,8 @@ export interface ThreadPeers {
   /** The majordomo's agent id, if there is one. */
   leadId(): string | null;
   issue(issueId: string): IssueRef | undefined;
+  /** A room's name as it is now, for its crew thread's title. */
+  roomName(roomId: string): string | undefined;
   /** Where an issue is in flight or queued (null: neither). */
   roomOfIssue(issueId: string): string | null;
   /** An agent's prompt is still open (else its ask is late). */
@@ -129,8 +133,15 @@ export interface IThreadService {
   messageThreads(messageIds: readonly string[]): MessageThreads[];
   /** The thread a target names, made if it's an issue's with none yet, or new. Throws for an unknown id. */
   resolve(target: ThreadTarget): Thread;
+  /** The room's crew thread, made if it has none: crew offers are raised in it, and only there. */
+  crew(roomId: string): Thread;
 
-  /** Opens an ask in a thread: the majordomo's, the app's, an agent's. An equal open one there is kept, not doubled. */
+  /**
+   * Opens an ask in a thread: the majordomo's, the app's, an agent's. An equal
+   * open one there is kept, not doubled (a crew offer: whoever raised it).
+   * Throws for an unknown thread, or a
+   * crew offer outside its room's crew thread.
+   */
   raise(agentId: string, threadId: string, payload: AskPayload): Ask;
   /** The majordomo's message asks these of the person (`asks`), or again (`updates`). */
   asked(messageId: string, askIds: readonly string[], again?: boolean): void;
@@ -160,6 +171,21 @@ export interface IThreadService {
   closePrompt(requestId: string): void;
   /** Closes one unanswered (a crew offer kept). Throws for a live prompt, or an unknown or closed ask. */
   dismiss(askId: string): void;
+  /**
+   * The app closes an ask that no longer applies (a crew offer whose agents all
+   * went): no answer is kept, nor a crew offer's `kept`, as the person never
+   * chose. Throws for an unknown ask, or one whose answer is on its way; leaves
+   * a closed one as it is (it may have been answered meanwhile).
+   */
+  withdraw(askId: string): void;
+  /**
+   * Narrows an open ask in place (a crew offer some of whose agents went): the
+   * same ask, so it stays one card and isn't notified again (an unchanged
+   * payload changes nothing). Throws for an unknown or closed ask, one whose
+   * answer is on its way, a payload of another kind, or one carrying an answer
+   * or `kept` (those are set as it closes).
+   */
+  update(askId: string, payload: AskPayload): Ask;
   /** The person writes in a thread. */
   reply(threadId: string, text: string): Promise<void>;
   /** Moves a message the majordomo placed in the wrong thread. */
