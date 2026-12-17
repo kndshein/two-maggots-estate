@@ -405,6 +405,7 @@ describe('a data folder', () => {
         'threads.reply': { id: 'thread', text: 'Yes' },
         'threads.move': { messageId: 'm', from: 'thread', to: 'other' },
         'threads.waiting': {},
+        'threads.links': { ids: ['m'] },
         'asks.answer': { id: 'ask', answer: 'Yes' },
         'asks.dismiss': { id: 'ask' },
         'majordomo.dismissError': { messageId: 'm' },

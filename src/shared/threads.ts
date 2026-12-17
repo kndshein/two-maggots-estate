@@ -152,6 +152,23 @@ export interface ThreadSummary {
   lastAt: number;
 }
 
+/**
+ * Where a message sits, for a chat that groups by thread (the majordomo's):
+ * the threads it's in, directly or through the asks it asks, updates, answers
+ * or settles (closed ones too), and the message it's folded under as details.
+ * As a ThreadEntry, without the message and across threads.
+ */
+export interface MessageThreads {
+  messageId: string;
+  threadIds: string[];
+  /** Its strongest link, as ThreadEntry's role; `details` only when that's all it is. */
+  role: ThreadLinkRole;
+  /** The asks it asked, updated, answered or settled. */
+  askIds: string[];
+  /** For `details`: the message it's folded under. */
+  under: string | null;
+}
+
 /** One message in a thread's history. */
 export interface ThreadEntry {
   message: ChatMessage;

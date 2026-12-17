@@ -16,6 +16,7 @@ import type {
   Ask,
   AskPayload,
   AskRow,
+  MessageThreads,
   NeedsYouRow,
   NewThreadLink,
   Thread,
@@ -211,7 +212,7 @@ const RANK: Record<ThreadEntry['role'], number> = { in: 0, updates: 1, asks: 2, 
  */
 export class FakeThreadService implements IThreadService {
   readonly messages = new Map<string, ChatMessage>();
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Set<(messageIds: string[]) => void>();
 
   constructor(
     readonly threads: IThreadRepo,
@@ -356,7 +357,7 @@ export class FakeThreadService implements IThreadService {
         under: null,
         part: null,
       });
-    this.changed();
+    this.changed([messageId]);
   }
 
   place(messageId: string, placements: ReadonlyArray<{ threadId: string; part?: [number, number] }>) {
@@ -369,20 +370,20 @@ export class FakeThreadService implements IThreadService {
         under: null,
         part: p.part ?? null,
       });
-    this.changed();
+    this.changed([messageId]);
   }
 
   settle(messageId: string, askIds: readonly string[]) {
     for (const askId of askIds)
       this.links.add({ messageId, role: 'settles', threadId: null, askId, under: null, part: null });
     this.asks.resolve(askIds);
-    this.changed();
+    this.changed([messageId]);
   }
 
   fold(reportIds: readonly string[], under: string) {
     for (const messageId of reportIds)
       this.links.add({ messageId, role: 'details', threadId: null, askId: null, under, part: null });
-    this.changed();
+    this.changed([...reportIds]);
   }
 
   settleMoot() {
@@ -398,28 +399,30 @@ export class FakeThreadService implements IThreadService {
     return row;
   }
 
-  private close(row: AskRow, answer: string | string[]) {
+  private close(row: AskRow, answer: string | string[], linked: string[]) {
     if (row.kind !== 'crew') this.asks.setAnswer(row.id, Array.isArray(answer) ? answer.join('\n') : answer);
     this.asks.resolve([row.id]);
-    this.changed();
+    this.changed(linked);
   }
 
   async answer(askId: string, answer: string | string[]) {
     const row = this.openAsk(askId);
+    const linked: string[] = [];
     if (row.agentId === this.peers.leadId()) {
       const text = Array.isArray(answer) ? answer.join('\n') : answer;
       const m = await this.peers.toMajordomo(text, { threadId: row.threadId, answering: askId });
       this.messages.set(m.id, m);
       this.links.add({ messageId: m.id, role: 'answers', threadId: null, askId, under: null, part: null });
+      linked.push(m.id);
     } else await this.peers.toAgent(row, answer);
-    this.close(row, answer);
+    this.close(row, answer, linked);
   }
 
   async relay(askId: string, answer: string | string[], quoting: string) {
     const row = this.openAsk(askId);
     await this.peers.toAgent(row, answer);
     this.links.add({ messageId: quoting, role: 'settles', threadId: null, askId, under: null, part: null });
-    this.close(row, answer);
+    this.close(row, answer, [quoting]);
   }
 
   closePrompt(requestId: string) {
@@ -441,13 +444,13 @@ export class FakeThreadService implements IThreadService {
     const m = await this.peers.toMajordomo(text, { threadId });
     this.messages.set(m.id, m);
     this.links.add({ messageId: m.id, role: 'in', threadId, askId: null, under: null, part: null });
-    this.changed();
+    this.changed([m.id]);
   }
 
   move(messageId: string, from: string, to: string) {
     this.links.removeIn(messageId, from);
     this.links.add({ messageId, role: 'in', threadId: to, askId: null, under: null, part: null });
-    this.changed();
+    this.changed([messageId]);
   }
 
   dismissError(messageId: string) {
@@ -455,13 +458,33 @@ export class FakeThreadService implements IThreadService {
     this.changed();
   }
 
-  onChange(listener: () => void) {
+  messageThreads(messageIds: readonly string[]): MessageThreads[] {
+    return messageIds.flatMap((messageId) => {
+      const links = this.links.of(messageId);
+      if (!links.length) return [];
+      const threadIds = new Set<string>();
+      let role: MessageThreads['role'] = 'details';
+      let under: string | null = null;
+      const askIds: string[] = [];
+      for (const l of links) {
+        const threadId = l.threadId ?? (l.askId ? this.asks.get(l.askId)?.threadId : undefined);
+        if (threadId) threadIds.add(threadId);
+        if (l.askId) askIds.push(l.askId);
+        if (l.role === 'details') under = l.under;
+        else if (role === 'details' || RANK[l.role] > RANK[role]) role = l.role;
+      }
+      return [{ messageId, threadIds: [...threadIds], role, askIds, under }];
+    });
+  }
+
+  onChange(listener: (messageIds: string[]) => void) {
     this.listeners.add(listener);
     return () => void this.listeners.delete(listener);
   }
 
-  private changed() {
-    for (const l of this.listeners) l();
+  /** `messageIds`: those whose links changed. */
+  private changed(messageIds: string[] = []) {
+    for (const l of this.listeners) l(messageIds);
   }
 }
 
