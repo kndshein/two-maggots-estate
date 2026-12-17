@@ -1432,6 +1432,34 @@ describe('time kept per issue', () => {
       expect([person(), held(), time.list()]).toEqual([6, 1, []]);
     });
 
+    it('what the majordomo closing it counted is seen: a time away after starts from there, not counting it again', async () => {
+      task(pip, ISSUE);
+      time.about(ISSUE);
+      use(1, pip);
+      tick(5 * MIN);
+      const doneAt = now;
+      await time.done(ISSUE.id, 'majordomo');
+      task(pip, OTHER);
+      status(pip, 'thinking'); // Something to ask about when they're back.
+      tick(40 * MIN);
+      time.personActive();
+      expect(repos.issueTime.openAways().map((a) => a.startAt)).toEqual([doneAt]);
+    });
+
+    it('what the majordomo closing it counted is seen: after a crash, it isn\'t counted again', async () => {
+      task(pip, ISSUE);
+      time.about(ISSUE);
+      use(1, pip);
+      tick(5 * MIN);
+      await time.done(ISSUE.id, 'majordomo');
+      const before = time;
+      time = startTime({ repos, agents, hub, now: clock });
+      use(1);
+      // The 6 on the issue, and the minute since: none of the issue's 5 again.
+      expect(person() + held()).toBe(7);
+      before.close(); // Only to stop its timer: the crash was before.
+    });
+
     it("the majordomo closing it isn't their input: over HANDS_ON_JOIN_MS since theirs, nothing is counted on it", async () => {
       task(pip, ISSUE);
       time.about(ISSUE);

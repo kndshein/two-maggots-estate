@@ -162,13 +162,19 @@ export class PersonTime {
    * Counts their time since their last input up to `at` now, as that input's
    * next would, while what they have in front of them still takes it (an
    * issue about to be done). Not input: only within HANDS_ON_JOIN_MS of their
-   * last, and the next input is judged from that last one still.
+   * last, and the next input is judged hands-on or desk from that last one
+   * still. But it's seen: a time away, or counting after a crash, starts from
+   * it, so neither has the time counted here again.
    */
   catchUp(at: number): void {
     if (this.last === null || at - this.last > HANDS_ON_JOIN_MS) return;
     const from = Math.max(this.last, this.counted ?? this.last);
     if (at <= from) return;
-    rebilled(this.deps.repos.db, from, () => this.deps.repos.personTime.change(() => this.count(from, at)));
+    const { db, issueTime, personTime } = this.deps.repos;
+    db.transaction(() => {
+      issueTime.seen(at);
+      rebilled(db, from, () => personTime.change(() => this.count(from, at)));
+    })();
     this.counted = at;
   }
 
