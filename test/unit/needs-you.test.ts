@@ -15,6 +15,7 @@ import type { AppEvent } from '../../src/shared/ipc';
 import { waitsIn, type Agent } from '../../src/shared/models';
 import { FAKE_PROMPTS, FakeEngine, type FakeSession } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
+import { FakeThreadService, fakeThreadPeers } from '../fakes/fake-threads';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
   const end = Date.now() + ms;
@@ -1012,5 +1013,145 @@ describe('NeedsYouService', () => {
       { kind: 'done', summary: 'Did it.' },
     ]);
     after.close();
+  });
+});
+
+describe('NeedsYouService with threads', () => {
+  let dir: string;
+  let repos: Repos;
+  let hub: EventHub;
+  let agents: AgentManager;
+  let settings: SettingsService;
+  let threads: FakeThreadService;
+  let needsYou: NeedsYouService;
+  let notices: Notice[];
+  let events: AppEvent[];
+  let error: { messageId: string; message: string; at: number } | null;
+  let now: Date;
+
+  const make = () =>
+    startNeedsYou({
+      repos,
+      hub,
+      agents,
+      notify: (n) => notices.push(n),
+      dnd: () => settings.get('notify.dnd'),
+      now: () => now,
+      threads,
+    });
+
+  beforeEach(() => {
+    dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'estate-nyt-')));
+    mkdirSync(join(dir, 'garden'));
+    repos = createRepos(openDatabase(':memory:'));
+    hub = new EventHub();
+    settings = new SettingsService({ store: repos.settings, hub });
+    events = [];
+    hub.subscribe((e) => events.push(e));
+    const rooms = new RoomRegistry(repos.rooms);
+    rooms.createWorkspaceRoom({ path: join(dir, 'garden'), name: 'Garden' });
+    agents = new AgentManager({
+      repos,
+      rooms,
+      hub,
+      engines: { claude: new FakeEngine() },
+      loginStatus: () => ({ ok: true, detail: 'ok' }),
+      leadDir: join(dir, 'majordomo'),
+    });
+    error = null;
+    threads = FakeThreadService.create(fakeThreadPeers({ lastError: () => error }).peers);
+    notices = [];
+    now = at(12);
+    needsYou = make();
+  });
+
+  afterEach(async () => {
+    needsYou.close();
+    await agents.shutdown();
+    repos.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("notifies of an agent's ask once the majordomo puts it to the person, and only once", () => {
+    const t = threads.resolve({ new: 'Gate colour' });
+    const q = threads.raise('Madea', t.id, { kind: 'question', question: 'Green or grey?' });
+    expect(notices).toEqual([]);
+    threads.asked('m1', [q.id]);
+    expect(notices).toEqual([{ title: 'Gate colour waits on you', body: 'Green or grey?', threadId: t.id }]);
+    threads.asked('m2', [q.id], true);
+    threads.raise('Madea', t.id, { kind: 'question', question: 'Green or grey?' });
+    expect(notices).toHaveLength(1);
+  });
+
+  it('publishes the threads and what waits as they change, and counts that for the badge', () => {
+    const t = threads.resolve({ new: 'Porch' });
+    threads.raise('lead', t.id, { kind: 'question', question: 'Which wood?' });
+    threads.raise('lead', t.id, { kind: 'question', question: 'Which stain?' });
+    const last = events.filter((e) => e.type === 'threads-changed').at(-1);
+    expect(last).toMatchObject({ type: 'threads-changed', threads: [{ thread: { id: t.id } }] });
+    expect(last?.type === 'threads-changed' && last.waiting).toHaveLength(1);
+    expect(needsYou.count()).toBe(1);
+    error = { messageId: 'e1', message: 'Overloaded', at: 1 };
+    expect(needsYou.count()).toBe(2);
+  });
+
+  it("notifies of the majordomo's new error once", () => {
+    const lead = agents.ensureLead();
+    threads.peers.leadId = () => lead.id;
+    error = { messageId: 'e1', message: 'Overloaded', at: 1 };
+    threads.resolve({ new: 'Anything' });
+    expect(notices).toEqual([{ title: `${lead.name} hit an error`, body: 'Overloaded', agentId: lead.id }]);
+    threads.resolve({ new: 'More' });
+    expect(notices).toHaveLength(1);
+  });
+
+  it("doesn't notify of a thread the person is reading, nor of what waited before it started", () => {
+    const t = threads.resolve({ new: 'Shed' });
+    needsYou.setViewing(null, true, t.id);
+    threads.raise('lead', t.id, { kind: 'question', question: 'Paint it?' });
+    expect(notices).toEqual([]);
+
+    needsYou.close();
+    threads.raise('lead', t.id, { kind: 'question', question: 'Which colour?' });
+    needsYou = make();
+    threads.resolve({ new: 'Other' });
+    expect(notices).toEqual([]);
+  });
+
+  it('holds thread notices in do-not-disturb hours, then sums them up', () => {
+    settings.set('notify.dnd', { enabled: true, start: '11:00', end: '13:00' });
+    const t = threads.resolve({ new: 'Roof' });
+    threads.raise('lead', t.id, { kind: 'question', question: 'Tiles?' });
+    expect(notices).toEqual([]);
+    now = at(13, 30);
+    // Saving it again tells the services, as the hours ending is heard.
+    settings.set('notify.dnd', { enabled: true, start: '11:00', end: '13:00' });
+    expect(notices).toEqual([{ title: 'Two Maggots Estate', body: '1 thing needs you.' }]);
+  });
+
+  it('settles moot asks as decisions settle, and closes a prompt answered where it showed', async () => {
+    const t = threads.resolve({ new: 'Kiln' });
+    const moved = new Set<string>();
+    threads.peers.settled = (a) => a.kind === 'question' && moved.has(a.question);
+    await needsYou.watchLead({
+      rooms: () => repos.rooms.list(),
+      spare: () => [],
+      hears: () => false,
+      settled: () => false,
+      working: () => false,
+      decisionsOn: () => [],
+      answered: () => undefined,
+    });
+    threads.raise('lead', t.id, { kind: 'question', question: 'Merge it?' });
+    moved.add('Merge it?');
+    needsYou.settleDecisions();
+    expect(threads.openAsks()).toEqual([]);
+
+    const prompt = { kind: 'permission' as const, tool: 'Bash', input: {} };
+    threads.raise('Madea', t.id, { ...prompt, requestId: 'r1' });
+    threads.raise('Madea', t.id, { ...prompt, requestId: 'r2' });
+    hub.publish({ type: 'permission-resolved', agentId: 'Madea', requestId: 'r1', outcome: 'allow' });
+    hub.publish({ type: 'permission-resolved', agentId: 'Madea', requestId: 'r2', outcome: 'cancelled' });
+    expect(threads.openAsks().map((a) => a.kind === 'permission' && a.requestId)).toEqual(['r2']);
   });
 });

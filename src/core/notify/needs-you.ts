@@ -26,6 +26,11 @@
 //
 // It also offers, one card per room, to archive the agents a room has beyond
 // its crew (LeadService.spareIn), without a notification: see reviewCrew.
+//
+// Threads (ME-224): given the threads service, what waits on the person is
+// worked out there instead (one row per thread). This service then notifies of
+// each ask that newly waits on them, publishes the threads as they change, and
+// counts what waits for the badge. The card kinds above go once that's wired in.
 
 import { randomUUID } from 'node:crypto';
 import { APP_SENDER, type AgentManager } from '../agents/agent-manager';
@@ -54,6 +59,8 @@ import {
 import { inDoNotDisturb } from '../../shared/settings';
 import { turnFailed } from '../../shared/agent-events';
 import { plainText } from './plain-text';
+import type { IThreadService } from '../threads/types';
+import type { NeedsYouRow } from '../../shared/threads';
 
 /** What the majordomo's question gets when its turn ends unanswered. */
 const noAnswer = (id: string) =>
@@ -62,11 +69,12 @@ const noAnswer = (id: string) =>
 /** What an agent whose questions are answered by a message reads instead of an answer to them. */
 const ANSWERED_IN_CHAT = 'The person answered in the chat instead: their message follows.';
 
-/** A notification to show. Clicking it should open `agentId`, if set. */
+/** A notification to show. Clicking it should open `threadId`, if set, else `agentId`, if set. */
 export interface Notice {
   title: string;
   body: string;
   agentId?: string;
+  threadId?: string;
 }
 
 /** Text on one line, cut to `n` characters (error messages: they aren't Markdown). */
@@ -135,7 +143,10 @@ interface Coming extends AskedBy {
 const UNSEEN: ReadonlySet<NeedsYouItem['kind']> = new Set(['permission', 'question', 'error', 'done']);
 
 export class NeedsYouService {
-  private viewing: { agentId: string | null; focused: boolean } = { agentId: null, focused: false };
+  private viewing: { agentId: string | null; focused: boolean; threadId?: string | null } = {
+    agentId: null,
+    focused: false,
+  };
   private answers = new Map<string, (answer: string) => void>();
   /** Notifications held back during do-not-disturb. */
   private held = 0;
@@ -169,6 +180,9 @@ export class NeedsYouService {
   private inTerminal = new Set<string>();
   /** Each room's own limit, to tell when one changes. */
   private roomLimits = new Map<string, number | null>();
+  /** What waited on the person in the threads when they last changed (ask ids, and the error's message): to notify of what's new. */
+  private threadsWaiting = new Set<string>();
+  private unsubscribeThreads: (() => void) | undefined;
 
   /** Reads only: nothing is changed, watched or timed until start(). */
   constructor(
@@ -180,6 +194,8 @@ export class NeedsYouService {
       /** Do-not-disturb hours, from the person's settings. */
       dnd: () => DoNotDisturb;
       now?: () => Date;
+      /** The threads service (ME-224): what waits on the person is worked out there. */
+      threads?: IThreadService;
     },
   ) {
     this.linksAtStart = deps.repos.links.lastSeq();
@@ -209,6 +225,12 @@ export class NeedsYouService {
     this.convertPlans();
     this.linksAtStart = repos.links.lastSeq();
     this.unsubscribe = hub.subscribe((e) => this.handle(e));
+    const { threads } = this.deps;
+    if (threads) {
+      // What waits already was notified of in the run before.
+      this.threadsWaiting = waitingKeys(threads.waiting());
+      this.unsubscribeThreads = threads.onChange(() => this.threadsChanged());
+    }
     this.timer = setInterval(() => this.flushHeld(), 60_000);
     this.timer.unref?.();
   }
@@ -389,9 +411,52 @@ export class NeedsYouService {
     return false;
   }
 
-  /** The person is looking at this agent (or none). Seeing an item doesn't clear it. */
-  setViewing(agentId: string | null, focused: boolean): void {
-    this.viewing = { agentId, focused };
+  /** The person is looking at this agent (or none), or this thread. Seeing an item doesn't clear it. */
+  setViewing(agentId: string | null, focused: boolean, threadId: string | null = null): void {
+    this.viewing = { agentId, focused, threadId };
+  }
+
+  /** How many things wait on the person, for the badge: a row per thread (and the majordomo's error), once threads are in. */
+  count(): number {
+    return this.deps.threads ? this.deps.threads.waiting().length : this.waiting().length;
+  }
+
+  /**
+   * The threads changed: the window hears, and the person is notified of an
+   * ask that newly waits on them (one notification, of the first such), or a
+   * new error of the majordomo's. An agent's ask the majordomo just put to them
+   * counts as new: until then it waited on the majordomo.
+   */
+  private threadsChanged(): void {
+    const { threads, hub } = this.deps;
+    if (!threads || this.closed) return;
+    const waiting = threads.waiting();
+    hub.publish({ type: 'threads-changed', threads: threads.summaries(), waiting });
+    const before = this.threadsWaiting;
+    this.threadsWaiting = waitingKeys(waiting);
+    for (const row of waiting) {
+      if (row.kind === 'error') {
+        if (before.has(row.error.messageId)) continue;
+        const name = this.deps.agents.get(row.error.agentId)?.name ?? 'The majordomo';
+        return this.notice(
+          { title: `${name} hit an error`, body: oneLine(row.error.message, 200) },
+          row.error.agentId,
+        );
+      }
+      const fresh = row.summary.asks.find((a) => a.waitsOn === 'papa' && !before.has(a.id));
+      if (!fresh) continue;
+      const { thread } = row.summary;
+      if (this.viewing.focused && this.viewing.threadId === thread.id) continue;
+      const body =
+        fresh.kind === 'question'
+          ? plainText(fresh.question, 200)
+          : fresh.kind === 'crew'
+            ? 'Archive the agents it doesn’t need?'
+            : fresh.questions?.length
+              ? plainText(fresh.questions[0]!.question, 200)
+              : `Wants to use ${fresh.tool}. Allow or deny it in the app.`;
+      return this.notice({ title: `${thread.title} waits on you`, body, threadId: thread.id });
+    }
   }
 
   /** The decisions asked, open or closed (closed ones are kept), by id. */
@@ -475,6 +540,7 @@ export class NeedsYouService {
     // Cut off by the quit, as by a crash: what its reply was to ask still waits on the person.
     for (const agentId of [...this.coming.keys()]) this.endTurn(agentId);
     this.unsubscribe?.();
+    this.unsubscribeThreads?.();
     if (this.timer) clearInterval(this.timer);
   }
 
@@ -523,6 +589,8 @@ export class NeedsYouService {
       return;
     }
     if (e.type === 'permission-resolved') {
+      // Answered where it showed (cut off isn't answered: its ask stays, late).
+      if (e.outcome !== 'cancelled') this.deps.threads?.closePrompt(e.requestId);
       const prompts = this.openFor(e.agentId, 'permission').filter((i) => i.requestId === e.requestId);
       if (e.outcome !== 'cancelled') return this.resolve(prompts.map((i) => i.id));
       // Cut off (its turn ended) isn't answered: its questions still wait on the person.
@@ -736,6 +804,7 @@ export class NeedsYouService {
   settleDecisions(): void {
     const lead = this.lead;
     if (!lead || this.closed) return;
+    this.deps.threads?.settleMoot();
     this.resolve(
       this.decisions()
         .filter((i) => lead.settled(i))
@@ -1151,12 +1220,18 @@ export class NeedsYouService {
     if (this.closed) return;
     // Looking right at it: the chat shows it already.
     if (this.isLookingAt(item.agentId)) return;
+    const name = this.deps.agents.get(item.agentId)?.name ?? 'An agent';
+    this.notice(this.noticeFor(item, name), item.agentId);
+  }
+
+  /** Shows a notice, unless do-not-disturb holds it back (one summary follows). */
+  private notice(notice: Notice, agentId?: string): void {
+    if (this.closed) return;
     if (inDoNotDisturb(this.deps.dnd(), this.now())) {
       this.held++;
       return;
     }
-    const name = this.deps.agents.get(item.agentId)?.name ?? 'An agent';
-    this.deps.notify({ ...this.noticeFor(item, name), agentId: item.agentId });
+    this.deps.notify({ ...notice, ...(agentId ? { agentId } : {}) });
   }
 
   private noticeFor(item: NeedsYouItem, name: string): Notice {
@@ -1192,7 +1267,7 @@ export class NeedsYouService {
   /** Do-not-disturb ended: one summary for everything held back. */
   private flushHeld(): void {
     if (this.held === 0 || inDoNotDisturb(this.deps.dnd(), this.now())) return;
-    const open = this.waiting().length;
+    const open = this.count();
     this.held = 0;
     if (open === 0) return;
     this.deps.notify({
@@ -1204,4 +1279,15 @@ export class NeedsYouService {
   private now(): Date {
     return this.deps.now?.() ?? new Date();
   }
+}
+
+/** What waits on the person, by key: each ask's id, and the error's message. */
+function waitingKeys(rows: NeedsYouRow[]): Set<string> {
+  return new Set(
+    rows.flatMap((r) =>
+      r.kind === 'error'
+        ? [r.error.messageId]
+        : r.summary.asks.filter((a) => a.waitsOn === 'papa').map((a) => a.id),
+    ),
+  );
 }

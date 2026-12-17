@@ -776,6 +776,16 @@ describe('time kept per issue', () => {
       expect(time.list().find((t) => t.issue.id === OTHER.id)?.waiting).toBe(true);
     });
 
+    it("reading a thread counts as the majordomo's chat: held for the message that follows", () => {
+      use(5, null, 'thread');
+      use(2);
+      expect(held()).toBe(7);
+      say('Ship the header.');
+      about({ issues: [ISSUE] });
+      replied();
+      expect([person(ISSUE.id), held()]).toEqual([7, 0]);
+    });
+
     it('one about several issues and a client shares the time evenly', () => {
       use(12);
       say('Both, and the client call.');
