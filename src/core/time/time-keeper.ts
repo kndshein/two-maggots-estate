@@ -202,8 +202,7 @@ export class TimeKeeper {
     // First: placing what a crash left can loosen held time.
     this.unrebill = rebillWith(repos.db, (from, change) => this.rebill(from, change));
     const now = this.now();
-    this.person.started(repos.issueTime.lastRan(), now);
-    repos.issueTime.ran(now);
+    repos.issueTime.started(now);
     // Messages whose reply a crash cut off.
     this.person.settleLeft((id) => {
       const m = repos.messages.get(id);
@@ -230,8 +229,9 @@ export class TimeKeeper {
    * as the person going idle or hands-on changes it.
    */
   save(now = this.now()): void {
-    // What the app's been closed for, after a crash, starts no earlier than this (PersonTime.started).
+    // What the app's been closed for, after a crash, starts no earlier than this (IssueTimeRepo.started).
     this.deps.repos.issueTime.ran(now);
+    this.person.clockAt(now);
     for (const [agentId, { on }] of this.working) {
       for (const id of on.keys()) {
         this.count(agentId, id, now);
@@ -369,15 +369,23 @@ export class TimeKeeper {
    * Each open issue's time as it stands at `now` (spans.ts, model D): its
    * hands-on minutes, its share of desk time, per day, with what's under way
    * (agents working, the UAT timer) up to now. `held`: UAT time left out (unconfirmedUat).
+   * `logging`: its desk time only up to the person's last input (confirmed).
    */
-  private clocks(ids: readonly string[], now: number, held: readonly Span[] = []): Map<string, IssueClock> {
+  private clocks(
+    ids: readonly string[],
+    now: number,
+    held: readonly Span[] = [],
+    logging = false,
+  ): Map<string, IssueClock> {
     const { issueTime } = this.deps.repos;
     const opens = issueTime.openOf(ids);
     const t = issueTime.uatTimer();
     const uat = this.timerSpans(t, now);
     const live = this.liveRuns(now);
     const inputs = issueTime.deskInputs(Math.min(...live.map((r) => r.span[0])));
-    const desk = deskTime([...inputs.runs, ...live], [...inputs.handsOn, ...uat], inputs.present);
+    const runs = [...inputs.runs, ...live];
+    const handsOn = [...inputs.handsOn, ...uat];
+    const desk = deskTime(logging ? this.confirmed(runs, inputs.present) : runs, handsOn, inputs.present);
     // The timer runs on past now: they're hands-on now, so agents' desk time doesn't grow.
     const rate = deskRateAt(
       now,
@@ -467,8 +475,24 @@ export class TimeKeeper {
     const { issueTime } = this.deps.repos;
     const inputs = issueTime.deskInputsFrom(from - IDLE_MS);
     const runs = [...inputs.runs, ...this.liveRuns(now)].map((r) => ({ ...r, open: !r.open }));
-    const uat = this.timerSpans(issueTime.uatTimer(), now);
-    return deskTime(runs, [...inputs.handsOn, ...uat], inputs.present);
+    const handsOn = [...inputs.handsOn, ...this.timerSpans(issueTime.uatTimer(), now)];
+    return deskTime(this.confirmed(runs, inputs.present), handsOn, inputs.present);
+  }
+
+  /**
+   * Runs as far as their desk time can be billed yet: while the person is
+   * known present (their last input, or at their desk). Not the UAT timer:
+   * it runs on with no input, and its time since their last waits for them too
+   * (unconfirmedUat). What
+   * they bill after (spans.ts, the tail) waits for their next input to say
+   * what they did (PersonTime.input: hands-on, at their desk, or away).
+   * Billed before, it would come off again with no claim once hands-on time
+   * elsewhere took it, and an invoiced entry keeping it would bill it twice
+   * (rule 8).
+   */
+  private confirmed(runs: readonly AgentRun[], present: readonly Span[]): AgentRun[] {
+    const upTo = Math.max(this.deps.repos.issueTime.lastSeen() ?? -Infinity, ...present.map(([, e]) => e));
+    return runs.map((r) => ({ ...r, span: [r.span[0], Math.max(r.span[0], Math.min(r.span[1], upTo))] }));
   }
 
   /**
@@ -616,7 +640,7 @@ export class TimeKeeper {
       const a = { startAt, endAt, uatAnsweredAt: null };
       if (
         this.timing(a, now) ||
-        (this.agentRanIn(startAt, countEnd(a)) && lengthMs(this.free(a, now)) >= AWAY_MIN_MS)
+        (this.agentRanIn(startAt, this.countEnd(a)) && lengthMs(this.free(a, now)) >= AWAY_MIN_MS)
       )
         this.deps.repos.issueTime.addAway(startAt, endAt);
     }
@@ -735,6 +759,17 @@ export class TimeKeeper {
     return shown;
   }
 
+  /** A time away but for when the app was closed: they weren't away from it then, it wasn't there. */
+  private openIn(a: Pick<AwayRecord, 'startAt' | 'endAt'>): Span[] {
+    return subtract([[a.startAt, a.endAt]], this.deps.repos.issueTime.closedIn(a.startAt, a.endAt));
+  }
+
+  /** What of a time away can count ends here: its end, or once AWAY_MAX_MS of it had the app open. */
+  private countEnd(a: Pick<AwayRecord, 'startAt' | 'endAt'>): number {
+    const open = this.openIn(a);
+    return lengthMs(open) > AWAY_MAX_MS ? firstOf(open, AWAY_MAX_MS).at(-1)![1] : a.endAt;
+  }
+
   private openAways(): { shown: TimeAway[]; over: string[] } {
     const { issueTime } = this.deps.repos;
     const now = this.now();
@@ -751,12 +786,14 @@ export class TimeKeeper {
           over.push(a.id);
         return [];
       }
+      const awayMs = lengthMs(this.openIn(a));
       return [
         {
           id: a.id,
           startAt: a.startAt,
           endAt: a.endAt,
-          countEndAt: countEnd(a),
+          awayMs,
+          countMs: Math.min(awayMs, AWAY_MAX_MS),
           leftMs,
           offers,
           testing,
@@ -794,7 +831,7 @@ export class TimeKeeper {
       leftMs: lengthMs(free),
       offers,
       testing: known ? { issue: refOf(known), ms: uatMs, minutes: steps(uatMs) } : null,
-      desk: this.agentRanIn(a.startAt, countEnd(a))
+      desk: this.agentRanIn(a.startAt, this.countEnd(a))
         ? {
             maxMs: lengthMs(free),
             minutes: steps(lengthMs(free)),
@@ -908,7 +945,7 @@ export class TimeKeeper {
     const { personTime } = this.deps.repos;
     const a = this.openAway(awayId);
     const now = this.now();
-    if (!this.agentRanIn(a.startAt, countEnd(a))) throw new Error('No agent ran while you were away.');
+    if (!this.agentRanIn(a.startAt, this.countEnd(a))) throw new Error('No agent ran while you were away.');
     const free = this.free(a, now);
     if (minutes !== undefined && !steps(lengthMs(free)).includes(minutes))
       throw new Error(`${minutes} minutes can't be counted at your desk from that time away.`);
@@ -1110,12 +1147,16 @@ export class TimeKeeper {
    */
   private free(a: Pick<AwayRecord, 'startAt' | 'endAt' | 'uatAnsweredAt'>, now: number): Span[] {
     const { issueTime } = this.deps.repos;
-    const [start, end] = [a.startAt, countEnd(a)];
+    const [start, end] = [a.startAt, this.countEnd(a)];
     const unanswered = this.timing(a, now)?.issueId ?? null;
     const timer = issueTime.uatTimer();
     const uat =
       unanswered && timer && sameIssue(timer.issueId, unanswered) ? [] : this.timerSpans(timer, now);
-    return subtract([[start, end]], [...issueTime.personTimeIn(start, end, unanswered), ...uat]);
+    // With the app closed, it was nobody's (nor the timer's, which a crash stops where it was last seen).
+    return subtract(
+      [[start, end]],
+      [...issueTime.personTimeIn(start, end, unanswered), ...uat, ...issueTime.closedIn(start, end)],
+    );
   }
 
   /**
@@ -1247,9 +1288,9 @@ export class TimeKeeper {
     // Done by the other (the person's button, or the majordomo) while this looked: what's open since is rework.
     if (repos.issueTime.lastCompletedAt(issueId) !== before) return logged;
     const now = this.now();
-    // The person's minutes since their last input, on it still (its chat open, say), go in
-    // with it: once it's done, their next input would find it takes no time.
-    this.person.catchUp(now);
+    // Their button: they were here up to its logging too, past the servers' check (else that wait,
+    // found on the issue at their next input, would open it again as rework).
+    if (by === 'person') this.active(now);
     this.person.closing(issueId, by === 'majordomo');
     // Its UAT timer's time goes in, and it stops: testing it is over.
     if (sameIssue(repos.issueTime.uatTimer()?.issueId, issueId)) this.endUat(now);
@@ -1266,7 +1307,7 @@ export class TimeKeeper {
     this.leadNext.delete(issueId);
     const open = repos.issueTime.open(issueId);
     const held = this.unconfirmedUat(issueId, now);
-    const clock = this.clocks([issueId], now, held).get(issueId)!;
+    const clock = this.clocks([issueId], now, held, true).get(issueId)!;
     // No time open and not in flight (say, the Done button, then the majordomo closing it in
     // Linear): nothing to record. In flight, it's recorded even with no time: the entry is
     // what ends its time in flight in its room.
@@ -1304,9 +1345,9 @@ export class TimeKeeper {
 
   /**
    * The UAT timer's time on the issue the person hasn't said was testing: in a
-   * time away still asked about (timing), or, while they're away now, since
-   * they left (what the time away they come back from will ask about). It
-   * isn't logged until they answer.
+   * time away still asked about (timing), or since their last input, which
+   * their next says (a time away to ask about, or they were here). It isn't
+   * logged until then.
    */
   private unconfirmedUat(issueId: string, now: number): Span[] {
     const { issueTime } = this.deps.repos;
@@ -1315,11 +1356,7 @@ export class TimeKeeper {
       return t && sameIssue(t.issueId, issueId) ? t.spans : [];
     });
     const seen = issueTime.lastSeen();
-    const from = issueTime.lastPresent();
-    const since =
-      seen !== null && from !== null && now - seen > IDLE_MS
-        ? intersect(issueTime.uatOf(issueId, from), [[from, now]])
-        : [];
+    const since = seen !== null && seen < now ? intersect(issueTime.uatOf(issueId, seen), [[seen, now]]) : [];
     return union([...asked, ...(lengthMs(since) >= AWAY_MIN_MS ? since : [])]);
   }
 
@@ -1527,10 +1564,6 @@ interface IssueClock {
 }
 
 /** Where what can count of a time away ends: when the person came back, or AWAY_MAX_MS after they left. */
-function countEnd(a: Pick<AwayRecord, 'startAt' | 'endAt'>): number {
-  return Math.min(a.endAt, a.startAt + AWAY_MAX_MS);
-}
-
 /** Enough of the person's message to tell which it is. */
 function quoteOf(m: ChatMessage): string {
   const text = messageText(m).trim();
@@ -1572,43 +1605,54 @@ function logText(
  * The lines of an entry, with each that takes time off (reworkDesk) split over
  * the Harvest entries the month's earlier lines (`had`) went on, newest first,
  * each taking off no more than the app put on it: Harvest can't go below 0.
- * Not one with a take-off reported invoiced: that time stays on it. What's
- * more than they have is a line of its own: if a line of the month that put
- * time on isn't known to be on Harvest yet, it may be there (found by its notes); else it
- * isn't, and stays on as if invoiced (IssueTimeRepo.complete).
+ * Not one with a take-off reported invoiced: that time stays on it. A line not
+ * reported back yet went where logLine sent it: onto the entry before it, or
+ * the month's entry found by its notes (NOTES). What's more than they have
+ * isn't on Harvest, so it stays on as if invoiced (IssueTimeRepo.complete).
  */
 export function takeOffs(lines: readonly DayTime[], had: readonly DayTime[]): DayTime[] {
   const cents = (h: number) => Math.round(h * 100);
   return lines.flatMap((d) => {
     if (d.hours >= 0) return [d];
     const month = d.date.slice(0, 7);
+    const ofMonth = had.filter((x) => x.date.slice(0, 7) === month);
     const has = new Map<string, number>();
     const invoiced = new Set<string>();
-    for (const x of had) {
-      // A take-off not reported yet is counted as come off the entry it's aimed at, so two can't ask for more than it has.
-      const id = x.harvestId ?? (x.hours < 0 && !x.invoiced ? x.onto : undefined);
-      if (!id || x.date.slice(0, 7) !== month) continue;
+    ofMonth.forEach((x, i) => {
+      const id =
+        x.harvestId ??
+        (x.invoiced ? undefined : x.hours < 0 ? (x.onto ?? NOTES) : sentTo(ofMonth.slice(0, i)));
+      if (id === undefined) return;
       if (x.invoiced) invoiced.add(id);
       // Delete first: the map's order is then newest last.
       const was = has.get(id) ?? 0;
       has.delete(id);
       has.set(id, was + (x.invoiced ? 0 : cents(x.hours)));
-    }
-    // Only a line that put time on: one taking time off, or kept off as invoiced, adds none there.
-    const unknown = had.some(
-      (x) => !x.harvestId && !x.invoiced && x.hours > 0 && x.date.slice(0, 7) === month,
-    );
+    });
     let need = -cents(d.hours);
     const out: DayTime[] = [];
     for (const [id, ms] of [...has].reverse()) {
       const take = Math.min(need, invoiced.has(id) ? 0 : ms);
       if (take <= 0) continue;
-      out.push({ date: d.date, hours: -take / 100, onto: id });
+      out.push({ date: d.date, hours: -take / 100, ...(id === NOTES ? {} : { onto: id }) });
       need -= take;
     }
-    if (need > 0) out.push({ date: d.date, hours: -need / 100, ...(unknown ? {} : { invoiced: true }) });
+    if (need > 0) out.push({ date: d.date, hours: -need / 100, invoiced: true });
     return out;
   });
+}
+
+/** The month's Harvest entry the app knows only by its notes: lines went on it before it was reported back. */
+const NOTES = '';
+
+/**
+ * Where logLine sent a line putting time on, with `before` the month's lines
+ * before it: onto the latest's entry, the one found by its notes if that
+ * isn't known yet, or (none to go onto) a new one, which is that one too.
+ */
+function sentTo(before: readonly DayTime[]): string {
+  const onto = before.findLast((x) => !x.invoiced && (x.harvestId || x.hours > 0));
+  return onto?.harvestId ?? NOTES;
 }
 
 /**

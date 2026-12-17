@@ -157,9 +157,9 @@ export function AwayPrompt({ away }: { away: TimeAway }) {
       );
   };
   // Away longer than AWAY_MAX_MS, only that much of it, from when they left, can count.
-  const capped = away.countEndAt < away.endAt;
-  const cap = formatMs(away.countEndAt - away.startAt);
-  const counted = away.countEndAt - away.startAt - away.leftMs >= AWAY_MIN_MS;
+  const capped = away.countMs < away.awayMs;
+  const cap = formatMs(away.countMs);
+  const counted = away.countMs - away.leftMs >= AWAY_MIN_MS;
   const left = away.leftMs >= AWAY_MIN_MS || away.testing !== null;
   const { testing, desk } = away;
   const ask = capped
@@ -170,7 +170,7 @@ export function AwayPrompt({ away }: { away: TimeAway }) {
     <div className="away-prompt">
       <p className="away-head">
         <strong>
-          You were away {formatMs(away.endAt - away.startAt)} ({awayWhen(away.startAt, away.endAt, now)}).
+          You were away {formatMs(away.awayMs)} ({awayWhen(away.startAt, away.endAt, now)}).
         </strong>{' '}
         {testing && `The UAT timer ran on ${testing.issue.id} for ${formatMs(testing.ms)} of it. `}
         {left ? ask : capped ? `All ${cap} of it that can count is counted.` : 'All of it is counted.'}
