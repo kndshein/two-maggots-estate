@@ -2517,6 +2517,8 @@ export class LeadService {
    * under, isn't queued again, and with `anyway` goes over the room's limit.
    */
   private async dispatch(args: DelegateArgs, given: CheckOpts): Promise<string> {
+    // Before its thread is found: that looks its agent up.
+    this.checkQueuedAgent(given);
     if (this.threads) {
       const worker = args.agent ? this.findWorker(args.agent) : undefined;
       const threadId = this.handOutThread(
@@ -2651,17 +2653,22 @@ export class LeadService {
    * start (announceFreeSlots, list_queue) uses the same checks, so the majordomo
    * is only told about work that would start.
    */
+  /** Queued work for an agent that's since been archived can't start. */
+  private checkQueuedAgent(opts: CheckOpts): void {
+    const queuedAgent = opts.queued && agentOf(opts.queued);
+    if (queuedAgent && !this.deps.agents.get(queuedAgent)) {
+      throw new Error(
+        `The agent it was for was archived. Drop it and have the Majordomo hand ${opts.queued?.args.issue?.id ?? 'it'} out again.`,
+      );
+    }
+  }
+
   private vet(args: DelegateArgs, opts: CheckOpts): Checked {
     const { agents, repos } = this.deps;
     const phase = args.phase ?? 'work';
     const lead = agents.lead();
     if (!lead) throw new Error('There is no majordomo.');
-    const queuedAgent = opts.queued && agentOf(opts.queued);
-    if (queuedAgent && !agents.get(queuedAgent)) {
-      throw new Error(
-        `The agent it was for was archived. Drop it and have the Majordomo hand ${opts.queued?.args.issue?.id ?? 'it'} out again.`,
-      );
-    }
+    this.checkQueuedAgent(opts);
     const room = args.room ? this.findRoom(args.room) : undefined;
     const existing = args.agent ? this.findWorker(args.agent) : undefined;
     opts.call?.about({ roomIds: room ? [room.id] : [], agentIds: existing ? [existing.id] : [] });
