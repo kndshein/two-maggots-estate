@@ -85,6 +85,7 @@ function QuestionAsk({ ask, to }: { ask: Ask & { kind: 'question' }; to: string 
       <QuestionForm
         questions={[{ question: ask.question, options: ask.options.map((label) => ({ label })) }]}
         onAnswer={async ([a]) => void (await answer(ask.id, a!))}
+        draftId={ask.id}
       />
       {ask.unsent && (
         <p className="muted">
@@ -117,6 +118,7 @@ function PermissionAsk({ ask, to }: { ask: Ask & { kind: 'permission' }; to: str
           ))
         }
         note={ask.late && LATE_NOTE}
+        draftId={ask.id}
       />
     );
   if (!ask.late) return <PermissionPrompt p={ask} />;

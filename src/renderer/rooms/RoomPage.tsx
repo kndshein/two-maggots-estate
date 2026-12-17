@@ -23,6 +23,7 @@ import { useRooms } from '../store/rooms';
 import { useThreads } from '../store/threads';
 import { useView } from '../store/view';
 import { LatestFromMajordomo } from './RoomMessage';
+import { planThread } from './RoomWork';
 import { useLinearNames } from '../store/linear-names';
 
 const PRIORITY = ['', 'Urgent', 'High', 'Medium', 'Low'];
@@ -157,6 +158,28 @@ function LinearSource({ room, issues }: { room: Room; issues: RoomIssues | null 
   );
 }
 
+/**
+ * A plan with no issue, by its thread's short title (ME-201), which opens the
+ * thread. With no thread to go by, its task's first line: the whole task can
+ * run to paragraphs.
+ */
+function PlanTitle({ of, task }: { of: object; task: string }) {
+  const thread = useThreads((s) => planThread(of, s.threads));
+  const showThread = useView((s) => s.showThread);
+  return (
+    <span className="rp-title">
+      Plan with no issue:{' '}
+      {thread ? (
+        <button className="link" onClick={() => showThread(thread.id)}>
+          {thread.title}
+        </button>
+      ) : (
+        <span title={task}>“{summaryLine(task, 120)}”</span>
+      )}
+    </span>
+  );
+}
+
 function InFlightRow({ f, issue, prs }: { f: InFlightIssue; issue?: LinearIssue; prs: PrLink[] }) {
   const agent = useAgents((s) => s.agents.find((a) => a.id === f.workerAgentId));
   const select = useAgents((s) => s.select);
@@ -168,11 +191,7 @@ function InFlightRow({ f, issue, prs }: { f: InFlightIssue; issue?: LinearIssue;
   return (
     <li className="rp-row">
       <div className="rp-main">
-        {f.issue ? (
-          <IssueTitle {...f.issue} />
-        ) : (
-          <span className="rp-title">Plan with no issue: “{f.task}”</span>
-        )}
+        {f.issue ? <IssueTitle {...f.issue} /> : <PlanTitle of={f} task={f.task} />}
         <span className="rp-meta">
           {agent ? (
             <button className="link" onClick={() => select(agent.id)}>
@@ -244,11 +263,7 @@ function QueuedRow({
   return (
     <li className="rp-row">
       <div className="rp-main">
-        {q.args.issue ? (
-          <IssueTitle {...q.args.issue} />
-        ) : (
-          <span className="rp-title">Plan with no issue: “{q.args.task}”</span>
-        )}
+        {q.args.issue ? <IssueTitle {...q.args.issue} /> : <PlanTitle of={q} task={q.args.task} />}
         <span className="rp-meta">
           {phase === 'plan' ? 'To plan' : phase === 'ask' ? 'A question' : 'To work on'}
           {agent ? `, by ${agent.name}` : ''} · queued{' '}
