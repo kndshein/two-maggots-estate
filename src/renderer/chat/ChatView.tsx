@@ -21,6 +21,7 @@ import { Report, summaryLine } from './report';
 import { senderLabel } from '../../shared/senders';
 import { noteText } from '../../shared/notes';
 import { repliedByThreads, repliedInWorkersChat } from '../../shared/replied';
+import type { MessageThreads } from '../../shared/threads';
 import { useThreads } from '../store/threads';
 import { Details, ThreadTab } from '../threads/ThreadParts';
 import {
@@ -74,19 +75,23 @@ const FOCUS_MS = 2000;
 const Message = memo(function Message({
   m,
   thread,
+  inThread,
   waits,
   details,
   answers,
 }: {
   m: ChatMessage;
+  /** The thread whose run it starts: its tab goes on it. */
   thread?: string;
+  /** In a thread, on the run its tab starts: a room tab would repeat it. */
+  inThread?: boolean;
   waits?: boolean;
   details?: readonly ChatMessage[];
   answers?: string | null;
 }) {
   // A string or undefined, so the message re-renders only when its report's room changes.
   const fromRoom = useAgents((s) => reportRoom(m.body, s.agents));
-  const room = m.body.type === 'assistant' ? m.body.roomId : fromRoom;
+  const room = inThread ? undefined : m.body.type === 'assistant' ? m.body.roomId : fromRoom;
   if (answers !== undefined) {
     return (
       <div className="msg-answer" data-msg={m.id}>
@@ -106,7 +111,7 @@ const Message = memo(function Message({
       <MessageBody m={m} jumpable />
     );
   // A report on its room's tab has its sender's name beside the tab.
-  const nameBeside = Boolean(fromRoom);
+  const nameBeside = Boolean(room && fromRoom);
   return (
     <div className="msg-about" data-msg={m.id}>
       {thread ? (
@@ -298,7 +303,7 @@ export function ChatView({ agent }: { agent: Agent }) {
   const now = useTimeNow(issueTimes);
   const [escArmed, setEscArmed] = useState(false);
   // The majordomo's chat by threads (ME-224): reports folded under its messages aren't listed again.
-  const threading = useChat((s) => (isLead ? s.threading[agent.id] : undefined)) ?? NO_THREADING;
+  const threading = useChat((s) => (isLead ? s.threading : NO_THREADING));
   const threads = useThreads((s) => s.threads);
   const asks = useMemo(() => openAsks(threads), [threads]);
   const { listed, details } = useMemo(() => foldDetails(messages, threading), [messages, threading]);
@@ -307,6 +312,9 @@ export function ChatView({ agent }: { agent: Agent }) {
     const a = id ? asks.get(id) : undefined;
     return a ? askLine(a) : null;
   };
+  // Its ask, while open; answering closes it, so most often the thread it was in.
+  const answerText = (t: MessageThreads) =>
+    askText(t.askIds[0]) ?? threads.find((s) => s.thread.id === t.threadIds[0])?.thread.title ?? null;
   const replied = useMemo(
     () =>
       isLead
@@ -401,6 +409,8 @@ export function ChatView({ agent }: { agent: Agent }) {
   // The first message drawn when this last ran: rows let go above lower the scroll too, so a step
   // of the newest ones isn't taken for the person scrolling up.
   const lastStart = useRef(start);
+  // The last one's id as well as the count: a message coming in as a report folds under it keeps the count.
+  const lastListed = listed.at(-1)?.id;
   useLayoutEffect(() => {
     const el = scroller.current;
     const shifted = lastStart.current !== start;
@@ -413,7 +423,17 @@ export function ChatView({ agent }: { agent: Agent }) {
       return;
     }
     toBottom();
-  }, [pin, toBottom, listed.length, start, writing, permissions?.length, questions.length, late.length]);
+  }, [
+    pin,
+    toBottom,
+    listed.length,
+    lastListed,
+    start,
+    writing,
+    permissions?.length,
+    questions.length,
+    late.length,
+  ]);
 
   // Opening the chat (it mounts per agent) and coming back from the terminal tab start at the latest.
   useLayoutEffect(() => {
@@ -561,9 +581,10 @@ export function ChatView({ agent }: { agent: Agent }) {
               <Message
                 m={m}
                 thread={headers.get(m.id)}
+                inThread={Boolean(threading[m.id]?.threadIds.length)}
                 waits={asksPerson(threading[m.id], asks)}
                 details={details.get(m.id)}
-                answers={threading[m.id]?.role === 'answers' ? askText(threading[m.id]!.askIds[0]) : undefined}
+                answers={threading[m.id]?.role === 'answers' ? answerText(threading[m.id]!) : undefined}
               />
             </TranscriptRow>
           ))}
@@ -602,10 +623,7 @@ export function ChatView({ agent }: { agent: Agent }) {
               <span className="queue-from">
                 {queueLabels[i]}
                 {q.answering && (
-                  <span className="queue-answering">
-                    {' '}
-                    answering {askText(q.answering) ?? 'a question'}
-                  </span>
+                  <span className="queue-answering"> answering {askText(q.answering) ?? 'a question'}</span>
                 )}
               </span>
               {q.from ? (

@@ -61,6 +61,10 @@ export function handleEvent(e: AppEvent): void {
       if (panel === 'thread' && threadId) void attempt(() => useThreads.getState().load(threadId));
       break;
     }
+    case 'thread-links-changed':
+      for (const l of e.links) linksChanged.add(l.messageId);
+      useChat.getState().setThreading(e.links);
+      break;
     case 'show-thread':
       useView.getState().showThread(e.threadId);
       break;
@@ -76,9 +80,6 @@ export function handleEvent(e: AppEvent): void {
       break;
     case 'message':
       useChat.getState().upsertMessage(e.message);
-      break;
-    case 'links-changed':
-      useChat.getState().setLinks(e.agentId, e.messageId, e.links);
       break;
     case 'queue-changed':
       useChat.getState().setQueued(e.agentId, e.queued);
@@ -185,11 +186,19 @@ export function connect(): () => void {
 
 export async function loadTranscript(agentId: string): Promise<void> {
   if (useChat.getState().loaded[agentId]) return;
-  const got = await attempt(() =>
-    Promise.all([
-      estate.invoke('agents.messages', { id: agentId }),
-      estate.invoke('agents.links', { id: agentId }),
-    ]),
-  );
-  if (got) useChat.getState().setTranscript(agentId, ...got);
+  const messages = await attempt(() => estate.invoke('agents.messages', { id: agentId }));
+  if (!messages) return;
+  useChat.getState().setTranscript(agentId, messages);
+  // The majordomo's chat groups by thread: where its messages sit, on its own so the chat shows if it fails.
+  if (useAgents.getState().agents.find((a) => a.id === agentId)?.role !== 'lead') return;
+  const ids = messages.slice(-THREAD_LINKS_MAX).map((m) => m.id);
+  linksChanged.clear();
+  const links = await attempt(() => estate.invoke('threads.links', { ids }));
+  // A change that came in meanwhile is newer, a message's links all gone too (which threading no longer holds).
+  if (links) useChat.getState().setThreading(links.filter((l) => !linksChanged.has(l.messageId)));
 }
+
+/** The most messages threads.links takes (its request's limit): the newest are what's drawn first. */
+const THREAD_LINKS_MAX = 5_000;
+/** The messages whose thread links changed since the majordomo's transcript started loading them. */
+const linksChanged = new Set<string>();

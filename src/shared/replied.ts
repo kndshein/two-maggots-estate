@@ -80,29 +80,30 @@ export interface ThreadSaid {
 
 /**
  * Which of the majordomo's messages the person has replied to, by threads
- * (ME-224). One that asks something is replied to once each of its asks closed
- * or was answered after it (an `answers` link; a later ask again keeps it
- * open); any other once the person wrote in its thread after it. One in no
- * thread is never counted: what it's about isn't known.
+ * (ME-224). One that asks something is replied to once each of its asks is
+ * closed: answering closes an ask, and one still open after an answer (asked
+ * again, or the answer never went) waits on them again. Any other is replied to
+ * once the person wrote in its thread after it. One in no thread is never
+ * counted: what it's about isn't known.
  */
-export function repliedByThreads(said: readonly ThreadSaid[], isOpen: (askId: string) => boolean): Set<string> {
-  /** When the person last wrote in each thread, and last answered each ask. */
+export function repliedByThreads(
+  said: readonly ThreadSaid[],
+  isOpen: (askId: string) => boolean,
+): Set<string> {
+  /** When the person last wrote in each thread. */
   const wrote = new Map<string, number>();
-  const answered = new Map<string, number>();
   for (const s of said) {
     if (!isPersons(s.message)) continue;
     const at = writtenAt(s.message);
     for (const t of s.threadIds) wrote.set(t, Math.max(wrote.get(t) ?? 0, at));
-    if (s.role === 'answers')
-      for (const a of s.askIds) answered.set(a, Math.max(answered.get(a) ?? 0, at));
   }
   const replied = new Set<string>();
   for (const { message: m, role, askIds, threadIds } of said) {
     if (m.body.type !== 'assistant') continue;
-    const asks = role === 'asks' || role === 'updates';
-    const done = asks
-      ? askIds.every((a) => !isOpen(a) || (answered.get(a) ?? 0) > m.createdAt)
-      : threadIds.length > 0 && threadIds.every((t) => (wrote.get(t) ?? 0) > m.createdAt);
+    const done =
+      role === 'asks' || role === 'updates'
+        ? askIds.every((a) => !isOpen(a))
+        : threadIds.length > 0 && threadIds.every((t) => (wrote.get(t) ?? 0) > m.createdAt);
     if (done) replied.add(m.id);
   }
   return replied;

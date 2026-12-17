@@ -4,19 +4,21 @@
 // show again beside it.
 
 import type { ChatMessage } from '../../shared/models';
-import type { Ask, ThreadEntry, ThreadHistory, ThreadLinkRole, ThreadSummary } from '../../shared/threads';
+import type { Ask, MessageThreads, ThreadEntry, ThreadHistory, ThreadSummary } from '../../shared/threads';
 import type { ThreadSaid } from '../../shared/replied';
 
-/** A message's place in threads: a ThreadEntry's, with its thread worked out, or `under` for a report folded as details. */
-export interface MessageThreading {
-  threadIds: string[];
-  role: ThreadLinkRole;
-  askIds: string[];
-  under: string | null;
-}
+/** The majordomo's chat placed in threads, by message id. */
+export type ChatThreading = Readonly<Record<string, MessageThreads>>;
 
-/** By message id. */
-export type ChatThreading = Readonly<Record<string, MessageThreading>>;
+/** Applies changed links: a message with none any more drops out. */
+export function withLinks(threading: ChatThreading, links: readonly MessageThreads[]): ChatThreading {
+  const next = { ...threading };
+  for (const l of links) {
+    if (l.threadIds.length === 0 && !l.under) delete next[l.messageId];
+    else next[l.messageId] = l;
+  }
+  return next;
+}
 
 /**
  * The messages to draw, and the reports folded under each. A report is folded
@@ -60,7 +62,9 @@ export function threadHeaders(drawn: readonly ChatMessage[], threading: ChatThre
 export function chatSaid(messages: readonly ChatMessage[], threading: ChatThreading): ThreadSaid[] {
   return messages.flatMap((message) => {
     const t = threading[message.id];
-    return t && !t.under ? [{ message, role: t.role, askIds: t.askIds, threadIds: t.threadIds }] : [];
+    return t && t.role !== 'details'
+      ? [{ message, role: t.role, askIds: t.askIds, threadIds: t.threadIds }]
+      : [];
   });
 }
 
@@ -69,7 +73,7 @@ export const openAsks = (threads: readonly ThreadSummary[]): Map<string, Ask> =>
   new Map(threads.flatMap((s) => s.asks.map((a) => [a.id, a] as const)));
 
 /** The majordomo's message asks the person something still open (an `asks` or `updates` link). */
-export const asksPerson = (t: MessageThreading | undefined, open: ReadonlyMap<string, Ask>): boolean =>
+export const asksPerson = (t: MessageThreads | undefined, open: ReadonlyMap<string, Ask>): boolean =>
   (t?.role === 'asks' || t?.role === 'updates') && t.askIds.some((id) => open.get(id)?.waitsOn === 'papa');
 
 /** What an ask asks, in one line. */

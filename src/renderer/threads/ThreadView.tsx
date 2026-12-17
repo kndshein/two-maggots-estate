@@ -62,6 +62,11 @@ export function ThreadHistoryView({ history }: { history: ThreadHistory }) {
   const metas = useTranscriptMeta(messages, replied);
   const metaOf = useMemo(() => new Map(metas.map((r) => [r.message.id, r.meta])), [metas]);
   const asks = useMemo(() => new Map(history.asks.map((a) => [a.id, a])), [history]);
+  // Asks the person's own message here answers: that message says what, so the ask needn't again.
+  const answeredHere = useMemo(
+    () => new Set(history.entries.flatMap((e) => (e.role === 'answers' ? e.askIds : []))),
+    [history],
+  );
   const open = summary?.asks.length ?? history.asks.filter((a) => a.resolvedAt === null).length;
 
   const scroller = useRef<HTMLDivElement>(null);
@@ -85,15 +90,18 @@ export function ThreadHistoryView({ history }: { history: ThreadHistory }) {
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!focus || !el) return;
-    const target = el.querySelector<HTMLElement>(`[data-msg="${CSS.escape(focus)}"]`);
-    if (!target) return;
+    // A report folded as details is found by the message it's under.
+    const shown = history.entries.find((e) => e.details.some((d) => d.id === focus))?.message.id ?? focus;
+    const target = el.querySelector<HTMLElement>(`[data-msg="${CSS.escape(shown)}"]`);
+    // Not in this thread: dropped, not left for another view to jump to later.
     useView.getState().setFocusMessage(null);
+    if (!target) return;
     target.scrollIntoView({ block: 'center' });
     following.current = false;
     target.classList.add('focused');
     clearTimeout(unfocus.current);
     unfocus.current = setTimeout(() => target.classList.remove('focused'), FOCUS_MS);
-  }, [focus, rows]);
+  }, [focus, history, rows]);
   useEffect(() => () => clearTimeout(unfocus.current), []);
 
   return (
@@ -121,14 +129,14 @@ export function ThreadHistoryView({ history }: { history: ThreadHistory }) {
           )}
           {rows.map((r) =>
             r.kind === 'ask' ? (
-              <AskInline key={`ask-${r.ask.id}`} ask={r.ask} />
+              <AskInline key={`ask-${r.ask.id}`} ask={r.ask} answeredHere={answeredHere.has(r.ask.id)} />
             ) : (
               <Fragment key={r.entry.message.id}>
                 <TranscriptRow meta={metaOf.get(r.entry.message.id)!}>
                   <Entry entry={r.entry} threadId={thread.id} asks={asks} />
                 </TranscriptRow>
                 {r.asks.map((a) => (
-                  <AskInline key={`ask-${a.id}`} ask={a} />
+                  <AskInline key={`ask-${a.id}`} ask={a} answeredHere={answeredHere.has(a.id)} />
                 ))}
               </Fragment>
             ),
@@ -155,17 +163,20 @@ function Entry({
     entry.role === 'answers' || entry.role === 'settles'
       ? entry.askIds.flatMap((id) => (asks.has(id) ? [askLine(asks.get(id)!)] : []))
       : [];
+  // Move to… sits beside the message, by its time, so it takes no room under it.
   return (
-    <div className="thread-entry" data-msg={m.id}>
-      {answering.length > 0 && (
-        <div className="msg-answer-to">
-          {entry.role === 'answers' ? 'Answering' : 'Settles'}: {answering.join(' · ')}
-        </div>
-      )}
-      <EntryBody m={m} part={entry.part} />
-      <Details reports={entry.details} />
+    <>
+      <div className="thread-entry" data-msg={m.id}>
+        {answering.length > 0 && (
+          <div className="msg-answer-to">
+            {entry.role === 'answers' ? 'Answering' : 'Settles'}: {answering.join(' · ')}
+          </div>
+        )}
+        <EntryBody m={m} part={entry.part} />
+        <Details reports={entry.details} />
+      </div>
       {entry.role === 'in' && <MoveTo messageId={m.id} from={threadId} />}
-    </div>
+    </>
   );
 }
 
@@ -178,9 +189,9 @@ function EntryBody({ m, part }: { m: ChatMessage; part: ThreadEntry['part'] }) {
       // The person's words about this thread are marked; the rest of their message, about other threads, is dimmed.
       return split ? (
         <div className="msg msg-user thread-parts">
-          <span className="thread-aside">{split.before}</span>
+          {split.before && <span className="thread-aside">{split.before}</span>}
           <mark className="thread-part">{split.part}</mark>
-          <span className="thread-aside">{split.after}</span>
+          {split.after && <span className="thread-aside">{split.after}</span>}
         </div>
       ) : (
         <div className="msg msg-user">
@@ -203,27 +214,29 @@ function EntryBody({ m, part }: { m: ChatMessage; part: ThreadEntry['part'] }) {
   }
 }
 
-/** An ask, inline: what it asks, who it waits on while open, and its answer once given. */
-export function AskInline({ ask }: { ask: Ask }) {
-  const answer = askAnswer(ask);
+/**
+ * An ask, inline: what it asks, who it waits on while open, and its answer once
+ * given. `answeredHere`: a message of the person's in the thread answers it,
+ * which shows the answer already.
+ */
+export function AskInline({ ask, answeredHere }: { ask: Ask; answeredHere?: boolean }) {
+  const answer = answeredHere ? null : askAnswer(ask);
   const options = ask.kind === 'question' ? ask.options : undefined;
-  const state =
-    ask.resolvedAt !== null
-      ? answer
+  const waits = ask.resolvedAt === null && ask.waitsOn === 'papa';
+  const state = waits
+    ? 'Waits on you'
+    : ask.resolvedAt === null
+      ? 'Waits on the majordomo'
+      : answer
         ? null
-        : 'Closed'
-      : ask.waitsOn === 'papa'
-        ? 'Waits on you'
-        : 'Waits on the majordomo';
+        : answeredHere
+          ? 'Answered'
+          : 'Closed';
   return (
-    <div className={`thread-ask${ask.resolvedAt === null ? ' open' : ''}`}>
+    <div className={waits ? 'thread-ask waits' : 'thread-ask'}>
       <div className="thread-ask-q">
         {askLine(ask)}
-        {state && (
-          <span className={ask.resolvedAt === null && ask.waitsOn === 'papa' ? 'waiting-mark' : 'hint'}>
-            {state}
-          </span>
-        )}
+        {state && <span className={waits ? 'waiting-mark' : 'hint'}>{state}</span>}
       </div>
       {options && options.length > 0 && (
         <ul className="thread-ask-options">
