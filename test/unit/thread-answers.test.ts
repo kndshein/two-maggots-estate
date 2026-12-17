@@ -259,8 +259,7 @@ describe('what the person’s messages and answers settle', () => {
     await until(() => lists().length === 0);
   });
 
-  // SRC BUG: the follow-up's report raises a second, equal "Choose a plan" ask beside the first.
-  it.skip('keeps one “Choose a plan” ask through a planner’s answer to a follow-up', async () => {
+  it('keeps one “Choose a plan” ask through a planner’s answer to a follow-up', async () => {
     app.settings.set('rooms.issueLimit', 10);
     const plan = (task: string) =>
       tool('delegate', { phase: 'plan', agent: 'Pip', task, issue: issue(5) }).then(settled);

@@ -4837,10 +4837,19 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
     const f = this.deps.repos.delegations
       .issuesInFlight()
       .find((x) => x.roomId === room.id && inFlightKey(x) === inFlightKey(d));
+    const question = `Choose a plan for ${d.issue ? `${d.issue.id} "${clip(d.issue.title, 120)}"` : `"${clip(d.task, 120)}"`}`;
+    // A follow-up's report (a planner asked something more) leaves the same choice, still open.
+    const open = threads.openAsks({ threadId: thread.id });
+    if (
+      open.some(
+        (a) => a.agentId === APP_SENDER && a.kind === 'question' && a.settle?.plan && a.question === question,
+      )
+    )
+      return;
     try {
       threads.raise(APP_SENDER, thread.id, {
         kind: 'question',
-        question: `Choose a plan for ${d.issue ? `${d.issue.id} "${clip(d.issue.title, 120)}"` : `"${clip(d.task, 120)}"`}`,
+        question,
         settle: {
           room: tagOf(room),
           plan: true,
