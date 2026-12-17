@@ -69,12 +69,13 @@ const RULES: { [C in Channel]: Rule<C> } = {
   'needsYou.answer': 'block',
   'needsYou.reply': 'block',
   // Blocked while they aren't wired in (ME-224): their stubs throw. Wiring them
-  // in makes threads.list, threads.history and threads.waiting 'look'.
+  // in makes threads.list, threads.history, threads.waiting and threads.links 'look'.
   'threads.list': 'block',
   'threads.history': 'block',
   'threads.reply': 'block',
   'threads.move': 'block',
   'threads.waiting': 'block',
+  'threads.links': 'block',
   'asks.answer': 'block',
   'asks.dismiss': 'block',
   'majordomo.dismissError': 'block',
