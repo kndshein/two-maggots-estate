@@ -1451,7 +1451,7 @@ describe('time kept per issue', () => {
       expect(held()).toBe(7);
     });
 
-    it('what the majordomo closing it counted is seen: a time away after starts from there, not counting it again', async () => {
+    it("what the majordomo closing it counted isn't counted again: a time away after starts from there", async () => {
       task(pip, ISSUE);
       time.about(ISSUE);
       use(1, pip);
@@ -1465,7 +1465,35 @@ describe('time kept per issue', () => {
       expect(repos.issueTime.openAways().map((a) => a.startAt)).toEqual([doneAt]);
     });
 
-    it("what the majordomo closing it counted is seen: after a crash, it isn't counted again", async () => {
+    it('the majordomo closing it moves no time away: one is judged from their last input still', async () => {
+      task(pip, ISSUE);
+      time.about(ISSUE);
+      use(1, pip);
+      tick(8 * MIN);
+      const doneAt = now;
+      await time.done(ISSUE.id, 'majordomo');
+      task(pip, OTHER);
+      status(pip, 'thinking');
+      tick(29 * MIN); // 37 since their last input: away, though under IDLE_MS since the Done.
+      time.personActive();
+      expect(repos.issueTime.openAways().map((a) => a.startAt)).toEqual([doneAt]);
+    });
+
+    it('a message written before the majordomo closed it, arriving after, counts none of it again', async () => {
+      task(pip, ISSUE);
+      time.about(ISSUE);
+      use(1, pip);
+      const wrote = now + MIN / 2; // Between the renderer's reports of activity.
+      tick(5 * MIN);
+      await time.done(ISSUE.id, 'majordomo');
+      say('Thanks', wrote);
+      tick(MIN);
+      time.personActive();
+      // The 6 on the issue, and the minute since.
+      expect(person() + held() + unplaced().reduce((t, [, ms]) => t + (ms as number), 0)).toBe(7);
+    });
+
+    it("what the majordomo closing it counted is kept: after a crash, it isn't counted again", async () => {
       task(pip, ISSUE);
       time.about(ISSUE);
       use(1, pip);
@@ -2111,6 +2139,18 @@ describe('time kept per issue', () => {
       expect(time.uat()?.issue).toEqual(OTHER);
       expect(minutes(ISSUE.id)).toBe(10);
       expect(minutes(OTHER.id)).toBe(5);
+    });
+
+    it("done while they're away, it keeps what ran while they were known present: up to what a Done counted", async () => {
+      time.startUat(ISSUE);
+      time.personActive();
+      time.about(OTHER);
+      run(5 * MIN);
+      await time.done(OTHER.id, 'majordomo'); // Counts their 5 minutes since that input: they were here.
+      run(40 * MIN);
+      await time.done(ISSUE.id, 'majordomo');
+      // The 40 while away waits for their answer; the 5 before don't.
+      expect(repos.issueTime.entriesOf(ISSUE.id)[0]?.days).toEqual([{ date: '2026-12-03', hours: 0.08 }]);
     });
 
     it('counts only up to the last save tick after the computer slept', () => {

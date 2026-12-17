@@ -1315,8 +1315,11 @@ export class TimeKeeper {
       return t && sameIssue(t.issueId, issueId) ? t.spans : [];
     });
     const seen = issueTime.lastSeen();
+    const from = issueTime.lastPresent();
     const since =
-      seen !== null && now - seen > IDLE_MS ? intersect(issueTime.uatOf(issueId, seen), [[seen, now]]) : [];
+      seen !== null && from !== null && now - seen > IDLE_MS
+        ? intersect(issueTime.uatOf(issueId, from), [[from, now]])
+        : [];
     return union([...asked, ...(lengthMs(since) >= AWAY_MIN_MS ? since : [])]);
   }
 

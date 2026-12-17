@@ -2095,6 +2095,30 @@ export class IssueTimeRepo {
     })();
   }
 
+  /** The time since the person was last seen is counted up to `at` (migration 038). */
+  counted(at: number): void {
+    this.db
+      .prepare('UPDATE presence SET counted_at = MAX(COALESCE(counted_at, ?), ?) WHERE id = 1')
+      .run(at, at);
+  }
+
+  /**
+   * When the person was last known present, if ever: last seen, or up to when
+   * the time since was counted (counted). A time away starts here.
+   */
+  lastPresent(): number | null {
+    const seen = this.lastSeen();
+    return seen === null ? null : Math.max(seen, this.lastCounted() ?? seen);
+  }
+
+  /** Up to when the time since the person was last seen is counted, if it's been counted before their next input. */
+  lastCounted(): number | null {
+    return (
+      (this.db.prepare('SELECT counted_at FROM presence WHERE id = 1').pluck().get() as
+        number | null | undefined) ?? null
+    );
+  }
+
   /** The app is running at `at` (migration 038). */
   ran(at: number): void {
     this.db
