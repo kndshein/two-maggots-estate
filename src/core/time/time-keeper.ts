@@ -201,6 +201,9 @@ export class TimeKeeper {
     const { repos, hub } = this.deps;
     // First: placing what a crash left can loosen held time.
     this.unrebill = rebillWith(repos.db, (from, change) => this.rebill(from, change));
+    const now = this.now();
+    this.person.started(repos.issueTime.lastRan(), now);
+    repos.issueTime.ran(now);
     // Messages whose reply a crash cut off.
     this.person.settleLeft((id) => {
       const m = repos.messages.get(id);
@@ -227,6 +230,8 @@ export class TimeKeeper {
    * as the person going idle or hands-on changes it.
    */
   save(now = this.now()): void {
+    // What the app's been closed for, after a crash, starts no earlier than this (PersonTime.started).
+    this.deps.repos.issueTime.ran(now);
     for (const [agentId, { on }] of this.working) {
       for (const id of on.keys()) {
         this.count(agentId, id, now);
@@ -1239,6 +1244,9 @@ export class TimeKeeper {
     // Done by the other (the person's button, or the majordomo) while this looked: what's open since is rework.
     if (repos.issueTime.lastCompletedAt(issueId) !== before) return logged;
     const now = this.now();
+    // The person's minutes since their last input, on it still (its chat open, say), go in
+    // with it: once it's done, their next input would find it takes no time.
+    this.person.catchUp(now);
     this.person.closing(issueId, by === 'majordomo');
     // Its UAT timer's time goes in, and it stops: testing it is over.
     if (sameIssue(repos.issueTime.uatTimer()?.issueId, issueId)) this.endUat(now);

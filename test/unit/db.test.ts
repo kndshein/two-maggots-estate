@@ -115,6 +115,7 @@ describe('database', () => {
       { name: '035_invoiced_rework.sql' },
       { name: '036_thread_merges.sql' },
       { name: '037_rework_kept.sql' },
+      { name: '038_app_ran.sql' },
     ]);
   });
 

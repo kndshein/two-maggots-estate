@@ -212,7 +212,7 @@ export const sameIssue = (a: string | null | undefined, b: string | null | undef
 /** The time buttons' steps, in minutes, either way. */
 export const ADJUST_STEPS = [5, 10, 15];
 
-/** Hours on a date, as a Harvest line has them: an issue entry has a line per calendar month (monthLines); Business Operations, a line per client per day. */
+/** Hours on a date, as a Harvest line has them: an issue entry has a line per calendar month (monthLines); Business Operations, a line per client per calendar month (TimeKeeper.handOver). */
 export interface DayTime {
   date: string; // YYYY-MM-DD, local
   hours: number;

@@ -17,8 +17,9 @@
 //   }
 //
 // snapshotAt is the completed_at (ms) of the issue_entries snapshot the list
-// was taken from. Until the file is there and matches this database, 034
-// waits (migrate's ready).
+// was taken from. A database with no December time logged has nothing to
+// correct, so 034 is done there at once. Else, until the file is there and
+// matches this database, 034 waits (migrate's ready).
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -97,14 +98,22 @@ const byIssue = (rows: readonly Entry[]) => {
   return out;
 };
 
+/** Whether any issue entry has December time logged: else there's nothing for the correction to set. */
+const loggedDecember = (db: Db) =>
+  !!db
+    .prepare(
+      "SELECT 1 FROM issue_entries, json_each(issue_entries.days_json) WHERE json_extract(json_each.value, '$.date') LIKE ? LIMIT 1",
+    )
+    .get(`${MONTH}-%`);
+
 /**
  * Why the correction can't run on this database, or null: migrate checks it
  * first, so one that can't neither runs, nor is backed up for, nor is marked
  * applied, and tries again next launch.
  */
 export function decemberBlocked(db: Db, dataDir: string | undefined): string | null {
-  // A new database: nothing was logged wrong.
-  if (!db.prepare('SELECT 1 FROM issue_entries LIMIT 1').get()) return null;
+  // No December time logged (a new database, or one only used before or after): nothing to set.
+  if (!loggedDecember(db)) return null;
   const c = readDecember(dataDir);
   if (typeof c === 'string') return c;
   const rows = snapshotEntries(db, c);
@@ -120,8 +129,8 @@ export function decemberBlocked(db: Db, dataDir: string | undefined): string | n
 
 /** Sets the December lines of the entries it was worked out from (once decemberBlocked says it can). */
 export function alignDecember(db: Db, dataDir: string | undefined): void {
-  // A new database (decemberBlocked let it): nothing to set.
-  if (!db.prepare('SELECT 1 FROM issue_entries LIMIT 1').get()) return;
+  // No December time logged (decemberBlocked let it): nothing to set.
+  if (!loggedDecember(db)) return;
   const c = readDecember(dataDir);
   if (typeof c === 'string') throw new Error(`The December correction can't run: ${c}`);
   const entries = byIssue(snapshotEntries(db, c));

@@ -78,6 +78,10 @@ export class PersonTime {
    */
   private views: Array<{ view: View; from: number }> = [{ view: null, from: 0 }];
   private batch: Batch | null = null;
+  /** While the app was closed before this run (started): never presence. */
+  private closed: Span | null = null;
+  /** Up to when the time since `last` has been counted already (catchUp), if it has. */
+  private counted: number | null = null;
 
   constructor(
     private readonly deps: {
@@ -95,6 +99,14 @@ export class PersonTime {
     },
   ) {}
 
+  /**
+   * The app started at `at`; it was last known running at `ran` (null: not
+   * known, so none of the time before it started counts).
+   */
+  started(ran: number | null, at: number): void {
+    this.closed = [Math.min(ran ?? -Infinity, at), at];
+  }
+
   /** They have something else in front of them. Not activity: the app changes the view by itself too. */
   look(view: View, now: number): void {
     if (this.views.at(-1)!.view !== view) this.views.push({ view, from: now });
@@ -105,22 +117,33 @@ export class PersonTime {
    * the time away that ended, if they were gone longer than IDLE_MS.
    */
   input(at: number): Span | null {
-    const { issueTime, personTime } = this.deps.repos;
+    const { db, issueTime, personTime } = this.deps.repos;
     if (this.last !== null && at <= this.last) return null;
-    const seen = issueTime.seen(at);
-    const away: Span | null = seen !== null && at - seen > IDLE_MS ? [seen, at] : null;
-    // The first since the app started: from when they were last seen before (stored), so a
-    // restart, or a crash that cut off counting the time since, loses none.
-    const from = this.last ?? seen;
-    // What it counts changes what logged runs bill then (an issue done while they were here, say).
-    rebilled(this.deps.repos.db, from ?? at, () =>
-      personTime.change(() => {
-        if (away) personTime.leave(this.lastQueued(at));
-        else if (from !== null) this.count(from, at);
-        this.placeLeftover();
-      }),
-    );
+    // Seen and counted together: a crash between them would leave the time it counts uncounted.
+    const away = db.transaction(() => {
+      const seen = issueTime.seen(at);
+      const away: Span | null = seen !== null && at - seen > IDLE_MS ? [seen, at] : null;
+      // The first since the app started: from when they were last seen before (stored), so a
+      // restart, or a crash that cut off counting the time since, loses none. But for the time
+      // the app was closed: they can't have been using it then.
+      const from = this.last ?? seen;
+      // What it counts changes what logged runs bill then (an issue done while they were here, say).
+      rebilled(db, from ?? at, () =>
+        personTime.change(() => {
+          if (away) personTime.leave(this.lastQueued(at));
+          else if (from !== null) {
+            const done: Span[] = this.last === null && this.closed ? [this.closed] : [];
+            if (this.counted !== null) done.push([from, this.counted]);
+            // Hands-on or desk by the whole gap since they were last seen: that's what they did.
+            for (const [s, e] of subtract([[from, at]], done)) this.count(s, e, from);
+          }
+          this.placeLeftover();
+        }),
+      );
+      return away;
+    })();
     this.last = at;
+    this.counted = null;
     const since = Math.min(at, ...this.deps.queuedAt());
     this.views = this.views.slice(
       Math.max(
@@ -133,6 +156,20 @@ export class PersonTime {
     const issue = this.openIssueIn(this.viewAt(at));
     if (issue) issueTime.addPersonTime(issue, [[at, at]]);
     return away;
+  }
+
+  /**
+   * Counts their time since their last input up to `at` now, as that input's
+   * next would, while what they have in front of them still takes it (an
+   * issue about to be done). Not input: only within HANDS_ON_JOIN_MS of their
+   * last, and the next input is judged from that last one still.
+   */
+  catchUp(at: number): void {
+    if (this.last === null || at - this.last > HANDS_ON_JOIN_MS) return;
+    const from = Math.max(this.last, this.counted ?? this.last);
+    if (at <= from) return;
+    rebilled(this.deps.repos.db, from, () => this.deps.repos.personTime.change(() => this.count(from, at)));
+    this.counted = at;
   }
 
   /** The app is closing: that's the last they do in it, and a reply under way won't end. */
@@ -392,12 +429,13 @@ export class PersonTime {
 
   /**
    * Counts the time from `from` to `to` on what they had in front of them, but
-   * for UAT. Over HANDS_ON_JOIN_MS, it's desk time instead.
+   * for UAT. With the gap since their input before (`since`) over
+   * HANDS_ON_JOIN_MS, it's desk time instead.
    */
-  private count(from: number, to: number): void {
+  private count(from: number, to: number, since = from): void {
     const { issueTime, personTime } = this.deps.repos;
     const uat = [...issueTime.uatTimeIn(from, to), ...this.deps.liveUat()];
-    if (to - from > HANDS_ON_JOIN_MS) {
+    if (to - since > HANDS_ON_JOIN_MS) {
       const spans = subtract([[from, to]], uat).filter(([s, e]) => e > s);
       if (spans.length) personTime.add(spans, { place: 'desk' });
       return;

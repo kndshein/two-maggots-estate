@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AgentManager } from '../../src/core/agents/agent-manager';
-import { createRepos, openDatabase, type Repos } from '../../src/core/db';
+import { createRepos, openDatabase, rebillWith, type Repos } from '../../src/core/db';
 import { EventHub } from '../../src/core/events/event-hub';
 import { TimeKeeper, takeOffs, type MessageAbout } from '../../src/core/time/time-keeper';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
@@ -1195,12 +1195,11 @@ describe('time kept per issue', () => {
           time.save();
         }
         status(pip, 'idle');
-        await time.done(ISSUE.id, 'majordomo'); // 10:08: the tail since 10:00.
-        const logged = billed();
-        expect(logged).toBeGreaterThan(6);
-        expect(logged).toBeLessThan(8);
+        // 10:08: their minutes since 10:00 are counted first (held for their next message), so no run bills them.
+        await time.done(ISSUE.id, 'majordomo');
+        expect(Math.round(billed())).toBe(0);
         tick(MIN);
-        time.personActive(); // 10:09: they were here, held for their next message, so no run bills it.
+        time.personActive(); // 10:09: they were here; the rest bills nothing more.
         expect(Math.round(billed())).toBe(0);
         tick(IDLE_MS + MIN);
         time.personActive(); // Gone: it was present on no issue after all, so Pip's 8 minutes bill.
@@ -1404,6 +1403,28 @@ describe('time kept per issue', () => {
       expect(await time.done(ISSUE.id, 'majordomo')).toMatch(/nothing to log/);
       replied();
       expect(business('Moonbeam Pickles')).toBe(6);
+    });
+
+    it('the majordomo closing it while they read its chat: their minutes since their last input go in with it', async () => {
+      task(pip, ISSUE);
+      time.about(ISSUE);
+      use(1, pip);
+      tick(5 * MIN); // Reading Pip's chat, no input.
+      await time.done(ISSUE.id, 'majordomo');
+      expect(repos.issueTime.entriesOf(ISSUE.id)[0]?.days).toEqual([{ date: '2026-12-03', hours: 0.1 }]);
+      // Their next input finds those minutes counted, and the issue done: the minute since is held.
+      tick(MIN);
+      time.personActive();
+      expect([person(), held(), time.list()]).toEqual([6, 1, []]);
+    });
+
+    it("the majordomo closing it isn't their input: over HANDS_ON_JOIN_MS since theirs, nothing is counted on it", async () => {
+      task(pip, ISSUE);
+      time.about(ISSUE);
+      use(1, pip);
+      tick(11 * MIN);
+      await time.done(ISSUE.id, 'majordomo');
+      expect(person()).toBe(1);
     });
 
     it("a click on a done issue isn't rework, but starting its queued work or UAT is", async () => {
@@ -1736,6 +1757,35 @@ describe('time kept per issue', () => {
           if (how === 'crash') before.close(); // Only to stop its timer: the crash was before.
         },
       );
+
+      it.for(['restart', 'crash'] as const)(
+        "after a %s, the time the app was closed isn't theirs, however short",
+        (how) => {
+          use(3);
+          const before = time;
+          if (how === 'restart') before.close();
+          tick(5 * MIN); // Closed (a crash: since its last save, as use's last minute was).
+          time = startTime({ repos, agents, hub, now: clock });
+          use(1);
+          expect(held()).toBe(4);
+          if (how === 'crash') before.close(); // Only to stop its timer: the crash was before.
+        },
+      );
+
+      it('their input is seen and counted together: a failure in between leaves neither', () => {
+        use(2);
+        const seen = repos.issueTime.lastSeen();
+        const stop = rebillWith(repos.db, () => {
+          throw new Error('crashed');
+        });
+        tick(MIN);
+        expect(() => time.personActive()).toThrow('crashed');
+        stop();
+        expect(repos.issueTime.lastSeen()).toBe(seen);
+        // The next input counts that minute as it would have.
+        time.personActive();
+        expect(held()).toBe(3);
+      });
     });
 
     it('every active minute is in exactly one place', async () => {

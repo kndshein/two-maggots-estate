@@ -183,6 +183,18 @@ describe('migration 034: the December correction', () => {
     },
   );
 
+  it('on a database with no December time logged, is done quietly, with or without the file', () => {
+    for (const file of [false, true]) {
+      if (!file) rmSync(join(dataDir, DECEMBER_FILE));
+      else writeFileSync(join(dataDir, DECEMBER_FILE), JSON.stringify(CORRECTION));
+      const db = before();
+      const id = entry(db, DECEMBER_ENTRIES[0]![0], [{ date: '2026-11-30', hours: 1 }]);
+      run(db, { onSkip: (_, why) => expect.fail(`skipped: ${why}`) });
+      expect(applied(db)).toBe(true);
+      expect(daysOf(db, id)).toEqual([{ date: '2026-11-30', hours: 1 }]);
+    }
+  });
+
   it('does nothing on a new install, and is done', () => {
     const db = openDatabase(':memory:');
     expect(createRepos(db).issueTime.entries()).toEqual([]);
