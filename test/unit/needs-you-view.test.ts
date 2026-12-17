@@ -1,0 +1,320 @@
+// Needs-you as a view of the threads (ME-224), the pills and the rooms' honey
+// that agree with it. Rendered on a server, as here, a store's hooks give its
+// first state, so each test seeds that.
+
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Agent, Room } from '../../src/shared/models';
+import type { Ask, NeedsYouRow, ThreadSummary } from '../../src/shared/threads';
+
+type Renderer = {
+  view: typeof import('../../src/renderer/needs-you/NeedsYouView');
+  pill: typeof import('../../src/renderer/rooms/AgentPill');
+  room: typeof import('../../src/renderer/rooms/RoomPage');
+  card: typeof import('../../src/renderer/rooms/RoomCard');
+  sidebar: typeof import('../../src/renderer/rooms/Sidebar');
+  store: typeof import('../../src/renderer/store/needs-you');
+  threads: typeof import('../../src/renderer/store/threads');
+  agents: typeof import('../../src/renderer/store/agents');
+  rooms: typeof import('../../src/renderer/store/rooms');
+  view_: typeof import('../../src/renderer/store/view');
+  drafts: typeof import('../../src/renderer/store/drafts');
+};
+let r: Renderer;
+
+const agent = (id: string, name: string, over: Partial<Agent> = {}): Agent =>
+  ({
+    id,
+    name,
+    role: 'worker',
+    engine: 'claude',
+    roomId: 'hall',
+    status: 'idle',
+    worktrees: [],
+    repoWorktrees: [],
+    ...over,
+  }) as unknown as Agent;
+
+const ROOMS = [
+  { id: 'hall', name: 'Mossy Hall', kind: 'repo', path: 'C:/made-up/hall' },
+  { id: 'loft', name: 'Fern Loft', kind: 'repo', path: 'C:/made-up/loft' },
+] as unknown as Room[];
+
+const AGENTS = [
+  agent('lead', 'Majordomo', { role: 'lead', roomId: null }),
+  agent('pip', 'Pip'),
+  agent('wren', 'Wren'),
+];
+
+const base = { threadId: 't1', createdAt: 1, resolvedAt: null } as const;
+const question = (id: string, agentId: string, waitsOn: Ask['waitsOn'], over: object = {}): Ask => ({
+  ...base,
+  kind: 'question',
+  question: `Blue or green, ${id}?`,
+  options: ['Blue', 'Green'],
+  id,
+  agentId,
+  waitsOn,
+  ...over,
+});
+const toolPrompt: Ask = {
+  ...base,
+  kind: 'permission',
+  id: 'perm',
+  agentId: 'pip',
+  waitsOn: 'papa',
+  requestId: 'req-1',
+  tool: 'Bash',
+  input: { command: 'npm run sweep' },
+};
+const latePrompt: Ask = {
+  ...base,
+  kind: 'permission',
+  id: 'late',
+  agentId: 'pip',
+  waitsOn: 'papa',
+  late: true,
+  requestId: 'req-2',
+  tool: 'AskUserQuestion',
+  input: {},
+  questions: [{ question: 'Which database?', options: [{ label: 'SQLite' }] }],
+};
+
+const summary = (
+  id: string,
+  roomId: string | null,
+  asks: Ask[],
+  title = `Paint the ${id} gate`,
+): ThreadSummary => ({
+  thread: { id, issue: null, title, roomId, createdAt: 0 },
+  asks: asks.map((a) => ({ ...a, threadId: id })),
+  latest: null,
+  lastAt: 5,
+});
+
+function seed(threads: ThreadSummary[], waiting?: NeedsYouRow[]) {
+  Object.assign(r.threads.useThreads.getInitialState(), {
+    threads,
+    waiting:
+      waiting ??
+      threads
+        .filter((s) => s.asks.some((a) => a.waitsOn === 'papa'))
+        .map((s) => ({ kind: 'thread', summary: s })),
+  });
+}
+
+const html = (el: Parameters<typeof renderToStaticMarkup>[0]) => renderToStaticMarkup(el);
+
+beforeAll(async () => {
+  // The renderer reads the preload API, and local storage for drafts, as it loads.
+  const store = new Map<string, string>();
+  vi.stubGlobal('window', { estate: {} });
+  vi.stubGlobal('localStorage', {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, v),
+  });
+  r = {
+    view: await import('../../src/renderer/needs-you/NeedsYouView'),
+    pill: await import('../../src/renderer/rooms/AgentPill'),
+    room: await import('../../src/renderer/rooms/RoomPage'),
+    card: await import('../../src/renderer/rooms/RoomCard'),
+    sidebar: await import('../../src/renderer/rooms/Sidebar'),
+    store: await import('../../src/renderer/store/needs-you'),
+    threads: await import('../../src/renderer/store/threads'),
+    agents: await import('../../src/renderer/store/agents'),
+    rooms: await import('../../src/renderer/store/rooms'),
+    view_: await import('../../src/renderer/store/view'),
+    drafts: await import('../../src/renderer/store/drafts'),
+  };
+  Object.assign(r.agents.useAgents.getInitialState(), { agents: AGENTS });
+  Object.assign(r.rooms.useRooms.getInitialState(), { rooms: ROOMS });
+  return () => vi.unstubAllGlobals();
+  // Loading the renderer's views takes seconds on a busy machine.
+}, 60_000);
+
+beforeEach(() => seed([]));
+
+describe('a Needs-you thread row', () => {
+  it('shows the thread, its room, and each ask waiting on the person, but not those on the majordomo', () => {
+    const s = summary('gate', 'hall', [
+      question('q1', 'lead', 'papa'),
+      toolPrompt,
+      latePrompt,
+      question('q2', 'wren', 'majordomo', { question: 'Should I sand it first?' }),
+    ]);
+    const row = html(createElement(r.view.ThreadRow, { summary: s }));
+    expect(row).toContain('Paint the gate gate');
+    expect(row).toContain('<span class="ny-room">Mossy Hall</span>');
+    // The majordomo's question, with its options.
+    expect(row).toContain('Blue or green, q1?');
+    expect(row).toContain('>Blue</span>');
+    // The live prompt, as the chat shows it, with who asked.
+    expect(row).toContain('Permission request for Bash');
+    expect(row).toContain('Pip');
+    // The late one: its answer goes as a message.
+    expect(row).toContain('Which database?');
+    expect(row).toContain('goes to it as a message');
+    // Only one row, and nothing of what waits on the majordomo.
+    expect(row.match(/class="ny-item/g)).toHaveLength(1);
+    expect(row).not.toContain('Should I sand it first?');
+    expect(row).toContain('Open thread');
+  });
+
+  it('answers a question with no options in words, in a box kept per ask', () => {
+    const before = r.drafts.useDrafts.getInitialState().drafts;
+    r.drafts.useDrafts.getState().setDraft(r.drafts.cardDraftKey('words'), 'Sage, please');
+    Object.assign(r.drafts.useDrafts.getInitialState(), { drafts: r.drafts.useDrafts.getState().drafts });
+    try {
+      const s = summary('gate', 'hall', [question('words', 'lead', 'papa', { options: undefined })]);
+      const row = html(createElement(r.view.ThreadRow, { summary: s }));
+      expect(row).toContain('aria-label="Your answer: Blue or green, words?"');
+      expect(row).toContain('Sage, please');
+    } finally {
+      Object.assign(r.drafts.useDrafts.getInitialState(), { drafts: before });
+    }
+  });
+
+  it('answers a late tool prompt in words, to the agent that asked, or dismisses it', () => {
+    const late: Ask = { ...toolPrompt, id: 'late-bash', late: true };
+    const row = html(createElement(r.view.ThreadRow, { summary: summary('gate', 'hall', [late]) }));
+    expect(row).toContain('It asked:');
+    expect(row).toContain('placeholder="Your answer to Pip…');
+    expect(row).toContain('goes to it as a message');
+    expect(row).toContain('>Dismiss</button>');
+    expect(row).not.toContain('Permission request for Bash');
+  });
+
+  it('offers only to dismiss an ask whose agent is archived: nobody would take the answer', () => {
+    const gone: Ask = { ...toolPrompt, id: 'gone', agentId: 'moss', late: true };
+    const row = html(createElement(r.view.ThreadRow, { summary: summary('gate', 'hall', [gone]) }));
+    expect(row).toContain('The agent that asked this is archived');
+    expect(row).toContain('>Dismiss</button>');
+    expect(row).not.toContain('placeholder=');
+  });
+
+  it('only says a late prompt goes as a message when it’s late', () => {
+    const s = summary('gate', null, [{ ...latePrompt, late: undefined }]);
+    expect(html(createElement(r.view.ThreadRow, { summary: s }))).not.toContain('goes to it as a message');
+  });
+
+  it('says which room a crew offer is about (ME-156), with Keep and Archive', () => {
+    const crew: Ask = {
+      ...base,
+      kind: 'crew',
+      id: 'crew',
+      agentId: 'lead',
+      waitsOn: 'papa',
+      agentIds: ['pip', 'wren'],
+    };
+    const row = html(createElement(r.view.ThreadRow, { summary: summary('spare', 'loft', [crew]) }));
+    expect(row).toContain('Fern Loft has more agents than its crew needs. Archive Pip, Wren?');
+    expect(row).toContain('>Keep them</button>');
+    expect(row).toContain('>Archive them</button>');
+  });
+});
+
+describe('the majordomo’s error row', () => {
+  it('shows the error as written, with a way to dismiss it', () => {
+    const error = { agentId: 'lead', messageId: 'm9', message: 'API Error: <overloaded>', at: 2 };
+    const out = html(createElement(r.view.ErrorRow, { error }));
+    expect(out).toContain('ny-item ny-error');
+    expect(out).toContain('API Error: &lt;overloaded&gt;');
+    expect(out).toContain('>Dismiss</button>');
+  });
+
+  it('lists in Needs-you beside the thread rows, one row per thread', () => {
+    const s = summary('gate', 'hall', [question('q1', 'lead', 'papa'), question('q3', 'pip', 'papa')]);
+    seed(
+      [s],
+      [
+        { kind: 'thread', summary: s },
+        { kind: 'error', error: { agentId: 'lead', messageId: 'm9', message: 'Boom', at: 2 } },
+      ],
+    );
+    const out = html(createElement(r.view.NeedsYouView));
+    expect(out.match(/class="ny-item/g)).toHaveLength(2);
+    expect(out).toContain('Boom');
+  });
+});
+
+describe('pills', () => {
+  const pill = (a: Agent) => html(createElement(r.pill.AgentPill, { agent: a }));
+  const pip = AGENTS[1]!;
+
+  it('turn yellow only for what waits on the person, and outlined for what waits on the majordomo', () => {
+    expect(r.pill.pillState(pip, 'papa')).toBe('waiting');
+    expect(r.pill.pillState(pip, 'majordomo')).toBe('asking');
+    expect(r.pill.pillState(pip, null)).toBe('idle');
+    // A prompt the majordomo sees to isn't the person's, whatever the agent's status says.
+    expect(r.pill.pillState({ ...pip, status: 'waiting_permission' }, null)).not.toBe('waiting');
+
+    seed([summary('gate', 'hall', [question('q', 'pip', 'majordomo')])]);
+    expect(pill(pip)).toContain('pill pill-asking');
+    expect(pill(pip)).toContain('Waiting on the majordomo');
+    seed([summary('gate', 'hall', [question('q', 'pip', 'majordomo'), question('q2', 'pip', 'papa')])]);
+    expect(pill(pip)).toContain('pill pill-waiting');
+    seed([]);
+    expect(pill(pip)).toContain('pill pill-idle');
+  });
+
+  it('leave a room’s questions off the majordomo’s pill: they’re the room’s', () => {
+    const inRoom = summary('gate', 'hall', [question('q', 'lead', 'papa')]);
+    const noRoom = summary('lunch', null, [question('q2', 'lead', 'papa')]);
+    expect(r.store.majordomoWaitsOn('lead', [inRoom])).toBeNull();
+    expect(r.store.majordomoWaitsOn('lead', [inRoom, noRoom])).toBe('papa');
+    // Its own live prompt has nobody else to answer it.
+    const prompt = summary('gate', 'hall', [{ ...toolPrompt, agentId: 'lead' }]);
+    expect(r.store.majordomoWaitsOn('lead', [prompt])).toBe('papa');
+  });
+});
+
+describe('a room’s page', () => {
+  it('files its threads waiting on the person under it, without its own name, and lists its other threads', () => {
+    seed([
+      summary('gate', 'hall', [question('q1', 'lead', 'papa')]),
+      summary('fence', 'hall', [], 'Mend the fence'),
+      summary('roof', 'loft', [question('q2', 'lead', 'papa')], 'Patch the roof'),
+    ]);
+    const page = html(createElement(r.room.RoomPage, { roomId: 'hall' }));
+    expect(page).toContain('<h2>Mossy Hall</h2>');
+    expect(page).not.toContain('class="ny-room"');
+    expect(page).toContain('Blue or green, q1?');
+    expect(page).toContain('Mend the fence');
+    // Another room's isn't here.
+    expect(page).not.toContain('Patch the roof');
+  });
+});
+
+describe('the rooms’ honey', () => {
+  it('comes from the threads waiting on the person, in the card and the collapsed tiles', () => {
+    seed([
+      summary('gate', 'hall', [question('q1', 'lead', 'papa')]),
+      summary('roof', 'loft', [question('q2', 'pip', 'majordomo')]),
+    ]);
+    const card = (room: Room) => html(createElement(r.card.RoomCard, { room }));
+    expect(card(ROOMS[0]!)).toMatch(/class="room-card waits/);
+    expect(card(ROOMS[1]!)).not.toMatch(/class="room-card waits/);
+
+    Object.assign(r.view_.useView.getInitialState(), { collapsed: true });
+    const strip = html(createElement(r.sidebar.Sidebar));
+    Object.assign(r.view_.useView.getInitialState(), { collapsed: false });
+    expect(strip).toContain('title="Mossy Hall: waiting on you"');
+    expect(strip).not.toContain('title="Fern Loft: waiting on you"');
+    expect(strip).toContain('aria-label="Needs you: 1"');
+  });
+});
+
+describe('half-typed answers', () => {
+  it('are kept while their ask is open in a thread, and dropped once it closes', () => {
+    const { setDraft } = r.drafts.useDrafts.getState();
+    setDraft(r.drafts.cardDraftKey('open'), 'Still typing');
+    setDraft(r.drafts.cardDraftKey('closed'), 'Too late');
+    setDraft('pip', 'In its chat');
+    r.threads.useThreads.getState().set([summary('gate', 'hall', [question('open', 'lead', 'papa')])], []);
+    const drafts = r.drafts.useDrafts.getState().drafts;
+    expect(drafts[r.drafts.cardDraftKey('open')]).toBe('Still typing');
+    expect(drafts[r.drafts.cardDraftKey('closed')]).toBeUndefined();
+    expect(drafts.pip).toBe('In its chat');
+  });
+});
