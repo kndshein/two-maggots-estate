@@ -53,12 +53,12 @@ export function answerBoxes(
   });
 }
 
-/** Puts an answer to an ask back in its form (answerBoxes): its words before what's typed there, its picks for those made. */
+/** Puts an answer to an ask back in its form (answerBoxes): its words before what's typed there, its picks where none are made (ones made since are newer). */
 export function putAnswerBack(ask: Ask, text: string): void {
   const { drafts, setDraft } = useDrafts.getState();
   for (const b of answerBoxes(ask, text)) {
     if (b.text) setDraft(b.key, drafts[b.key] ? `${b.text}\n${drafts[b.key]}` : b.text);
-    if (b.picks.length) setDraft(b.picksKey, JSON.stringify(b.picks));
+    if (b.picks.length && !picksIn(drafts[b.picksKey]).length) setDraft(b.picksKey, JSON.stringify(b.picks));
   }
 }
 

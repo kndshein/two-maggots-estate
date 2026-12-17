@@ -107,4 +107,20 @@ describe('an ask’s question form', () => {
     submit();
     expect(onAnswer).toHaveBeenLastCalledWith(['Oak, Pine, and cedar', 'Teal']);
   });
+
+  it('keeps the options picked since when an answer is taken back, and puts back its picks only where none are', async () => {
+    const questions = [
+      { question: 'Which wood?', options: [{ label: 'Oak' }, { label: 'Pine' }] },
+      { question: 'Which colour?', options: [{ label: 'Red' }, { label: 'Teal' }] },
+    ];
+    const ask = { id: 'porch', kind: 'permission', questions } as never;
+    const drafts = () => r.drafts.useDrafts.getState().drafts;
+    const picks = (i: number) => r.drafts.picksIn(drafts()[r.drafts.askPicksKey('porch', i)]);
+    // Picked after the answer was queued.
+    r.drafts.useDrafts.getState().setDraft(r.drafts.askPicksKey('porch', 0), JSON.stringify(['Pine']));
+    invoke.mockResolvedValue('Oak\nTeal');
+    const q = { id: 'q3', text: 'Oak\nTeal', from: null, queuedAt: 1, answering: 'porch' };
+    await r.threads.takeBack('lead', q, ask);
+    expect([picks(0), picks(1)]).toEqual([['Pine'], ['Teal']]);
+  });
 });

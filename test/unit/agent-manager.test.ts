@@ -1139,6 +1139,114 @@ describe('AgentManager', () => {
     await after.shutdown();
   });
 
+  it('drops a removed room’s crew thread and its asks from the person’s queued words, so a crash after can’t stop the app starting', async () => {
+    const make = () =>
+      new AgentManager({
+        repos,
+        rooms: new RoomRegistry(repos.rooms),
+        hub,
+        engines: { claude: engine },
+        loginStatus: () => login,
+        leadDir: join(dir, 'majordomo'),
+      });
+    const m = make();
+    const lead = m.ensureLead();
+    await m.send(lead.id, PROMPTS.long);
+    await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+    const crew = repos.threads.forCrew(roomId);
+    const d = repos.asks.add(lead.id, crew.id, { kind: 'question', question: 'Merge?' });
+    await m.send(lead.id, 'Merge it.', { answering: d.id });
+    await m.send(lead.id, 'And tell the crew.', { inThread: crew.id });
+    await m.removeRoom(roomId);
+    expect(m.queued(lead.id)).toEqual([
+      expect.not.objectContaining({ answering: expect.anything() }),
+      expect.not.objectContaining({ inThread: expect.anything() }),
+    ]);
+
+    // The app crashed: no shutdown.
+    const notes = () =>
+      repos.messages.list(lead.id).flatMap((x) => (x.body.type === 'note' && x.body.unsent ? [x] : []));
+    const after = make();
+    after.recover();
+    expect(notes().map((x) => x.body.type === 'note' && x.body.text)).toEqual([
+      'Merge it.',
+      'And tell the crew.',
+    ]);
+    expect(notes().flatMap((x) => repos.threadLinks.of(x.id))).toEqual([]);
+    expect(repos.settings.get('majordomo.queuedUnsaved')).toEqual([]);
+    after.recover();
+    expect(notes()).toHaveLength(2);
+    await m.shutdown();
+    await after.shutdown();
+  });
+
+  it('starts over saved queued words naming a thread or ask that’s gone, noting them in no thread', () => {
+    repos.settings.set('majordomo.queuedUnsaved', [
+      { text: 'Into the gone one.', queuedAt: 1, inThread: 'gone-thread' },
+      { text: 'Answering the gone one.', queuedAt: 2, answering: 'gone-ask' },
+    ]);
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    // Noted as any other, not as one that failed.
+    const warn = vi.spyOn(console, 'warn');
+    try {
+      m.recover();
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+    const notes = repos.messages.list(lead.id).filter((x) => x.body.type === 'note' && x.body.unsent);
+    expect(notes.map((x) => x.body.type === 'note' && x.body.text)).toEqual([
+      'Into the gone one.',
+      'Answering the gone one.',
+    ]);
+    expect(notes.flatMap((x) => repos.threadLinks.of(x.id))).toEqual([]);
+    expect(repos.settings.get('majordomo.queuedUnsaved')).toEqual([]);
+  });
+
+  it('starts even when a saved queued message can’t be noted, and doesn’t try it again', () => {
+    repos.settings.set('majordomo.queuedUnsaved', [
+      { text: 'This one fails.', queuedAt: 1 },
+      { text: 'This one goes.', queuedAt: 2 },
+    ]);
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    const add = repos.messages.add.bind(repos.messages);
+    const spy = vi.spyOn(repos.messages, 'add').mockImplementationOnce(() => {
+      throw new Error('disk full');
+    });
+    spy.mockImplementation(add);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(() => m.recover()).not.toThrow();
+    } finally {
+      warn.mockRestore();
+      spy.mockRestore();
+    }
+    const texts = () =>
+      repos.messages
+        .list(lead.id)
+        .flatMap((x) => (x.body.type === 'note' && x.body.unsent ? [x.body.text] : []));
+    expect(texts()).toEqual(['This one goes.']);
+    expect(repos.settings.get('majordomo.queuedUnsaved')).toEqual([]);
+    m.recover();
+    expect(texts()).toEqual(['This one goes.']);
+  });
+
   it('turns the person’s saved words into one note that they never went, when sending them fails', async () => {
     const m = new AgentManager({
       repos,
@@ -1153,7 +1261,6 @@ describe('AgentManager', () => {
     await until(() => repos.agents.get(lead.id)?.status === 'thinking');
     const neverWent: string[] = [];
     m.setThreads({
-      get: () => undefined,
       neverWent: (id) => neverWent.push(id),
       roomRemoved: () => {},
       majordomoWrote: () => {},

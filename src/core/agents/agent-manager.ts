@@ -378,7 +378,7 @@ export class AgentManager {
   /** What sends the majordomo back as its turn would end; set once the lead service exists. */
   private leadStopCheck: ((lastText?: string) => string | undefined) | null = null;
   private hooks: WorkerHooks | null = null;
-  private threads: Pick<IThreadService, 'get' | 'neverWent' | 'roomRemoved' | 'majordomoWrote'> | null = null;
+  private threads: Pick<IThreadService, 'neverWent' | 'roomRemoved' | 'majordomoWrote'> | null = null;
   private turnListeners: Array<(agentId: string, result: TurnResult) => void> = [];
   private promptListeners: Array<(p: OpenPermission) => void> = [];
   private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
@@ -435,7 +435,7 @@ export class AgentManager {
   }
 
   /** The threads, told when the person's words never went (set before recover, which may find some) and of a room removed. */
-  setThreads(threads: Pick<IThreadService, 'get' | 'neverWent' | 'roomRemoved' | 'majordomoWrote'>): void {
+  setThreads(threads: Pick<IThreadService, 'neverWent' | 'roomRemoved' | 'majordomoWrote'>): void {
     this.threads = threads;
   }
 
@@ -1039,8 +1039,14 @@ export class AgentManager {
     }
     const lead = this.lead();
     const kept = this.deps.repos.settings.get(QUEUED_KEY) as KeptQueued[] | undefined;
+    // One that can't be noted mustn't stop the app starting, nor be tried again each start.
     if (lead)
-      for (const k of kept ?? []) this.unsent(lead.id, { text: k.text, opts: k }, CLOSED_WHILE_QUEUED);
+      for (const k of kept ?? [])
+        try {
+          this.unsent(lead.id, { text: k.text, opts: k }, CLOSED_WHILE_QUEUED);
+        } catch (err) {
+          console.warn('[estate] a message that never went couldn’t be noted:', err);
+        }
     this.saveQueued([]);
     agents.resetStatuses();
   }
@@ -1282,19 +1288,20 @@ export class AgentManager {
   /** What's waiting in the majordomo's queue, oldest first. */
   queued(agentId: string): QueuedMessage[] {
     if (this.deps.repos.agents.get(agentId)?.role !== 'lead') return [];
-    return this.held.map((h) => ({
-      id: h.id,
-      text: h.text,
-      from: h.opts.from ?? null,
-      ...(h.opts.fromAgentIds?.length ? { fromAgentIds: h.opts.fromAgentIds } : {}),
-      ...(h.opts.fromRoomIds?.length ? { fromRoomIds: h.opts.fromRoomIds } : {}),
-      ...(!h.opts.from && h.opts.answering ? { answering: h.opts.answering } : {}),
-      // Under the id its thread has now, as it'll be saved in (addMessage): one merged meanwhile is that one's.
-      ...(!h.opts.from && h.opts.inThread
-        ? { inThread: this.threads?.get(h.opts.inThread)?.id ?? h.opts.inThread }
-        : {}),
-      queuedAt: h.queuedAt,
-    }));
+    return this.held.map((h) => {
+      const inThread = !h.opts.from && h.opts.inThread && this.threadNow(h.opts.inThread);
+      return {
+        id: h.id,
+        text: h.text,
+        from: h.opts.from ?? null,
+        ...(h.opts.fromAgentIds?.length ? { fromAgentIds: h.opts.fromAgentIds } : {}),
+        ...(h.opts.fromRoomIds?.length ? { fromRoomIds: h.opts.fromRoomIds } : {}),
+        ...(!h.opts.from && h.opts.answering ? { answering: h.opts.answering } : {}),
+        // Under the id its thread has now, as it'll be saved in (addMessage): one merged meanwhile is that one's.
+        ...(inThread ? { inThread } : {}),
+        queuedAt: h.queuedAt,
+      };
+    });
   }
 
   /** When the person wrote each message that waited in the majordomo's queue and isn't in the chat yet. */
@@ -1302,6 +1309,37 @@ export class AgentManager {
     return [...this.held.filter((h) => !h.opts.from), ...(this.releasing ? [this.releasing] : [])].map(
       (h) => h.queuedAt,
     );
+  }
+
+  /** The id a thread has now (one merged is the one it went into); undefined: it's gone. */
+  private threadNow(threadId: string): string | undefined {
+    return this.deps.repos.threads.get(threadId)?.id;
+  }
+
+  /**
+   * A room went, and its crew thread and that thread's asks with it: the
+   * person's words queued in them go to the majordomo in no thread, as words
+   * written in its chat do, and aren't kept (nor saved, after a crash) naming them.
+   * Not the one being sent (releasing): it's known by its options (released()),
+   * and is saved in no thread anyway (addMessage), as recover() notes it.
+   */
+  private forgetGone(): void {
+    const { asks } = this.deps.repos;
+    let changed = false;
+    for (const h of this.held) {
+      if (h.opts.from) continue;
+      // A copy: the sender's own options aren't the queue's to change.
+      if (h.opts.inThread && !this.threadNow(h.opts.inThread)) {
+        h.opts = { ...h.opts, inThread: undefined };
+        changed = true;
+      }
+      if (h.opts.answering && !asks.get(h.opts.answering)) {
+        h.opts = { ...h.opts, answering: undefined };
+        changed = true;
+      }
+    }
+    const lead = this.lead();
+    if (changed && lead) this.publishQueue(lead.id);
   }
 
   /** A thread was merged into its issue's: the person's replies queued in it show in that one now. */
@@ -1668,6 +1706,7 @@ export class AgentManager {
         if (dirty.length === 0) await this.removeWorktree(w.repo, w.path).catch(() => undefined);
       }
       this.deps.rooms.remove(roomId);
+      this.forgetGone();
       this.threads?.roomRemoved();
     } finally {
       for (const a of agents) {
@@ -2349,15 +2388,16 @@ export class AgentManager {
     body: MessageBody,
     { answering, inThread }: Pick<SendOptions, 'answering' | 'inThread'> = {},
   ): ChatMessage {
-    const message = this.deps.repos.messages.add(agentId, body);
+    const { repos } = this.deps;
+    const message = repos.messages.add(agentId, body);
     const link = { messageId: message.id, under: null, part: null };
-    if (answering)
-      this.deps.repos.threadLinks.add({ ...link, role: 'answers', threadId: null, askId: answering });
-    else if (inThread) {
-      // Merged into its issue's while it waited in the queue: it goes in the thread it's part of now.
-      const threadId = this.threads?.get(inThread)?.id ?? inThread;
-      this.deps.repos.threadLinks.add({ ...link, role: 'in', threadId, askId: null });
-    }
+    // Its ask or thread may have gone while it waited (its room removed): the words are
+    // still saved, in no thread. A thread merged meanwhile is the one it went into.
+    const threadId = inThread && this.threadNow(inThread);
+    if (answering) {
+      if (repos.asks.get(answering))
+        repos.threadLinks.add({ ...link, role: 'answers', threadId: null, askId: answering });
+    } else if (threadId) repos.threadLinks.add({ ...link, role: 'in', threadId, askId: null });
     this.deps.hub.publish({ type: 'message', message });
     if (
       (body.type === 'error' || body.type === 'assistant' || body.type === 'turn_end') &&
