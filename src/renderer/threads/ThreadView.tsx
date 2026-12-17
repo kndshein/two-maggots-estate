@@ -15,7 +15,7 @@ import { sendKey } from '../chat/composer-keys';
 import { TranscriptRow, useTranscriptMeta } from '../chat/transcript';
 import { estate } from '../estate';
 import { attempt } from '../store/app';
-import { useDrafts } from '../store/drafts';
+import { threadDraftKey, useDrafts } from '../store/drafts';
 import { useRooms } from '../store/rooms';
 import { selectThread, useThreads } from '../store/threads';
 import { useView } from '../store/view';
@@ -28,9 +28,6 @@ const NEAR_BOTTOM = 40;
 
 /** How long a message shown from elsewhere stays highlighted. */
 const FOCUS_MS = 2000;
-
-/** Where a thread's half-typed reply is kept, beside the chats' drafts. */
-const draftKey = (threadId: string) => `thread:${threadId}`;
 
 export function ThreadView() {
   const threadId = useView((s) => s.threadId);
@@ -322,21 +319,14 @@ function MoveTo({ messageId, from }: { messageId: string; from: string }) {
 
 /** Writes in the thread: to the majordomo, already placed in it. */
 function ThreadComposer({ threadId, onSent }: { threadId: string; onSent: () => void }) {
-  const key = draftKey(threadId);
+  const key = threadDraftKey(threadId);
   const draft = useDrafts((s) => s.drafts[key] ?? '');
   const setDraft = useDrafts((s) => s.setDraft);
-  const send = useCallback(async () => {
-    const text = draft.trim();
-    if (!text) return;
-    setDraft(key, '');
+  const send = useCallback(() => {
+    if (!draft.trim()) return;
+    void useThreads.getState().reply(threadId);
     onSent();
-    const sent = await attempt(async () => {
-      await estate.invoke('threads.reply', { id: threadId, text });
-      return true;
-    });
-    // It didn't go: put the text back, unless something new was typed meanwhile.
-    if (!sent) setDraft(key, useDrafts.getState().drafts[key] || text);
-  }, [draft, key, onSent, setDraft, threadId]);
+  }, [draft, onSent, threadId]);
   return (
     <footer className="composer">
       <textarea
@@ -353,12 +343,12 @@ function ThreadComposer({ threadId, onSent }: { threadId: string; onSent: () => 
           });
           if (how) {
             e.preventDefault();
-            void send();
+            send();
           }
         }}
         rows={1}
       />
-      <button className="btn primary" onClick={() => void send()} disabled={!draft.trim()}>
+      <button className="btn primary" onClick={send} disabled={!draft.trim()}>
         Send
       </button>
     </footer>
