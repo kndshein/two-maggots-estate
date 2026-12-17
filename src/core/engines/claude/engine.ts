@@ -129,10 +129,11 @@ export function personOnly(tool: string, details: PromptDetails): string | undef
 /**
  * The person's claude.ai Linear and Harvest connectors: these tools run
  * without asking, so agents can look things up, and the majordomo (the only
- * one with Harvest) update issues and log time. Listed one by one rather than
- * the whole connector, so anything else the majordomo tries (deleting,
- * comments and other things that notify people, money, projects, clients,
- * timers, editing entries, sharing, merging), and any tool a connector adds
+ * one with Harvest) update issues, comment and attach files (LINEAR_HEADS_UP,
+ * each told to the person) and log time. Listed one by one rather than the
+ * whole connector, so anything else the majordomo tries (deleting, money,
+ * projects, clients, documents, timers, editing entries, sharing, merging),
+ * and any tool a connector adds
  * later, asks the person, even in auto mode (askFirstServers); for agents,
  * Linear's writes are refused instead (LINEAR_WRITES). The person's own deny and ask
  * rules still win. These go in each session's own settings layer: the
@@ -196,8 +197,31 @@ const LINEAR_READ = [
   'whoami',
 ].map((t) => `${LINEAR}__${t}`);
 
-/** The majordomo's: creating and updating issues (status, branch, the monthly upkeep ones). */
-const LINEAR_ALLOW = [...LINEAR_READ, `${LINEAR}__save_issue`];
+/**
+ * Linear writes the majordomo makes without asking, each told to the person
+ * as it's made (linearHeadsUp). Named one by one, never by a pattern: none
+ * deletes, unshares or retires anything (save_comment can rewrite a comment,
+ * as save_issue can a description), and one the connector adds later asks
+ * the person until it's named here.
+ */
+export const LINEAR_HEADS_UP: readonly string[] = [
+  'save_comment',
+  'create_attachment',
+  'create_attachment_from_upload',
+].map((t) => `${LINEAR}__${t}`);
+
+/**
+ * The majordomo's: creating and updating issues (status, branch, the monthly
+ * upkeep ones), the writes the person hears of (LINEAR_HEADS_UP), and the
+ * uploads those use, which change nothing in Linear by themselves.
+ */
+const LINEAR_ALLOW = [
+  ...LINEAR_READ,
+  `${LINEAR}__save_issue`,
+  ...LINEAR_HEADS_UP,
+  `${LINEAR}__prepare_attachment_upload`,
+  `${LINEAR}__prepare_file_upload`,
+];
 
 /**
  * Linear's writes as the connector has them now, refused outright for agents:
@@ -516,6 +540,27 @@ function shellGuardHook(guard: (command: string) => string | null): HookCallback
 }
 
 /**
+ * Tells of each LINEAR_HEADS_UP write that went through (PostToolUse fires
+ * only then), whoever in the session made it: the session itself or a
+ * subagent at any depth, in the foreground or the background. A hook, not the
+ * message stream: Claude Code sends only its direct subagents' calls there,
+ * not those of subagents they start (forwardNestedSubagentToolCalls, which
+ * isn't in the SDK's Options), while it runs hooks for every call.
+ */
+function linearWriteHook(emit: (ev: AgentEvent) => void): HookCallbackMatcher {
+  return {
+    matcher: LINEAR_HEADS_UP.join('|'),
+    hooks: [
+      async (input) => {
+        if (input.hook_event_name === 'PostToolUse' && LINEAR_HEADS_UP.includes(input.tool_name))
+          emit({ kind: 'linear_write', tool: input.tool_name, input: input.tool_input });
+        return {};
+      },
+    ],
+  };
+}
+
+/**
  * Keeps a turn going when the check gives a reason, the model told why. Never
  * once the session is stopping, or the hook's call was cancelled.
  */
@@ -618,6 +663,9 @@ class ClaudeSession implements AgentSession {
       },
     };
     if (opts.shellGuard) options.hooks = { PreToolUse: [shellGuardHook(opts.shellGuard)] };
+    // Only the majordomo's writes go through: an agent's are refused.
+    if (opts.harvest)
+      options.hooks = { ...options.hooks, PostToolUse: [linearWriteHook((ev) => this.emit([ev]))] };
     if (opts.onStop)
       options.hooks = {
         ...options.hooks,

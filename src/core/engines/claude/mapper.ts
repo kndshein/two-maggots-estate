@@ -105,7 +105,7 @@ export class ClaudeEventMapper {
   private taskCalls = new Map<string, string>();
   /**
    * Tool calls under way, the session's and its subagents', by id: the
-   * subagent's call each was made in (null: the session's own), and the
+   * subagent's call each was made in (null: the session's own), the
    * command it waits on, for a foreground shell call.
    */
   private open = new Map<string, { parent: string | null; command?: string }>();

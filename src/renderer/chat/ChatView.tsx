@@ -27,9 +27,9 @@ import { PermissionPrompt } from './PermissionPrompt';
 import { TerminalView } from './TerminalView';
 import { ToolCard } from './ToolCard';
 import { Markdown } from './Markdown';
+import { NoteText } from './NoteText';
 import { Report, summaryLine } from './report';
 import { senderLabel } from '../../shared/senders';
-import { noteText } from '../../shared/notes';
 import { repliedByThreads, repliedInWorkersChat } from '../../shared/replied';
 import type { MessageThreads } from '../../shared/threads';
 import { takeBack, useThreads } from '../store/threads';
@@ -222,7 +222,7 @@ function MessageBody({
     case 'note':
       return (
         <div className="msg-note">
-          {noteText(b)}
+          <NoteText b={b} />
           {linked && (
             <>
               {' '}

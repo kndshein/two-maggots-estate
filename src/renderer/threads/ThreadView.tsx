@@ -8,8 +8,8 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import type { ChatMessage } from '../../shared/models';
 import { repliedInThread } from '../../shared/replied';
 import type { Ask, ThreadEntry, ThreadHistory } from '../../shared/threads';
-import { noteText } from '../../shared/notes';
 import { Markdown } from '../chat/Markdown';
+import { NoteText } from '../chat/NoteText';
 import { Report } from '../chat/report';
 import { sendKey } from '../chat/composer-keys';
 import { TranscriptRow, useTranscriptMeta } from '../chat/transcript';
@@ -220,7 +220,11 @@ function EntryBody({ m, part }: { m: ChatMessage; part: ThreadEntry['part'] }) {
         </div>
       );
     case 'note':
-      return <div className="msg-note">{noteText(b)}</div>;
+      return (
+        <div className="msg-note">
+          <NoteText b={b} />
+        </div>
+      );
     case 'error':
       return <div className="msg-note msg-error">{b.message}</div>;
     default:

@@ -20,6 +20,7 @@ import { chatEntries, clip, answeredQuestion } from './chat-text';
 import { NamePool, type NamePoolDeps } from './name-pool';
 import { nameStyle } from './names';
 import { Waits } from './waits';
+import { linearHeadsUp } from './linear-heads-up';
 import type { Span } from '../time/spans';
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
@@ -62,6 +63,7 @@ import type {
 } from '../engines/types';
 import {
   roleForBody,
+  sameIssue,
   type Agent,
   type ChatMessage,
   type RepoWorktree,
@@ -196,6 +198,7 @@ Short, direct commands from the person (like "rename this file" or "stop the tim
 Linear and Harvest (the person's rules are in their CLAUDE.md):
 - If the goal names a Linear issue (like GRN-42), look it up with the Linear tools and pass it as issue on plan, and on delegate's plans and work. Don't invent an issue; if you can't tell which one, ask.
 - Set an issue's Linear status when a tool result or a message from the app tells you to, and to its team's completed status when it's done. Status names differ between teams (done may be called "Done" or "Completed"): look up the issue's team's statuses with list_issue_statuses and use the one of the right type.
+- Agents don't write to Linear: they say what should change, and you make it. Besides creating and updating issues (save_issue), you may comment (save_comment) and attach files to an issue (create_attachment, or prepare_attachment_upload then create_attachment_from_upload) without asking: the app gives the person a heads-up note for each, so don't tell them again. When the call names an issue by its key (like ABC-12, in issueId or issue), the note goes in your chat and, if the issue has a thread, in that thread too, with a link to the issue when the app knows it. Otherwise (a comment on a project, document or other parent, an issue given by its UUID, or a reply or edit given only parentId or id) it goes in your chat only, with no thread and no link: so name the issue by its key, also with a reply or edit on one (Linear ignores issueId there). Any other Linear write asks them first, and anything that deletes always does.
 - The app keeps the time per issue, from the agents' work and the person's (place_message, issue_done): see Threads. When you learn an issue's PR merged, set it to its completed status and call issue_done.
 - Harvest runs one timer at a time, so time is logged afterwards. When issue_done or a message from the app gives you time to log, log one entry per line with Harvest's log_time, at the hours and on the date given, with the client and notes as the CLAUDE.md says. The project is that client's only active one (if there are several, ask which with tell_papa, suggesting the one used most recently), and the task is the one used most recently on that project. Business Operations time (the person's, on no issue) comes from the app once a day, per client: log each line on that client's active project (again, ask which if there are several), with the Business Operations task, a short description and no link; time for no client goes on the person's own Freelance project the same way. Don't start or stop timers for agents' work. Say briefly what you logged.
 
@@ -2282,6 +2285,9 @@ export class AgentManager {
         hub.publish({ type: 'message', message: { ...msg, body } });
         break;
       }
+      case 'linear_write':
+        if (repos.agents.get(agentId)?.role === 'lead') this.headsUp(agentId, event.tool, event.input);
+        break;
       case 'turn_end':
         // A call cut off with its turn gets no tool_end.
         for (const [id, s] of this.started) if (s.agentId === agentId) this.started.delete(id);
@@ -2427,6 +2433,30 @@ export class AgentManager {
     )
       this.threads?.majordomoWrote();
     return message;
+  }
+
+  /**
+   * Tells the person of a Linear write the majordomo made without asking
+   * (LINEAR_HEADS_UP), as a note: it's news, not a question, so it waits on
+   * no one. It goes in the issue's thread when the issue has one.
+   */
+  private headsUp(agentId: string, tool: string, input: unknown): void {
+    const h = linearHeadsUp(tool, input);
+    if (!h) return;
+    const { repos } = this.deps;
+    const issueId = h.issueId;
+    const thread = issueId ? repos.threads.list().find((t) => sameIssue(t.issueId, issueId)) : undefined;
+    // The issue's own link: what a write's result links to isn't documented.
+    const link = issueId ? repos.issueTime.issue(issueId)?.url : undefined;
+    this.addMessage(
+      agentId,
+      {
+        type: 'note',
+        text: `Heads-up: ${MAJORDOMO_NAME} ${h.what}.`,
+        ...(link ? { link: { url: link, label: 'Open in Linear' } } : {}),
+      },
+      thread ? { inThread: thread.id } : {},
+    );
   }
 
   private cancelPermissions(agentId: string): void {

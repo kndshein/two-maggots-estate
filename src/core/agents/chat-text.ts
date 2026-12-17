@@ -145,7 +145,7 @@ export function chatEntries(messages: ChatMessage[], opts: EntryOptions): ChatEn
         break;
       }
       case 'note':
-        out.push({ ...entry, kind: 'note', text: noteText(b) });
+        out.push({ ...entry, kind: 'note', text: b.link ? `${noteText(b)} (${b.link.url})` : noteText(b) });
         break;
       case 'error':
         out.push({ ...entry, kind: 'error', text: b.message });

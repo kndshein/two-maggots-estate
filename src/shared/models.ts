@@ -163,9 +163,16 @@ export type MessageBody =
   /**
    * Something the app did, such as handing the agent a task. Links to `agentId`
    * if set. With `unsent`, the person's queued message that never went (`text`
-   * is their words, as written; noteText says so).
+   * is their words, as written; noteText says so). With `link`, a web page
+   * on what it tells of (shown after the text, as `label`).
    */
-  | { type: 'note'; text: string; agentId?: string; unsent?: { reason: string } };
+  | {
+      type: 'note';
+      text: string;
+      agentId?: string;
+      unsent?: { reason: string };
+      link?: { url: string; label: string };
+    };
 
 export type MessageRole = 'user' | 'assistant' | 'tool' | 'system';
 

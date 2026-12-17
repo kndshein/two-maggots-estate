@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ClaudeEngine,
   connectorSettings,
+  LINEAR_HEADS_UP,
   personOnly,
   QUICK_MODEL,
   type QueryFn,
@@ -819,6 +820,51 @@ describe('ClaudeEngine options', () => {
     expect(agent.permissions?.allow?.filter((t) => t.includes('Harvest'))).toEqual([]);
   });
 
+  it('tells of each of the majordomo’s Linear writes the person hears of, by a hook that sees its subagents’ too', async () => {
+    const query = fakeClaudeQuery();
+    const worker = fakeClaudeQuery();
+    const session = await new ClaudeEngine({ query }).start({
+      agentId: 'lead',
+      cwd: process.cwd(),
+      harvest: true,
+      // As the majordomo has them: the hook goes alongside, not in their place.
+      shellGuard: () => null,
+      onStop: () => undefined,
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    expect(query.calls[0]!.hooks!.PreToolUse).toHaveLength(1);
+    expect(query.calls[0]!.hooks!.Stop).toHaveLength(1);
+    const workerSession = await new ClaudeEngine({ query: worker }).start({
+      agentId: 'a1',
+      cwd: process.cwd(),
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    // An agent's writes are refused: nothing to tell of.
+    expect(worker.calls[0]!.hooks?.PostToolUse).toBeUndefined();
+    await workerSession.stop();
+    const matcher = query.calls[0]!.hooks!.PostToolUse![0]!;
+    expect(matcher.matcher!.split('|')).toEqual([...LINEAR_HEADS_UP]);
+    const after = (tool_name: string, tool_input: unknown, agent_id?: string) =>
+      matcher.hooks[0]!(
+        { hook_event_name: 'PostToolUse', tool_name, tool_input, tool_response: [], agent_id } as never,
+        't1',
+        { signal: new AbortController().signal },
+      );
+    const save = 'mcp__claude_ai_Linear__save_comment';
+    // The session's own, then a subagent's (any depth, foreground or background: the hook fires for each).
+    expect(await after(save, { issueId: 'QQ-1', body: 'Hi.' })).toEqual({});
+    expect(await after(save, { issueId: 'QQ-1', body: 'Deep.' }, 'agent-2')).toEqual({});
+    // Not one of those: nothing.
+    expect(await after('mcp__claude_ai_Linear__save_issue', { id: 'QQ-1' })).toEqual({});
+    await session.stop();
+    const events: AgentEvent[] = [];
+    for await (const e of session.events) events.push(e);
+    expect(events.filter((e) => e.kind === 'linear_write')).toEqual([
+      { kind: 'linear_write', tool: save, input: { issueId: 'QQ-1', body: 'Hi.' } },
+      { kind: 'linear_write', tool: save, input: { issueId: 'QQ-1', body: 'Deep.' } },
+    ]);
+  });
+
   it('lets agents read Linear but refuses them every write, without a prompt; the majordomo keeps save_issue', async () => {
     const agent = connectorSettings(false);
     expect(agent.permissions?.allow).toEqual(
@@ -857,11 +903,56 @@ describe('ClaudeEngine options', () => {
           return { behavior: 'deny', message: 'No' };
         },
       });
-      const result = await query.calls[0]!.canUseTool!('mcp__claude_ai_Linear__save_comment', {}, ctx);
+      const result = await query.calls[0]!.canUseTool!('mcp__claude_ai_Linear__delete_comment', {}, ctx);
       if (!harvest) expect(result).toEqual({ behavior: 'deny', message: WORKER_LINEAR_WRITE });
     }
     // Only the majordomo's went on to a prompt.
     expect(asked.map((r) => r.agentId)).toEqual(['lead']);
+  });
+
+  it('lets the majordomo comment and attach in Linear without asking, each named, while deletes and the rest still ask', () => {
+    const L = 'mcp__claude_ai_Linear__';
+    const allow = connectorSettings(true).permissions?.allow ?? [];
+    for (const t of [
+      'save_issue',
+      'save_comment',
+      'create_attachment',
+      'create_attachment_from_upload',
+      'prepare_attachment_upload',
+      'prepare_file_upload',
+    ])
+      expect(allow).toContain(`${L}${t}`);
+    for (const t of [
+      'delete_comment',
+      'delete_attachment',
+      'delete_status_update',
+      'unshare_issue',
+      'unshare_document',
+      'share_issue',
+      'retire_issue_label',
+      'merge_diff',
+      'save_project',
+      'save_document',
+    ])
+      expect(allow).not.toContain(`${L}${t}`);
+    // Each by its full name: no server-wide rule or wildcard that could let a delete through.
+    expect(
+      allow.filter(
+        (t) => t.startsWith('mcp__claude_ai_Linear') && !/^mcp__claude_ai_Linear__[a-z_]+$/.test(t),
+      ),
+    ).toEqual([]);
+    expect(LINEAR_HEADS_UP).toEqual([
+      `${L}save_comment`,
+      `${L}create_attachment`,
+      `${L}create_attachment_from_upload`,
+    ]);
+    // Agents are still refused every one of them.
+    const agent = connectorSettings(false);
+    for (const t of LINEAR_HEADS_UP) {
+      expect(agent.permissions?.deny).toContain(t);
+      expect(agent.permissions?.allow).not.toContain(t);
+      expect(workerLinearWrite(t, false)).toBe(true);
+    }
   });
 
   it('serves app tools from an in-process MCP server, allowing only those', async () => {

@@ -7,8 +7,14 @@
 // the repo), so its rules match shapes only real data has. The test suite runs
 // them over every tracked file (test/unit/no-real-data.test.ts, so CI does too).
 //
-//   node scripts/real-data.mjs              every tracked file, as in the working tree
-//   node scripts/real-data.mjs --staged     what's staged, plus the deny-list (the pre-commit hook)
+// Real issue ids are also kept out of every line added from now on, comments
+// and Markdown included (newIssueIds): the ones already in comments stay, by
+// the owner's choice. Only added lines are checked, so no list of the ids
+// that stay is needed: that list would be real data itself.
+//
+//   node scripts/real-data.mjs              every tracked file, as in the working tree, and the
+//                                           lines added since the merge base with main (CI)
+//   node scripts/real-data.mjs --staged     what's staged, plus the deny-list, and the lines it adds (the pre-commit hook)
 //   node scripts/real-data.mjs --message F  commit message file F, plus the deny-list (the commit-msg hook)
 //
 // The deny-list holds what no shape can catch (client and people's names, say)
@@ -24,7 +30,7 @@
 // public repo are public too.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -33,6 +39,10 @@ const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 
 /** Where a match may start: not inside a word, but right after an escape like \n in a string. */
 const START = String.raw`(?:(?<![\w.])|(?<=\\[nrt]))`;
+/** This workspace's real Linear team keys: an id with one is a real issue. Made-up ones are like QQ-1. */
+const TEAM_KEYS = ['ME', 'FL'];
+/** A real issue id, or one a template string builds (a key, then `-${n}`), in any case: a branch name has it lower case. */
+const ISSUE_ID = new RegExp(String.raw`${START}(?:${TEAM_KEYS.join('|')})-(?:\d+|\$\{)`, 'gi');
 /** Where test data and stored data live, so a team key there is data, not a reference. */
 const DATA_PATH = /^(test\/|src\/core\/db\/)/;
 /** Comment markers by file type; in data files a # or a bullet is more likely a fixture's text than a comment. */
@@ -107,14 +117,13 @@ export const RULES = [
   },
   {
     name: 'team-key',
-    why: "ME and FL are this workspace's real Linear team keys, so an id with either is a real issue. Test data, fixtures and migrations use made-up keys (QQ-1, ABC-1); a comment or a test's title may still name the real issue it's about.",
-    find: (line, path) =>
-      DATA_PATH.test(path)
-        ? (code(withoutTitle(line), path).match(new RegExp(String.raw`${START}(?:ME|FL)-(?:\d|\$\{)`, 'gi'))
-            ?.length ?? 0)
-        : 0,
+    why: "ME and FL are this workspace's real Linear team keys, so an id with either is a real issue. Test data, fixtures and migrations use made-up keys (QQ-1, ABC-1). A comment or a test's title may keep a real issue it named before; a new one anywhere is new-issue-id.",
+    find: (line, path) => (DATA_PATH.test(path) ? issueIds(code(withoutTitle(line), path)).length : 0),
   },
 ];
+
+/** The real issue ids on a line, as issueKey has them (upper case). */
+const issueIds = (line) => [...line.matchAll(ISSUE_ID)].map(([id]) => id.toUpperCase());
 
 /** Addresses that are public by design. */
 const PUBLIC_ADDRESSES = new Set(['noreply@anthropic.com', 'git@github.com']);
@@ -188,7 +197,17 @@ function denyListFile() {
   return appData ? join(appData, pkg.productName, 'real-data-deny-list.txt') : null;
 }
 
-const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 });
+const git = (...args) => gitIn(root, ...args);
+const gitIn = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 1 << 28 });
+/** Whether a git command succeeds, without its output. */
+const gitOk = (cwd, ...args) => {
+  try {
+    execFileSync('git', args, { cwd, stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+};
 /** Binary files (fonts, images) hold no text to check. */
 const isText = (buf) => !buf.subarray(0, 8000).includes(0);
 
@@ -212,6 +231,187 @@ function stagedFiles() {
 }
 
 /**
+ * A diff of every line, with no context: `+++ b/path` headers keep the paths
+ * as they are, whatever characters they hold.
+ */
+const DIFF = [
+  '-c',
+  'core.quotePath=false',
+  'diff',
+  '-U0',
+  '--no-color',
+  '--no-ext-diff',
+  // A file moved keeps its ids, whatever diff.renames says.
+  '-M',
+  '--src-prefix=a/',
+  '--dst-prefix=b/',
+];
+
+/**
+ * What's staged, as diffs (the pre-commit hook's): from HEAD, and while a
+ * merge is being committed, from the branch merged in too, since a line
+ * either side already had brings in nothing new.
+ */
+export function stagedDiffs(cwd = root) {
+  const merging = gitOk(cwd, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD');
+  return [
+    gitIn(cwd, ...DIFF, '--cached'),
+    ...(merging ? [gitIn(cwd, ...DIFF, '--cached', 'MERGE_HEAD')] : []),
+  ];
+}
+
+/** The branches added lines are counted from: the first that exists. */
+const MAIN_REFS = ['origin/main', 'main'];
+
+/**
+ * The last commit before newIssueIds came in. Its branch added real ids to
+ * comments before the check existed, and the owner chose to keep them, so
+ * where it's in the history, a line counts as added only if it's new since
+ * this too.
+ */
+const GUARD_FROM = '656edb559f50fcb4f103fb7eba3f833814bc0e64';
+
+/**
+ * Where the lines a change adds are counted from: the merge base with main;
+ * on main itself, the last commit's first parent (a merge's whole PR).
+ */
+export function guardBase(cwd = root) {
+  const main = MAIN_REFS.find((ref) => gitOk(cwd, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`));
+  if (!main)
+    throw new Error(
+      'No main branch to count added lines from: fetch it (in CI, check out with fetch-depth: 0).',
+    );
+  const head = gitIn(cwd, 'rev-parse', 'HEAD').trim();
+  const base = gitIn(cwd, 'merge-base', 'HEAD', main).trim();
+  return base === head && gitOk(cwd, 'rev-parse', '--verify', '--quiet', 'HEAD^1')
+    ? gitIn(cwd, 'rev-parse', 'HEAD^1').trim()
+    : base;
+}
+
+/**
+ * Files git doesn't track yet (and doesn't ignore), as a diff that adds every
+ * line: `git diff` leaves them out, but they're the branch's too. Only plain
+ * files: git lists a nested repo as a folder, and a link or a file gone by
+ * now has nothing of its own to read.
+ */
+function untrackedDiff(cwd) {
+  return gitIn(cwd, 'ls-files', '--others', '--exclude-standard', '-z')
+    .split('\0')
+    .filter(Boolean)
+    .flatMap((p) => {
+      try {
+        return lstatSync(join(cwd, p)).isFile() ? [{ p, buf: readFileSync(join(cwd, p)) }] : [];
+      } catch {
+        return [];
+      }
+    })
+    .filter(({ buf }) => isText(buf))
+    .map(({ p, buf }) => {
+      const lines = buf.toString('utf8').split(/\r?\n/);
+      if (lines.at(-1) === '') lines.pop();
+      return [`diff --git a/${p} b/${p}`, '--- /dev/null', `+++ b/${p}`, `@@ -0,0 +1,${lines.length} @@`]
+        .concat(lines.map((l) => `+${l}`))
+        .join('\n');
+    })
+    .join('\n');
+}
+
+/**
+ * What this branch changes, as diffs: from guardBase, and from `from` too
+ * where it's in the history (GUARD_FROM). Each takes in the working tree:
+ * uncommitted changes and untracked files.
+ */
+export function branchDiffs(cwd = root, from = GUARD_FROM) {
+  const since = [guardBase(cwd)];
+  if (gitOk(cwd, 'merge-base', '--is-ancestor', from, 'HEAD')) since.push(from);
+  const untracked = untrackedDiff(cwd);
+  return since.map((base) => `${gitIn(cwd, ...DIFF, base)}\n${untracked}`);
+}
+
+/** A `+++ ` header's path: git quotes one with a quote or backslash in it, and ends one with a space in it with a tab. */
+function diffPath(header) {
+  let p = header.slice('+++ '.length).replace(/\t$/, '');
+  if (p === '/dev/null') return null;
+  if (p.startsWith('"'))
+    try {
+      p = JSON.parse(p);
+    } catch {
+      // Left as git wrote it: only how a finding prints.
+    }
+  return p.slice('b/'.length);
+}
+
+/** Takes one of `id` from a count of removed ids, if there's one left: then it isn't new. */
+const take = (removed, id) => {
+  const left = removed.get(id) ?? 0;
+  if (left > 0) removed.set(id, left - 1);
+  return left > 0;
+};
+
+/**
+ * The added lines of a diff (DIFF's form) that bring in a real issue id, and
+ * the ids: those the same file's removed lines don't take out, so a line
+ * edited, rewrapped or moved within its file keeps the id it had. Removed
+ * lines go first to the added ones in the same hunk (one change, with DIFF's
+ * -U0), so when an edited line keeps an id that a new line
+ * elsewhere in the file also brings, the new line is the one found.
+ */
+function addedIds(diff) {
+  const files = [];
+  let file = null;
+  let change;
+  let header = false;
+  let line = 0;
+  for (const l of diff.split(/\r?\n/)) {
+    if (l.startsWith('diff --git ')) {
+      file = { path: null, added: [], changes: [] };
+      files.push(file);
+      header = true;
+    } else if (!file) continue;
+    else if (header && l.startsWith('+++ ')) file.path = diffPath(l);
+    else if (l.startsWith('@@')) {
+      header = false;
+      file.changes.push((change = { added: [], removed: new Map() }));
+      line = Number(/^@@ -\d+(?:,\d+)? \+(\d+)/.exec(l)?.[1] ?? 0);
+    } else if (header) continue;
+    else if (l.startsWith('+')) {
+      const a = { line: line++, ids: issueIds(l.slice(1)) };
+      file.added.push(a);
+      change.added.push(a);
+    } else if (l.startsWith('-'))
+      for (const id of issueIds(l.slice(1))) change.removed.set(id, (change.removed.get(id) ?? 0) + 1);
+  }
+  const found = [];
+  for (const { path, added, changes } of files) {
+    if (!path || SKIP.has(path)) continue;
+    for (const c of changes) for (const a of c.added) a.ids = a.ids.filter((id) => !take(c.removed, id));
+    // What's left of each hunk's removals: moved within the file.
+    const removed = new Map();
+    for (const c of changes) for (const [id, n] of c.removed) removed.set(id, (removed.get(id) ?? 0) + n);
+    for (const { line, ids } of added) {
+      const fresh = ids.filter((id) => !take(removed, id));
+      if (fresh.length) found.push({ path, line, ids: fresh });
+    }
+  }
+  return found;
+}
+
+/**
+ * The added lines of a diff that bring in a real issue id: one new against
+ * each of the other diffs given too (the same change from another starting
+ * point), in the same file. Comments, test titles and Markdown count too:
+ * unlike team-key, this is about new lines only.
+ */
+export function newIssueIds(diff, ...alsoFrom) {
+  const others = alsoFrom.map(
+    (d) => new Set(addedIds(d).flatMap((f) => f.ids.map((id) => `${f.path}\n${id}`))),
+  );
+  return addedIds(diff)
+    .filter((f) => f.ids.some((id) => others.every((o) => o.has(`${f.path}\n${id}`))))
+    .map(({ path, line }) => ({ path, line, rule: 'new-issue-id' }));
+}
+
+/**
  * What git will keep of a commit message: not its # lines, nor (with
  * `git commit -v`) the diff below the scissors line, whose removed lines may
  * be the very data a commit takes out.
@@ -231,10 +431,13 @@ function main(argv) {
     found = [...findRealData('commit message', text), ...findDenied('commit message', text, deny)];
   } else {
     const staged = argv[0] === '--staged';
-    found = (staged ? stagedFiles() : trackedFiles()).flatMap(({ path, text }) => [
-      ...findRealData(path, text),
-      ...(staged ? findDenied(path, text, deny) : []),
-    ]);
+    found = [
+      ...(staged ? stagedFiles() : trackedFiles()).flatMap(({ path, text }) => [
+        ...findRealData(path, text),
+        ...(staged ? findDenied(path, text, deny) : []),
+      ]),
+      ...newIssueIds(...(staged ? stagedDiffs() : branchDiffs())),
+    ];
   }
   for (const f of found) console.error(`${f.path}:${f.line}: ${f.rule}`);
   if (found.length) {

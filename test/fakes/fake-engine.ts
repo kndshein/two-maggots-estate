@@ -2,6 +2,7 @@
 // stream, so UI, office and lead tests never need a real CLI.
 
 import { randomUUID } from 'node:crypto';
+import { LINEAR_HEADS_UP } from '../../src/core/engines/claude/engine';
 import { AsyncQueue } from '../../src/core/util/async-queue';
 import type { EffortLevel } from '../../src/shared/settings';
 import type {
@@ -73,7 +74,18 @@ export const FAKE_PROMPTS = {
 
 /** A turn FAKE_PROMPTS.script plays: its app tool calls, in order, then its reply. */
 export interface FakeScript {
-  tools?: Array<{ name: string; args?: Record<string, unknown> }>;
+  /**
+   * App tools by name, run. One with `result` is a connector's, by its full
+   * name (like mcp__claude_ai_Linear__save_comment): it isn't run, it just ends
+   * so, told as the engine tells it (linear_write, for one of LINEAR_HEADS_UP
+   * that went through). With `bySubagent` too, a subagent made it: no card.
+   */
+  tools?: Array<{
+    name: string;
+    args?: Record<string, unknown>;
+    result?: { ok: boolean; summary?: string };
+    bySubagent?: boolean;
+  }>;
   say?: string;
   /** What it does if the turn is sent back as it would end (StartOptions.onStop). */
   sentBack?: FakeScript;
@@ -466,7 +478,17 @@ export class FakeSession implements AgentSession {
   }
 
   private async play(script: FakeScript): Promise<void> {
-    for (const t of script.tools ?? []) await this.callTool(t.name, t.args ?? {});
+    for (const t of script.tools ?? []) {
+      if (!t.result) {
+        await this.callTool(t.name, t.args ?? {});
+        continue;
+      }
+      const toolUseId = `tool-${randomUUID()}`;
+      if (!t.bySubagent) this.emit({ kind: 'tool_start', toolUseId, tool: t.name, input: t.args ?? {} });
+      if (t.result.ok && LINEAR_HEADS_UP.includes(t.name))
+        this.emit({ kind: 'linear_write', tool: t.name, input: t.args ?? {} });
+      if (!t.bySubagent) this.emit({ kind: 'tool_end', toolUseId, ...t.result });
+    }
     if (script.say) this.emit({ kind: 'assistant_text', text: script.say });
   }
 
