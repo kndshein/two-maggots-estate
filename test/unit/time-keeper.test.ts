@@ -841,6 +841,20 @@ describe('time kept per issue', () => {
     expect(toMajordomo()[0]?.text).toMatch(/0\.5 h on 2026-12-03/);
   });
 
+  it("rework whose month's first entry isn't reported yet goes onto it, found by its notes: not a second entry", async () => {
+    repos.issueTime.upsertIssue(ISSUE);
+    repos.issueTime.complete(ISSUE.id, now, [{ date: '2026-12-03', hours: 0.5 }]);
+    tick(MIN);
+    repos.issueTime.complete(ISSUE.id, now, [{ date: '2026-12-04', hours: 0.2 }]);
+    time.resendUnsent();
+    await until(() => repos.issueTime.unsent().length === 0);
+    const [first, rework] = toMajordomo().map((m) => m.text);
+    expect(first).toMatch(/\n1\. GRN-42 .*: a new entry of 0\.5 h on 2026-12-03\.\n/);
+    expect(rework).toMatch(
+      /\n1\. GRN-42 .*: update its Harvest entry for 2026-12 \(find it by its notes\) by \+0\.2 h, if it isn't invoiced \(is_invoiced in Harvest\); if it is, or there's none, a new entry of 0\.2 h on 2026-12-04\.\n/,
+    );
+  });
+
   it("hands over only the lines not on Harvest already: a line the December correction put there isn't logged twice", async () => {
     repos.issueTime.upsertIssue(ISSUE);
     repos.issueTime.complete(ISSUE.id, now, [
@@ -1914,7 +1928,8 @@ describe('time kept per issue', () => {
         expect(toMajordomo()[0]?.text).toContain(
           [
             "1. Moonbeam Pickles: update Harvest entry H-7 by +1 h, if it isn't invoiced (is_invoiced in Harvest); if it is, a new entry of 1 h on 2026-12-03.",
-            '2. No client (their own): a new entry of 0.5 h on 2026-12-03.',
+            // Its line of the 2nd was sent but its entry never reported: it may be on Harvest.
+            "2. No client (their own): update its Harvest entry for 2026-12 (find it by its notes) by +0.5 h, if it isn't invoiced (is_invoiced in Harvest); if it is, or there's none, a new entry of 0.5 h on 2026-12-03.",
             '3. Moonbeam Pickles: a new entry of 0.25 h on 2027-01-02.',
             `Then call harvest_logged with entry ${next.id} and, for each line by its number, the ID of the Harvest entry it went on (for a line taking time off, the one it came off, or with invoiced: true the one you left as it was).`,
           ].join('\n'),

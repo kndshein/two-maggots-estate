@@ -1609,22 +1609,30 @@ export function takeOffs(lines: readonly DayTime[], had: readonly DayTime[]): Da
 /**
  * A line to log: onto the Harvest entry the latest earlier line of its month
  * went on (in `had`), unless that's been invoiced; else a new entry. Latest:
- * when one was invoiced, later lines went on a new one. A line below 0
- * takes time off the entry takeOffs gave it: if it's been invoiced, the time
- * stays there, and the majordomo reports it (harvest_logged).
+ * when one was invoiced, later lines went on a new one. If that line isn't
+ * known to be on Harvest yet (its entry was never reported back), it may be
+ * there all the same, so the majordomo looks for it by its notes before
+ * making a second entry for the month. A line below 0 takes time off the
+ * entry takeOffs gave it: if it's been invoiced, the time stays there, and
+ * the majordomo reports it (harvest_logged).
  */
 function logLine(n: number, what: string, d: DayTime, had: readonly DayTime[]): string {
   const month = d.date.slice(0, 7);
-  const onto = had.findLast((x) => x.date.slice(0, 7) === month && x.harvestId && !x.invoiced);
+  // A line taking time off with no Harvest entry made none, so it isn't one to go onto.
+  const onto = had.findLast(
+    (x) => x.date.slice(0, 7) === month && !x.invoiced && (x.harvestId || x.hours > 0),
+  );
   if (d.hours < 0) {
     const entry = d.onto
       ? `Harvest entry ${d.onto}`
       : `its Harvest entry for ${month} (find it by its notes)`;
     return `${n}. ${what}: take ${-d.hours} h off ${entry}, if it isn't invoiced (is_invoiced in Harvest); if it is, leave it as it is and report this line as invoiced.`;
   }
-  return onto
-    ? `${n}. ${what}: update Harvest entry ${onto.harvestId} by +${d.hours} h, if it isn't invoiced (is_invoiced in Harvest); if it is, a new entry of ${d.hours} h on ${d.date}.`
-    : `${n}. ${what}: a new entry of ${d.hours} h on ${d.date}.`;
+  if (!onto) return `${n}. ${what}: a new entry of ${d.hours} h on ${d.date}.`;
+  const entry = onto.harvestId
+    ? `Harvest entry ${onto.harvestId}`
+    : `its Harvest entry for ${month} (find it by its notes)`;
+  return `${n}. ${what}: update ${entry} by +${d.hours} h, if it isn't invoiced (is_invoiced in Harvest); if it is${onto.harvestId ? '' : ", or there's none"}, a new entry of ${d.hours} h on ${d.date}.`;
 }
 
 const loggedText = (entryId: string) =>
