@@ -355,6 +355,34 @@ describe.each([
     expect(kept(b.id, 'shed')).toMatchObject({ kept: true, resolvedAt: expect.any(Number) });
   });
 
+  it('opens again what a message that never went settled, unless something else closed it too', async () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Cellar' });
+    const [a, b, c] = ['Seal it?', 'Vent it?', 'Drain it?'].map((q) => svc.raise('lead', t.id, question(q)));
+    const w = svc.raise('Madea', t.id, question('Stack it?'));
+    const yard = svc.crew('yard').id;
+    const crew = svc.raise(APP_SENDER, yard, { kind: 'crew', agentIds: ['Madea'] });
+    svc.settle('p2', [b!.id]);
+    svc.settle('p1', [a!.id, b!.id, crew.id]);
+    await svc.relay(w.id, 'Yes', 'p1');
+    const changed = vi.fn();
+    svc.onChange(changed);
+    svc.neverWent('p1');
+    expect(changed).toHaveBeenCalledWith(['p1']);
+    // b was settled by p2 too, w answered: they stay closed.
+    expect(
+      svc
+        .openAsks()
+        .map((x) => x.id)
+        .sort(),
+    ).toEqual([a!.id, c!.id, crew.id].sort());
+    // Not kept any more: the person hasn't chosen.
+    expect(svc.history(yard).asks.find((x) => x.id === crew.id)).not.toHaveProperty('kept');
+    changed.mockClear();
+    svc.neverWent('p3');
+    expect(changed).not.toHaveBeenCalled();
+  });
+
   it("shows the majordomo's error first, until it's dismissed", () => {
     let dismissed: string | null = null;
     const { peers } = fakeThreadPeers({

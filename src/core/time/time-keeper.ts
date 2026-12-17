@@ -57,6 +57,7 @@ import type { AllActivity, AwayRecord, KnownIssue, OpenTime } from '../db';
 import { JOIN_MS, byDay, dayOf, firstOf, lengthMs, stretches, subtract, totalMs, type Span } from './spans';
 import { PersonTime, messageText, refOf, type Target, type View } from './person-time';
 import { writtenAt } from '../../shared/replied';
+import type { AskRow } from '../../shared/threads';
 
 /** Statuses in which an agent is working: not starting a session, nor waiting on a permission prompt. */
 const WORKING = new Set<AgentStatus>(['thinking', 'reading', 'editing', 'running_command']);
@@ -203,24 +204,29 @@ export class TimeKeeper {
     this.publish();
   }
 
-  /**
-   * Starts the UAT timer on what a Needs-you card is about: its decision's
-   * issue, else its agent's latest task's. Null if that's none.
-   */
-  startUatFor(needsYouId: string): IssueRef | null {
-    const issue = this.cardIssue(needsYouId);
+  /** Starts the UAT timer on what an ask is about (askIssue). Null if that's none. */
+  startUatFor(askId: string): IssueRef | null {
+    const ask = this.deps.repos.asks.get(askId);
+    if (!ask) throw new Error(`No ask ${askId}.`);
+    const issue = this.askIssue(ask);
     if (issue) this.startUat(issue);
     return issue;
   }
 
-  /** What a Needs-you card is about: its decision's issue, else its agent's latest task's, if any. */
-  private cardIssue(needsYouId: string): IssueRef | null {
+  /**
+   * What an ask is about: its thread's issue, else the one it settles with,
+   * else its agent's latest task's (an agent's ask in a thread about no issue).
+   * A crew offer is about none: its agents' tasks aren't what it asks.
+   */
+  private askIssue(ask: AskRow): IssueRef | null {
     const { repos } = this.deps;
-    const item = repos.needsYou.get(needsYouId);
-    if (!item) throw new Error(`No Needs-you item ${needsYouId}.`);
+    if (ask.kind === 'crew') return null;
+    const issueId = repos.threads.get(ask.threadId)?.issueId;
+    const known = issueId ? repos.issueTime.issue(issueId) : undefined;
     return (
-      (item.kind === 'decision' ? item.issue : undefined) ??
-      repos.delegations.list({ workerAgentId: item.agentId })[0]?.issue ??
+      (known && { id: known.id, title: known.title, url: known.url }) ??
+      (ask.kind === 'question' ? ask.settle?.issue : undefined) ??
+      repos.delegations.list({ workerAgentId: ask.agentId })[0]?.issue ??
       null
     );
   }
@@ -446,11 +452,11 @@ export class TimeKeeper {
     this.publish();
   }
 
-  /** The issue of the decision the person's message answers, from Needs-you. */
+  /** The issue of the majordomo's ask the person's message answers, from Needs-you or its thread. */
   private answeredIssue(m: ChatMessage): IssueRef | null {
-    const id = this.deps.repos.links.answering(m.id);
-    const d = id ? this.deps.repos.needsYou.get(id) : undefined;
-    return (d?.kind === 'decision' && d.issue) || null;
+    const askId = this.deps.repos.threadLinks.of(m.id).find((l) => l.role === 'answers')?.askId;
+    const ask = askId && this.deps.repos.asks.get(askId);
+    return ask ? this.askIssue(ask) : null;
   }
 
   /**
@@ -468,10 +474,30 @@ export class TimeKeeper {
     this.publish();
   }
 
-  /** The person dealt with a Needs-you card (dismissed it). One about a room's spare agents is on no issue. */
-  respondToCard(needsYouId: string): void {
-    const item = this.deps.repos.needsYou.get(needsYouId);
-    if (item) this.respondTo([item.kind === 'crew' ? null : this.cardIssue(needsYouId)?.id]);
+  /**
+   * The person answered or dismissed an ask, from Needs-you or its thread.
+   * Their answer to the majordomo's or the app's goes to the majordomo as their
+   * message (ThreadService.answer), counted as it's written (wrote), so isn't
+   * counted here too. Anything else is about the ask's issue (askIssue, else
+   * the asking agent's), which no longer waits on them. One about none (a crew
+   * offer, say) leaves their time waiting for what they do next.
+   */
+  respondToAsk(ask: AskRow, how: 'answer' | 'dismiss'): void {
+    const majordomos = ask.agentId === APP_SENDER || this.deps.agents.get(ask.agentId)?.role === 'lead';
+    if (how === 'answer' && majordomos) return;
+    const issue = this.askIssue(ask);
+    if (!issue) return this.respondTo([null]);
+    this.deps.repos.issueTime.upsertIssue(issue);
+    // Before it stops waiting: a done one that waited on this answer is open only by that.
+    this.respondTo([issue.id]);
+    this.noLongerWaits(issue);
+    this.publish();
+  }
+
+  /** Until ipc passes the ask itself (respondToAsk). */
+  respondToCard(askId: string): void {
+    const ask = this.deps.repos.asks.get(askId);
+    if (ask) this.respondToAsk(ask, 'dismiss');
   }
 
   /**
@@ -486,23 +512,14 @@ export class TimeKeeper {
   }
 
   /**
-   * The person answered the majordomo's question (ask_papa): about the issues
-   * it named; else the majordomo says, as for a message (its card in the chat
-   * stands for one).
+   * The person answered an ask from its form. One of the majordomo's or the
+   * app's goes to the majordomo as their message, counted as it's written
+   * (wrote); an agent's is about its issue (askIssue), which waits on them no
+   * more.
    */
-  respondToQuestion(needsYouId: string): void {
-    const item = this.deps.repos.needsYou.get(needsYouId);
-    if (item?.kind !== 'question') return;
-    if (item.issues?.length) {
-      for (const i of item.issues) this.deps.repos.issueTime.upsertIssue(i);
-      // Before they stop waiting: a done one that waited on this answer is open only by that.
-      this.respondTo(item.issues.map((i) => i.id));
-      for (const i of item.issues) this.noLongerWaits(i);
-      return this.publish();
-    }
-    this.active();
-    this.person.toMajordomo(item.messageId ?? null, this.now(), [...this.leadTurn]);
-    this.publish();
+  respondToQuestion(askId: string): void {
+    const ask = this.deps.repos.asks.get(askId);
+    if (ask) this.respondToAsk(ask, 'answer');
   }
 
   /**
@@ -747,19 +764,16 @@ export class TimeKeeper {
     this.publish();
   }
 
-  /** The majordomo closed decisions about these issues with the person's message `m`, or their answer to its question. */
+  /** The majordomo closed asks about these issues with the person's message `m`. */
   decided(m: ChatMessage, issues: readonly IssueRef[]): void {
-    const asked = this.deps.repos.needsYou.get(m.id);
-    // An answer's time is under the question's card, or what it's replying to (respondToQuestion).
-    const id = asked?.kind === 'question' ? asked.messageId : m.id;
     for (const i of issues) {
       this.noLongerWaits(i);
-      if (this.person.replying(id)) this.person.known(i.id);
+      if (this.person.replying(m.id)) this.person.known(i.id);
       if (!this.person.doneSince({ issueId: i.id }, writtenAt(m))) this.leadOn(i.id);
     }
-    if (id && !this.person.replying(id))
+    if (!this.person.replying(m.id))
       this.person.placeMessage(
-        id,
+        m.id,
         issues.map((i) => ({ issueId: i.id })),
       );
     this.publish();

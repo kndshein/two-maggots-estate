@@ -465,7 +465,7 @@ describe('database', () => {
     upgraded.db.close();
   });
 
-  it("closes open offers to archive a done issue's agents, and finds the latest crew kept per room", () => {
+  it("closes open offers to archive a done issue's agents", () => {
     const old = oldDatabase('012', (db) =>
       db.exec(`INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
           ('a1', NULL, 'Pip', 'claude', 'worker', 'idle', 1);
@@ -477,16 +477,6 @@ describe('database', () => {
     migrate(old);
     const upgraded = createRepos(old);
     expect(upgraded.needsYou.open().map((i) => i.id)).toEqual(['d1']);
-    const room = { id: 'r1', name: 'Garden' };
-    const kept = upgraded.needsYou.add('a1', { kind: 'crew', room, agentIds: ['a1'] });
-    expect(upgraded.needsYou.lastKeptCrew('r1')).toBeUndefined();
-    upgraded.needsYou.update(kept.id, 'a1', { kind: 'crew', room, agentIds: ['a1'], kept: true });
-    upgraded.needsYou.resolve([kept.id]);
-    // Archived instead of kept: not counted as kept.
-    const archived = upgraded.needsYou.add('a1', { kind: 'crew', room, agentIds: ['a2'] });
-    upgraded.needsYou.resolve([archived.id]);
-    expect(upgraded.needsYou.lastKeptCrew('r1')?.agentIds).toEqual(['a1']);
-    expect(upgraded.needsYou.lastKeptCrew('r2')).toBeUndefined();
     upgraded.db.close();
   });
 
@@ -687,13 +677,14 @@ describe('database', () => {
     expect(repos.agents.create({ roomId: room.id, name: 'A', engine: 'claude' }).helperFor).toBeNull();
     const h = repos.agents.create({ roomId: room.id, name: 'H', engine: 'claude', helperFor: 'ME-9' });
     expect(repos.agents.get(h.id)?.helperFor).toBe('ME-9');
-    const decision = (issueId: string) =>
-      repos.needsYou.add(h.id, {
-        kind: 'decision',
+    const decision = (issueId: string) => {
+      const issue = { id: issueId, title: 'T', url: 'u' };
+      return repos.asks.add(h.id, repos.threads.forIssue(issue).id, {
+        kind: 'question',
         question: 'Merge?',
-        room: { id: room.id, name: 'R' },
-        issue: { id: issueId, title: 'T', url: 'u' },
+        settle: { room: { id: room.id, name: 'R' }, issue },
       }).id;
+    };
     const d9 = decision('ME-9');
     repos.approvals.add([{ step: 'merge', decisionId: d9, messageId: 'm' }], 10);
     repos.approvals.add([{ step: 'release', decisionId: d9, messageId: 'm' }], 20);
@@ -964,22 +955,64 @@ describe('database', () => {
     expect(list[1]?.body).toMatchObject({ ok: true });
   });
 
-  it('removes a room with its agents, transcripts and approvals', () => {
+  it('removes a room with its agents, transcripts, approvals and crew thread, keeping its other threads', () => {
     const room = repos.rooms.create({ name: 'R', kind: 'repo', path: '/r' });
     const a = repos.agents.create({ roomId: room.id, name: 'A', engine: 'claude' });
-    repos.messages.add(a.id, { type: 'user', text: 'hi' });
-    const d = repos.needsYou.add(a.id, {
-      kind: 'decision',
+    const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
+    const hi = repos.messages.add(a.id, { type: 'user', text: 'hi' });
+    const issue = { id: 'ME-1', title: 'T', url: 'u' };
+    const thread = repos.threads.create({ title: 'Garden path', roomId: room.id });
+    const d = repos.asks.add(lead.id, thread.id, {
+      kind: 'question',
       question: 'Merge?',
-      room: { id: room.id, name: 'R' },
-      issue: { id: 'ME-1', title: 'T', url: 'u' },
+      settle: { room: { id: room.id, name: 'R' }, issue },
     });
     repos.approvals.add([{ step: 'merge', decisionId: d.id, messageId: 'm' }], 1);
+    const theirs = repos.asks.add(a.id, thread.id, { kind: 'question', question: 'Which way?' });
+    repos.threadLinks.add({
+      messageId: hi.id,
+      role: 'in',
+      threadId: thread.id,
+      askId: null,
+      under: null,
+      part: null,
+    });
+    const crew = repos.threads.forCrew(room.id);
+    const spare = repos.messages.add(lead.id, { type: 'assistant', text: 'Two spare.' });
+    repos.threadLinks.add({
+      messageId: spare.id,
+      role: 'in',
+      threadId: crew.id,
+      askId: null,
+      under: null,
+      part: null,
+    });
+    const offer = repos.asks.add(lead.id, crew.id, { kind: 'crew', agentIds: [a.id] });
+    const note = repos.messages.add(lead.id, { type: 'assistant', text: 'Archive A?' });
+    repos.threadLinks.add({
+      messageId: note.id,
+      role: 'asks',
+      threadId: null,
+      askId: offer.id,
+      under: null,
+      part: null,
+    });
+
     repos.rooms.remove(room.id);
     expect(repos.db.prepare('SELECT COUNT(*) AS n FROM issue_approvals').get()).toEqual({ n: 0 });
     expect(repos.rooms.list()).toEqual([]);
-    expect(repos.agents.list({ includeArchived: true })).toEqual([]);
+    expect(repos.agents.list({ includeArchived: true }).map((x) => x.id)).toEqual([lead.id]);
     expect(repos.messages.list(a.id)).toEqual([]);
+    // The crew thread goes with its offer and the links to it.
+    expect(repos.threads.get(crew.id)).toBeUndefined();
+    expect(repos.asks.get(offer.id)).toBeUndefined();
+    expect(repos.threadLinks.of(note.id)).toEqual([]);
+    expect(repos.threadLinks.of(spare.id)).toEqual([]);
+    // The room's other thread stays, room and all; the removed agent's ask there is closed.
+    expect(repos.threads.get(thread.id)?.roomId).toBe(room.id);
+    expect(repos.asks.get(theirs.id)?.resolvedAt).not.toBeNull();
+    expect(repos.asks.get(d.id)?.resolvedAt).toBeNull();
+    expect(repos.threadLinks.inThread(thread.id)).toEqual([]);
   });
 
   it('finds an agent’s latest reply about a room, and when each decision was last answered', () => {

@@ -356,6 +356,26 @@ export class ThreadService implements IThreadService {
     });
   }
 
+  neverWent(messageId: string) {
+    const { asks, links } = this.deps;
+    const linked = links.of(messageId).length > 0;
+    for (const askId of links.removeSettles(messageId)) {
+      const row = asks.get(askId);
+      // Closed some other way too (another message settled it, or it was answered): it stays closed.
+      if (
+        !row ||
+        row.resolvedAt === null ||
+        (row.kind !== 'crew' && row.answer !== undefined) ||
+        links.forAsk(askId).some((l) => l.role === 'settles')
+      )
+        continue;
+      // Settling kept the crew offer for the person; with their words gone, they haven't chosen.
+      if (row.kind === 'crew') asks.update(askId, { kind: 'crew', agentIds: row.agentIds });
+      asks.reopen([askId]);
+    }
+    if (linked) this.changed([messageId]);
+  }
+
   closePrompt(requestId: string) {
     const ids = this.deps.asks
       .open()

@@ -157,6 +157,11 @@ export class FakeThreadLinkRepo implements IThreadLinkRepo {
     );
     if (i >= 0) this.rows.splice(i, 1);
   }
+  removeSettles(messageId: string) {
+    const gone = this.rows.filter((l) => l.role === 'settles' && l.messageId === messageId);
+    for (const l of gone) this.rows.splice(this.rows.indexOf(l), 1);
+    return gone.map((l) => l.askId!);
+  }
   of(messageId: string) {
     return this.rows.filter((l) => l.messageId === messageId);
   }
@@ -555,6 +560,24 @@ export class FakeThreadService implements IThreadService {
   dismissError(messageId: string) {
     this.peers.dismissError(messageId);
     this.changed();
+  }
+
+  /** As the real service. */
+  neverWent(messageId: string) {
+    const linked = this.links.of(messageId).length > 0;
+    for (const askId of this.links.removeSettles(messageId)) {
+      const row = this.asks.get(askId);
+      if (
+        !row ||
+        row.resolvedAt === null ||
+        (row.kind !== 'crew' && row.answer !== undefined) ||
+        this.links.forAsk(askId).some((l) => l.role === 'settles')
+      )
+        continue;
+      if (row.kind === 'crew') this.asks.update(askId, { kind: 'crew', agentIds: row.agentIds });
+      this.asks.reopen([askId]);
+    }
+    if (linked) this.changed([messageId]);
   }
 
   messageThreads(messageIds: readonly string[]): MessageThreads[] {
