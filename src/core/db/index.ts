@@ -73,22 +73,17 @@ export function openToRead(file: string): Db {
   return new Database(file, { readonly: true });
 }
 
-export interface OpenOptions {
-  /** Runs the threads migration (THREADS_MIGRATION), which is off unless asked for. */
-  threads?: boolean;
-}
-
 /**
  * Opens (or creates) the app database and brings its schema up to date. A
  * database on disk is backed up beside it first where a migration asks.
  */
-export function openDatabase(file: string, opts: OpenOptions = {}): Db {
+export function openDatabase(file: string): Db {
   const db = new Database(file);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   const inMemory = file === ':memory:' || file === '';
   try {
-    migrate(db, inMemory ? opts : { ...opts, backUp: (m) => backUp(db, file, m) });
+    migrate(db, inMemory ? {} : { backUp: (m) => backUp(db, file, m) });
   } catch (err) {
     db.close();
     throw err;
@@ -116,12 +111,6 @@ const BACK_UP = '-- migrate: back up first';
 /** Where a migration's step in code (STEPS) runs, in its transaction. */
 const STEP = '-- migrate: step';
 
-/**
- * Skipped unless `threads` is on, so the app and the old needs-you and link
- * repos keep the tables they work with while the threads work is built.
- * Integration turns it on for good, and removes this switch, once B and C
- * (ME-224) have moved off the old repos.
- */
 const THREADS_MIGRATION = '031_threads.sql';
 
 /** Changes to stored data that SQL alone can't make, each in its migration (at its step line). */
@@ -132,7 +121,7 @@ const STEPS: Record<string, (db: Db) => void> = {
 /** Which majordomo error the person dismissed (its message id), in settings: ThreadPeers.dismissError. */
 export const DISMISSED_ERROR_KEY = 'dismissedMajordomoError';
 
-export interface MigrateOptions extends OpenOptions {
+export interface MigrateOptions {
   /**
    * Backs the database up before a migration with the backup line, unless
    * it's new (nothing to lose). Throwing stops the migration: nothing runs.
@@ -152,7 +141,7 @@ export function migrate(db: Db, opts: MigrateOptions = {}): void {
   );
   const pending = Object.keys(migrations)
     .map((path) => ({ name: path.split('/').pop() as string, sql: migrations[path] as string }))
-    .filter((m) => !applied.has(m.name) && (m.name !== THREADS_MIGRATION || opts.threads))
+    .filter((m) => !applied.has(m.name))
     .sort((a, b) => a.name.localeCompare(b.name));
   for (const m of pending) {
     if (m.sql.includes(BACK_UP) && applied.size > 0) opts.backUp?.(m.name);
@@ -646,12 +635,14 @@ interface DelegationRow {
   plan_group: string | null;
   issue_json: string | null;
   draft: string | null;
-  /** Missing until the threads migration (THREADS_MIGRATION) has run. */
-  thread_id?: string | null;
+  thread_id: string | null;
   reported_at: number | null;
   released_at: number | null;
   resume_at: number | null;
 }
+
+// Only queued work with no issue keeps a thread: one with an issue is found by its issue.
+const queued = (args: QueuedArgs) => ({ args, threadId: args.issue ? null : (args.threadId ?? null) });
 
 function parseIssue(json: string | null): IssueRef | null {
   if (!json) return null;
@@ -674,7 +665,7 @@ function toDelegation(r: DelegationRow): Delegation & { goalId: string } {
     planGroup: r.plan_group,
     issue: parseIssue(r.issue_json),
     draft: r.draft,
-    threadId: r.thread_id ?? null,
+    threadId: r.thread_id,
     resultText: r.result_text,
     createdAt: r.created_at,
     finishedAt: r.finished_at,
@@ -697,18 +688,13 @@ export class DelegationRepo {
     issue?: IssueRef;
     /** Only for a plan with no issue. */
     draft?: string;
-    /**
-     * The thread the majordomo named for a task with no issue; one with an
-     * issue is in its issue's. Needs the threads migration (THREADS_MIGRATION).
-     */
+    /** The thread the majordomo named for a task with no issue; one with an issue is in its issue's. */
     threadId?: string;
   }): Delegation {
     const id = randomUUID();
-    // thread_id is named only when given, so this works on tables from before the threads migration.
-    const threadId = input.issue ? undefined : input.threadId;
     this.db
       .prepare(
-        `INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at, phase, plan_group, issue_json, draft${threadId ? ', thread_id' : ''}) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?${threadId ? ', ?' : ''})`,
+        `INSERT INTO delegations (id, lead_agent_id, worker_agent_id, goal_id, task, status, created_at, phase, plan_group, issue_json, draft, thread_id) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -721,7 +707,7 @@ export class DelegationRepo {
         input.planGroup ?? null,
         input.issue ? JSON.stringify(input.issue) : null,
         input.issue ? null : (input.draft ?? null),
-        ...(threadId ? [threadId] : []),
+        input.issue ? null : (input.threadId ?? null),
       );
     return this.get(id) as Delegation;
   }

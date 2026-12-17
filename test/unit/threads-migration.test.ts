@@ -203,7 +203,7 @@ function migrated(): Database.Database {
   const db = new Database(':memory:');
   to030(db);
   db.transaction(() => seed(db))();
-  migrate(db, { threads: true });
+  migrate(db);
   return db;
 }
 
@@ -390,7 +390,7 @@ describe('migration 031: threads', () => {
       const expected = backupPath(file, THREADS, at);
       expect(expected).toMatch(/estate-before-031-\d{4}-\d{2}-\d{2}\.sqlite$/);
 
-      openDatabase(file, { threads: true }).close();
+      openDatabase(file).close();
 
       expect(existsSync(expected)).toBe(true);
       const copy = openToRead(expected);
@@ -413,7 +413,6 @@ describe('migration 031: threads', () => {
     db.transaction(() => seed(db))();
     expect(() =>
       migrate(db, {
-        threads: true,
         backUp: () => {
           throw new Error('The disk is full.');
         },
@@ -428,47 +427,9 @@ describe('migration 031: threads', () => {
   it('backs nothing up for a new database', () => {
     const db = new Database(':memory:');
     let asked = 0;
-    migrate(db, { threads: true, backUp: () => void asked++ });
+    migrate(db, { backUp: () => void asked++ });
     expect(asked).toBe(0);
     expect(createRepos(db).threads.list()).toEqual([]);
     db.close();
-  });
-
-  it('stays off unless asked for: no backup, the old tables, and the old repos still work', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'estate-031-'));
-    const file = join(dir, 'estate.sqlite');
-    try {
-      const old = new Database(file);
-      to030(old);
-      old.transaction(() => seed(old))();
-      old.close();
-
-      const repos = createRepos(openDatabase(file));
-      try {
-        expect(readdirSync(dir).filter((f) => f.includes('-before-'))).toEqual([]);
-        const db = repos.db;
-        expect(db.prepare('SELECT 1 FROM schema_migrations WHERE name = ?').get(THREADS)).toBeUndefined();
-        expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'threads'").get()).toBeUndefined();
-        expect(repos.needsYou.get('d-gate')?.kind).toBe('decision');
-        const plan = repos.delegations.create({
-          leadAgentId: 'lead',
-          workerAgentId: 'fern',
-          goalId: 'goal',
-          task: 'Plan it.',
-        });
-        expect(plan.threadId).toBeNull();
-        repos.delegations.giveIssue('none', gate);
-        const done = repos.needsYou.add('basil', { kind: 'done', summary: 'The jars are labelled.' });
-        expect(repos.needsYou.get(done.id)?.kind).toBe('done');
-        repos.links.add('m-report2', 'asks', { decisionId: done.id });
-        expect(repos.links.of('m-report2')).toEqual(
-          expect.arrayContaining([expect.objectContaining({ role: 'asks', decisionId: done.id })]),
-        );
-      } finally {
-        repos.db.close();
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 });

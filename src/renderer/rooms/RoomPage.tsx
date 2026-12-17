@@ -163,7 +163,7 @@ function LinearSource({ room, issues }: { room: Room; issues: RoomIssues | null 
  * thread. With no thread to go by, its task's first line: the whole task can
  * run to paragraphs.
  */
-function PlanTitle({ of, task }: { of: object; task: string }) {
+function PlanTitle({ of, task }: { of: { readonly threadId: string | null }; task: string }) {
   const thread = useThreads((s) => planThread(of, s.threads));
   const showThread = useView((s) => s.showThread);
   return (
