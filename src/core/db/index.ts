@@ -321,19 +321,39 @@ export class RoomRepo {
     for (const repo of repos) insert.run(id, repo);
   }
 
-  /** Deletes the room with its agents, their transcripts and the work waiting for it. */
+  /**
+   * Deletes the room with its agents, their transcripts and the work waiting
+   * for it. Its threads stay, room id and all (threads.room_id has no foreign key):
+   * what they were about still holds. Its crew thread goes: it offers only the
+   * room's agents, who go with it. Their asks elsewhere stay, closed, as what
+   * was asked: nobody is left to answer them.
+   */
   remove(id: string): void {
     this.db.transaction(() => {
       this.db.prepare('DELETE FROM work_queue WHERE room_id = ?').run(id);
       this.db
         .prepare(
           `DELETE FROM issue_approvals WHERE decision_id IN
-           (SELECT id FROM needs_you WHERE json_extract(payload_json, '$.room.id') = ?)`,
+           (SELECT id FROM needs_you WHERE json_extract(payload_json, '$.settle.room.id') = ?)`,
         )
         .run(id);
+      const crew = 'SELECT id FROM threads WHERE crew = 1 AND room_id = @id';
+      const agents = 'SELECT id FROM agents WHERE room_id = @id';
       this.db
-        .prepare('DELETE FROM messages WHERE agent_id IN (SELECT id FROM agents WHERE room_id = ?)')
-        .run(id);
+        .prepare(
+          `DELETE FROM message_links WHERE thread_id IN (${crew})
+             OR ask_id IN (SELECT id FROM needs_you WHERE thread_id IN (${crew}))
+             OR message_id IN (SELECT id FROM messages WHERE agent_id IN (${agents}))`,
+        )
+        .run({ id });
+      this.db.prepare(`DELETE FROM needs_you WHERE thread_id IN (${crew})`).run({ id });
+      this.db.prepare(`DELETE FROM threads WHERE id IN (${crew})`).run({ id });
+      this.db
+        .prepare(
+          `UPDATE needs_you SET resolved_at = @now WHERE resolved_at IS NULL AND agent_id IN (${agents})`,
+        )
+        .run({ id, now: Date.now() });
+      this.db.prepare(`DELETE FROM messages WHERE agent_id IN (${agents})`).run({ id });
       this.db.prepare('DELETE FROM agents WHERE room_id = ?').run(id);
       this.db.prepare('DELETE FROM rooms WHERE id = ?').run(id);
     })();
@@ -1010,19 +1030,6 @@ export class NeedsYouRepo {
         'UPDATE needs_you SET agent_id = ?, kind = ?, payload_json = ? WHERE id = ? AND resolved_at IS NULL',
       )
       .run(agentId, kind, JSON.stringify(rest), id);
-  }
-
-  /** The latest offer to archive a room's spare agents that the person chose to keep, if any. */
-  lastKeptCrew(roomId: string): (NeedsYouItem & { kind: 'crew' }) | undefined {
-    const row = this.db
-      .prepare(
-        `SELECT * FROM needs_you
-         WHERE kind = 'crew' AND resolved_at IS NOT NULL
-           AND json_extract(payload_json, '$.room.id') = ? AND json_extract(payload_json, '$.kept') = 1
-         ORDER BY resolved_at DESC, rowid DESC LIMIT 1`,
-      )
-      .get(roomId) as NeedsYouRow | undefined;
-    return row && (toNeedsYou(row) as NeedsYouItem & { kind: 'crew' });
   }
 
   /** Keeps the person's answer on an open question, as they're about to resolve it. */
@@ -2214,12 +2221,13 @@ export class ApprovalRepo {
     })();
   }
 
-  /** The issue's approvals in the room (by their decisions'), made at or after `since`, oldest first. */
+  /** The issue's approvals in the room (by the questions they settled), made at or after `since`, oldest first. */
   list(issueId: string, roomId: string, since: number): IssueApproval[] {
     const rows = this.db
       .prepare(
         `SELECT a.* FROM issue_approvals a JOIN needs_you n ON n.id = a.decision_id
-         WHERE json_extract(n.payload_json, '$.issue.id') = ? AND json_extract(n.payload_json, '$.room.id') = ?
+         WHERE json_extract(n.payload_json, '$.settle.issue.id') = ?
+           AND json_extract(n.payload_json, '$.settle.room.id') = ?
            AND a.created_at >= ?
          ORDER BY a.created_at, a.rowid`,
       )
@@ -2782,6 +2790,14 @@ export class ThreadLinkRepo implements IThreadLinkRepo {
     this.db
       .prepare("DELETE FROM message_links WHERE message_id = ? AND role = 'in' AND thread_id = ?")
       .run(messageId, threadId);
+  }
+
+  removeSettles(messageId: string): string[] {
+    return (
+      this.db
+        .prepare("DELETE FROM message_links WHERE message_id = ? AND role = 'settles' RETURNING ask_id")
+        .all(messageId) as Array<{ ask_id: string }>
+    ).map((r) => r.ask_id);
   }
 
   of(messageId: string): ThreadLink[] {

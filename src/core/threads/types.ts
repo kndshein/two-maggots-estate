@@ -62,6 +62,8 @@ export interface IThreadLinkRepo {
   add(link: NewThreadLink): ThreadLink;
   /** Takes a message out of a thread (`in` only), for moving it. */
   removeIn(messageId: string, threadId: string): void;
+  /** Takes back what a message settled (it never went): its `settles` links, giving their asks. */
+  removeSettles(messageId: string): string[];
   /** A message's links, by seq. */
   of(messageId: string): ThreadLink[];
   /**
@@ -173,6 +175,12 @@ export interface IThreadService {
    * `settles`). Goes to the agent, then closes. Throws as `answer` does.
    */
   relay(askId: string, answer: string | string[], quoting: string): Promise<void>;
+  /**
+   * The person's message never went (AgentManager.markUnsent): the asks it
+   * settled open again, unless something else closed them too, and the window
+   * hears (it shows as unsent wherever it's linked).
+   */
+  neverWent(messageId: string): void;
   /** An agent's prompt was answered where it showed (its chat): its ask closes. */
   closePrompt(requestId: string): void;
   /** Closes one unanswered (a crew offer kept). Throws for a live prompt, or an unknown or closed ask. */

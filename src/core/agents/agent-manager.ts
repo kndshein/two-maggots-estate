@@ -23,9 +23,9 @@ import { Waits } from './waits';
 import type { Span } from '../time/spans';
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
+import type { IThreadService } from '../threads/types';
 import { APP_MCP_NAME } from '../engines/claude/engine';
 import type { EventHub } from '../events/event-hub';
-import { publishLinks } from '../lead/message-links';
 import { isAttached, isRepoRoot, samePath, type RoomRegistry } from '../rooms/room-registry';
 import { leadRefusal } from '../dev/serve-guard';
 import {
@@ -219,7 +219,11 @@ export interface SendOptions {
   queuedAt?: number;
   /** Called with it, saved, once the agent's session took it (for the majordomo, maybe after a wait); not if sending fails. */
   onDeliver?: (message: ChatMessage) => void;
-  /** The person's answer to this decision (a Needs-you item's id), from Needs-you: linked to it. */
+  /**
+   * The ask (the majordomo's or the app's) this is the person's answer to,
+   * from its form: linked `answers` to it as it's saved, so one that never
+   * goes can be put back in its box (ThreadPeers.unsent).
+   */
   answering?: string;
   /**
    * Put before the text for the engine only, never saved: what the app tells
@@ -355,6 +359,7 @@ export class AgentManager {
   /** What sends the majordomo back as its turn would end; set once the lead service exists. */
   private leadStopCheck: ((lastText?: string) => string | undefined) | null = null;
   private hooks: WorkerHooks | null = null;
+  private threads: Pick<IThreadService, 'neverWent'> | null = null;
   private turnListeners: Array<(agentId: string, result: TurnResult) => void> = [];
   private promptListeners: Array<(p: OpenPermission) => void> = [];
   private usageListeners: Array<(engine: EngineId, usage: EngineUsage) => void> = [];
@@ -408,6 +413,11 @@ export class AgentManager {
   /** Checks each turn of the majordomo's as it would end (from its next session on): see StartOptions.onStop. */
   setLeadStopCheck(check: (lastText?: string) => string | undefined): void {
     this.leadStopCheck = check;
+  }
+
+  /** The threads, told when the person's words never went (set before recover, which may find some). */
+  setThreads(threads: Pick<IThreadService, 'neverWent'>): void {
+    this.threads = threads;
   }
 
   /** Dev servers and cleanup (from each worker's next session on, for its tools). */
@@ -973,15 +983,15 @@ export class AgentManager {
     return undefined;
   }
 
-  /** The person's message that never went, kept in the chat with the decision it answered. */
+  /** The person's message that never went, kept in the chat with the ask it answered (never saved before: nothing it settled to put back). */
   private unsent(agentId: string, h: { text: string; opts: SendOptions }, reason: string): void {
     this.addMessage(agentId, unsentNote(h.text, reason), h.opts.answering);
   }
 
   /**
    * Messages in the chat never reached the agent: the person's become notes that
-   * they never went, so nothing counts them as said, and the Needs-you cards
-   * they had cleared come back.
+   * they never went, so nothing counts them as said, and the asks they had
+   * settled open again.
    */
   private markUnsent(agentId: string, saved: ChatMessage[], reason: string): void {
     const { repos, hub } = this.deps;
@@ -989,9 +999,8 @@ export class AgentManager {
       if (msg.body.type !== 'user' || msg.body.from) continue;
       const body = unsentNote(msg.body.text, reason);
       repos.messages.updateBody(msg.id, body);
-      repos.needsYou.reopen(repos.links.cleared(msg.id));
       hub.publish({ type: 'message', message: { ...msg, role: roleForBody(body), body } });
-      if (repos.links.answering(msg.id)) publishLinks(this.deps, agentId, msg.id);
+      this.threads?.neverWent(msg.id);
     }
   }
 
@@ -2295,13 +2304,22 @@ export class AgentManager {
     return `\n\n${heading}\n\n${lines.join('\n\n')}`;
   }
 
-  /** `answering`: the decision it answers from Needs-you, linked before anything hears of the message. */
+  /**
+   * `answering`: the ask it answers (SendOptions.answering), linked before
+   * anything hears of the message. The threads service tells the window once
+   * it went (or never did: neverWent).
+   */
   private addMessage(agentId: string, body: MessageBody, answering?: string): ChatMessage {
     const message = this.deps.repos.messages.add(agentId, body);
-    if (answering) {
-      this.deps.repos.links.add(message.id, 'answers', { decisionId: answering });
-      publishLinks(this.deps, agentId, message.id);
-    }
+    if (answering)
+      this.deps.repos.threadLinks.add({
+        messageId: message.id,
+        role: 'answers',
+        threadId: null,
+        askId: answering,
+        under: null,
+        part: null,
+      });
     this.deps.hub.publish({ type: 'message', message });
     return message;
   }
