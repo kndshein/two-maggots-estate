@@ -11,21 +11,22 @@ import type {
   IThreadService,
   ThreadPeers,
 } from '../../src/core/threads/types';
-import type { ChatMessage, IssueRef } from '../../src/shared/models';
-import type {
-  Ask,
-  AskPayload,
-  AskRow,
-  MessageThreads,
-  NeedsYouRow,
-  NewThreadLink,
-  Thread,
-  ThreadEntry,
-  ThreadHistory,
-  ThreadLink,
-  ThreadRow,
-  ThreadSummary,
-  ThreadTarget,
+import { APP_SENDER, type ChatMessage, type IssueRef } from '../../src/shared/models';
+import {
+  crewTitle,
+  type Ask,
+  type AskPayload,
+  type AskRow,
+  type MessageThreads,
+  type NeedsYouRow,
+  type NewThreadLink,
+  type Thread,
+  type ThreadEntry,
+  type ThreadHistory,
+  type ThreadLink,
+  type ThreadRow,
+  type ThreadSummary,
+  type ThreadTarget,
 } from '../../src/shared/threads';
 
 /** A clock tests move by hand: each read is a millisecond on. */
@@ -49,15 +50,22 @@ export class FakeThreadRepo implements IThreadRepo {
     this.issues.set(issue.id, issue);
     return (
       this.rows.find((r) => r.issueId === issue.id) ??
-      this.push({ issueId: issue.id, title: null, roomId: null })
+      this.push({ issueId: issue.id, title: null, roomId: null, crew: false })
     );
   }
   create(input: { title: string; roomId: string | null }) {
-    return this.push({ issueId: null, title: input.title, roomId: input.roomId });
+    return this.push({ issueId: null, title: input.title, roomId: input.roomId, crew: false });
+  }
+  forCrew(roomId: string) {
+    return (
+      this.rows.find((r) => r.crew && r.roomId === roomId) ??
+      this.push({ issueId: null, title: null, roomId, crew: true })
+    );
   }
   setIssue(threadId: string, issue: IssueRef) {
     const row = this.get(threadId);
     if (!row) throw new Error(`No thread ${threadId}.`);
+    if (row.crew) throw new Error("A crew thread isn't about an issue.");
     this.issues.set(issue.id, issue);
     const kept = this.rows.find((r) => r.issueId === issue.id);
     if (kept && kept !== row) {
@@ -176,6 +184,7 @@ export function fakeThreadPeers(over: Partial<ThreadPeers> = {}) {
   const peers: ThreadPeers = {
     leadId: () => 'lead',
     issue: () => undefined,
+    roomName: () => undefined,
     roomOfIssue: () => null,
     isLive: (ask) => ask.kind === 'permission',
     onlyThePerson: (ask) => ask.kind === 'permission' && Boolean(ask.plan || ask.personOnly),
@@ -237,19 +246,25 @@ export class FakeThreadService implements IThreadService {
     const row = this.threads.get(threadId);
     if (!row) return undefined;
     const issue = row.issueId ? (this.peers.issue(row.issueId) ?? null) : null;
+    const crewOf = row.crew && row.roomId ? crewTitle(this.peers.roomName(row.roomId) ?? row.roomId) : null;
     return {
       id: row.id,
       issue,
-      title: issue?.title ?? row.title ?? row.issueId ?? '',
+      title: issue?.title ?? crewOf ?? row.title ?? row.issueId ?? '',
       roomId: row.issueId ? this.peers.roomOfIssue(row.issueId) : row.roomId,
+      ...(row.crew ? { crew: true as const } : {}),
       createdAt: row.createdAt,
     };
   }
 
+  /** The majordomo's own asks and the app's (plans, queued work), whose answers go to the majordomo. */
+  private majordomos(row: AskRow) {
+    return row.agentId === this.peers.leadId() || row.agentId === APP_SENDER;
+  }
+
   private shown(row: AskRow): Ask {
     const asked = this.links.forAsk(row.id).filter((l) => l.role === 'asks' || l.role === 'updates');
-    const lead = this.peers.leadId();
-    const fromAgent = row.kind !== 'crew' && row.agentId !== lead;
+    const fromAgent = row.kind !== 'crew' && !this.majordomos(row);
     const waitsOn = fromAgent && !asked.length && !this.peers.onlyThePerson(row) ? 'majordomo' : 'papa';
     const ask: Ask = { ...row, waitsOn };
     const last = asked.at(-1);
@@ -275,12 +290,22 @@ export class FakeThreadService implements IThreadService {
       const thread = this.get(row.id)!;
       const links = this.links.inThread(row.id).filter((l) => l.role !== 'details');
       const asks = this.openAsks({ threadId: row.id });
-      if (!links.length && !asks.length) continue;
-      const msgs = links.map((l) => this.messages.get(l.messageId)).filter((m) => m !== undefined);
-      const lead = msgs.filter((m) => m.agentId === this.peers.leadId() && m.role === 'assistant').at(-1);
-      const m = lead ?? msgs.at(-1);
+      const all = this.asks.inThread(row.id);
+      if (!links.length && !all.length) continue;
+      const msgs = links
+        .map((l) => this.messages.get(l.messageId))
+        .filter((m) => m !== undefined)
+        .sort((a, b) => a.createdAt - b.createdAt);
+      const lead = msgs
+        .filter((m) => m.agentId === this.peers.leadId() && m.body.type === 'assistant')
+        .at(-1);
+      const m = lead ?? msgs.filter((m) => m.body.type === 'user' && !m.body.from).at(-1);
       const text = m && (m.body.type === 'assistant' || m.body.type === 'user') ? m.body.text : '';
-      const lastAt = Math.max(row.createdAt, ...links.map((l) => l.at), ...asks.map((a) => a.createdAt));
+      const lastAt = Math.max(
+        row.createdAt,
+        ...links.map((l) => l.at),
+        ...all.flatMap((a) => (a.resolvedAt === null ? [a.createdAt] : [a.createdAt, a.resolvedAt])),
+      );
       out.push({ thread, asks, latest: m ? { messageId: m.id, text, at: m.createdAt } : null, lastAt });
     }
     return out.sort((a, b) => b.lastAt - a.lastAt);
@@ -337,11 +362,27 @@ export class FakeThreadService implements IThreadService {
     return this.get(id)!;
   }
 
+  crew(roomId: string): Thread {
+    const had = this.threads.list().some((r) => r.crew && r.roomId === roomId);
+    const id = this.threads.forCrew(roomId).id;
+    if (!had) this.changed();
+    return this.get(id)!;
+  }
+
   raise(agentId: string, threadId: string, payload: AskPayload): Ask {
+    const thread = this.threads.get(threadId);
+    if (!thread) throw new Error(`No thread ${threadId}.`);
+    if (payload.kind === 'crew' && !thread.crew)
+      throw new Error("A crew offer goes in its room's crew thread.");
     const key = JSON.stringify(payload);
     const same = this.asks
       .open()
-      .find((a) => a.agentId === agentId && a.threadId === threadId && JSON.stringify(strip(a)) === key);
+      .find(
+        (a) =>
+          (a.agentId === agentId || payload.kind === 'crew') &&
+          a.threadId === threadId &&
+          JSON.stringify(strip(a)) === key,
+      );
     const row = same ?? this.asks.add(agentId, threadId, payload);
     this.changed();
     return this.shown(row);
@@ -408,7 +449,7 @@ export class FakeThreadService implements IThreadService {
   async answer(askId: string, answer: string | string[]) {
     const row = this.openAsk(askId);
     const linked: string[] = [];
-    if (row.agentId === this.peers.leadId()) {
+    if (this.majordomos(row)) {
       const text = Array.isArray(answer) ? answer.join('\n') : answer;
       const m = await this.peers.toMajordomo(text, { threadId: row.threadId, answering: askId });
       this.messages.set(m.id, m);
@@ -438,6 +479,25 @@ export class FakeThreadService implements IThreadService {
     if (row.kind === 'crew') this.asks.update(askId, { kind: 'crew', agentIds: row.agentIds, kept: true });
     this.asks.resolve([askId]);
     this.changed();
+  }
+
+  withdraw(askId: string) {
+    if (!this.asks.get(askId)) throw new Error(`No ask ${askId}.`);
+    if (this.asks.resolve([askId])) this.changed();
+  }
+
+  update(askId: string, payload: AskPayload): Ask {
+    const row = this.openAsk(askId);
+    if (payload.kind !== row.kind) throw new Error(`That ask is a ${row.kind}, not a ${payload.kind}.`);
+    if (
+      (payload.kind === 'crew' && payload.kept !== undefined) ||
+      (payload.kind !== 'crew' && payload.answer)
+    )
+      throw new Error('An ask is answered or kept as it closes, not as it changes.');
+    if (JSON.stringify(strip(row)) === JSON.stringify(payload)) return this.shown(row);
+    this.asks.update(askId, payload);
+    this.changed();
+    return this.shown(this.asks.get(askId)!);
   }
 
   async reply(threadId: string, text: string) {
