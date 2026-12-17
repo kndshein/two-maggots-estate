@@ -26,7 +26,7 @@
 import { rebilled, type Reading, type Repos } from '../db';
 import { issueKey, sameIssue, type ChatMessage, type IssueRef } from '../../shared/models';
 import { writtenAt } from '../../shared/replied';
-import { HANDS_ON_JOIN_MS, IDLE_MS, shares, subtract, type Span } from './spans';
+import { HANDS_ON_JOIN_MS, IDLE_MS, intersect, lengthMs, shares, subtract, type Span } from './spans';
 
 /**
  * What the person has in front of them: an agent's chat, a room's page, or the
@@ -78,8 +78,6 @@ export class PersonTime {
    */
   private views: Array<{ view: View; from: number }> = [{ view: null, from: 0 }];
   private batch: Batch | null = null;
-  /** While the app was closed before this run (started): never presence. */
-  private closed: Span | null = null;
 
   constructor(
     private readonly deps: {
@@ -97,17 +95,18 @@ export class PersonTime {
     },
   ) {}
 
-  /**
-   * The app started at `at`; it was last known running at `ran` (null: not
-   * known, so none of the time before it started counts).
-   */
-  started(ran: number | null, at: number): void {
-    this.closed = [Math.min(ran ?? -Infinity, at), at];
-  }
-
   /** They have something else in front of them. Not activity: the app changes the view by itself too. */
   look(view: View, now: number): void {
     if (this.views.at(-1)!.view !== view) this.views.push({ view, from: now });
+  }
+
+  /**
+   * The clock reads `now`. An input seen later was seen before the clock was
+   * set back: from now on, as the clock has it, or none would count until it
+   * caught up.
+   */
+  clockAt(now: number): void {
+    if (this.last !== null && this.last > now) this.last = now;
   }
 
   /**
@@ -119,27 +118,20 @@ export class PersonTime {
     if (this.last !== null && at <= this.last) return null;
     // Seen and counted together: a crash between them would leave the time it counts uncounted.
     const away = db.transaction(() => {
-      // Judged from their last input; but what catchUp counted of it was presence, not away.
-      const present = issueTime.lastPresent();
       const seen = issueTime.seen(at);
-      // Kept, not in memory: a restart, or a message written before it arriving after, mustn't count it again.
-      const counted = issueTime.lastCounted();
-      const away: Span | null =
-        seen !== null && present !== null && at - seen > IDLE_MS ? [present, at] : null;
       // The first since the app started: from when they were last seen before (stored), so a
-      // restart, or a crash that cut off counting the time since, loses none. But for the time
-      // the app was closed: they can't have been using it then.
+      // restart, or a crash that cut off counting the time since, loses none.
       const from = this.last ?? seen;
+      // But for the time the app was closed: they can't have been using it then, nor away from it.
+      const open = from === null ? [] : subtract([[from, at]], issueTime.closedIn(from, at));
+      const away: Span | null =
+        seen !== null && from !== null && lengthMs(open) > IDLE_MS ? [seen, at] : null;
       // What it counts changes what logged runs bill then (an issue done while they were here, say).
       rebilled(db, from ?? at, () =>
         personTime.change(() => {
           if (away) personTime.leave(this.lastQueued(at));
-          else if (from !== null) {
-            const done: Span[] = this.last === null && this.closed ? [this.closed] : [];
-            if (counted !== null && counted > from) done.push([from, counted]);
-            // Hands-on or desk by the whole gap since they were last seen: that's what they did.
-            for (const [s, e] of subtract([[from, at]], done)) this.count(s, e, from);
-          }
+          // Hands-on or desk by the whole gap since they were last seen: that's what they did.
+          else if (from !== null) for (const [s, e] of open) this.count(s, e, from);
           this.placeLeftover();
         }),
       );
@@ -158,26 +150,6 @@ export class PersonTime {
     const issue = this.openIssueIn(this.viewAt(at));
     if (issue) issueTime.addPersonTime(issue, [[at, at]]);
     return away;
-  }
-
-  /**
-   * Counts their time since their last input up to `at` now, as an input now
-   * would, while what they have in front of them still takes it (an issue
-   * about to be done): only within HANDS_ON_JOIN_MS of their last. Not input:
-   * the next is still judged from their last (a time away, or desk time by the
-   * whole gap), and counts only what's left after this; a time away starts
-   * after it.
-   */
-  catchUp(at: number): void {
-    const last = this.last;
-    if (last === null || at - last > HANDS_ON_JOIN_MS) return;
-    const { db, issueTime, personTime } = this.deps.repos;
-    db.transaction(() => {
-      const from = Math.max(last, issueTime.lastCounted() ?? last);
-      if (at <= from) return;
-      issueTime.counted(at);
-      rebilled(db, from, () => personTime.change(() => this.count(from, at, last)));
-    })();
   }
 
   /** The app is closing: that's the last they do in it, and a reply under way won't end. */
@@ -450,8 +422,17 @@ export class PersonTime {
     }
     this.views.forEach(({ view, from: start }, i) => {
       const end = Math.min(to, this.views[i + 1]?.from ?? to);
-      const spans = subtract([[Math.max(from, start), end]], uat).filter(([s, e]) => e > s);
+      let spans = subtract([[Math.max(from, start), end]], uat).filter(([s, e]) => e > s);
       if (!spans.length) return;
+      // Up to its Done, an issue done since their last input was what they were on (rework:
+      // logged, it waited for this input to say they were here); after, it's looking back.
+      const was = this.issueIn(view);
+      const doneAt = was && !this.takesTime(was) ? issueTime.lastCompletedAt(was) : null;
+      if (was && doneAt !== null && doneAt > since) {
+        issueTime.addPersonTime(was, intersect(spans, [[since, doneAt]]));
+        spans = subtract(spans, [[since, doneAt]]);
+        if (!spans.length) return;
+      }
       const issue = this.openIssueIn(view);
       const thread = view?.startsWith('thread:') ? this.deps.threadOf(view.slice('thread:'.length)) : null;
       if (issue) issueTime.addPersonTime(issue, spans);
@@ -471,12 +452,17 @@ export class PersonTime {
 
   /** The issue of the chat or thread they have open, unless it's done: looking back at a done one isn't rework. */
   private openIssueIn(view: View): string | null {
-    const id = view?.startsWith('agent:')
+    const id = this.issueIn(view);
+    return id && this.takesTime(id) ? id : null;
+  }
+
+  /** The issue of the chat or thread, done or not. */
+  private issueIn(view: View): string | null {
+    return view?.startsWith('agent:')
       ? this.deps.issueOf(view.slice('agent:'.length))
       : view?.startsWith('thread:')
         ? (this.deps.threadOf(view.slice('thread:'.length))?.issueId ?? null)
         : null;
-    return id && this.takesTime(id) ? id : null;
   }
 
   /** What they had in front of them at `at`. */

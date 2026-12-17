@@ -1224,7 +1224,7 @@ describe('time kept per issue', () => {
         use(1, null, 'time');
         task(pip, ISSUE);
         status(pip, 'thinking');
-        tick(8 * MIN);
+        use(8, null, 'time'); // Here throughout, on no issue: Pip's run is desk time.
         status(pip, 'idle');
         await time.done(ISSUE.id, 'majordomo');
         tick(MIN);
@@ -1419,20 +1419,38 @@ describe('time kept per issue', () => {
       expect(business('Moonbeam Pickles')).toBe(6);
     });
 
-    it('the majordomo closing it while they read its chat: their minutes since their last input go in with it', async () => {
+    it("the majordomo closing it while they read its chat logs only what they're known to have spent: their next input says the rest was theirs, as rework", async () => {
       task(pip, ISSUE);
       time.about(ISSUE);
       use(1, pip);
       tick(5 * MIN); // Reading Pip's chat, no input.
       await time.done(ISSUE.id, 'majordomo');
-      expect(repos.issueTime.entriesOf(ISSUE.id)[0]?.days).toEqual([{ date: '2026-12-03', hours: 0.1 }]);
-      // Their next input finds those minutes counted, and the issue done: the minute since is held.
+      expect(repos.issueTime.entriesOf(ISSUE.id)[0]?.days).toEqual([{ date: '2026-12-03', hours: 0.02 }]);
+      // Their next input, under IDLE_MS on: the 5 were theirs, on it up to its Done, so it's open again with them.
       tick(MIN);
       time.personActive();
-      expect([person(), held(), time.list()]).toEqual([6, 1, []]);
+      expect([person(), minutes(), held(), time.list().map((l) => l.issue.id)]).toEqual([
+        7,
+        6,
+        0,
+        [ISSUE.id],
+      ]);
     });
 
-    it('their minutes elsewhere up to the majordomo closing it are known before its runs are logged: none comes off them later with no claim (rule 8)', async () => {
+    it('the Done button logs up to when it logs, past any wait for servers: their next input in its chat finds nothing to rework', async () => {
+      task(pip, ISSUE);
+      time.about(ISSUE);
+      use(2, pip);
+      running = true; // The clock moves while it checks the servers.
+      await time.done(ISSUE.id, 'person');
+      running = false;
+      tick(MIN);
+      time.personActive();
+      expect(time.list()).toEqual([]);
+      expect(held()).toBeCloseTo(1, 2); // The minute since, looking back at it.
+    });
+
+    it('its runs are logged only up to their last input: their minutes after, counted at the next, take none off with no claim (rule 8)', async () => {
       task(pip, ISSUE);
       status(pip, 'thinking');
       use(1); // In the majordomo's chat, not Pip's.
@@ -1451,32 +1469,34 @@ describe('time kept per issue', () => {
       expect(held()).toBe(7);
     });
 
-    it("what the majordomo closing it counted isn't counted again: a time away after starts from there", async () => {
+    it("the majordomo closing it isn't their input: a time away after starts at their last one", async () => {
       task(pip, ISSUE);
       time.about(ISSUE);
       use(1, pip);
+      const lastInput = now;
       tick(5 * MIN);
-      const doneAt = now;
       await time.done(ISSUE.id, 'majordomo');
       task(pip, OTHER);
       status(pip, 'thinking'); // Something to ask about when they're back.
       tick(40 * MIN);
       time.personActive();
-      expect(repos.issueTime.openAways().map((a) => a.startAt)).toEqual([doneAt]);
+      expect(repos.issueTime.openAways().map((a) => a.startAt)).toEqual([lastInput]);
+      // None of the gap was counted on it: they're asked about it all.
+      expect(person()).toBe(1);
     });
 
     it('the majordomo closing it moves no time away: one is judged from their last input still', async () => {
       task(pip, ISSUE);
       time.about(ISSUE);
       use(1, pip);
+      const lastInput = now;
       tick(8 * MIN);
-      const doneAt = now;
       await time.done(ISSUE.id, 'majordomo');
       task(pip, OTHER);
       status(pip, 'thinking');
       tick(29 * MIN); // 37 since their last input: away, though under IDLE_MS since the Done.
       time.personActive();
-      expect(repos.issueTime.openAways().map((a) => a.startAt)).toEqual([doneAt]);
+      expect(repos.issueTime.openAways().map((a) => a.startAt)).toEqual([lastInput]);
     });
 
     it('a message written before the majordomo closed it, arriving after, counts none of it again', async () => {
@@ -1493,7 +1513,7 @@ describe('time kept per issue', () => {
       expect(person() + held() + unplaced().reduce((t, [, ms]) => t + (ms as number), 0)).toBe(7);
     });
 
-    it("what the majordomo closing it counted is kept: after a crash, it isn't counted again", async () => {
+    it('a crash after the majordomo closed it: their next input still counts the minutes up to it, once', async () => {
       task(pip, ISSUE);
       time.about(ISSUE);
       use(1, pip);
@@ -1502,18 +1522,25 @@ describe('time kept per issue', () => {
       const before = time;
       time = startTime({ repos, agents, hub, now: clock });
       use(1);
-      // The 6 on the issue, and the minute since: none of the issue's 5 again.
+      // The 6 on the issue, and the minute since: the 5 once.
       expect(person() + held()).toBe(7);
       before.close(); // Only to stop its timer: the crash was before.
     });
 
-    it("the majordomo closing it isn't their input: over HANDS_ON_JOIN_MS since theirs, nothing is counted on it", async () => {
+    it('the majordomo closing another issue confirms nothing: the gap is decided by their next input, as desk time past HANDS_ON_JOIN_MS', async () => {
+      repos.issueTime.upsertIssue(OTHER);
+      repos.issueTime.addPersonTime(OTHER.id, [[now - 10 * MIN, now - 5 * MIN]]);
       task(pip, ISSUE);
       time.about(ISSUE);
-      use(1, pip);
-      tick(11 * MIN);
-      await time.done(ISSUE.id, 'majordomo');
-      expect(person()).toBe(1);
+      use(1, pip); // Pip's chat, on ISSUE, in view from here on.
+      tick(6 * MIN);
+      const lastInput = now - 6 * MIN;
+      await time.done(OTHER.id, 'majordomo');
+      const desk = () => repos.personTime.deskIn(lastInput, now);
+      expect([person(ISSUE.id), desk()]).toEqual([1, []]);
+      tick(6 * MIN);
+      time.personActive();
+      expect([person(ISSUE.id), desk()]).toEqual([1, [[lastInput, now]]]);
     });
 
     it("a click on a done issue isn't rework, but starting its queued work or UAT is", async () => {
@@ -2141,16 +2168,19 @@ describe('time kept per issue', () => {
       expect(minutes(OTHER.id)).toBe(5);
     });
 
-    it("done while they're away, it keeps what ran while they were known present: up to what a Done counted", async () => {
+    it("done while they're away, it logs none of the UAT since their last input, not even up to another Done: they're asked", async () => {
+      time.setViewing(majordomo.id, true);
       time.startUat(ISSUE);
-      time.personActive();
+      const lastInput = now;
       time.about(OTHER);
       run(5 * MIN);
-      await time.done(OTHER.id, 'majordomo'); // Counts their 5 minutes since that input: they were here.
+      await time.done(OTHER.id, 'majordomo'); // Not their input: it confirms none of the 5.
       run(40 * MIN);
       await time.done(ISSUE.id, 'majordomo');
-      // The 40 while away waits for their answer; the 5 before don't.
-      expect(repos.issueTime.entriesOf(ISSUE.id)[0]?.days).toEqual([{ date: '2026-12-03', hours: 0.08 }]);
+      expect(repos.issueTime.entriesOf(ISSUE.id)[0]?.days).toEqual([]);
+      tick(MIN);
+      time.personActive();
+      expect(time.aways()).toMatchObject([{ startAt: lastInput, testing: { issue: ISSUE, ms: 45 * MIN } }]);
     });
 
     it('counts only up to the last save tick after the computer slept', () => {
@@ -2205,8 +2235,10 @@ describe('time kept per issue', () => {
     });
 
     it('on a done issue, starts its rework; marking the issue done stops it and logs its time', async () => {
+      time.setViewing(majordomo.id, true);
       time.startUat(ISSUE);
       run(20 * MIN);
+      time.personActive(); // Here at the end: none of it waits for a time away's answer.
       await time.done(ISSUE.id, 'majordomo');
       expect(time.uat()).toBeNull();
       expect(repos.issueTime.entries()[0]?.days).toEqual([{ date: '2026-12-03', hours: 0.33 }]);
@@ -2306,7 +2338,8 @@ describe('time kept per issue', () => {
       expect(only()).toMatchObject({
         startAt: now - 40 * MIN,
         endAt: now,
-        countEndAt: now,
+        awayMs: 40 * MIN,
+        countMs: 40 * MIN,
         leftMs: 40 * MIN,
         testing: null,
         desk: { maxMs: 40 * MIN, countedMs: 0 },
@@ -2323,6 +2356,76 @@ describe('time kept per issue', () => {
           countedMs: 0,
         },
       ]);
+    });
+
+    /** Pip at work on the issue, the person gone from `minutes` after their last input, as the app saves each minute; then it crashes, and starts again `closed` later. */
+    const crashAfter = (minutes: number, closed: number) => {
+      onIssue();
+      const left = now;
+      status(pip, 'thinking');
+      for (let i = 0; i < minutes; i++) {
+        tick(MIN);
+        time.save();
+      }
+      const crashed = time;
+      tick(closed);
+      time = startTime({ repos, agents, hub, now: clock });
+      crashed.close(); // Only to stop its timer: the crash was before.
+      time.setViewing(pip.id, true);
+      return left;
+    };
+
+    it('leaves out the time the app was closed: crashed 40 minutes in, started again 80 later, it asks about the 41 the app was open', () => {
+      const left = crashAfter(40, 80 * MIN);
+      back(MIN);
+      expect(only()).toMatchObject({ startAt: left, endAt: now, leftMs: 41 * MIN });
+      expect(offer()).toMatchObject({ maxMs: 41 * MIN });
+      time.countAway(only().id, ISSUE.id); // All it can: none of the time closed.
+      expect(repos.issueTime.open(ISSUE.id).awaySpans).toEqual([
+        [left, left + 40 * MIN],
+        [now - MIN, now],
+      ]);
+    });
+
+    it('caps what counts by the time the app was open: closed overnight, the morning after can count', () => {
+      const left = crashAfter(5, 16 * 60 * MIN);
+      status(pip, 'thinking'); // At work again after the restart.
+      backFromWork(40 * MIN);
+      expect(only()).toMatchObject({ startAt: left, awayMs: 45 * MIN, countMs: 45 * MIN, leftMs: 45 * MIN });
+      time.countAway(only().id, ISSUE.id);
+      expect(repos.issueTime.open(ISSUE.id).awaySpans).toEqual([
+        [left, left + 5 * MIN],
+        [now - 40 * MIN, now],
+      ]);
+    });
+
+    it("with the app closed between, under half an hour open since their last input isn't a time away", () => {
+      const left = crashAfter(20, 80 * MIN);
+      back(MIN);
+      expect(time.aways()).toEqual([]);
+      // 21 minutes with no input: desk time, open time only.
+      expect(repos.personTime.deskIn(left, now)).toEqual([
+        [left, left + 20 * MIN],
+        [now - MIN, now],
+      ]);
+    });
+
+    it('with the clock set back, when the app last ran and the person was last seen follow it: the time closed after is still left out', () => {
+      onIssue();
+      tick(2 * 60 * MIN); // The clock jumps ahead, they're seen and a save runs, then it's set right again.
+      time.personActive();
+      time.save();
+      tick(-2 * 60 * MIN + MIN);
+      time.save();
+      expect([repos.issueTime.lastRan(), repos.issueTime.lastSeen()]).toEqual([now, now]);
+      // Their next input counts from there, not once the clock is two hours on.
+      const before = own()!;
+      back(5 * MIN);
+      expect(own()).toBe(before + 5);
+      time.save();
+      const ran = now;
+      const left = crashAfter(0, 50 * MIN);
+      expect(repos.issueTime.closedIn(left - 60 * MIN, now)).toEqual([[ran, now]]);
     });
 
     it("with no agent at work while the person was away, doesn't ask: nothing ran up time to bill", () => {
@@ -2347,7 +2450,8 @@ describe('time kept per issue', () => {
       expect(away).toMatchObject({
         startAt: now - AWAY_MAX_MS - 3 * 60 * MIN,
         endAt: now,
-        countEndAt: away.startAt + AWAY_MAX_MS,
+        awayMs: AWAY_MAX_MS + 3 * 60 * MIN,
+        countMs: AWAY_MAX_MS,
         leftMs: AWAY_MAX_MS,
       });
       expect(offer()).toMatchObject({ maxMs: AWAY_MAX_MS, minutes: [5, 10, 15, 30, 60, 120, 180, 240] });
@@ -3415,16 +3519,18 @@ describe('takeOffs', () => {
     expect(takeOffs(off(-0.2), had)).toEqual([{ date: day, hours: -0.2, onto: 'H-1' }]);
   });
 
-  it('more than Harvest has stays on as if invoiced; with a line not known on Harvest yet, it may be there', () => {
+  it('more than Harvest has stays on as if invoiced; a line not reported back yet is where it was sent', () => {
     const known = [{ date: '2026-12-01', hours: 0.1, harvestId: 'H-1' }];
     expect(takeOffs(off(-0.25), known)).toEqual([
       { date: day, hours: -0.1, onto: 'H-1' },
       { date: day, hours: -0.15, invoiced: true },
     ]);
+    // Sent onto H-1 (logLine), so H-1 has it.
     expect(takeOffs(off(-0.25), [...known, { date: '2026-12-02', hours: 0.5 }])).toEqual([
-      { date: day, hours: -0.1, onto: 'H-1' },
-      { date: day, hours: -0.15 },
+      { date: day, hours: -0.25, onto: 'H-1' },
     ]);
+    // Sent to the month's entry found by its notes.
+    expect(takeOffs(off(-0.25), [{ date: '2026-12-02', hours: 0.5 }])).toEqual([{ date: day, hours: -0.25 }]);
     // A line that took time off, or was kept off, put none on: still none there to take.
     const putNone = [
       { date: '2026-12-02', hours: -0.2, invoiced: true },
@@ -3444,6 +3550,17 @@ describe('takeOffs', () => {
     expect(takeOffs(off(-0.25), had)).toEqual([
       { date: day, hours: -0.1, onto: 'H-1' },
       { date: day, hours: -0.15, invoiced: true },
+    ]);
+  });
+
+  it('counts take-offs not reported yet against the entry found by its notes: two in a row take no more than it was sent', () => {
+    const had = [
+      { date: '2026-12-01', hours: 0.5 },
+      { date: '2026-12-02', hours: -0.3 },
+    ];
+    expect(takeOffs(off(-0.4), had)).toEqual([
+      { date: day, hours: -0.2 },
+      { date: day, hours: -0.2, invoiced: true },
     ]);
   });
 

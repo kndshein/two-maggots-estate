@@ -326,8 +326,10 @@ export interface TimeAway {
   /** When they were last seen, and when they came back. */
   startAt: number;
   endAt: number;
-  /** What of it can count ends here: endAt, or AWAY_MAX_MS after startAt if they were away longer. */
-  countEndAt: number;
+  /** How long they were away: from startAt to endAt, but for when the app was closed. */
+  awayMs: number;
+  /** What of that can count: all of it, or the first AWAY_MAX_MS if they were away longer. */
+  countMs: number;
   /**
    * Still to count: what of it the person hasn't spent yet, which an issue no
    * agent worked on then (one looked up in Linear, say) can take all of.

@@ -2095,37 +2095,46 @@ export class IssueTimeRepo {
     })();
   }
 
-  /** The time since the person was last seen is counted up to `at` (migration 038). */
-  counted(at: number): void {
-    this.db
-      .prepare('UPDATE presence SET counted_at = MAX(COALESCE(counted_at, ?), ?) WHERE id = 1')
-      .run(at, at);
+  /**
+   * The app is running at `at` (migration 038). As the clock has it now, not
+   * the latest ever: a clock set back would otherwise leave it ahead, and the
+   * time the app is closed next would count as open. The person last seen
+   * later was seen before the clock was set back, so then too: left ahead, the
+   * time since would never count, nor what agents ran meanwhile wait for them
+   * to say (TimeKeeper.confirmed). seen keeps the latest, as a message
+   * written before can arrive after.
+   */
+  ran(at: number): void {
+    this.db.transaction(() => {
+      this.db
+        .prepare('INSERT INTO app_ran (id, at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET at = excluded.at')
+        .run(at);
+      this.db.prepare('UPDATE presence SET last_seen_at = ? WHERE last_seen_at > ?').run(at, at);
+    })();
   }
 
   /**
-   * When the person was last known present, if ever: last seen, or up to when
-   * the time since was counted (counted). A time away starts here.
+   * The app started at `at`: it was closed from when it was last known
+   * running (from when the person was last seen, if that's not known: a
+   * version before 038 was running then).
    */
-  lastPresent(): number | null {
-    const seen = this.lastSeen();
-    return seen === null ? null : Math.max(seen, this.lastCounted() ?? seen);
+  started(at: number): void {
+    this.db.transaction(() => {
+      const from = Math.min(this.lastRan() ?? this.lastSeen() ?? at, at);
+      if (from < at) this.db.prepare('INSERT INTO app_closed (start_at, end_at) VALUES (?, ?)').run(from, at);
+      this.ran(at);
+    })();
   }
 
-  /** Up to when the time since the person was last seen is counted, if it's been counted before their next input. */
-  lastCounted(): number | null {
+  /** When the app was closed between `start` and `end`. */
+  closedIn(start: number, end: number): Span[] {
     return (
-      (this.db.prepare('SELECT counted_at FROM presence WHERE id = 1').pluck().get() as
-        number | null | undefined) ?? null
-    );
-  }
-
-  /** The app is running at `at` (migration 038). */
-  ran(at: number): void {
-    this.db
-      .prepare(
-        'INSERT INTO app_ran (id, at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET at = MAX(at, excluded.at)',
-      )
-      .run(at);
+      this.db
+        .prepare(
+          'SELECT start_at, end_at FROM app_closed WHERE end_at > ? AND start_at < ? ORDER BY start_at',
+        )
+        .all(start, end) as Array<{ start_at: number; end_at: number }>
+    ).map((r): Span => [Math.max(r.start_at, start), Math.min(r.end_at, end)]);
   }
 
   /** The last moment the app was known to be running, if ever. */
