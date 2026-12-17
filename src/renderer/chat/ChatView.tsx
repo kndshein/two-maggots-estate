@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { Agent, ChatMessage, Decision, IssueRef, QueuedMessage, Room } from '../../shared/models';
+import type { Agent, ChatMessage, IssueRef, QueuedMessage, Room } from '../../shared/models';
 import { APP_SENDER } from '../../shared/models';
 import { READ_ONLY_ENGINES } from '../../shared/agent-events';
 import { useTimeNow } from '../issue-time';
@@ -20,7 +20,19 @@ import { Markdown } from './Markdown';
 import { Report, summaryLine } from './report';
 import { senderLabel } from '../../shared/senders';
 import { noteText } from '../../shared/notes';
-import { repliedInMajordomosChat, repliedInWorkersChat } from '../../shared/replied';
+import { repliedByThreads, repliedInWorkersChat } from '../../shared/replied';
+import type { MessageThreads } from '../../shared/threads';
+import { useThreads } from '../store/threads';
+import { Details, ThreadTab } from '../threads/ThreadParts';
+import {
+  askLine,
+  asksPerson,
+  chatSaid,
+  foldDetails,
+  openAsks,
+  threadHeaders,
+  type ChatThreading,
+} from '../threads/threading';
 import { useShallow } from 'zustand/react/shallow';
 import { sendKey } from './composer-keys';
 import { cardDraftKey, useDrafts } from '../store/drafts';
@@ -43,6 +55,7 @@ import { DEV_SCRIPT_NAME } from '../../shared/dev-servers';
 const NO_MESSAGES: ChatMessage[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
 const NO_ROOMS: Room[] = [];
+const NO_THREADING: ChatThreading = {};
 
 /** A path's last folder, on either platform's separators. */
 const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
@@ -55,44 +68,59 @@ const FOCUS_MS = 2000;
 
 /**
  * Memoised: the chat re-renders on each new message, status or prompt, and old messages don't change.
- * `about`: the rooms this is the majordomo's latest message about. `asks`: the rooms
- * (null: none) it asks an open decision for. `answers`: for the person's answer from
- * Needs-you, the decision's question and room, open or since closed (until it's looked up, null).
+ * `thread`: the thread whose run of the majordomo's answers starts here, for its tab. `waits`: it
+ * asks something still waiting on the person. `details`: agents' reports folded under it.
+ * `answers`: for the person's answer to an ask, what it asked (null: not known here).
  */
 const Message = memo(function Message({
   m,
-  about,
-  asks,
+  thread,
+  inThread,
+  waits,
+  details,
   answers,
 }: {
   m: ChatMessage;
-  about?: string[];
-  asks?: Array<string | null>;
+  /** The thread whose run it starts: its tab goes on it. */
+  thread?: string;
+  /** In a thread, on the run its tab starts: a room tab would repeat it. */
+  inThread?: boolean;
+  waits?: boolean;
+  details?: readonly ChatMessage[];
   answers?: string | null;
 }) {
   // A string or undefined, so the message re-renders only when its report's room changes.
   const fromRoom = useAgents((s) => reportRoom(m.body, s.agents));
-  const room = m.body.type === 'assistant' ? m.body.roomId : fromRoom;
+  const room = inThread ? undefined : m.body.type === 'assistant' ? m.body.roomId : fromRoom;
   if (answers !== undefined) {
     return (
-      <div className="msg-answer">
-        <div className="msg-answer-to">{answers ? `Answering: ${answers}` : 'Answered from Needs-you'}</div>
+      <div className="msg-answer" data-msg={m.id}>
+        <div className="msg-answer-to">{answers ? `Answering: ${answers}` : 'Answering a question'}</div>
         <MessageBody m={m} />
       </div>
     );
   }
-  if (!about?.length && !asks?.length && !room) return <MessageBody m={m} jumpable />;
+  const folded = details?.length ? <Details reports={details} /> : null;
+  if (!thread && !waits && !room)
+    return folded ? (
+      <div className="msg-about" data-msg={m.id}>
+        <MessageBody m={m} />
+        {folded}
+      </div>
+    ) : (
+      <MessageBody m={m} jumpable />
+    );
   // A report on its room's tab has its sender's name beside the tab.
-  const nameBeside = Boolean(fromRoom);
+  const nameBeside = Boolean(room && fromRoom);
   return (
     <div className="msg-about" data-msg={m.id}>
-      <RoomChips
-        room={room}
-        latest={about}
-        asks={asks}
-        sender={nameBeside ? <Sender b={m.body} /> : undefined}
-      />
+      {thread ? (
+        <ThreadTab threadId={thread} waits={waits} />
+      ) : (
+        <RoomChips room={room} waits={waits} sender={nameBeside ? <Sender b={m.body} /> : undefined} />
+      )}
       <MessageBody m={m} nameBeside={nameBeside} />
+      {folded}
     </div>
   );
 });
@@ -144,12 +172,6 @@ function reportRoom(b: ChatMessage['body'], agents: Agent[]): string | undefined
     : (b.fromRoomIds ?? []);
   const one = new Set(ids);
   return one.size === 1 ? ([...one][0] ?? undefined) : undefined;
-}
-
-/** A decision's question, with its room as named now (else as it was). */
-function decisionLine(d: Pick<Decision, 'question' | 'room'>, rooms: Room[]): string {
-  if (!d.room) return d.question;
-  return `${d.question} · ${rooms.find((r) => r.id === d.room!.id)?.name ?? d.room.name}`;
 }
 
 /**
@@ -244,7 +266,6 @@ export function ChatView({ agent }: { agent: Agent }) {
   const messages = useChat((s) => s.messages[agent.id] ?? NO_MESSAGES);
   const permissions = useChat((s) => s.permissions[agent.id]);
   const allWaiting = useNeedsYou((s) => s.items);
-  const openDecisions = useNeedsYou((s) => s.openDecisions);
   const openCards = useNeedsYou((s) => s.openCards);
   const questions = allWaiting.flatMap((i) => (i.agentId === agent.id && i.kind === 'question' ? [i] : []));
   // Its own questions whose prompt is gone: no longer among `permissions`.
@@ -281,57 +302,26 @@ export function ChatView({ agent }: { agent: Agent }) {
   const issueTime = issue ? issueTimes.find((t) => t.issue.id === issue.id) : undefined;
   const now = useTimeNow(issueTimes);
   const [escArmed, setEscArmed] = useState(false);
-  const roomMessages = useRooms((s) => (isLead ? s.messages : null));
-  const aboutRooms = useMemo(() => {
-    const by = new Map<string, string[]>();
-    for (const r of Object.values(roomMessages ?? {}))
-      by.set(r.messageId, [...(by.get(r.messageId) ?? []), r.roomId]);
-    return by;
-  }, [roomMessages]);
-  const asking = useMemo(() => {
-    const by = new Map<string, Array<string | null>>();
-    for (const i of allWaiting)
-      if (i.kind === 'decision' && i.agentId === agent.id && i.messageId)
-        by.set(i.messageId, [...(by.get(i.messageId) ?? []), i.room?.id ?? null]);
-    return by;
-  }, [allWaiting, agent.id]);
-  const links = useChat((s) => s.links[agent.id]);
-  // The decision each of the person's answers from Needs-you was to.
-  const answersOf = useMemo(
+  // The majordomo's chat by threads (ME-224): reports folded under its messages aren't listed again.
+  const threading = useChat((s) => (isLead ? s.threading : NO_THREADING));
+  const threads = useThreads((s) => s.threads);
+  const asks = useMemo(() => openAsks(threads), [threads]);
+  const { listed, details } = useMemo(() => foldDetails(messages, threading), [messages, threading]);
+  // What each queued answer and each of the person's answers here answers, if it's still open.
+  const askText = (id: string | undefined) => {
+    const a = id ? asks.get(id) : undefined;
+    return a ? askLine(a) : null;
+  };
+  // Its ask, while open; answering closes it, so most often the thread it was in.
+  const answerText = (t: MessageThreads) =>
+    askText(t.askIds[0]) ?? threads.find((s) => s.thread.id === t.threadIds[0])?.thread.title ?? null;
+  const replied = useMemo(
     () =>
-      new Map(
-        links?.links.flatMap((l) =>
-          l.role === 'answers' && l.decisionId ? [[l.messageId, l.decisionId] as const] : [],
-        ),
-      ),
-    [links],
+      isLead
+        ? repliedByThreads(chatSaid(messages, threading), (id) => asks.has(id))
+        : repliedInWorkersChat(messages),
+    [isLead, messages, threading, asks],
   );
-  // All they answered here (sent or queued), open or since closed.
-  const answered = useMemo(
-    () => [...answersOf.values(), ...queued.flatMap((q) => (q.answering ? [q.answering] : []))],
-    [answersOf, queued],
-  );
-  const asked = useNeedsYou((s) => s.asked);
-  const lookUp = useNeedsYou((s) => s.lookUp);
-  const answering = useMemo(() => {
-    const by = new Map<string, string>();
-    for (const id of answered) {
-      const d = openDecisions.get(id) ?? asked[id];
-      if (d) by.set(id, decisionLine(d, rooms));
-    }
-    return by;
-  }, [openDecisions, answered, asked, rooms]);
-  useEffect(() => {
-    lookUp(answered.filter((id) => !openDecisions.has(id)));
-  }, [answered, openDecisions, lookUp]);
-  const replied = useMemo(() => {
-    if (!isLead) return repliedInWorkersChat(messages);
-    if (!links) return undefined;
-    const said = repliedInMajordomosChat(messages, links, openDecisions);
-    // A decision back in Needs-you waits on them again, though they replied: marked, so not greyed.
-    for (const id of asking.keys()) said.delete(id);
-    return said;
-  }, [isLead, messages, links, openDecisions, asking]);
   const focus = useView((s) => (isLead ? s.focusMessage : null));
   // Follows new output only while the person is at the bottom: scrolled up, they stay where they are.
   // Only the newest messages are drawn while it follows. Not following, the first one drawn stays
@@ -346,14 +336,15 @@ export function ChatView({ agent }: { agent: Agent }) {
     viewRef.current = next;
     setView(next);
   }, []);
-  const fromAt = view.from === null ? -1 : messages.findIndex((m) => m.id === view.from);
-  const drawnFrom = fromAt === -1 ? newestShown(messages.length) : fromAt;
+  const fromAt = view.from === null ? -1 : listed.findIndex((m) => m.id === view.from);
+  const drawnFrom = fromAt === -1 ? newestShown(listed.length) : fromAt;
   const loaded = useChat((s) => Boolean(s.loaded[agent.id]));
   // A message picked on a room's page among the earlier ones: drawn from it in the render the jump
   // below runs after, so it finds it, then stops following there.
-  const focusAt = focus ? messages.findIndex((m) => m.id === focus) : -1;
+  const focusAt = focus ? listed.findIndex((m) => m.id === focus) : -1;
   const start = firstDrawn(drawnFrom, focusAt, loaded && tab === 'chat');
-  const shown = useMemo(() => (start ? messages.slice(start) : messages), [messages, start]);
+  const shown = useMemo(() => (start ? listed.slice(start) : listed), [listed, start]);
+  const headers = useMemo(() => threadHeaders(shown, threading), [shown, threading]);
   const rows = useTranscriptMeta(shown, replied);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -376,10 +367,10 @@ export function ChatView({ agent }: { agent: Agent }) {
   }, [agent.id, isLead]);
 
   // Read by pin, which scroll handlers call between renders.
-  const latest = useRef(messages);
+  const latest = useRef(listed);
   useLayoutEffect(() => {
-    latest.current = messages;
-  }, [messages]);
+    latest.current = listed;
+  }, [listed]);
   const pin = useCallback(
     (value: boolean) =>
       apply(
@@ -418,6 +409,8 @@ export function ChatView({ agent }: { agent: Agent }) {
   // The first message drawn when this last ran: rows let go above lower the scroll too, so a step
   // of the newest ones isn't taken for the person scrolling up.
   const lastStart = useRef(start);
+  // The last one's id as well as the count: a message coming in as a report folds under it keeps the count.
+  const lastListed = listed.at(-1)?.id;
   useLayoutEffect(() => {
     const el = scroller.current;
     const shifted = lastStart.current !== start;
@@ -430,7 +423,17 @@ export function ChatView({ agent }: { agent: Agent }) {
       return;
     }
     toBottom();
-  }, [pin, toBottom, messages.length, start, writing, permissions?.length, questions.length, late.length]);
+  }, [
+    pin,
+    toBottom,
+    listed.length,
+    lastListed,
+    start,
+    writing,
+    permissions?.length,
+    questions.length,
+    late.length,
+  ]);
 
   // Opening the chat (it mounts per agent) and coming back from the terminal tab start at the latest.
   useLayoutEffect(() => {
@@ -467,7 +470,7 @@ export function ChatView({ agent }: { agent: Agent }) {
   const showEarlier = () => {
     const el = scroller.current;
     if (el) fromEnd.current = el.scrollHeight - el.scrollTop;
-    apply({ type: 'earlier', id: messages[Math.max(0, start - SHOWN_PAGE)]?.id ?? null });
+    apply({ type: 'earlier', id: listed[Math.max(0, start - SHOWN_PAGE)]?.id ?? null });
   };
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -577,9 +580,11 @@ export function ChatView({ agent }: { agent: Agent }) {
             <TranscriptRow key={m.id} meta={meta}>
               <Message
                 m={m}
-                about={aboutRooms.get(m.id)}
-                asks={asking.get(m.id)}
-                answers={answersOf.has(m.id) ? (answering.get(answersOf.get(m.id)!) ?? null) : undefined}
+                thread={headers.get(m.id)}
+                inThread={Boolean(threading[m.id]?.threadIds.length)}
+                waits={asksPerson(threading[m.id], asks)}
+                details={details.get(m.id)}
+                answers={threading[m.id]?.role === 'answers' ? answerText(threading[m.id]!) : undefined}
               />
             </TranscriptRow>
           ))}
@@ -618,10 +623,7 @@ export function ChatView({ agent }: { agent: Agent }) {
               <span className="queue-from">
                 {queueLabels[i]}
                 {q.answering && (
-                  <span className="queue-answering">
-                    {' '}
-                    answering {answering.get(q.answering) ?? 'a card from Needs-you'}
-                  </span>
+                  <span className="queue-answering"> answering {askText(q.answering) ?? 'a question'}</span>
                 )}
               </span>
               {q.from ? (
