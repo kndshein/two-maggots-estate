@@ -1,0 +1,366 @@
+// What the person's messages and answers settle, as the app wires the threads
+// (ME-224, after ME-193's message links): which asks close, which of the
+// majordomo's messages count as replied to, and what holds over a restart.
+
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { Notice } from '../../src/core/notify/needs-you';
+import { createApp, type App } from '../../src/main/app';
+import type { Agent, IssueRef } from '../../src/shared/models';
+import { repliedByThreads } from '../../src/shared/replied';
+import { papaAsks } from '../../src/shared/threads';
+import { FakeEngine } from '../fakes/fake-engine';
+import { fakeNameModel } from '../fakes/fake-names';
+import { noProcesses } from '../fakes/fake-processes';
+import { PROMPTS } from '../fakes/scripts';
+import { toolCall } from '../fakes/tool-call';
+
+async function until(pred: () => boolean, ms = 4000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error('condition not met in time');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+const issue = (n: number): IssueRef => ({
+  id: `ME-${n}`,
+  title: `Issue ${n}`,
+  url: `https://linear.app/x/issue/ME-${n}`,
+});
+
+describe('what the person’s messages and answers settle', () => {
+  let dir: string;
+  let app: App;
+  let engine: FakeEngine;
+  let lead: Agent;
+  let garden: string;
+  /** In Garden, on ME-1 and ME-2; in Shed, on ME-3. */
+  let pip: Agent;
+  let moss: Agent;
+  let tansy: Agent;
+  /** What the person was notified of. */
+  let notices: Notice[] = [];
+
+  const open = (data: string) =>
+    createApp({
+      notify: (n) => void notices.push(n),
+      dataDir: data,
+      engines: { claude: engine },
+      processes: noProcesses,
+      askModel: fakeNameModel().ask,
+    });
+
+  beforeEach(async () => {
+    dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'estate-thread-answers-')));
+    engine = new FakeEngine();
+    notices = [];
+    app = open(join(dir, 'data'));
+    await app.refreshLogins();
+    const room = (name: string) => {
+      mkdirSync(join(dir, name));
+      return app.rooms.createWorkspaceRoom({ path: join(dir, name), name }).id;
+    };
+    garden = room('Garden');
+    const shed = room('Shed');
+    pip = await app.agents.create({ roomId: garden, name: 'Pip' });
+    moss = await app.agents.create({ roomId: garden, name: 'Moss' });
+    tansy = await app.agents.create({ roomId: shed, name: 'Tansy' });
+    lead = app.agents.lead()!;
+    await works(pip, 1);
+    await works(moss, 2);
+    await works(tansy, 3);
+  });
+
+  afterEach(async () => {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const tool = (name: string, args: Record<string, unknown> = {}) =>
+    app.lead
+      .tools()
+      .find((t) => t.name === name)!
+      .run(args, toolCall());
+  /** Past this millisecond, so what comes next is later by time too. */
+  const tick = () => new Promise((r) => setTimeout(r, 3));
+  /** Nobody is working and the majordomo has heard all there is to. */
+  const settled = () =>
+    until(
+      () =>
+        app.agents.list().every((a) => !app.agents.isBusy(a.id)) &&
+        !app.agents.queued(lead.id).length &&
+        app.repos.delegations.list().every((d) => d.reportedAt !== null),
+    );
+  const works = async (agent: Agent, n: number) => {
+    await app.lead.delegate({ direct: true, agent: agent.id, task: PROMPTS.hello, issue: issue(n) });
+    await settled();
+  };
+  /** The majordomo asks the person in an issue's thread; the ask's id. */
+  const ask = async (n: number, question: string) => {
+    const out = await tool('tell_papa', {
+      text: question,
+      thread: { issueId: `ME-${n}` },
+      asks: [{ question }],
+    });
+    return /It asks (\S+): it waits/.exec(out)![1]!;
+  };
+  const says = async (text: string) => {
+    await tick();
+    await app.agents.send(lead.id, text);
+    await settled();
+    await tick();
+  };
+  /** The majordomo's reply under way ends (the fake one only echoes). */
+  const replyEnds = async () => {
+    await app.agents.send(lead.id, 'A report.', { from: 'Bramble' });
+    await settled();
+    await tick();
+  };
+  /** What waits on the person, as Needs-you lists it: each open question. */
+  const lists = () =>
+    app.threads
+      .waiting()
+      .flatMap((r) => (r.kind === 'thread' ? papaAsks(r.summary) : []))
+      .flatMap((a) => (a.kind === 'question' ? [a.question] : []));
+  const isOpen = (id: string) => app.threads.openAsks().some((a) => a.id === id);
+  /** The majordomo's messages the chat shows as replied to, of those with these texts. */
+  const dimmed = (...texts: string[]) => {
+    const messages = app.repos.messages.list(lead.id);
+    const where = new Map(app.threads.messageThreads(messages.map((m) => m.id)).map((t) => [t.messageId, t]));
+    const said = messages.flatMap((message) => {
+      const t = where.get(message.id);
+      return t && t.role !== 'details'
+        ? [{ message, role: t.role, askIds: t.askIds, threadIds: t.threadIds }]
+        : [];
+    });
+    const ids = repliedByThreads(said, isOpen);
+    return messages.flatMap((m) =>
+      m.body.type === 'assistant' && ids.has(m.id) && texts.includes(m.body.text) ? [m.body.text] : [],
+    );
+  };
+
+  const MERGE = 'Merge the footer?';
+  const COLOUR = 'Which colour for the gate?';
+  const SIGN = 'Put up the new sign?';
+
+  it('closes and dims every ask one message settles, across rooms, each with its own words', async () => {
+    const merge = await ask(1, MERGE);
+    const sign = await ask(3, SIGN);
+    await replyEnds();
+    expect(dimmed(MERGE, SIGN)).toEqual([]);
+    await says('Merge the footer after lunch. The sign goes by the back door.');
+    await tool('place_message', {
+      settles: [
+        { ask: merge, quote: 'Merge the footer after lunch' },
+        { ask: sign, quote: 'The sign goes by the back door' },
+      ],
+    });
+    expect(lists()).toEqual([]);
+    expect(dimmed(MERGE, SIGN)).toEqual([MERGE, SIGN]);
+  });
+
+  it('closes and dims only the one a message settles: the others stay open and bright', async () => {
+    const merge = await ask(1, MERGE);
+    await ask(2, COLOUR);
+    await ask(3, SIGN);
+    await replyEnds();
+    await says('Merge the footer after lunch');
+    const out = await tool('place_message', {
+      settles: [{ ask: merge, quote: 'Merge the footer after lunch' }],
+    });
+    // The other one in the same room is pointed out, not closed.
+    expect(out).not.toContain(COLOUR);
+    expect(lists().sort()).toEqual([SIGN, COLOUR].sort());
+    expect(dimmed(MERGE, COLOUR, SIGN)).toEqual([MERGE]);
+  });
+
+  it('counts a thread’s news replied to once the person wrote in that thread, and only what came before', async () => {
+    const news = ['Footer news', 'Shed news', 'Harvest news'];
+    await tool('tell_papa', { text: news[0], thread: { issueId: 'ME-1' } });
+    await tool('tell_papa', { text: news[1], thread: { issueId: 'ME-3' } });
+    await tool('tell_papa', { text: news[2], thread: { new: 'Harvest' } });
+    await replyEnds();
+    await says('How is the footer looking?');
+    expect(dimmed(...news)).toEqual([]);
+    await tool('place_message', { threads: [{ thread: { issueId: 'ME-1' } }] });
+    expect(dimmed(...news)).toEqual(['Footer news']);
+    await tool('tell_papa', { text: 'More footer news', thread: { issueId: 'ME-1' } });
+    expect(dimmed(...news, 'More footer news')).toEqual(['Footer news']);
+  });
+
+  it('dims and closes nothing while it isn’t clear what a message is about', async () => {
+    await tool('tell_papa', { text: 'Footer news', thread: { issueId: 'ME-1' } });
+    await ask(1, MERGE);
+    await ask(2, COLOUR);
+    await replyEnds();
+    await says('Yes, do it');
+    await expect(tool('place_message', { unclear: true, none: true })).rejects.toThrow(/on its own/);
+    await expect(tool('place_message', { unclear: true })).resolves.toMatch(/isn't clear/);
+    expect(dimmed('Footer news', MERGE, COLOUR)).toEqual([]);
+    expect(lists().sort()).toEqual([MERGE, COLOUR].sort());
+  });
+
+  it('counts an answer from an ask’s form for that ask only', async () => {
+    const merge = await ask(1, MERGE);
+    const colour = await ask(2, COLOUR);
+    await replyEnds();
+    await app.threads.answer(colour, 'Green');
+    await settled();
+    expect(isOpen(colour)).toBe(false);
+    expect(isOpen(merge)).toBe(true);
+    expect(dimmed(MERGE, COLOUR)).toEqual([COLOUR]);
+    // The answer is in its thread, as an answer to it.
+    const colourThread = app.threads.resolve({ issueId: 'ME-2' }).id;
+    expect(app.threads.history(colourThread).entries.map((e) => e.role)).toContain('answers');
+  });
+
+  it('lets the person dismiss an ask without it counting as an answer', async () => {
+    const merge = await ask(1, MERGE);
+    const other = await ask(1, 'Merge the footer, or wait?');
+    await replyEnds();
+    const before = app.repos.messages.list(lead.id).length;
+    app.threads.dismiss(other);
+    await settled();
+    expect(lists()).toEqual([MERGE]);
+    // Nothing goes to the majordomo, and nothing is kept as their answer to it.
+    expect(app.repos.messages.list(lead.id)).toHaveLength(before);
+    expect(app.repos.asks.get(other)).not.toHaveProperty('answer');
+    await expect(
+      tool('tell_papa', {
+        text: 'Merge it?',
+        thread: { issueId: 'ME-1' },
+        asks: [{ question: 'Merge the footer, or wait?', updates: other }],
+      }),
+    ).rejects.toThrow(/isn't one of your open questions/);
+    expect(isOpen(merge)).toBe(true);
+  });
+
+  it('keeps one ask for queued work: the app’s, which the majordomo puts to the person as it is', async () => {
+    app.settings.set('rooms.issueLimit', 2);
+    const queued = await app.lead.delegate({
+      direct: true,
+      agent: pip.id,
+      task: PROMPTS.hello,
+      issue: issue(4),
+    });
+    const queuedId = /Queued id: (\S+)/.exec(queued)?.[1];
+    expect(queuedId).toBeDefined();
+    await app.time.done('ME-1', 'majordomo');
+    const start = 'Start ME-4 "Issue 4" in Garden?';
+    await until(() => lists().includes(start));
+    await settled();
+    const id = app.threads.openAsks().find((a) => a.kind === 'question' && a.question === start)!.id;
+    await tool('tell_papa', {
+      text: 'A slot is free. Start it?',
+      thread: { issueId: 'ME-4' },
+      asks: [{ forAsk: id }],
+    });
+    await replyEnds();
+    expect(lists()).toEqual([start]);
+    await tool('drop_queued', { queuedId });
+    await until(() => lists().length === 0);
+  });
+
+  it('keeps one “Choose a plan” ask through a planner’s answer to a follow-up', async () => {
+    app.settings.set('rooms.issueLimit', 10);
+    const plan = (task: string) =>
+      tool('delegate', { phase: 'plan', agent: 'Pip', task, issue: issue(5) }).then(settled);
+    await plan(PROMPTS.hello);
+    expect(lists()).toEqual(['Choose a plan for ME-5 "Issue 5"']);
+    const [first] = app.threads.openAsks({ waitsOn: 'papa' });
+    await plan('Would it work on a phone?');
+    expect(app.threads.openAsks({ waitsOn: 'papa' }).map((a) => a.id)).toEqual([first!.id]);
+  });
+
+  it('holds after a restart: what was settled stays closed and replied to, the rest open', async () => {
+    const merge = await ask(1, MERGE);
+    const colour = await ask(2, COLOUR);
+    await replyEnds();
+    await says('Merge the footer after lunch');
+    await tool('place_message', { settles: [{ ask: merge, quote: 'Merge the footer after lunch' }] });
+    await app.close();
+    engine = new FakeEngine();
+    app = open(join(dir, 'data'));
+    expect(lists()).toEqual([COLOUR]);
+    expect([isOpen(merge), isOpen(colour)]).toEqual([false, true]);
+    expect(dimmed(MERGE, COLOUR)).toEqual([MERGE]);
+  });
+
+  describe('an answer while the majordomo is busy', () => {
+    const busy = async () => {
+      await app.agents.send(lead.id, PROMPTS.long, { from: 'Bramble' });
+      await until(() => app.agents.isBusy(lead.id));
+    };
+    const rests = async () => {
+      await app.agents.interrupt(lead.id);
+      await settled();
+    };
+
+    it('leaves Needs-you at once, while its answer is still on its way, and only it', async () => {
+      const merge = await ask(1, MERGE);
+      await ask(2, COLOUR);
+      await replyEnds();
+      await busy();
+      const sent = app.threads.answer(merge, 'Merge it after lunch');
+      await until(() => app.agents.queued(lead.id).length === 1);
+      expect(lists()).toEqual([COLOUR]);
+      await rests();
+      await sent;
+      expect(lists()).toEqual([COLOUR]);
+    });
+
+    it('may be answered again once its answer is taken out of the queue', async () => {
+      const merge = await ask(1, MERGE);
+      await replyEnds();
+      await busy();
+      void app.threads.answer(merge, 'Merge it').catch(() => undefined);
+      await until(() => app.agents.queued(lead.id).length === 1);
+      app.agents.unqueue(lead.id, app.agents.queued(lead.id)[0]!.id);
+      await tick();
+      expect(lists()).toEqual([MERGE]);
+      await rests();
+      await app.threads.answer(merge, 'Merge it after lunch');
+      expect(isOpen(merge)).toBe(false);
+    });
+
+    it('isn’t changed by tell_papa meanwhile, and the refused call shows nothing', async () => {
+      const merge = await ask(1, MERGE);
+      await replyEnds();
+      await busy();
+      const sent = app.threads.answer(merge, 'Merge it after lunch');
+      await until(() => app.agents.queued(lead.id).length === 1);
+      await expect(
+        tool('tell_papa', {
+          text: 'Merge it now?',
+          thread: { issueId: 'ME-1' },
+          asks: [{ question: 'Merge it now?', updates: merge }],
+        }),
+      ).rejects.toThrow('on its way');
+      expect(
+        app.repos.messages
+          .list(lead.id)
+          .filter((m) => m.body.type === 'assistant' && m.body.text === 'Merge it now?'),
+      ).toEqual([]);
+      await rests();
+      await sent;
+    });
+
+    it('isn’t notified of again when its answer is taken back', async () => {
+      const merge = await ask(1, MERGE);
+      await replyEnds();
+      const told = () => notices.filter((n) => n.body === MERGE).length;
+      expect(told()).toBe(1);
+      await busy();
+      void app.threads.answer(merge, 'Merge it').catch(() => undefined);
+      await until(() => app.agents.queued(lead.id).length === 1);
+      app.agents.unqueue(lead.id, app.agents.queued(lead.id)[0]!.id);
+      await tick();
+      expect(lists()).toEqual([MERGE]);
+      expect(told()).toBe(1);
+      await rests();
+    });
+  });
+});

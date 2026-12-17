@@ -157,6 +157,11 @@ export class FakeThreadLinkRepo implements IThreadLinkRepo {
     );
     if (i >= 0) this.rows.splice(i, 1);
   }
+  removeSettles(messageId: string) {
+    const gone = this.rows.filter((l) => l.role === 'settles' && l.messageId === messageId);
+    for (const l of gone) this.rows.splice(this.rows.indexOf(l), 1);
+    return gone.map((l) => l.askId!);
+  }
   of(messageId: string) {
     return this.rows.filter((l) => l.messageId === messageId);
   }
@@ -222,6 +227,8 @@ const RANK: Record<ThreadEntry['role'], number> = { in: 0, updates: 1, asks: 2, 
 export class FakeThreadService implements IThreadService {
   readonly messages = new Map<string, ChatMessage>();
   private readonly listeners = new Set<(messageIds: string[]) => void>();
+  /** Asks whose answer is on its way. */
+  private readonly answering = new Set<string>();
 
   constructor(
     readonly threads: IThreadRepo,
@@ -265,11 +272,16 @@ export class FakeThreadService implements IThreadService {
   private shown(row: AskRow): Ask {
     const asked = this.links.forAsk(row.id).filter((l) => l.role === 'asks' || l.role === 'updates');
     const fromAgent = row.kind !== 'crew' && !this.majordomos(row);
-    const waitsOn = fromAgent && !asked.length && !this.peers.onlyThePerson(row) ? 'majordomo' : 'papa';
+    const waitsOn =
+      (fromAgent && !asked.length && !this.peers.onlyThePerson(row)) ||
+      (!fromAgent && row.kind !== 'crew' && this.answering.has(row.id))
+        ? 'majordomo'
+        : 'papa';
     const ask: Ask = { ...row, waitsOn };
     const last = asked.at(-1);
     if (last) ask.messageId = last.messageId;
     if (row.kind === 'permission' && !this.peers.isLive(row)) ask.late = true;
+    if (this.answering.has(row.id)) ask.inHand = true;
     const unsent = this.peers.unsent(row);
     if (unsent) ask.unsent = unsent;
     return ask;
@@ -306,7 +318,12 @@ export class FakeThreadService implements IThreadService {
         ...links.map((l) => l.at),
         ...all.flatMap((a) => (a.resolvedAt === null ? [a.createdAt] : [a.createdAt, a.resolvedAt])),
       );
-      out.push({ thread, asks, latest: m ? { messageId: m.id, text, at: m.createdAt } : null, lastAt });
+      out.push({
+        thread,
+        asks,
+        latest: m ? { messageId: m.id, text, at: m.createdAt, from: lead ? 'majordomo' : 'person' } : null,
+        lastAt,
+      });
     }
     return out.sort((a, b) => b.lastAt - a.lastAt);
   }
@@ -369,6 +386,12 @@ export class FakeThreadService implements IThreadService {
     return this.get(id)!;
   }
 
+  setIssue(threadId: string, issue: IssueRef): Thread {
+    const row = this.threads.setIssue(threadId, issue);
+    this.changed();
+    return this.get(row.id)!;
+  }
+
   raise(agentId: string, threadId: string, payload: AskPayload): Ask {
     const thread = this.threads.get(threadId);
     if (!thread) throw new Error(`No thread ${threadId}.`);
@@ -417,8 +440,16 @@ export class FakeThreadService implements IThreadService {
   settle(messageId: string, askIds: readonly string[]) {
     for (const askId of askIds)
       this.links.add({ messageId, role: 'settles', threadId: null, askId, under: null, part: null });
-    this.asks.resolve(askIds);
+    this.settled(askIds.flatMap((id) => this.asks.get(id) ?? []));
     this.changed([messageId]);
+  }
+
+  /** As the real service: a crew offer that settles is kept. */
+  private settled(rows: readonly AskRow[]) {
+    for (const row of rows)
+      if (row.kind === 'crew' && row.resolvedAt === null && !row.kept)
+        this.asks.update(row.id, { kind: 'crew', agentIds: row.agentIds, kept: true });
+    this.asks.resolve(rows.map((r) => r.id));
   }
 
   fold(reportIds: readonly string[], under: string) {
@@ -428,8 +459,8 @@ export class FakeThreadService implements IThreadService {
   }
 
   settleMoot() {
-    const moot = this.asks.open().filter((a) => this.peers.settled(a));
-    if (moot.length) this.asks.resolve(moot.map((a) => a.id));
+    const moot = this.asks.open().filter((a) => !this.answering.has(a.id) && this.peers.settled(a));
+    if (moot.length) this.settled(moot);
     if (moot.length) this.changed();
   }
 
@@ -437,10 +468,23 @@ export class FakeThreadService implements IThreadService {
     const row = this.asks.get(askId);
     if (!row) throw new Error(`No ask ${askId}.`);
     if (row.resolvedAt !== null) throw new Error('That has been answered already.');
+    if (this.answering.has(askId)) throw new Error('An answer to that is on its way already.');
     return row;
   }
 
-  private close(row: AskRow, answer: string | string[], linked: string[]) {
+  /** Sends an answer, then closes the ask with it kept; while it's on its way, the ask is held (answering). */
+  private async forward(row: AskRow, answer: string | string[], send: () => Promise<string[]>) {
+    this.answering.add(row.id);
+    this.changed();
+    let linked: string[];
+    try {
+      linked = await send();
+    } catch (err) {
+      this.answering.delete(row.id);
+      this.changed();
+      throw err;
+    }
+    this.answering.delete(row.id);
     if (row.kind !== 'crew') this.asks.setAnswer(row.id, Array.isArray(answer) ? answer.join('\n') : answer);
     this.asks.resolve([row.id]);
     this.changed(linked);
@@ -448,22 +492,29 @@ export class FakeThreadService implements IThreadService {
 
   async answer(askId: string, answer: string | string[]) {
     const row = this.openAsk(askId);
-    const linked: string[] = [];
-    if (this.majordomos(row)) {
+    if (row.kind === 'crew')
+      throw new Error('An offer of agents to spare is archived or kept, not answered.');
+    await this.forward(row, answer, async () => {
+      if (!this.majordomos(row)) {
+        await this.peers.toAgent(row, answer);
+        return [];
+      }
       const text = Array.isArray(answer) ? answer.join('\n') : answer;
       const m = await this.peers.toMajordomo(text, { threadId: row.threadId, answering: askId });
       this.messages.set(m.id, m);
       this.links.add({ messageId: m.id, role: 'answers', threadId: null, askId, under: null, part: null });
-      linked.push(m.id);
-    } else await this.peers.toAgent(row, answer);
-    this.close(row, answer, linked);
+      return [m.id];
+    });
   }
 
   async relay(askId: string, answer: string | string[], quoting: string) {
     const row = this.openAsk(askId);
-    await this.peers.toAgent(row, answer);
-    this.links.add({ messageId: quoting, role: 'settles', threadId: null, askId, under: null, part: null });
-    this.close(row, answer, [quoting]);
+    if (row.kind === 'crew' || this.majordomos(row)) throw new Error("That isn't an agent's to answer.");
+    await this.forward(row, answer, async () => {
+      await this.peers.toAgent(row, answer);
+      this.links.add({ messageId: quoting, role: 'settles', threadId: null, askId, under: null, part: null });
+      return [quoting];
+    });
   }
 
   closePrompt(requestId: string) {
@@ -475,7 +526,8 @@ export class FakeThreadService implements IThreadService {
 
   dismiss(askId: string) {
     const row = this.openAsk(askId);
-    if (this.peers.isLive(row)) throw new Error('An open prompt needs an answer.');
+    if (row.kind === 'permission' && this.peers.isLive(row))
+      throw new Error('An open prompt needs an answer.');
     if (row.kind === 'crew') this.asks.update(askId, { kind: 'crew', agentIds: row.agentIds, kept: true });
     this.asks.resolve([askId]);
     this.changed();
@@ -483,6 +535,7 @@ export class FakeThreadService implements IThreadService {
 
   withdraw(askId: string) {
     if (!this.asks.get(askId)) throw new Error(`No ask ${askId}.`);
+    if (this.answering.has(askId)) throw new Error('An answer to that is on its way already.');
     if (this.asks.resolve([askId])) this.changed();
   }
 
@@ -516,6 +569,28 @@ export class FakeThreadService implements IThreadService {
   dismissError(messageId: string) {
     this.peers.dismissError(messageId);
     this.changed();
+  }
+
+  roomRemoved() {
+    this.changed();
+  }
+
+  /** As the real service. */
+  neverWent(messageId: string) {
+    const linked = this.links.of(messageId).length > 0;
+    for (const askId of this.links.removeSettles(messageId)) {
+      const row = this.asks.get(askId);
+      if (
+        !row ||
+        row.resolvedAt === null ||
+        (row.kind !== 'crew' && row.answer !== undefined) ||
+        this.links.forAsk(askId).some((l) => l.role === 'settles')
+      )
+        continue;
+      if (row.kind === 'crew') this.asks.update(askId, { kind: 'crew', agentIds: row.agentIds });
+      this.asks.reopen([askId]);
+    }
+    if (linked) this.changed([messageId]);
   }
 
   messageThreads(messageIds: readonly string[]): MessageThreads[] {

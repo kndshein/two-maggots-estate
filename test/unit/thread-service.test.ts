@@ -342,6 +342,47 @@ describe.each([
     expect(svc.history(t.id).asks.find((a) => a.id === d.id)?.resolvedAt).not.toBeNull();
   });
 
+  it('keeps a crew offer that settles, by itself or by the person’s words, so it isn’t offered again', () => {
+    const gone = new Set<string>();
+    const { svc } = make(fakeThreadPeers({ settled: (a) => gone.has(a.id) }).peers);
+    const a = svc.raise(APP_SENDER, svc.crew('yard').id, { kind: 'crew', agentIds: ['Madea'] });
+    const b = svc.raise(APP_SENDER, svc.crew('shed').id, { kind: 'crew', agentIds: ['Otto'] });
+    gone.add(a.id);
+    svc.settleMoot();
+    svc.settle('m1', [b.id]);
+    const kept = (id: string, room: string) => svc.history(svc.crew(room).id).asks.find((x) => x.id === id);
+    expect(kept(a.id, 'yard')).toMatchObject({ kept: true, resolvedAt: expect.any(Number) });
+    expect(kept(b.id, 'shed')).toMatchObject({ kept: true, resolvedAt: expect.any(Number) });
+  });
+
+  it('opens again what a message that never went settled, unless something else closed it too', async () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Cellar' });
+    const [a, b, c] = ['Seal it?', 'Vent it?', 'Drain it?'].map((q) => svc.raise('lead', t.id, question(q)));
+    const w = svc.raise('Madea', t.id, question('Stack it?'));
+    const yard = svc.crew('yard').id;
+    const crew = svc.raise(APP_SENDER, yard, { kind: 'crew', agentIds: ['Madea'] });
+    svc.settle('p2', [b!.id]);
+    svc.settle('p1', [a!.id, b!.id, crew.id]);
+    await svc.relay(w.id, 'Yes', 'p1');
+    const changed = vi.fn();
+    svc.onChange(changed);
+    svc.neverWent('p1');
+    expect(changed).toHaveBeenCalledWith(['p1']);
+    // b was settled by p2 too, w answered: they stay closed.
+    expect(
+      svc
+        .openAsks()
+        .map((x) => x.id)
+        .sort(),
+    ).toEqual([a!.id, c!.id, crew.id].sort());
+    // Not kept any more: the person hasn't chosen.
+    expect(svc.history(yard).asks.find((x) => x.id === crew.id)).not.toHaveProperty('kept');
+    changed.mockClear();
+    svc.neverWent('p3');
+    expect(changed).not.toHaveBeenCalled();
+  });
+
   it("shows the majordomo's error first, until it's dismissed", () => {
     let dismissed: string | null = null;
     const { peers } = fakeThreadPeers({
@@ -413,13 +454,14 @@ describe.each([
     expect(await told(() => svc.move('p1', t.id, u.id))).toEqual([['p1']]);
     expect(await told(() => svc.fold(['r1', 'r2'], 'm1'))).toEqual([['r1', 'r2']]);
     expect(await told(() => svc.reply(t.id, 'Go on'))).toEqual([['sent-1']]);
-    expect(await told(() => svc.answer(q.id, 'Yes'))).toEqual([[]]);
+    // Each answer is told twice: as it goes (in hand), and as it closes.
+    expect(await told(() => svc.answer(q.id, 'Yes'))).toEqual([[], []]);
     const r = svc.raise('lead', t.id, question('Sluice?'));
-    expect(await told(() => svc.answer(r.id, 'No'))).toEqual([['sent-2']]);
+    expect(await told(() => svc.answer(r.id, 'No'))).toEqual([[], ['sent-2']]);
     const v = svc.raise('lead', t.id, question('Leat?'));
     expect(await told(() => svc.settle('p1', [v.id]))).toEqual([['p1']]);
     const w = svc.raise('Madea', t.id, question('Spillway?'));
-    expect(await told(() => svc.relay(w.id, 'Yes', 'p1'))).toEqual([['p1']]);
+    expect(await told(() => svc.relay(w.id, 'Yes', 'p1'))).toEqual([[], ['p1']]);
     const s = svc.raise('lead', t.id, question('Race?'));
     expect(await told(() => svc.dismiss(s.id))).toEqual([[]]);
     expect(await told(() => svc.dismissError('e1'))).toEqual([[]]);
@@ -447,6 +489,42 @@ describe.each([
     ]);
   });
 
+  it("won't send a second answer while the first is on its way, nor settle, withdraw, narrow or dismiss it meanwhile", async () => {
+    let release!: () => void;
+    const { peers, sent } = fakeThreadPeers({
+      toAgent: (ask, answer) =>
+        new Promise<void>((r) => {
+          sent.toAgent.push({ ask, answer });
+          release = r;
+        }),
+      settled: () => true,
+    });
+    const { svc } = make(peers);
+    const t = svc.resolve({ new: 'Stile' });
+    const q = svc.raise('Madea', t.id, question('Wood?'));
+    const first = svc.answer(q.id, 'Oak');
+    await expect(svc.answer(q.id, 'Ash')).rejects.toThrow('on its way');
+    expect(() => svc.withdraw(q.id)).toThrow('on its way');
+    expect(() => svc.update(q.id, question('Wood or stone?'))).toThrow('on its way');
+    expect(() => svc.dismiss(q.id)).toThrow('on its way');
+    svc.settleMoot();
+    expect(svc.openAsks().map((a) => a.id)).toEqual([q.id]);
+    release();
+    await first;
+    expect(sent.toAgent.map((s) => s.answer)).toEqual(['Oak']);
+    expect(svc.history(t.id).asks[0]).toMatchObject({ answer: 'Oak' });
+  });
+
+  it("won't relay to the majordomo's own ask, nor answer a crew offer", async () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Loft' });
+    const mine = svc.raise('lead', t.id, question('Ladder?'));
+    const crew = svc.raise('Madea', svc.crew('loft').id, { kind: 'crew', agentIds: ['Madea'] });
+    await expect(svc.relay(mine.id, 'Yes', 'p1')).rejects.toThrow();
+    await expect(svc.answer(crew.id, 'Archive')).rejects.toThrow();
+    expect(svc.openAsks()).toHaveLength(2);
+  });
+
   it("gives each thread its latest message and when it last moved, newest first, with reports under the majordomo's", () => {
     const { svc, messages } = make(fakeThreadPeers().peers);
     const t = svc.resolve({ new: 'Orchard' });
@@ -464,8 +542,13 @@ describe.each([
 
     const list = svc.summaries();
     expect(list.map((s) => s.thread.id)).toEqual([t.id, u.id]);
-    expect(list[0]?.latest).toEqual({ messageId: 'm1', text: 'Apples are in.', at: 200 });
-    expect(list[1]?.latest).toEqual({ messageId: 'p1', text: 'Plant apples, and check the vines', at: 100 });
+    expect(list[0]?.latest).toEqual({ messageId: 'm1', text: 'Apples are in.', at: 200, from: 'majordomo' });
+    expect(list[1]?.latest).toEqual({
+      messageId: 'p1',
+      text: 'Plant apples, and check the vines',
+      at: 100,
+      from: 'person',
+    });
     expect(list[0]!.lastAt).toBeGreaterThan(list[1]!.lastAt);
 
     const h = svc.history(t.id);
@@ -512,39 +595,6 @@ describe('ThreadService', () => {
     expect(
       svc.raise('Madea', t.id, { kind: 'question', question: 'Teak?', options: ['No', 'Yes'] }).id,
     ).not.toBe(q.id);
-  });
-
-  it("won't send a second answer while the first is on its way, nor settle it meanwhile", async () => {
-    let release!: () => void;
-    const { peers, sent } = fakeThreadPeers({
-      toAgent: (ask, answer) =>
-        new Promise<void>((r) => {
-          sent.toAgent.push({ ask, answer });
-          release = r;
-        }),
-      settled: () => true,
-    });
-    const { svc } = real(peers);
-    const t = svc.resolve({ new: 'Stile' });
-    const q = svc.raise('Madea', t.id, question('Wood?'));
-    const first = svc.answer(q.id, 'Oak');
-    await expect(svc.answer(q.id, 'Ash')).rejects.toThrow('on its way');
-    svc.settleMoot();
-    expect(svc.openAsks().map((a) => a.id)).toEqual([q.id]);
-    release();
-    await first;
-    expect(sent.toAgent.map((s) => s.answer)).toEqual(['Oak']);
-    expect(svc.history(t.id).asks[0]).toMatchObject({ answer: 'Oak' });
-  });
-
-  it("won't relay to the majordomo's own ask, nor answer a crew offer", async () => {
-    const { svc } = real(fakeThreadPeers().peers);
-    const t = svc.resolve({ new: 'Loft' });
-    const mine = svc.raise('lead', t.id, question('Ladder?'));
-    const crew = svc.raise('Madea', svc.crew('loft').id, { kind: 'crew', agentIds: ['Madea'] });
-    await expect(svc.relay(mine.id, 'Yes', 'p1')).rejects.toThrow();
-    await expect(svc.answer(crew.id, 'Archive')).rejects.toThrow();
-    expect(svc.openAsks()).toHaveLength(2);
   });
 
   it("checks what it's told to link exists before writing any of it", () => {

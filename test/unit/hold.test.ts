@@ -373,7 +373,6 @@ describe('a data folder', () => {
         'agents.list': {},
         'agents.create': { roomId: room, name: 'Sage' },
         'agents.messages': { id },
-        'agents.links': { id },
         'agents.send': { id, text: 'Hello' },
         'agents.queued': { id },
         'agents.issue': { id },
@@ -395,13 +394,8 @@ describe('a data folder', () => {
         'devServers.logs': { agentId: id, name: 'dev' },
         'devServers.open': { agentId: id, name: 'dev' },
         'devServers.setup': { roomId: room },
-        'needsYou.list': {},
-        'needsYou.decisions': { ids: ['d'] },
-        'needsYou.dismiss': { id: app.needsYou.waiting()[0]!.id },
-        'needsYou.answer': { id: app.needsYou.waiting()[0]!.id, answer: 'Yes' },
-        'needsYou.reply': { id: app.needsYou.waiting()[0]!.id, text: 'Yes' },
         'threads.list': {},
-        'threads.history': { id: 'thread' },
+        'threads.history': { id: app.repos.threads.list()[0]!.id },
         'threads.reply': { id: 'thread', text: 'Yes' },
         'threads.move': { messageId: 'm', from: 'thread', to: 'other' },
         'threads.waiting': {},
@@ -469,7 +463,9 @@ describe('a data folder', () => {
           'settings.set',
         ]),
       );
-      expect(answered).toEqual(expect.arrayContaining(['agents.messages', 'needsYou.list', 'updates.check']));
+      expect(answered).toEqual(
+        expect.arrayContaining(['agents.messages', 'threads.waiting', 'updates.check']),
+      );
       const listed = await ask(app, 'agents.list');
       expect(listed.ok && (listed.value as { status: string }[]).every((a) => a.status === 'idle')).toBe(
         true,
@@ -528,7 +524,7 @@ describe('a data folder', () => {
       fillSample(join(top, 'sample'));
       const app = open(join(top, 'sample'));
       expect(app.hold).toEqual({ why: 'sample', canUse: false, from: null });
-      expect(app.needsYou.waiting().length).toBeGreaterThan(0);
+      expect(app.needsYou.count()).toBeGreaterThan(0);
       expect(await ask(app, 'hold.use')).toMatchObject({ ok: false });
     });
 

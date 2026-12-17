@@ -93,11 +93,17 @@ export class ThreadService implements IThreadService {
     const { links, peers } = this.deps;
     const asked = links.forAsk(row.id).filter((l) => l.role === 'asks' || l.role === 'updates');
     const fromAgent = row.kind !== 'crew' && !this.isMajordomos(row);
-    const waitsOn = fromAgent && !asked.length && !peers.onlyThePerson(row) ? 'majordomo' : 'papa';
+    // The majordomo's (or the app's) with the person's answer on its way to it: the majordomo has it now.
+    const waitsOn =
+      (fromAgent && !asked.length && !peers.onlyThePerson(row)) ||
+      (!fromAgent && row.kind !== 'crew' && this.answering.has(row.id))
+        ? 'majordomo'
+        : 'papa';
     const ask: Ask = { ...row, waitsOn };
     const last = asked.at(-1);
     if (last) ask.messageId = last.messageId;
     if (row.kind === 'permission' && !peers.isLive(row)) ask.late = true;
+    if (this.answering.has(row.id)) ask.inHand = true;
     const unsent = peers.unsent(row);
     if (unsent) ask.unsent = unsent;
     return ask;
@@ -151,7 +157,7 @@ export class ThreadService implements IThreadService {
     }
     const m = mine ?? theirs;
     if (!m || (m.body.type !== 'assistant' && m.body.type !== 'user')) return null;
-    return { messageId: m.id, text: m.body.text, at: m.createdAt };
+    return { messageId: m.id, text: m.body.text, at: m.createdAt, from: mine ? 'majordomo' : 'person' };
   }
 
   waiting(): NeedsYouRow[] {
@@ -233,6 +239,12 @@ export class ThreadService implements IThreadService {
     return this.get(id)!;
   }
 
+  setIssue(threadId: string, issue: IssueRef): Thread {
+    const row = this.deps.threads.setIssue(threadId, issue);
+    this.changed();
+    return this.get(row.id)!;
+  }
+
   raise(agentId: string, threadId: string, payload: AskPayload): Ask {
     const thread = this.deps.threads.get(threadId);
     if (!thread) throw new Error(`No thread ${threadId}.`);
@@ -271,8 +283,19 @@ export class ThreadService implements IThreadService {
   settle(messageId: string, askIds: readonly string[]) {
     for (const id of askIds) if (!this.deps.asks.get(id)) throw new Error(`No ask ${id}.`);
     for (const askId of askIds) this.deps.links.add(link({ messageId, role: 'settles', askId }));
-    this.deps.asks.resolve(askIds);
+    this.settled(askIds.map((id) => this.deps.asks.get(id)!));
     if (askIds.length) this.changed([messageId]);
+  }
+
+  /**
+   * Closes asks that settled. A crew offer closed this way is kept, as if the
+   * person had kept it: else the next review would offer the same agents again.
+   */
+  private settled(rows: readonly AskRow[]): number {
+    for (const row of rows)
+      if (row.kind === 'crew' && row.resolvedAt === null && !row.kept)
+        this.deps.asks.update(row.id, { kind: 'crew', agentIds: row.agentIds, kept: true });
+    return this.deps.asks.resolve(rows.map((r) => r.id));
   }
 
   fold(reportIds: readonly string[], under: string) {
@@ -283,7 +306,7 @@ export class ThreadService implements IThreadService {
   settleMoot() {
     const { asks, peers } = this.deps;
     const moot = asks.open().filter((a) => !this.answering.has(a.id) && peers.settled(a));
-    if (moot.length && asks.resolve(moot.map((a) => a.id)) > 0) this.changed();
+    if (moot.length && this.settled(moot) > 0) this.changed();
   }
 
   /** An open ask no answer is on its way to; throws otherwise. */
@@ -301,12 +324,17 @@ export class ThreadService implements IThreadService {
    */
   private async forward(row: AskRow, answer: string | string[], send: () => Promise<string[]>) {
     this.answering.add(row.id);
+    // Needs-you and the thread hear at once that it's in hand, and again if it comes back.
+    this.changed();
     let linked: string[];
     try {
       linked = await send();
-    } finally {
+    } catch (err) {
       this.answering.delete(row.id);
+      this.changed();
+      throw err;
     }
+    this.answering.delete(row.id);
     // Closed meanwhile (its prompt answered in its chat): the answer that went is still kept.
     if (row.kind !== 'crew') this.deps.asks.setAnswer(row.id, asText(answer));
     this.deps.asks.resolve([row.id]);
@@ -337,6 +365,30 @@ export class ThreadService implements IThreadService {
       this.deps.links.add(link({ messageId: quoting, role: 'settles', askId }));
       return [quoting];
     });
+  }
+
+  roomRemoved() {
+    this.changed();
+  }
+
+  neverWent(messageId: string) {
+    const { asks, links } = this.deps;
+    const linked = links.of(messageId).length > 0;
+    for (const askId of links.removeSettles(messageId)) {
+      const row = asks.get(askId);
+      // Closed some other way too (another message settled it, or it was answered): it stays closed.
+      if (
+        !row ||
+        row.resolvedAt === null ||
+        (row.kind !== 'crew' && row.answer !== undefined) ||
+        links.forAsk(askId).some((l) => l.role === 'settles')
+      )
+        continue;
+      // Settling kept the crew offer for the person; with their words gone, they haven't chosen.
+      if (row.kind === 'crew') asks.update(askId, { kind: 'crew', agentIds: row.agentIds });
+      asks.reopen([askId]);
+    }
+    if (linked) this.changed([messageId]);
   }
 
   closePrompt(requestId: string) {

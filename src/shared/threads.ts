@@ -52,7 +52,7 @@ export type AskKind = (typeof ASK_KINDS)[number];
 
 /**
  * When a question settles by itself, without an answer (the old Decision's
- * rules, see LeadService.decisionSettled): the hand-out it was asked about is
+ * rules, see LeadService.settledBy): the hand-out it was asked about is
  * done, released or left the room; the queued work it asks to start left the
  * queue (or the room is full); work was handed out on the plan it asks to choose.
  * `room` and `issue` are as they were when it was asked (a thread's own room is
@@ -119,6 +119,8 @@ export type Ask = AskRow & {
   messageId?: string;
   /** An agent's prompt that's gone (its turn ended, the app restarted): the answer goes to it as a message. */
   late?: true;
+  /** The person's answer to it is on its way (queued for the majordomo, say): it closes once that's sent. */
+  inHand?: true;
   /** The person's latest answer that never went (the app closed while it was queued). */
   unsent?: { text: string; reason: string; createdAt: number };
 };
@@ -158,8 +160,8 @@ export interface ThreadSummary {
   thread: Thread;
   /** Its open asks, oldest first. */
   asks: Ask[];
-  /** Its latest message from the majordomo (or the person's, if there's none). */
-  latest: { messageId: string; text: string; at: number } | null;
+  /** Its latest message from the majordomo (or the person's, if there's none), and whose it is. */
+  latest: { messageId: string; text: string; at: number; from: 'majordomo' | 'person' } | null;
   /** When anything last happened in it. */
   lastAt: number;
 }

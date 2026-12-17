@@ -5,7 +5,6 @@ import { estate } from '../estate';
 import { useAgents } from './agents';
 import { attempt, useAppState } from './app';
 import { useChat } from './chat';
-import { useNeedsYou } from './needs-you';
 import { useRooms } from './rooms';
 import { useSettings } from './settings';
 import { useThreads } from './threads';
@@ -50,20 +49,19 @@ export function handleEvent(e: AppEvent): void {
     case 'long-running-changed':
       useAppState.getState().setLongRunning(e.work);
       break;
-    case 'needs-you-changed':
-      useNeedsYou.getState().setItems(e.items);
-      break;
     case 'threads-changed': {
       threadsChanged = true;
       useThreads.getState().set(e.threads, e.waiting);
       // The history showing is kept fresh; the rest load again as they're opened.
       const { panel, threadId } = useView.getState();
       if (panel === 'thread' && threadId) void attempt(() => useThreads.getState().load(threadId));
+      retryLinks();
       break;
     }
     case 'thread-links-changed':
       for (const l of e.links) linksChanged.add(l.messageId);
       useChat.getState().setThreading(e.links);
+      retryLinks();
       break;
     case 'show-thread':
       useView.getState().showThread(e.threadId);
@@ -120,7 +118,6 @@ export function connect(): () => void {
       terminals,
       devServers,
       longRunning,
-      needsYou,
       issueTimes,
       uat,
       away,
@@ -134,7 +131,6 @@ export function connect(): () => void {
       estate.invoke('terminal.list', {}),
       estate.invoke('devServers.list', {}),
       estate.invoke('agents.longRunning', {}),
-      estate.invoke('needsYou.list', {}),
       estate.invoke('time.list', {}),
       estate.invoke('time.uat', {}),
       estate.invoke('time.away', {}),
@@ -149,7 +145,6 @@ export function connect(): () => void {
       useAppState.getState().setAway(away);
       useAppState.getState().setOwn(own);
     }
-    useNeedsYou.getState().setItems(needsYou);
     useAppState.getState().setTerminals(terminals);
     useAppState.getState().setDevServers(devServers);
     useAppState.getState().setLongRunning(longRunning);
@@ -191,14 +186,60 @@ export async function loadTranscript(agentId: string): Promise<void> {
   useChat.getState().setTranscript(agentId, messages);
   // The majordomo's chat groups by thread: where its messages sit, on its own so the chat shows if it fails.
   if (useAgents.getState().agents.find((a) => a.id === agentId)?.role !== 'lead') return;
-  const ids = messages.slice(-THREAD_LINKS_MAX).map((m) => m.id);
-  linksChanged.clear();
-  const links = await attempt(() => estate.invoke('threads.links', { ids }));
-  // A change that came in meanwhile is newer, a message's links all gone too (which threading no longer holds).
-  if (links) useChat.getState().setThreading(links.filter((l) => !linksChanged.has(l.messageId)));
+  linksWanted = messages.map((m) => m.id);
+  linksTries = 0;
+  await loadLinks();
 }
 
-/** The most messages threads.links takes (its request's limit): the newest are what's drawn first. */
+/** The most messages threads.links takes at once (its request's limit). */
 const THREAD_LINKS_MAX = 5_000;
-/** The messages whose thread links changed since the majordomo's transcript started loading them. */
+/** Tries at loading the links before waiting for the next change to try again. */
+const LINKS_TRIES = 4;
+/** The wait before the first retry, doubled for each after. */
+const LINKS_RETRY_MS = 1_000;
+
+/** The majordomo's messages whose links are still to load, oldest first. */
+let linksWanted: string[] = [];
+let linksTries = 0;
+let linksLoading = false;
+let linksRetry: ReturnType<typeof setTimeout> | undefined;
+/** The messages whose thread links changed since the links last started loading. */
 const linksChanged = new Set<string>();
+
+/**
+ * Loads the links of the messages still wanted, the newest first (they're drawn
+ * first), as many at a time as threads.links takes. A failure tries again after
+ * a wait, a few times, and then on the next change from main; only the last
+ * try says it failed.
+ */
+async function loadLinks(): Promise<void> {
+  if (linksLoading || !linksWanted.length) return;
+  linksLoading = true;
+  clearTimeout(linksRetry);
+  linksChanged.clear();
+  try {
+    while (linksWanted.length) {
+      const ids = linksWanted.slice(-THREAD_LINKS_MAX);
+      const links = await estate.invoke('threads.links', { ids });
+      // A change that came in meanwhile is newer, a message's links all gone too (which threading no longer holds).
+      useChat.getState().setThreading(links.filter((l) => !linksChanged.has(l.messageId)));
+      const done = new Set(ids);
+      linksWanted = linksWanted.filter((id) => !done.has(id));
+    }
+    linksTries = 0;
+  } catch (err) {
+    linksTries += 1;
+    if (linksTries < LINKS_TRIES)
+      linksRetry = setTimeout(() => void loadLinks(), LINKS_RETRY_MS * 2 ** (linksTries - 1));
+    else useAppState.getState().showError(err instanceof Error ? err.message : String(err));
+  } finally {
+    linksLoading = false;
+  }
+}
+
+/** A change from main: links that gave up loading get another round of tries. */
+function retryLinks(): void {
+  if (linksLoading || linksTries < LINKS_TRIES) return;
+  linksTries = 0;
+  void loadLinks();
+}

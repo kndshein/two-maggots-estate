@@ -5,7 +5,7 @@
 
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { createRepos, openDatabase, openToRead, type OpenOptions, type Repos } from '../core/db';
+import { createRepos, openDatabase, openToRead, type Repos } from '../core/db';
 import { MAJORDOMO_NAME } from '../core/agents/agent-manager';
 import { realFolder } from '../core/rooms/room-registry';
 import type { IssueRef, MessageBody } from '../shared/models';
@@ -29,12 +29,8 @@ function mayReplace(file: string): boolean {
   }
 }
 
-/**
- * Fills the folder afresh. Refuses one with anything but sample data in it.
- * With `threads` on, it's at the threads migration, with threads in it;
- * otherwise it has the cards the app shows until then (see THREADS_MIGRATION).
- */
-export function fillSample(dataDir: string, opts: OpenOptions = {}): void {
+/** Fills the folder afresh. Refuses one with anything but sample data in it. */
+export function fillSample(dataDir: string): void {
   mkdirSync(dataDir, { recursive: true });
   // As the app names it (createApp), so the rooms' folders read the same.
   const dir = realFolder(dataDir);
@@ -44,11 +40,11 @@ export function fillSample(dataDir: string, opts: OpenOptions = {}): void {
       throw new Error(`${dir} has data in it that isn't sample data, so it was left as it is.`);
     for (const end of ['', '-wal', '-shm']) rmSync(file + end, { force: true });
   }
-  const repos = createRepos(openDatabase(file, opts));
+  const repos = createRepos(openDatabase(file));
   try {
     repos.db.transaction(() => {
       writeMark(repos, { sample: true });
-      fill(repos, dir, opts.threads === true);
+      fill(repos, dir);
     })();
   } finally {
     repos.db.close();
@@ -61,7 +57,7 @@ const issue = (n: number, title: string): IssueRef => ({
   url: `https://example.com/SAMPLE-${n}`,
 });
 
-function fill(repos: Repos, dir: string, threads: boolean): void {
+function fill(repos: Repos, dir: string): void {
   const now = Date.now();
   const room = (name: string) => {
     const path = join(dir, 'rooms', name);
@@ -146,14 +142,14 @@ function fill(repos: Repos, dir: string, threads: boolean): void {
     { type: 'assistant', text: 'The first coat is on:\n\n```css\n.gate {\n  color: green;\n}\n```' },
   );
   say(moss.id, { type: 'user', text: 'What grows by the gate?' });
-  const ivy = say(moss.id, { type: 'assistant', text: 'Mostly ivy, and a little thyme along the path.' });
+  say(moss.id, { type: 'assistant', text: 'Mostly ivy, and a little thyme along the path.' });
   say(basil.id, { type: 'user', text: labels.task, from: lead.name, fromAgentIds: [lead.id] });
-  const labelled = say(basil.id, { type: 'assistant', text: 'All twelve jars have labels.' });
+  say(basil.id, { type: 'assistant', text: 'All twelve jars have labels.' });
   say(quill.id, { type: 'user', text: 'Sort the top shelf by author.' });
   say(quill.id, { type: 'error', message: 'The ladder is missing.' });
 
-  if (threads) {
-    // Threads: what waits, and on whom.
+  // Threads: what waits, and on whom.
+  {
     const gateThread = repos.threads.forIssue(gate);
     const decision = repos.asks.add(lead.id, gateThread.id, {
       kind: 'question',
@@ -199,19 +195,6 @@ function fill(repos: Repos, dir: string, threads: boolean): void {
       under: done.id,
       part: null,
     });
-  } else {
-    // One of each kind of card (until the threads migration replaces them).
-    const decision = repos.needsYou.add(lead.id, {
-      kind: 'decision',
-      room: { id: garden.id, name: garden.name },
-      question: 'Which green should the gate be?',
-      issue: gate,
-      handOut: paints.id,
-    });
-    repos.links.add(asks.id, 'asks', { decisionId: decision.id });
-    repos.needsYou.add(moss.id, { kind: 'done', messageId: ivy.id });
-    repos.needsYou.add(basil.id, { kind: 'done', messageId: labelled.id });
-    repos.needsYou.add(quill.id, { kind: 'error', message: 'The ladder is missing.' });
   }
 
   repos.workQueue.add(garden.id, { task: 'Sweep the path.', engine: 'claude', issue: path, goalId: goal.id });

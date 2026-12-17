@@ -41,6 +41,12 @@ const ISSUES_FRESH_MS = 60_000;
 const CLIENTS_RETRY_MS = 10 * 60_000;
 /** How long a priority lookup waits on Linear before giving up (priority: last known, else null). */
 const PRIORITY_TIMEOUT_MS = 5_000;
+/** How long fetching an issue for an agent's task waits on Linear before the task goes without it. */
+const BRIEF_TIMEOUT_MS = 10_000;
+/** Characters of an issue an agent's task carries, at most: the rest is a link away. */
+export const ISSUE_BRIEF_CAP = 8_000;
+/** Comments an agent's task carries, at most, oldest first. */
+const BRIEF_COMMENTS = 50;
 /** Pages of issues per project, at most: plenty for a quarter's work. */
 const MAX_PAGES = 8;
 /** Issues a lookup by words lists, at most. */
@@ -288,6 +294,33 @@ export class LinearService {
     } catch (err) {
       if (this.state.state !== 'signed-in') return { state: 'signed-out' };
       return { state: 'error', error: message(err) };
+    }
+  }
+
+  /**
+   * The issue as an agent's task carries it (issueBrief): its description
+   * (with its Agent notes), related issues and comments, as Linear has them
+   * now. Null when Linear can't say (signed out or the sign-in lapsed, failing,
+   * slow, no such issue): the task goes with its brief only, as before.
+   */
+  async issueBrief(issueId: string): Promise<string | null> {
+    if (this.state.state !== 'signed-in') return null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const [issue, comments] = await Promise.race([
+        Promise.all([
+          this.call('get_issue', { id: issueId, includeRelations: true }),
+          this.call('list_comments', { issueId, orderBy: 'createdAt', limit: BRIEF_COMMENTS }),
+        ]),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Linear took too long.')), BRIEF_TIMEOUT_MS);
+        }),
+      ]);
+      return issueBrief(issue, Array.isArray(comments.comments) ? comments.comments : []);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -688,6 +721,82 @@ function signInRefused(err: unknown): boolean {
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+/** A name Linear gives as a string or as an object with one (a status, a person, an issue). */
+function named(v: unknown): string {
+  if (typeof v === 'string') return v;
+  if (!v || typeof v !== 'object') return '';
+  const o = v as Record<string, unknown>;
+  return str(o.name) || str(o.displayName) || str(o.identifier) || str(o.title);
+}
+
+/** An issue a relation points at, as "GRN-42 (its title)". */
+function relatedIssue(v: unknown): string {
+  if (!v || typeof v !== 'object') return str(v);
+  const o = v as Record<string, unknown>;
+  const id = str(o.identifier) || str(o.id);
+  const title = str(o.title);
+  return title ? `${id} (${title})` : id;
+}
+
+/**
+ * One line per related issue. Linear's MCP doesn't document the shape, so it
+ * takes either a list of relations ({type, issue | relatedIssue}) or lists of
+ * issues by kind ({blocks: [...], relatedTo: [...]}).
+ */
+function relationLines(rel: unknown): string[] {
+  if (Array.isArray(rel))
+    return rel.flatMap((r) => {
+      if (!r || typeof r !== 'object') return [];
+      const o = r as Record<string, unknown>;
+      const other = relatedIssue(o.relatedIssue ?? o.issue);
+      return other ? [`- ${str(o.type) || 'related'}: ${other}`] : [];
+    });
+  if (rel && typeof rel === 'object')
+    return Object.entries(rel as Record<string, unknown>).flatMap(([kind, list]) =>
+      (Array.isArray(list) ? list : [list]).flatMap((i) => {
+        const other = relatedIssue(i);
+        return other ? [`- ${kind}: ${other}`] : [];
+      }),
+    );
+  return [];
+}
+
+/**
+ * An issue as an agent's task carries it, from get_issue (with relations) and
+ * list_comments: what it says first, as the cap cuts from the end, with a link
+ * to the rest. Agent notes are in the description, so they come with it.
+ */
+export function issueBrief(
+  issue: Record<string, unknown>,
+  comments: unknown[],
+  cap = ISSUE_BRIEF_CAP,
+): string {
+  const id = str(issue.identifier) || str(issue.id);
+  const url = str(issue.url);
+  const status = named(issue.status);
+  const parts = [
+    `${id}: ${str(issue.title)}${status ? ` (${status})` : ''}${url ? `\n${url}` : ''}`,
+    str(issue.description).trim() || '(No description.)',
+  ];
+  const related = relationLines(issue.relations);
+  if (related.length) parts.push(`Related issues:\n${related.join('\n')}`);
+  const said = comments.flatMap((c) => {
+    if (!c || typeof c !== 'object') return [];
+    const o = c as Record<string, unknown>;
+    const body = str(o.body).trim();
+    if (!body) return [];
+    const quoted = str(o.quotedText).trim();
+    const who = named(o.author) || 'Someone';
+    const when = str(o.createdAt).slice(0, 10);
+    return [`${who}${when ? `, ${when}` : ''}:${quoted ? ` (on "${quoted}")` : ''}\n${body}`];
+  });
+  if (said.length) parts.push(`Comments, oldest first:\n\n${said.join('\n\n')}`);
+  const text = parts.join('\n\n');
+  if (text.length <= cap) return text;
+  const more = `\n\n… That's the first ${cap.toLocaleString('en-US')} characters: read the rest in Linear${url ? ` (${url})` : ''}.`;
+  return text.slice(0, Math.max(0, cap - more.length)).trimEnd() + more;
+}
 const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 function parseSaved(raw: string | null): Saved {

@@ -16,13 +16,14 @@ import type { AskModel } from '../core/agents/name-pool';
 import type { EngineId, EngineInfo, LoginStatus } from '../core/engines/types';
 import { EventHub } from '../core/events/event-hub';
 import { LeadService } from '../core/lead/lead-service';
-import { publishLinks } from '../core/lead/message-links';
 import { RoomMessages } from '../core/lead/room-messages';
 import { backfillRoomMessages } from '../core/lead/room-messages-backfill';
 import { LinearService, type SecretStore } from '../core/linear/linear-service';
 import { keepProjectNames } from '../core/linear/project-names';
 import { NeedsYouService, type Notice } from '../core/notify/needs-you';
 import { TimeKeeper } from '../core/time/time-keeper';
+import { ThreadService } from '../core/threads/thread-service';
+import type { ThreadPeers } from '../core/threads/types';
 import { realFolder, RoomRegistry } from '../core/rooms/room-registry';
 import { SettingsService } from '../core/settings/settings-service';
 import { TerminalService, type SpawnPty, type TerminalEvents } from '../core/terminal/terminal-service';
@@ -61,6 +62,8 @@ export interface App {
   roomMessages: RoomMessages;
   settings: SettingsService;
   needsYou: NeedsYouService;
+  /** Every ask and what's said about it, by thread (ME-224): what Needs-you and the threads show. */
+  threads: ThreadService;
   time: TimeKeeper;
   terminals: TerminalService;
   devServers: DevServerService;
@@ -162,11 +165,28 @@ export function createApp(opts: {
     },
   });
 
+  // What it needs of the agents is the majordomo's to say (LeadService.threadPeers), made further down.
+  let peers: ThreadPeers | undefined;
+  const lazyPeers = new Proxy({} as ThreadPeers, {
+    get: (_, key: keyof ThreadPeers) => {
+      if (!peers) peers = lead.threadPeers();
+      return peers[key];
+    },
+  });
+  const threads = new ThreadService({
+    threads: repos.threads,
+    asks: repos.asks,
+    links: repos.threadLinks,
+    peers: lazyPeers,
+    message: (id) => repos.messages.get(id),
+  });
+  agents.setThreads(threads);
   // The majordomo is always there, and it alone gets the app's tools.
   const needsYou = new NeedsYouService({
-    repos,
     hub,
     agents,
+    threads,
+    messages: repos.messages,
     notify: (n) => opts.notify?.(n),
     dnd: () => settings.get('notify.dnd'),
   });
@@ -227,15 +247,7 @@ export function createApp(opts: {
     repos,
     rooms,
     time,
-    ask: (...a) => needsYou.ask(...a),
-    decisions: {
-      coming: (id, d, by) => needsYou.decisionComing(id, d, by),
-      asking: (id) => needsYou.decisionsComing(id),
-      hasComing: (id, by) => needsYou.hasDecisionComing(id, by),
-      open: () => needsYou.decisions(),
-      decided: (ids, wroteAt) => needsYou.decided(ids, wroteAt),
-    },
-    linked: (agentId, messageId) => publishLinks({ repos, hub }, agentId, messageId),
+    threads: () => threads,
     issueLimit: () => settings.get('rooms.issueLimit'),
     changed: () => roomsChanged(),
     released: () => void needsYou.reviewCrew(true),
@@ -260,7 +272,7 @@ export function createApp(opts: {
     if (agents.isClosing()) return;
     hub.publish({ type: 'room-load-changed', load: lead.roomLoad() });
     // Before asking about what's next: an ask that moved on (the room filled, say) closes first.
-    needsYou.settleDecisions();
+    threads.settleMoot();
     // Whatever kept a due paused task waiting (a terminal, an archive, a used-up limit) may have cleared.
     lead.resumePaused();
     lead.announceFreeSlots();
@@ -334,10 +346,6 @@ export function createApp(opts: {
       rooms: () => rooms.list(),
       spare: (id) => lead.spareIn(id),
       hears: (id) => lead.hears(id),
-      settled: (d) => lead.decisionSettled(d),
-      working: (d) => lead.workingOn(d),
-      decisionsOn: (id) => lead.decisionsOn(id),
-      answered: (id, questions, answers) => lead.personAnswered(id, questions, answers),
     });
     // Older replies get the room their turn was about, once (ME-138).
     // A failure leaves the stored data as it was (one transaction), and tries again next start.
@@ -447,6 +455,7 @@ export function createApp(opts: {
     roomMessages,
     settings,
     needsYou,
+    threads,
     time,
     terminals,
     devServers,

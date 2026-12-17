@@ -1,9 +1,9 @@
 // The majordomo's latest message about each room (ME-122, ME-138): its latest
 // message about the room (tell_papa saves each with the room's id), or a
-// question it asked naming the room (ask_papa), whichever came last. Worked
+// question it asked naming the room (ask_papa, in chats from before ME-224), whichever came last. Worked
 // out from its transcript as it stands, so nothing more is stored and no
 // tokens are spent. Whether a room waits on the person isn't worked out here:
-// that's its open decisions (Needs-you).
+// that's its threads' open asks.
 
 import { APP_MCP_NAME } from '../engines/claude/engine';
 import type { Agent, ChatMessage, RoomMessage } from '../../shared/models';

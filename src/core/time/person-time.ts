@@ -370,7 +370,7 @@ export class PersonTime {
   }
 }
 
-/** The person's words, or the question they answered (its ask_papa card). */
+/** The person's words, or the question they answered (an ask_papa card, in chats from before ME-224). */
 export function messageText(m: ChatMessage): string {
   if (m.body.type === 'user') return m.body.text;
   const input = m.body.type === 'tool' ? (m.body.input as { question?: unknown } | null) : null;

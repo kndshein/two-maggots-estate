@@ -1,6 +1,6 @@
 import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { LinearService, toIssue } from '../../src/core/linear/linear-service';
+import { issueBrief, ISSUE_BRIEF_CAP, LinearService, toIssue } from '../../src/core/linear/linear-service';
 import { upNextOrder, type LinearIssue } from '../../src/shared/linear';
 
 const issue = (id: string, over: Partial<LinearIssue> = {}): LinearIssue => ({
@@ -249,6 +249,89 @@ describe('LinearService', () => {
       state: 'signed-out',
     });
     expect(states).toEqual(['expired']);
+  });
+  it("gives an issue for an agent's task: description with its Agent notes, related issues and comments", async () => {
+    const asked: Array<[string, Record<string, unknown>]> = [];
+    const { svc } = withClient(async (name, args) => {
+      asked.push([name, args]);
+      if (name === 'get_issue')
+        return text({
+          identifier: 'ME-7',
+          title: 'Paint the shed',
+          url: 'https://linear.app/sample/issue/ME-7',
+          status: { name: 'In Progress' },
+          description: 'Green, two coats.\n\n>>> Agent notes\n\nUse the wide brush.\n\n>>>',
+          relations: [{ type: 'blocks', relatedIssue: { identifier: 'ME-8', title: 'Hang the sign' } }],
+        });
+      return text({
+        comments: [
+          { body: 'Sage green, please.', author: { name: 'Wren Okafor' }, createdAt: '2026-12-01T10:00:00Z' },
+          {
+            body: 'Done the first coat.',
+            author: { name: 'Pip' },
+            quotedText: 'two coats',
+            createdAt: '2026-12-02',
+          },
+          { body: '   ' },
+        ],
+      });
+    });
+    const brief = await svc.issueBrief('ME-7');
+    expect(asked).toEqual([
+      ['get_issue', { id: 'ME-7', includeRelations: true }],
+      ['list_comments', { issueId: 'ME-7', orderBy: 'createdAt', limit: 50 }],
+    ]);
+    expect(brief).toBe(
+      [
+        'ME-7: Paint the shed (In Progress)\nhttps://linear.app/sample/issue/ME-7',
+        'Green, two coats.\n\n>>> Agent notes\n\nUse the wide brush.\n\n>>>',
+        'Related issues:\n- blocks: ME-8 (Hang the sign)',
+        'Comments, oldest first:\n\nWren Okafor, 2026-12-01:\nSage green, please.\n\nPip, 2026-12-02: (on "two coats")\nDone the first coat.',
+      ].join('\n\n'),
+    );
+  });
+  it('reads related issues listed by kind too, and an issue with no description or comments', () => {
+    expect(
+      issueBrief(
+        {
+          identifier: 'ME-9',
+          title: 'Rake',
+          status: 'Todo',
+          relations: { relatedTo: [{ identifier: 'ME-2' }] },
+        },
+        [],
+      ),
+    ).toBe('ME-9: Rake (Todo)\n\n(No description.)\n\nRelated issues:\n- relatedTo: ME-2');
+  });
+  it('caps an issue at about 8K characters, ending with where the rest is', () => {
+    const url = 'https://linear.app/sample/issue/ME-7';
+    const brief = issueBrief({ identifier: 'ME-7', title: 'Long', url, description: 'x'.repeat(20_000) }, []);
+    expect(brief.length).toBeLessThanOrEqual(ISSUE_BRIEF_CAP);
+    expect(brief.length).toBeGreaterThan(ISSUE_BRIEF_CAP - 10);
+    expect(brief).toMatch(/^ME-7: Long\n/);
+    expect(brief.endsWith(`read the rest in Linear (${url}).`)).toBe(true);
+    const short = issueBrief({ identifier: 'ME-7', title: 'Short', url, description: 'Brief.' }, []);
+    expect(short).not.toContain('read the rest');
+  });
+  it('gives no issue when signed out, when the sign-in has lapsed, or when Linear fails', async () => {
+    await expect(service(null).issueBrief('ME-7')).resolves.toBeNull();
+    let calls = 0;
+    const { svc, states } = withClient(async () => {
+      calls++;
+      throw new UnauthorizedError('nope');
+    });
+    await expect(svc.issueBrief('ME-7')).resolves.toBeNull();
+    expect(states).toEqual(['expired']);
+    // Lapsed: it doesn't ask Linear again until the person signs in.
+    const asked = calls;
+    await expect(svc.issueBrief('ME-7')).resolves.toBeNull();
+    expect(calls).toBe(asked);
+    const failing = withClient(async () => ({
+      isError: true,
+      content: [{ type: 'text', text: 'Issue ME-404 not found' }],
+    }));
+    await expect(failing.svc.issueBrief('ME-404')).resolves.toBeNull();
+    expect(failing.svc.status()).toEqual({ state: 'signed-in' });
   });
   it('looks up an issue by its ID, whatever its status, and keeps what it found', async () => {
     const asked: Array<[string, Record<string, unknown>]> = [];

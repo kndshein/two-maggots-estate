@@ -5,7 +5,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Agent, Room } from '../../src/shared/models';
+import { APP_SENDER, type Agent, type Room } from '../../src/shared/models';
 import type { Ask, NeedsYouRow, ThreadSummary } from '../../src/shared/threads';
 
 type Renderer = {
@@ -193,6 +193,14 @@ describe('a Needs-you thread row', () => {
     expect(row).toContain('The agent that asked this is archived');
     expect(row).toContain('>Dismiss</button>');
     expect(row).not.toContain('placeholder=');
+  });
+
+  it('answers the app’s own asks (a plan to choose), which no agent asked', () => {
+    const plan = question('plan', APP_SENDER, 'papa', { question: 'Choose a plan for ME-5' });
+    const row = html(createElement(r.view.ThreadRow, { summary: summary('gate', 'hall', [plan]) }));
+    expect(row).toContain('Choose a plan for ME-5');
+    expect(row).toContain('>Blue</span>');
+    expect(row).not.toContain('archived');
   });
 
   it('only says a late prompt goes as a message when it’s late', () => {

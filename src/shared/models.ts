@@ -5,7 +5,6 @@ import type {
   AgentStatus,
   EngineId,
   PermissionMode,
-  ShownPermission,
   TokenCounts,
   ToolAbout,
   TurnResult,
@@ -115,8 +114,7 @@ export interface QueuedMessage {
   fromAgentIds?: string[];
   /** See the message body's `fromRoomIds`. */
   fromRoomIds?: string[];
-  /** The decision (a Needs-you item's id) the person answered with it, from Needs-you. Once it's sent,
-      its `answers` link says so (see MessageLink). */
+  /** The ask the person answered with it, from its form. Once it's sent, its `answers` link says so (see ThreadLink). */
   answering?: string;
   queuedAt: number;
 }
@@ -166,39 +164,6 @@ export type MessageBody =
    * is their words, as written; noteText says so).
    */
   | { type: 'note'; text: string; agentId?: string; unsent?: { reason: string } };
-
-/**
- * Replaced by ThreadLink (src/shared/threads.ts, ME-224): removed once the
- * threads are wired in, with NeedsYouPayload's 'error', 'done' and 'decision'.
- *
- * How a message in the majordomo's chat is linked to what it's about: it asked
- * a decision, or asked it again; or it's the person's, and answers one from its
- * Needs-you card, is about one or a room (about_issue), or settled one (decided).
- */
-export type LinkRole = 'asks' | 'updates' | 'answers' | 'about' | 'settles';
-
-/** A decision, a room, or neither: about nothing in particular (Harvest, a general question). */
-export type LinkTarget = { decisionId?: string; roomId?: string };
-
-/** One thing a message is about. A message can have several. */
-export interface MessageLink {
-  /** The order links were made in. */
-  seq: number;
-  /** A message's id, or an ask_papa question's, for the person's answer to it. */
-  messageId: string;
-  role: LinkRole;
-  decisionId: string | null;
-  /** The room it names, or its decision's. */
-  roomId: string | null;
-  /** When the message was written (before it waited in the queue, if it did), or the question answered. */
-  at: number;
-}
-
-/** A chat's links, and when they began to be kept (what earlier messages were about isn't known). */
-export interface ChatLinks {
-  links: MessageLink[];
-  since: number;
-}
 
 export type MessageRole = 'user' | 'assistant' | 'tool' | 'system';
 
@@ -496,152 +461,11 @@ export interface Hold {
   from: string | null;
 }
 
-/**
- * What a Needs-you item is about. Being replaced by AskPayload (src/shared/threads.ts,
- * ME-224): needs_you rows narrow to 'question', 'permission' and 'crew', each in a thread.
- */
-export type NeedsYouPayload =
-  | ({ kind: 'permission' } & ShownPermission)
-  /** `rooms`: the rooms the question is about, which show it waits on the person.
-      `messageId`: the ask_papa call's card in the majordomo's chat. */
-  | {
-      kind: 'question';
-      question: string;
-      options?: string[];
-      rooms?: RoomTag[];
-      /** The issues it's about: the time spent answering it counts on them. */
-      issues?: IssueRef[];
-      messageId?: string;
-      /** The person's answer, once given (as they resolved it): kept as their words to the majordomo. */
-      answer?: string;
-    }
-  | { kind: 'error'; message: string }
-  /**
-   * Its turn ended. `messageId`: what it said last, which `summary` is read from
-   * as it's listed (older items kept a shortened copy instead). Neither: it said
-   * nothing. `asks`: the question that leaves to the person (needsAnswer), as listed.
-   */
-  | { kind: 'done'; messageId?: string; summary?: string; asks?: string }
-  /**
-   * The majordomo's message (`messageId`) leaves a decision to the person: plans
-   * to choose from, a question at the end of a report, queued work to start.
-   * Open until the majordomo passes on their answer (decided), what it was
-   * about moves on (see LeadService.decisionSettled), or they dismiss it.
-   * `room`: null for one about no room.
-   */
-  | ({ kind: 'decision' } & Decision & DecisionShown)
-  /**
-   * A room has more agents than its crew needs (crewSize): these idle ones can
-   * be archived. `kept`: the person chose to keep them (set as it closes), so
-   * no new offer comes until another agent there is spare.
-   */
-  | { kind: 'crew'; room: RoomTag; agentIds: string[]; kept?: boolean };
-
-export type NeedsYouKind = NeedsYouPayload['kind'];
-
 /** A room as an item names it: the name as it was, for the item's text. */
 export interface RoomTag {
   id: string;
   name: string;
 }
-
-/** What a decision item is about. */
-export interface Decision {
-  room: RoomTag | null;
-  /** One line: what the person decides. */
-  question: string;
-  /** The issue it's about, in flight or queued in its room. */
-  issue?: IssueRef;
-  /**
-   * The latest hand-out of what it's about in flight in its room, as it was
-   * asked. It settles once that's done or released, or left the room. Handing
-   * it out again isn't an answer, so doesn't settle it.
-   */
-  handOut?: string;
-  /**
-   * The app's own ask to start this queued work: settles once that's gone from
-   * the queue (started or dropped) or the room is full. A room has one: a newer
-   * ask (what's next after a move, say) takes its place.
-   */
-  queuedId?: string;
-  /**
-   * The app's own ask to choose a plan. What's planned has one: a planner's
-   * answer to a follow-up question asks it again. Handing the work out settles
-   * it once the person has answered.
-   */
-  plan?: true;
-}
-
-/** A decision looked up by id, open or closed: what an answer to it reads as. */
-export type AskedDecision = Pick<Decision, 'question' | 'room'>;
-
-/**
- * What Needs-you shows with a decision, looked up as it's listed (never
- * stored with it).
- */
-export interface DecisionShown {
-  /** The message that last asked it. */
-  messageId?: string;
-  /** What was said about it, oldest first: the messages that asked it, and the person's replies. */
-  thread?: ChatMessage[];
-  /**
-   * When the person last answered it since it was last asked: from its card
-   * (maybe still in the majordomo's queue), or in a message the majordomo said
-   * is about it.
-   */
-  answeredAt?: number;
-}
-
-/** What Needs-you shows with any item, looked up as it's listed (never stored with it). */
-export interface ItemShown {
-  /**
-   * Answered, and that's on its way or being seen to (for a decision, the
-   * majordomo or an agent is on it), so it doesn't wait on the person: Needs-you
-   * leaves it out until that stops with it still open.
-   */
-  inHand?: true;
-  /** Their latest answer to it that never went (the app closed while it was queued), unless answered since. */
-  unsent?: { text: string; reason: string; createdAt: number };
-  /**
-   * An agent's questions whose prompt is gone (its turn ended, the app was
-   * restarted): the answer goes to it as a message instead.
-   */
-  late?: true;
-}
-
-/** The rooms a Needs-you item waits on the person in. */
-export function waitsIn(item: NeedsYouItem): string[] {
-  if (item.kind === 'decision') return item.room ? [item.room.id] : [];
-  if (item.kind === 'question') return item.rooms?.map((r) => r.id) ?? [];
-  return [];
-}
-
-/** Items that keep an agent from going on until the person acts: prompts and questions. */
-export function isBlocking(item: NeedsYouItem): boolean {
-  return (
-    item.kind === 'permission' || item.kind === 'question' || (item.kind === 'done' && Boolean(item.asks))
-  );
-}
-
-/** Whether one of the majordomo's items waits on the person as the majordomo's own: anything
-    blocking, or a decision not about a room (one about a room shows on that room instead). */
-export function waitsOnMajordomo(item: NeedsYouItem): boolean {
-  return isBlocking(item) || (item.kind === 'decision' && !item.room);
-}
-
-/** Whether an open item waits on the person now: an answered one being seen to doesn't. */
-export function waitsOnPerson(item: NeedsYouItem): boolean {
-  return !item.inHand;
-}
-
-/** Something waiting on the person. Open until resolved. */
-export type NeedsYouItem = NeedsYouPayload &
-  ItemShown & {
-    id: string;
-    agentId: string;
-    createdAt: number;
-    resolvedAt: number | null;
-  };
 
 /** Do-not-disturb hours, local time, as HH:MM. The window may cross midnight. */
 export interface DoNotDisturb {
@@ -671,8 +495,10 @@ export type QueuedArgs =
       direct?: boolean;
       /** The goal it was handed out under (the person's message then). */
       goalId: string;
+      /** With no issue: the thread it was handed out in. */
+      threadId?: string;
     }
-  | { tool: 'plan'; task: string; issue?: IssueRef; goalId: string };
+  | { tool: 'plan'; task: string; issue?: IssueRef; goalId: string; threadId?: string };
 
 /** Work (or a plan) waiting for space in its room's limit on issues in flight. */
 export interface QueuedWork {
@@ -682,6 +508,8 @@ export interface QueuedWork {
   position: number;
   args: QueuedArgs;
   queuedAt: number;
+  /** A plan with no issue's thread (its args'), for the room's rows to name it by. */
+  threadId: string | null;
 }
 
 /**
@@ -703,6 +531,8 @@ export interface InFlightIssue {
   workerAgentId: string;
   /** Its first hand-out since it was last done or released. */
   since: number;
+  /** A plan with no issue's thread: the one its hand-outs were made in. */
+  threadId: string | null;
 }
 
 /** What counts once in a room: an issue's id, or a plan with no issue's draft. */

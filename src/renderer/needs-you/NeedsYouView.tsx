@@ -4,7 +4,7 @@
 // as the same ask in the thread or the chat would.
 
 import { useState } from 'react';
-import { agentWorktrees, type NeedsYouItem } from '../../shared/models';
+import { agentWorktrees, APP_SENDER } from '../../shared/models';
 import {
   papaAsks,
   type Ask,
@@ -29,21 +29,6 @@ import { NamePill } from '../rooms/AgentPill';
 import { ReplyBox } from './ReplyBox';
 import { crewAgents } from './crew';
 import '../styles-needsyou.css';
-
-/**
- * The majordomo's question from the old card list (ask_papa), for the
- * majordomo's chat until the threads are wired in.
- */
-export function QuestionCard({ item }: { item: Extract<NeedsYouItem, { kind: 'question' }> }) {
-  return (
-    <QuestionForm
-      questions={[{ question: item.question, options: (item.options ?? []).map((label) => ({ label })) }]}
-      onAnswer={([answer]) =>
-        attempt(() => estate.invoke('needsYou.answer', { id: item.id, answer: answer! }))
-      }
-    />
-  );
-}
 
 /** Do-not-disturb as a switch, as every on/off in the app is; its hours are set in Settings. */
 function DoNotDisturbSwitch() {
@@ -182,26 +167,30 @@ function CrewAsk({ ask, roomName }: { ask: Ask & { kind: 'crew' }; roomName: str
   );
 }
 
-/** One ask waiting on the person, with who asked it when it's an agent's. */
-function AskView({ ask, roomName }: { ask: Ask; roomName: string | null }) {
+/**
+ * How to answer an ask waiting on the person, with who asked it when it's an
+ * agent's: the same, wherever the ask shows (Needs-you, a thread).
+ */
+export function AskAnswer({ ask, roomName }: { ask: Ask; roomName: string | null }) {
   const agent = useAgents((s) => s.agents.find((a) => a.id === ask.agentId));
   // Agents lists only those not archived: an ask whose agent is missing has
   // nobody to take an answer, so it can only go (an archived agent's prompt isn't live).
-  if (!agent && ask.kind !== 'crew')
+  // The app's asks (plans to choose, queued work) are no agent's: the majordomo hears their answers.
+  if (!agent && ask.kind !== 'crew' && ask.agentId !== APP_SENDER)
     return (
-      <li className="nyt-ask">
+      <>
         <p className="muted">The agent that asked this is archived, so there&apos;s nobody to answer.</p>
         <div className="ny-actions">
           <button className="btn small" onClick={() => void dismiss(ask.id)}>
             Dismiss
           </button>
         </div>
-      </li>
+      </>
     );
   const fromAgent = agent && agent.role !== 'lead' && ask.kind !== 'crew';
   const to = fromAgent ? agent.name : 'the majordomo';
   return (
-    <li className="nyt-ask">
+    <>
       {fromAgent && (
         <div className="nyt-from">
           <NamePill agent={agent} /> <span className="muted">asks</span>
@@ -210,7 +199,7 @@ function AskView({ ask, roomName }: { ask: Ask; roomName: string | null }) {
       {ask.kind === 'question' && <QuestionAsk ask={ask} to={to} />}
       {ask.kind === 'permission' && <PermissionAsk ask={ask} to={to} />}
       {ask.kind === 'crew' && <CrewAsk ask={ask} roomName={roomName} />}
-    </li>
+    </>
   );
 }
 
@@ -236,8 +225,8 @@ export function ThreadTitle({ summary: { thread } }: { summary: ThreadSummary })
 }
 
 /** Starts the UAT timer on what the ask is about; with no issue to go on, the palette lists them to pick from. */
-async function timeUat(needsYouId: string): Promise<void> {
-  const started = await attempt(() => estate.invoke('time.uatStart', { needsYouId }));
+async function timeUat(askId: string): Promise<void> {
+  const started = await attempt(() => estate.invoke('time.uatStart', { askId }));
   if (started === null) useView.getState().setPalette(true, 'Time UAT');
 }
 
@@ -260,7 +249,9 @@ export function ThreadRow({ summary, hideRoom }: { summary: ThreadSummary; hideR
       </div>
       <ul className="nyt-asks">
         {asks.map((a) => (
-          <AskView key={a.id} ask={a} roomName={hideRoom ? null : roomName} />
+          <li key={a.id} className="nyt-ask">
+            <AskAnswer ask={a} roomName={hideRoom ? null : roomName} />
+          </li>
         ))}
       </ul>
       <div className="ny-actions">

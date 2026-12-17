@@ -235,8 +235,12 @@ describe('issues in flight per room', () => {
     // Space in the room: one message, for it to ask the person.
     await app.time.done('ME-1', 'majordomo');
     await until(() => slots().length === 1);
+    const start = 'Start ME-2 "Issue 2" in Garden?';
+    // Raised as the message reaches the majordomo.
+    const asked = () => app.threads.openAsks().find((a) => a.kind === 'question' && a.question === start);
+    await until(() => !!asked());
     expect(slots()[0]).toBe(
-      `${slotText(q, 2)}, and 1 more is queued. Ask the person whether to start it, with tell_papa for Garden (the app has marked the decision already: give it none), and call start_queued only if they say yes.`,
+      `${slotText(q, 2)}, and 1 more is queued. The app asks the person "${start}" in "Issue 2" (thread ${asked()!.threadId}): put it to them with tell_papa in that thread (forAsk: the app's ask there, in list_threads), and call start_queued only if they say yes.`,
     );
 
     // Its engine fills up and frees, the limit is saved again: no second message.
@@ -259,7 +263,7 @@ describe('issues in flight per room', () => {
     await finished(await app.lead.startQueued(c, { by: 'person' }));
     await app.time.done('ME-3', 'majordomo');
     await until(() => slots().length === 2);
-    expect(slots()[1]).toMatch(new RegExp(`^${slotText(q, 2).replace(/[()]/g, '\\$&')}\\. Ask`));
+    expect(slots()[1]).toMatch(new RegExp(`^${slotText(q, 2).replace(/[()]/g, '\\$&')}\\. The app asks`));
     // Still nothing started on its own.
     await new Promise((r) => setTimeout(r, 100));
     expect(startedFor(2)).toEqual([]);
@@ -281,7 +285,7 @@ describe('issues in flight per room', () => {
     await tool('move_queued', { queuedId: a, direction: 'down' });
     await tool('drop_queued', { queuedId: b });
     await until(() => slots().length === 3);
-    expect(slots()[2]).toContain(`(queued id ${a}). Ask`);
+    expect(slots()[2]).toContain(`(queued id ${a}). The app asks`);
     await new Promise((r) => setTimeout(r, 100));
     expect(slots()).toHaveLength(3);
     expect([...startedFor(2), ...startedFor(3)]).toEqual([]);
@@ -299,14 +303,17 @@ describe('issues in flight per room', () => {
       .list(app.agents.lead()!.id)
       .find((m) => m.body.type === 'user' && m.body.text.startsWith('A slot is free'))!;
     expect(asked.body).toMatchObject({ from: APP_SENDER, fromRoomIds: [garden] });
-    const waiting = () => app.needsYou.decisions().map((d) => [d.room?.name, d.queuedId]);
+    const queuedAsks = () =>
+      app.threads
+        .openAsks({ waitsOn: 'papa' })
+        .flatMap((a) => (a.kind === 'question' && a.settle?.queuedId ? [a] : []));
+    const waiting = () => queuedAsks().map((a) => [a.settle?.room.name, a.settle?.queuedId]);
     await until(() => waiting().length === 1);
-    expect(app.needsYou.list().find((i) => i.kind === 'decision')).toMatchObject({
-      room: { id: garden, name: 'Garden' },
+    expect(queuedAsks()[0]).toMatchObject({
       question: 'Start ME-2 "Issue 2" in Garden?',
-      issue: { id: 'ME-2' },
-      // The majordomo's reply said nothing tagged with Garden: the app's own ask raised it.
-      messageId: asked.id,
+      settle: { room: { id: garden, name: 'Garden' }, issue: { id: 'ME-2' } },
+      // Raised by the app: none of the majordomo's messages has asked it of the person yet.
+      agentId: APP_SENDER,
     });
     expect(waiting()).toEqual([['Garden', a]]);
 
@@ -747,23 +754,25 @@ describe('issues in flight per room', () => {
       expect(slots()).toEqual([]);
     });
 
-    // Crew offers are asks in the room's crew thread now (ME-224), and createApp doesn't pass
-    // NeedsYouService the threads service yet: back on, reading those asks, once it does.
-    it.skip('offers to archive the agents beyond the crew once the limit drops', async () => {
+    it('offers to archive the agents beyond the crew once the limit drops', async () => {
       app.settings.set('rooms.issueLimit', 1);
-      const crew = () => app.needsYou.list().filter((i) => i.kind === 'crew');
+      const crew = () =>
+        app.threads
+          .openAsks({ threadId: app.threads.crew(garden).id })
+          .flatMap((a) => (a.kind === 'crew' ? [a] : []));
       await until(() => crew().length === 1);
-      expect(crew()[0]).toMatchObject({ room: { id: garden, name: 'Garden' }, agentIds: [pip.id] });
+      expect(crew()[0]).toMatchObject({ waitsOn: 'papa', agentIds: [pip.id] });
       // Pip gets new work (off the card) on an issue it holds in flight: Moss is the one spare now.
       await finished(await work(pip, 1));
       await until(() => crew()[0]?.agentIds.join() === moss.id);
       expect(crew()).toHaveLength(1);
     });
 
-    // Crew offers are asks in the room's crew thread now (ME-224), and createApp doesn't pass
-    // NeedsYouService the threads service yet: back on, reading those asks, once it does.
-    it.skip('offers an agent once its task closes, not at its turn end while the task is still open', async () => {
-      const crew = () => app.needsYou.list().filter((i) => i.kind === 'crew');
+    it('offers an agent once its task closes, not at its turn end while the task is still open', async () => {
+      const crew = () =>
+        app.threads
+          .openAsks({ threadId: app.threads.crew(garden).id })
+          .flatMap((a) => (a.kind === 'crew' ? [a] : []));
       app.settings.set('rooms.issueLimit', 1);
       await until(() => crew().length === 1);
       // New work closes the card; Pip stays busy, so Moss is the one to spare once its task closes.

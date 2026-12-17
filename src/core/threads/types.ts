@@ -62,6 +62,8 @@ export interface IThreadLinkRepo {
   add(link: NewThreadLink): ThreadLink;
   /** Takes a message out of a thread (`in` only), for moving it. */
   removeIn(messageId: string, threadId: string): void;
+  /** Takes back what a message settled (it never went): its `settles` links, giving their asks. */
+  removeSettles(messageId: string): string[];
   /** A message's links, by seq. */
   of(messageId: string): ThreadLink[];
   /**
@@ -135,6 +137,12 @@ export interface IThreadService {
   resolve(target: ThreadTarget): Thread;
   /** The room's crew thread, made if it has none: crew offers are raised in it, and only there. */
   crew(roomId: string): Thread;
+  /**
+   * A thread about no issue gets one (a plan with none yet, linked to work on
+   * an issue): it becomes the issue's thread, merged into it if the issue has
+   * one already. Returns the issue's thread.
+   */
+  setIssue(threadId: string, issue: IssueRef): Thread;
 
   /**
    * Opens an ask in a thread: the majordomo's, the app's, an agent's. An equal
@@ -147,11 +155,11 @@ export interface IThreadService {
   asked(messageId: string, askIds: readonly string[], again?: boolean): void;
   /** Places a message in threads (`in`), the person's words about each as `part`. */
   place(messageId: string, placements: ReadonlyArray<{ threadId: string; part?: [number, number] }>): void;
-  /** The person's words (`messageId`) close these, as the majordomo said. */
+  /** The person's words (`messageId`) close these, as the majordomo said. A crew offer closed so is kept. */
   settle(messageId: string, askIds: readonly string[]): void;
   /** Agents' reports, folded under the majordomo's message about them. */
   fold(reportIds: readonly string[], under: string): void;
-  /** Closes what settled by itself (ThreadPeers.settled). */
+  /** Closes what settled by itself (ThreadPeers.settled). A crew offer closed so is kept: else it's offered again. */
   settleMoot(): void;
 
   /**
@@ -167,6 +175,14 @@ export interface IThreadService {
    * `settles`). Goes to the agent, then closes. Throws as `answer` does.
    */
   relay(askId: string, answer: string | string[], quoting: string): Promise<void>;
+  /**
+   * The person's message never went (AgentManager.markUnsent): the asks it
+   * settled open again, unless something else closed them too, and the window
+   * hears (it shows as unsent wherever it's linked).
+   */
+  neverWent(messageId: string): void;
+  /** A room was removed, taking its crew thread and its agents' asks (RoomRepo.remove): the window hears. */
+  roomRemoved(): void;
   /** An agent's prompt was answered where it showed (its chat): its ask closes. */
   closePrompt(requestId: string): void;
   /** Closes one unanswered (a crew offer kept). Throws for a live prompt, or an unknown or closed ask. */

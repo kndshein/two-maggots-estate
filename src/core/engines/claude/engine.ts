@@ -128,12 +128,13 @@ export function personOnly(tool: string, details: PromptDetails): string | undef
 
 /**
  * The person's claude.ai Linear and Harvest connectors: these tools run
- * without asking, so agents can look things up and update issues on their own,
- * and the majordomo (the only one with Harvest) log time. Listed one by one
- * rather than the whole connector, so anything else (deleting, comments and
- * other things that notify people, money, projects, clients, timers, editing
- * entries, sharing, merging) and any tool a connector adds later asks the
- * person, even in auto mode (askFirstServers). The person's own deny and ask
+ * without asking, so agents can look things up, and the majordomo (the only
+ * one with Harvest) update issues and log time. Listed one by one rather than
+ * the whole connector, so anything else the majordomo tries (deleting,
+ * comments and other things that notify people, money, projects, clients,
+ * timers, editing entries, sharing, merging), and any tool a connector adds
+ * later, asks the person, even in auto mode (askFirstServers); for agents,
+ * Linear's writes are refused instead (LINEAR_WRITES). The person's own deny and ask
  * rules still win. These go in each session's own settings layer: the
  * person's settings files aren't touched.
  */
@@ -158,7 +159,8 @@ const HARVEST_ALLOW = [
   'log_time',
 ].map((t) => `${HARVEST}__${t}`);
 
-const LINEAR_ALLOW = [
+/** Linear's reads: they run without asking, for every session. */
+const LINEAR_READ = [
   'extract_images',
   'get_attachment',
   'get_diff',
@@ -192,19 +194,92 @@ const LINEAR_ALLOW = [
   'list_users',
   'search_documentation',
   'whoami',
-  // Creating and updating issues (status, branch, the monthly upkeep ones).
-  'save_issue',
 ].map((t) => `${LINEAR}__${t}`);
+
+/** The majordomo's: creating and updating issues (status, branch, the monthly upkeep ones). */
+const LINEAR_ALLOW = [...LINEAR_READ, `${LINEAR}__save_issue`];
+
+/**
+ * Linear's writes as the connector has them now, refused outright for agents:
+ * changes to issues go through the majordomo, so there's one voice and no
+ * duplicate issues, and a refusal (unlike a prompt only the person may answer)
+ * never stalls an unattended run. One it adds later is refused by
+ * `workerLinearWrite` instead.
+ */
+const LINEAR_WRITES = [
+  'create_attachment',
+  'create_attachment_from_upload',
+  'create_initiative_label',
+  'create_issue_label',
+  'delete_attachment',
+  'delete_comment',
+  'delete_diff_comment',
+  'delete_home_resource',
+  'delete_review_criterion',
+  'delete_status_update',
+  'mark_notification',
+  'merge_diff',
+  'prepare_attachment_upload',
+  'prepare_file_upload',
+  'request_linear_review',
+  'resolve_diff_thread',
+  'restore_initiative_label',
+  'restore_issue_label',
+  'restore_project_label',
+  'retire_initiative_label',
+  'retire_issue_label',
+  'retire_project_label',
+  'save_comment',
+  'save_diff_comment',
+  'save_document',
+  'save_home_pin',
+  'save_home_section',
+  'save_initiative',
+  'save_initiative_label',
+  'save_issue',
+  'save_issue_label',
+  'save_milestone',
+  'save_project',
+  'save_project_label',
+  'save_release',
+  'save_release_note',
+  'save_review_criterion',
+  'save_status_update',
+  'share_document',
+  'share_issue',
+  'submit_diff_review',
+  'unshare_document',
+  'unshare_issue',
+  'update_diff',
+  'update_diff_finding',
+].map((t) => `${LINEAR}__${t}`);
+
+/** What an agent is told when it tries a Linear write. */
+export const WORKER_LINEAR_WRITE =
+  "Agents don't change anything in Linear: say what should change (a status, a comment, a new issue) in your report, and the majordomo does it.";
+
+/**
+ * Whether this is a Linear tool an agent (not the majordomo) may not use: any
+ * but the reads, so a write the connector adds later is refused too rather
+ * than asking the person.
+ */
+export function workerLinearWrite(tool: string, majordomo: boolean): boolean {
+  return !majordomo && tool.startsWith(`${LINEAR}__`) && !LINEAR_READ.includes(tool);
+}
 
 /**
  * The connector settings for a session. Only the majordomo (`harvest`) has
  * Harvest, so time is logged once; other sessions don't load it at all, so
- * its tools and instructions cost them nothing.
+ * its tools and instructions cost them nothing. Only the majordomo writes to
+ * Linear: agents read it, and every write is refused for them.
  */
 export function connectorSettings(harvest: boolean): Pick<Settings, 'permissions' | 'deniedMcpServers'> {
   return harvest
     ? { permissions: { allow: [...LINEAR_ALLOW, ...HARVEST_ALLOW] } }
-    : { permissions: { allow: LINEAR_ALLOW }, deniedMcpServers: [{ serverName: HARVEST_SERVER }] };
+    : {
+        permissions: { allow: LINEAR_READ, deny: LINEAR_WRITES },
+        deniedMcpServers: [{ serverName: HARVEST_SERVER }],
+      };
 }
 
 /**
@@ -514,12 +589,14 @@ class ClaudeSession implements AgentSession {
         ...connectorSettings(Boolean(opts.harvest)),
         autoCompactWindow: AUTO_COMPACT_WINDOW,
       },
-      canUseTool: (toolName, input, ctx) =>
-        this.askPermission(toolName, input, ctx.signal, {
-          title: ctx.title,
-          reason: ctx.decisionReason,
-          personOnly: personOnly(toolName, ctx),
-        }),
+      canUseTool: async (toolName, input, ctx) =>
+        workerLinearWrite(toolName, Boolean(opts.harvest))
+          ? { behavior: 'deny', message: WORKER_LINEAR_WRITE }
+          : this.askPermission(toolName, input, ctx.signal, {
+              title: ctx.title,
+              reason: ctx.decisionReason,
+              personOnly: personOnly(toolName, ctx),
+            }),
       // Its own spawn, to know the CLI's pid: what it starts is stopped with it (stop()).
       spawnClaudeCodeProcess: (o) => {
         const from = Date.now();

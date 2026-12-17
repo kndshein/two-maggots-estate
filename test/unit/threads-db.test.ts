@@ -30,7 +30,7 @@ describe('threads in the database', () => {
   let fern: string;
 
   beforeEach(() => {
-    repos = createRepos(openDatabase(':memory:', { threads: true }));
+    repos = createRepos(openDatabase(':memory:'));
     room = repos.rooms.create({ name: 'Sample Garden', kind: 'workspace', path: 'C:/sample/garden' }).id;
     lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' }).id;
     fern = repos.agents.create({ roomId: room, name: 'Fern', engine: 'claude' }).id;
@@ -339,8 +339,8 @@ describe('sample data with threads', () => {
   it('has an issue thread, a titled one, an ask on the person and one on the majordomo, and a report as details', () => {
     const dir = mkdtempSync(join(tmpdir(), 'estate-sample-'));
     try {
-      fillSample(dir, { threads: true });
-      const repos = createRepos(openDatabase(join(realFolder(dir), DB_FILE), { threads: true }));
+      fillSample(dir);
+      const repos = createRepos(openDatabase(join(realFolder(dir), DB_FILE)));
       try {
         const threads = repos.threads.list();
         expect(threads.filter((t) => t.issueId).length).toBeGreaterThan(0);

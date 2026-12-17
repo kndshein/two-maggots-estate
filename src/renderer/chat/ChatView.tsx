@@ -4,8 +4,7 @@ import { APP_SENDER } from '../../shared/models';
 import { READ_ONLY_ENGINES } from '../../shared/agent-events';
 import { useTimeNow } from '../issue-time';
 import { useAgents } from '../store/agents';
-import { QuestionCard } from '../needs-you/NeedsYouView';
-import { useNeedsYou } from '../store/needs-you';
+import { AskAnswer } from '../needs-you/NeedsYouView';
 import { attempt, useAppState } from '../store/app';
 import { loadTranscript } from '../store/bridge';
 import { useChat } from '../store/chat';
@@ -265,13 +264,6 @@ function useAgentIssue(agent: Agent): IssueRef | null {
 export function ChatView({ agent }: { agent: Agent }) {
   const messages = useChat((s) => s.messages[agent.id] ?? NO_MESSAGES);
   const permissions = useChat((s) => s.permissions[agent.id]);
-  const allWaiting = useNeedsYou((s) => s.items);
-  const openCards = useNeedsYou((s) => s.openCards);
-  const questions = allWaiting.flatMap((i) => (i.agentId === agent.id && i.kind === 'question' ? [i] : []));
-  // Its own questions whose prompt is gone: no longer among `permissions`.
-  const late = allWaiting.flatMap((i) =>
-    i.agentId === agent.id && i.kind === 'permission' && i.late ? [i] : [],
-  );
   const rooms = useRooms((s) => s.rooms);
   const room = rooms.find((r) => r.id === agent.roomId);
   const isLead = agent.role === 'lead';
@@ -305,7 +297,20 @@ export function ChatView({ agent }: { agent: Agent }) {
   // The majordomo's chat by threads (ME-224): reports folded under its messages aren't listed again.
   const threading = useChat((s) => (isLead ? s.threading : NO_THREADING));
   const threads = useThreads((s) => s.threads);
+  const threadsLoaded = useThreads((s) => s.loaded);
   const asks = useMemo(() => openAsks(threads), [threads]);
+  // Answered here as well as in Needs-you and the thread: its own questions, and its prompts that are
+  // gone (its turn ended), no longer among `permissions`.
+  const waiting = useMemo(
+    () =>
+      [...asks.values()].filter(
+        (a) =>
+          a.agentId === agent.id &&
+          a.waitsOn === 'papa' &&
+          (a.kind === 'question' || (a.kind === 'permission' && a.late)),
+      ),
+    [asks, agent.id],
+  );
   const { listed, details } = useMemo(() => foldDetails(messages, threading), [messages, threading]);
   // What each queued answer and each of the person's answers here answers, if it's still open.
   const askText = (id: string | undefined) => {
@@ -318,11 +323,13 @@ export function ChatView({ agent }: { agent: Agent }) {
   const replied = useMemo(
     () =>
       isLead
-        ? repliedByThreads(chatSaid(messages, threading), (id) => asks.has(id))
+        ? // Until the threads come, every ask counts as open: none is known to be answered.
+          repliedByThreads(chatSaid(messages, threading), (id) => !threadsLoaded || asks.has(id))
         : repliedInWorkersChat(messages),
-    [isLead, messages, threading, asks],
+    [isLead, messages, threading, asks, threadsLoaded],
   );
-  const focus = useView((s) => (isLead ? s.focusMessage : null));
+  // A jump into the thread panel is the thread's to take, not the chat's.
+  const focus = useView((s) => (isLead && s.panel !== 'thread' ? s.focusMessage : null));
   // Follows new output only while the person is at the bottom: scrolled up, they stay where they are.
   // Only the newest messages are drawn while it follows. Not following, the first one drawn stays
   // put (`from`), so new messages don't push the one they're reading out from above. Kept by id:
@@ -423,17 +430,7 @@ export function ChatView({ agent }: { agent: Agent }) {
       return;
     }
     toBottom();
-  }, [
-    pin,
-    toBottom,
-    listed.length,
-    lastListed,
-    start,
-    writing,
-    permissions?.length,
-    questions.length,
-    late.length,
-  ]);
+  }, [pin, toBottom, listed.length, lastListed, start, writing, permissions?.length, waiting.length]);
 
   // Opening the chat (it mounts per agent) and coming back from the terminal tab start at the latest.
   useLayoutEffect(() => {
@@ -598,11 +595,8 @@ export function ChatView({ agent }: { agent: Agent }) {
           {permissions?.map((p) => (
             <PermissionPrompt key={p.requestId} p={p} />
           ))}
-          {late.map((q) => (
-            <PermissionPrompt key={q.id} p={q} lateId={q.id} />
-          ))}
-          {questions.map((q) => (
-            <QuestionCard key={q.id} item={q} />
+          {waiting.map((a) => (
+            <AskAnswer key={a.id} ask={a} roomName={null} />
           ))}
         </div>
         {!view.following && (
@@ -638,7 +632,7 @@ export function ChatView({ agent }: { agent: Agent }) {
                   className="icon"
                   aria-label="Take it back to edit"
                   title={
-                    q.answering && openCards.has(q.answering)
+                    q.answering && asks.has(q.answering)
                       ? 'Take it back to edit in Needs-you'
                       : 'Take it back to edit'
                   }
@@ -646,7 +640,7 @@ export function ChatView({ agent }: { agent: Agent }) {
                     void attempt(async () => {
                       const text = await estate.invoke('agents.unqueue', { id: agent.id, queuedId: q.id });
                       // An answer goes back to its open card's box, so it's still sent as the answer.
-                      if (q.answering && openCards.has(q.answering)) {
+                      if (q.answering && asks.has(q.answering)) {
                         const key = cardDraftKey(q.answering);
                         const d = useDrafts.getState().drafts[key];
                         setDraftText(key, d ? `${text}\n${d}` : text);

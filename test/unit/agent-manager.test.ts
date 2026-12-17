@@ -190,6 +190,9 @@ describe('AgentManager', () => {
     await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
     expect(engine.started[0]).toMatchObject({ cwd: join(dir, 'repo') });
     expect(engine.started[0]?.systemPromptAppend).toContain('Pip');
+    expect(engine.started[0]?.systemPromptAppend).toContain(
+      'Read your issue and its comments in Linear when you need them.',
+    );
     expect(transcript(agent.id)).toEqual([
       { type: 'user', text: PROMPTS.hello },
       { type: 'assistant', text: 'pong' },
@@ -1076,7 +1079,8 @@ describe('AgentManager', () => {
     await m.send(lead.id, PROMPTS.long);
     await until(() => repos.agents.get(lead.id)?.status === 'thinking');
     await m.send(lead.id, 'Do this next.');
-    const d = repos.needsYou.add(lead.id, { kind: 'decision', room: null, question: 'Ship?' });
+    const thread = repos.threads.create({ title: 'Shipping', roomId: null });
+    const d = repos.asks.add(lead.id, thread.id, { kind: 'question', question: 'Ship?' });
     await m.send(lead.id, 'Ship it.', { answering: d.id });
     await m.shutdown();
     const notes = repos.messages.list(lead.id).flatMap((x) => (x.body.type === 'note' ? [x.body] : []));
@@ -1085,13 +1089,14 @@ describe('AgentManager', () => {
       text: 'Do this next.',
       unsent: { reason: 'the app closed while it was queued' },
     });
-    // An answer to a decision keeps its link, for Needs-you to put back in its box.
+    // An answer to an ask keeps its link, for the ask's form to put back in its box.
     expect(notes).toContainEqual({
       type: 'note',
       text: 'Ship it.',
       unsent: { reason: 'the app closed while it was queued' },
     });
-    expect(repos.links.unsentAnswers().get(d.id)?.body).toMatchObject({ text: 'Ship it.' });
+    const answers = repos.threadLinks.forAsk(d.id).filter((l) => l.role === 'answers');
+    expect(answers.map((l) => repos.messages.get(l.messageId)?.body)).toMatchObject([{ text: 'Ship it.' }]);
   });
 
   it('turns the person’s saved words into one note that they never went, when sending them fails', async () => {
@@ -1106,7 +1111,10 @@ describe('AgentManager', () => {
     const lead = m.ensureLead();
     await m.send(lead.id, PROMPTS.long);
     await until(() => repos.agents.get(lead.id)?.status === 'thinking');
-    const d = repos.needsYou.add(lead.id, { kind: 'decision', room: null, question: 'Ship?' });
+    const neverWent: string[] = [];
+    m.setThreads({ neverWent: (id) => neverWent.push(id), roomRemoved: () => {} });
+    const thread = repos.threads.create({ title: 'Shipping', roomId: null });
+    const d = repos.asks.add(lead.id, thread.id, { kind: 'question', question: 'Ship?' });
     await m.send(lead.id, 'Ship it.', { answering: d.id });
     // A report queued with it: what it would raise needs the majordomo to have had it.
     const delivered: string[] = [];
@@ -1128,6 +1136,9 @@ describe('AgentManager', () => {
     ]);
     const saved = repos.messages.list(lead.id).find((x) => x.body.type === 'note')!;
     expect(saved.role).toBe(roleForBody(saved.body));
+    // Handed back, so whatever it settled opens again; its answer stays linked for the form.
+    expect(neverWent).toEqual([saved.id]);
+    expect(repos.threadLinks.forAsk(d.id).map((l) => [l.messageId, l.role])).toEqual([[saved.id, 'answers']]);
     expect(delivered).toEqual([]);
     await m.shutdown();
   });

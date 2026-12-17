@@ -22,6 +22,7 @@ type Renderer = {
   viewStore: typeof import('../../src/renderer/store/view');
   bridge: typeof import('../../src/renderer/store/bridge');
   agents: typeof import('../../src/renderer/store/agents');
+  app: typeof import('../../src/renderer/store/app');
   drafts: typeof import('../../src/renderer/store/drafts');
 };
 let r: Renderer;
@@ -43,6 +44,7 @@ beforeAll(async () => {
     viewStore: await import('../../src/renderer/store/view'),
     bridge: await import('../../src/renderer/store/bridge'),
     agents: await import('../../src/renderer/store/agents'),
+    app: await import('../../src/renderer/store/app'),
     drafts: await import('../../src/renderer/store/drafts'),
   };
   return () => vi.unstubAllGlobals();
@@ -154,6 +156,21 @@ describe('a thread’s history', () => {
     expect(h.indexOf('Sand first?')).toBeGreaterThan(h.indexOf('data-msg="p1"'));
     expect(h.indexOf('Sand first?')).toBeLessThan(h.indexOf('data-msg="m1"'));
     expect(h).toContain('Waits on the majordomo');
+  });
+
+  it('answers an ask that waits on the person right there, as Needs-you does', () => {
+    Object.assign(r.agents.useAgents.getInitialState(), {
+      agents: [{ id: 'lead', role: 'lead', name: 'Majordomo' } as never],
+    });
+    const live = ask('a-open', { question: 'Which brush?', options: ['Wide', 'Narrow'] } as Partial<Ask>);
+    seedThreads([{ thread: porch, asks: [live], latest: null, lastAt: 1 }]);
+    const h = html();
+    expect(h).toContain('<span class="waiting-mark">Waits on you</span>');
+    expect(h).toMatch(/<form class="question"[^>]*>.*Wide.*Narrow/s);
+    // Closed meanwhile: the history's copy shows, with nothing to answer.
+    seedThreads([]);
+    expect(html()).not.toContain('<form class="question"');
+    Object.assign(r.agents.useAgents.getInitialState(), { agents: [] });
   });
 
   it('keeps links clickable, localhost with a query too (ME-158)', () => {
@@ -337,6 +354,60 @@ describe('the bridge', () => {
     const { threading } = r.chat.useChat.getState();
     expect(threading['m1']).toBeUndefined();
     expect(threading['m2']?.threadIds).toEqual(['gate']);
+  });
+
+  it('loads the links of a long chat in parts threads.links takes, the newest first', async () => {
+    r.agents.useAgents.setState({ agents: [{ id: 'lead', role: 'lead' } as never] });
+    r.chat.useChat.setState({ loaded: {}, threading: {} });
+    const many = Array.from({ length: 5_001 }, (_, i) => majordomo(`m${i}`, 'Hi', i));
+    invoke.mockReset();
+    invoke.mockImplementation((channel: string, input: { ids?: string[] }) =>
+      Promise.resolve(
+        channel === 'agents.messages'
+          ? many
+          : (input.ids ?? []).map((id) => link(id, { threadIds: ['porch'] })),
+      ),
+    );
+    await r.bridge.loadTranscript('lead');
+    const asked = invoke.mock.calls.filter(([c]) => c === 'threads.links').map(([, i]) => i.ids as string[]);
+    expect(asked.map((ids) => ids.length)).toEqual([5_000, 1]);
+    expect(asked[0]![0]).toBe('m1');
+    expect(asked[1]).toEqual(['m0']);
+    expect(r.chat.useChat.getState().threading['m0']?.threadIds).toEqual(['porch']);
+  });
+
+  it('tries a failed links load again after a wait, and again on the next change once it gives up', async () => {
+    vi.useFakeTimers();
+    try {
+      r.agents.useAgents.setState({ agents: [{ id: 'lead', role: 'lead' } as never] });
+      r.chat.useChat.setState({ loaded: {}, threading: {} });
+      let fail = true;
+      invoke.mockReset();
+      invoke.mockImplementation((channel: string) =>
+        channel === 'agents.messages'
+          ? Promise.resolve([majordomo('m1', 'Hi', 1)])
+          : fail
+            ? Promise.reject(new Error('Not now'))
+            : Promise.resolve([link('m1', { threadIds: ['gate'] })]),
+      );
+      const links = () => invoke.mock.calls.filter(([c]) => c === 'threads.links').length;
+      await r.bridge.loadTranscript('lead');
+      expect(links()).toBe(1);
+      // Backing off: 1s, 2s, 4s, then it says so and waits for a change.
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(links()).toBe(4);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(links()).toBe(4);
+      expect(r.app.useAppState.getState().error).toBe('Not now');
+      fail = false;
+      r.bridge.handleEvent({ type: 'threads-changed', threads: [], waiting: [] });
+      await vi.waitFor(() => expect(r.chat.useChat.getState().threading['m1']?.threadIds).toEqual(['gate']));
+      expect(links()).toBe(5);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('applies thread-links-changed and show-thread', () => {

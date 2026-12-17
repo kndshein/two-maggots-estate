@@ -14,11 +14,11 @@ import {
   UAT_MAX_MS,
   uatEnd,
   type Agent,
-  type ChatMessage,
   type IssueRef,
   type MessageBody,
   type Panel,
 } from '../../src/shared/models';
+import type { AskPayload } from '../../src/shared/threads';
 import { FAKE_PROMPTS, FAKE_REVIEWER, FAKE_SERVER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
 
@@ -75,6 +75,19 @@ describe('time kept per issue', () => {
     repos.db.prepare('UPDATE delegations SET created_at = ? WHERE id = ?').run(now, d.id);
     return d;
   };
+  /** An ask of `who`'s in the issue's thread, else in a thread about none. */
+  const askOf = (
+    who: Agent,
+    issue: IssueRef | null,
+    payload: AskPayload = { kind: 'question', question: 'Which?' },
+  ) => {
+    const thread = issue
+      ? repos.threads.forIssue(issue)
+      : repos.threads.create({ title: 'Loose', roomId: null });
+    return repos.asks.add(who.id, thread.id, payload);
+  };
+  const answers = (messageId: string, askId: string) =>
+    repos.threadLinks.add({ messageId, role: 'answers', threadId: null, askId, under: null, part: null });
   /** The majordomo's reply ends (its messages here are published, not sent). */
   const replied = () => turnEnd.forEach((f) => f(majordomo.id, 'success'));
   const totalOpen = () => {
@@ -325,21 +338,15 @@ describe('time kept per issue', () => {
         text: 'Plan B',
         queuedAt,
       });
-      repos.links.add(message.id, 'answers', { decisionId });
+      answers(message.id, decisionId);
       hub.publish({ type: 'message', message });
     };
     const start = now;
     time.waitsOnPerson(ISSUE);
     time.setViewing(majordomo.id, true);
     time.personActive();
-    const about = repos.needsYou.add(majordomo.id, {
-      kind: 'decision',
-      room: null,
-      question: 'Which plan?',
-      issue: ISSUE,
-      handOut: 'h1',
-    });
-    const loose = repos.needsYou.add(majordomo.id, { kind: 'decision', room: null, question: 'Day off?' });
+    const about = askOf(majordomo, ISSUE);
+    const loose = askOf(majordomo, null, { kind: 'question', question: 'Day off?' });
     // Written 4 minutes in, while the majordomo was busy; it got it 6 minutes in.
     tick(6 * MIN);
     answer(about.id, start + 4 * MIN);
@@ -735,7 +742,7 @@ describe('time kept per issue', () => {
     /** Their message reaches the majordomo now; `at`: when they wrote it, if it waited. */
     const say = (text: string, at = now, { answering }: { answering?: string } = {}) => {
       const message = repos.messages.add(majordomo.id, { type: 'user', text, queuedAt: at });
-      if (answering) repos.links.add(message.id, 'answers', { decisionId: answering });
+      if (answering) answers(message.id, answering);
       hub.publish({ type: 'message', message });
       return message.id;
     };
@@ -932,34 +939,28 @@ describe('time kept per issue', () => {
       expect([business(), held()]).toEqual([7, 2]);
     });
 
-    it('answers and clicks are responses: a permission, a card, a question that names its issues', () => {
+    it("answers and clicks are responses: a permission, an agent's ask, one about an issue", () => {
       task(pip, ISSUE);
       time.about(ISSUE);
       use(3);
       time.respondToAgent(pip.id);
       expect(person()).toBe(3);
+      // In a thread about none: its agent's issue.
       use(2);
-      const card = repos.needsYou.add(pip.id, { kind: 'done', summary: 'Built it' });
-      time.respondToCard(card.id);
+      time.respondToAsk(askOf(pip, null), 'answer');
       expect(person()).toBe(5);
+      // Its thread's issue, the majordomo's dismissed (no message goes).
       use(4);
-      const asked = repos.needsYou.add(majordomo.id, {
-        kind: 'question',
-        question: 'Which?',
-        issues: [ISSUE, OTHER],
-      });
-      time.respondToQuestion(asked.id);
-      expect([person(ISSUE.id), person(OTHER.id)]).toEqual([7, 2]);
+      time.respondToAsk(askOf(majordomo, OTHER), 'dismiss');
+      expect([person(ISSUE.id), person(OTHER.id)]).toEqual([5, 4]);
       // About a room's spare agents, not their last issue: it waits for what's next.
       use(1);
-      const crew = repos.needsYou.add(pip.id, {
-        kind: 'crew',
-        room: { id: 'r', name: 'Garden' },
-        agentIds: [pip.id],
-      });
-      time.respondToCard(crew.id);
-      time.respondToCard('gone');
+      time.respondToAsk(askOf(pip, null, { kind: 'crew', agentIds: [pip.id] }), 'dismiss');
       expect(held()).toBe(1);
+      // An answer to the majordomo's goes as the person's message, counted as it's written.
+      use(2);
+      time.respondToAsk(askOf(majordomo, OTHER), 'answer');
+      expect([person(OTHER.id), held()]).toEqual([4, 3]);
     });
 
     it('answering a question about a done issue that waits on it counts there, and it waits no more', async () => {
@@ -969,61 +970,42 @@ describe('time kept per issue', () => {
       const before = person();
       time.waitsOnPerson(ISSUE); // Say, it asked whether to deploy it too.
       use(4);
-      const asked = repos.needsYou.add(majordomo.id, {
-        kind: 'question',
-        question: 'Deploy?',
-        issues: [ISSUE],
-      });
-      time.respondToQuestion(asked.id);
+      time.respondToAsk(askOf(pip, ISSUE, { kind: 'question', question: 'Deploy?' }), 'answer');
       expect([person() - before, held()]).toEqual([4, 0]);
       expect(time.list()).toMatchObject([{ issue: { id: ISSUE.id }, waiting: false }]);
     });
 
-    it('a question that names no issue: the majordomo says, or closes its decision with the answer', () => {
-      const card = repos.messages.add(majordomo.id, {
-        type: 'tool',
-        toolUseId: 't',
-        tool: 'ask_papa',
-        input: { question: 'Plan A or B?' },
-        startedAt: now,
-      });
-      const ask = (messageId?: string) =>
-        repos.needsYou.add(majordomo.id, {
-          kind: 'question',
-          question: 'Plan A or B?',
-          ...(messageId ? { messageId } : {}),
-        });
-      say('Plan it');
+    it("an answer to the majordomo's ask about no issue: the majordomo says, placing or settling with it", () => {
+      const ask = () => askOf(majordomo, null, { kind: 'question', question: 'Plan A or B?' });
       use(6);
-      const asked = ask(card.id);
-      time.respondToQuestion(asked.id);
-      const answer: ChatMessage = { ...card, id: asked.id, body: { type: 'user', text: 'B' } };
-      time.decided(answer, [ISSUE]);
+      const asked = ask();
+      const id = say('B', now, { answering: asked.id });
+      time.respondToAsk(asked, 'answer');
+      about({ issues: [ISSUE], messageId: id });
       replied();
       expect(person()).toBe(6);
-      // Unsaid, it's listed by its question.
-      say('Next');
+      // Unsaid, it's listed by its words.
       use(2);
-      time.respondToQuestion(ask(card.id).id);
+      say('A', now, { answering: ask().id });
       replied();
-      expect(unplaced()).toEqual([['Plan A or B?', 2]]);
-      // With no card, it goes with the message being replied to.
-      say('More');
+      expect(unplaced()).toEqual([['A', 2]]);
+      // Or the majordomo says what it was about.
       use(3);
-      time.respondToQuestion(ask().id);
+      say('Either', now, { answering: ask().id });
       about({ clients: ['Moonbeam Pickles'] });
       replied();
       expect(business('Moonbeam Pickles')).toBe(3);
     });
 
-    it("closing decisions places the earlier message they were settled with, if it's still unplaced", () => {
+    it("settling asks with an earlier message places it, if it's still unplaced", () => {
       use(6);
       const id = say('Yes to both');
       replied();
       expect(unplaced()).toEqual([['Yes to both', 6]]);
-      time.decided(repos.messages.get(id)!, [ISSUE, OTHER]);
+      about({ issues: [ISSUE, OTHER], messageId: id });
       expect([person(ISSUE.id), person(OTHER.id)]).toEqual([3, 3]);
-      time.decided(repos.messages.get(id)!, [ISSUE]); // Nothing left: nothing counted twice.
+      // Nothing left: refused, and nothing counted twice.
+      expect(() => about({ issues: [ISSUE], messageId: id })).toThrow(/no time left/);
       expect(person(ISSUE.id)).toBe(3);
     });
 
@@ -1308,12 +1290,7 @@ describe('time kept per issue', () => {
 
       it('one that never went takes the issue it answered with it, off the others being replied to', () => {
         time.about(ISSUE);
-        const d = repos.needsYou.add(majordomo.id, {
-          kind: 'decision',
-          room: null,
-          question: 'Which plan?',
-          issue: ISSUE,
-        });
+        const d = askOf(majordomo, ISSUE, { kind: 'question', question: 'Which plan?' });
         use(2);
         say('Hm?');
         const id = say('Yes', now, { answering: d.id });
@@ -1627,23 +1604,23 @@ describe('time kept per issue', () => {
       expect(minutes()).toBe(6);
     });
 
-    it("starts from a Needs-you card: its decision's issue, else its agent's latest task's, else none", () => {
-      const decision = repos.needsYou.add(majordomo.id, {
-        kind: 'decision',
-        room: null,
-        question: 'Ship it?',
-        issue: OTHER,
-      });
-      expect(time.startUatFor(decision.id)).toEqual(OTHER);
+    it("starts from an ask: its thread's issue, else the one it settles, else its agent's latest task's, else none", () => {
+      expect(time.startUatFor(askOf(majordomo, OTHER).id)).toEqual(OTHER);
       expect(time.uat()?.issue).toEqual(OTHER);
-      task(pip, ISSUE);
-      const done = repos.needsYou.add(pip.id, { kind: 'done', summary: 'Built it' });
-      expect(time.startUatFor(done.id)).toEqual(ISSUE);
-      expect(time.uat()?.issue).toEqual(ISSUE);
-      const error = repos.needsYou.add(majordomo.id, { kind: 'error', message: 'Oops' });
-      expect(time.startUatFor(error.id)).toBeNull();
-      expect(time.uat()?.issue).toEqual(ISSUE); // Left running: the person picks one instead.
-      expect(() => time.startUatFor('missing')).toThrow(/No Needs-you item/);
+      const settles = askOf(majordomo, null, {
+        kind: 'question',
+        question: 'Start it?',
+        settle: { room: { id: 'r', name: 'Garden' }, issue: ISSUE },
+      });
+      time.stopUat();
+      expect(time.startUatFor(settles.id)).toEqual(ISSUE);
+      task(pip, OTHER);
+      expect(time.startUatFor(askOf(pip, null).id)).toEqual(OTHER);
+      expect(time.uat()?.issue).toEqual(OTHER);
+      expect(time.startUatFor(askOf(majordomo, null).id)).toBeNull();
+      expect(time.startUatFor(askOf(pip, null, { kind: 'crew', agentIds: [pip.id] }).id)).toBeNull();
+      expect(time.uat()?.issue).toEqual(OTHER); // Left running: the person picks one instead.
+      expect(() => time.startUatFor('missing')).toThrow(/No ask/);
       expect(() => time.startUatOn('NOPE-1')).toThrow(/No issue/);
     });
 
