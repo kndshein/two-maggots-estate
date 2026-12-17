@@ -654,6 +654,22 @@ describe.skipIf(!hasGit)('worktrees', { timeout: REAL_WORK_MS }, () => {
       expect(existsSync(wt('pip', 'my-api'))).toBe(false);
     });
 
+    it('keeps every worktree, and the room, when the database can’t let the room go', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await startSession(a.id);
+      vi.spyOn(rooms, 'remove').mockImplementationOnce(() => {
+        throw new Error('FOREIGN KEY constraint failed');
+      });
+      await expect(manager.removeRoom(roomId)).rejects.toThrow(/FOREIGN KEY/);
+      expect(existsSync(wt('pip', 'app'))).toBe(true);
+      expect(existsSync(wt('pip', 'my-api'))).toBe(true);
+      expect(repos.agents.get(a.id)?.repoWorktrees).toHaveLength(2);
+      // Tried again once the cause is gone, it goes as it would have.
+      await manager.removeRoom(roomId);
+      expect(existsSync(wt('pip', 'app'))).toBe(false);
+      expect(rooms.get(roomId)).toBeUndefined();
+    });
+
     it('names a file in a worktree of an attached repo with the repo, and one in the person’s checkout as such, in a permission prompt', async () => {
       const a = await manager.create({ roomId, name: 'Pip' });
       const opts = await startSession(a.id);

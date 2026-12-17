@@ -27,6 +27,8 @@ export interface FakeEngineOptions {
   failSends?: boolean;
   /** It serves app tools to workers (as Claude does), so worker hooks add theirs. */
   mcpTools?: boolean;
+  /** It can't read Linear (as Antigravity can't). Default: it can, as Claude does. */
+  noLinear?: boolean;
 }
 
 /** Prompts only this fake understands. */
@@ -112,6 +114,7 @@ export class FakeEngine implements EngineInfo {
       interrupt: true,
       resume: true,
       mcpTools: opts.mcpTools ?? false,
+      linear: !opts.noLinear,
     };
   }
 

@@ -93,7 +93,7 @@ function dayLabel(at: number, now: number, zone: string): string {
 }
 
 /** The short time, with the day before it when it isn't today: "2:05pm", "Yesterday 4:10pm". */
-function whenShort(at: number, now: number, zone: string): string {
+export function whenShort(at: number, now = Date.now(), zone = currentZone()): string {
   const day = dayLabel(at, now, zone);
   const time = resetClock(at, undefined, zone);
   return day === 'Today' ? time : `${day} ${time}`;

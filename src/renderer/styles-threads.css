@@ -42,16 +42,33 @@
 
 /* ---------- A thread's history ---------- */
 
+/* A narrow window cuts the title short first (a block, as a flex box's text can't take
+   an ellipsis), and only once it's gone the room's name, at its end: the details don't
+   shrink, so not a pixel of theirs goes while the title has any left, but they're held
+   to the header, less the gap. Lined up at the start, they clip at their end, not their
+   first letters. The gap keeps a cut title's ellipsis off the room's name. */
+.thread-header {
+  gap: var(--space-3);
+}
 .thread-header .header-name {
+  display: block;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .thread-header .header-details {
-  justify-content: flex-end;
+  flex: none;
+  max-width: calc(100% - var(--space-3));
   color: var(--ink-soft);
   font-size: var(--text-2);
+}
+.thread-header .thread-room {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .thread-header .thread-open {
   padding: 0;

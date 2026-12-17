@@ -265,6 +265,7 @@ export function createApp(opts: {
     // Made further down: only called once hand-outs start, after setup.
     priority: (issueId) => linear.priority(issueId),
     knownPriority: (issueId) => linear.knownPriority(issueId),
+    issueBrief: (issueId) => linear.issueBrief(issueId),
     urgentHelpers: () => settings.get('rooms.urgentHelpers'),
   });
   /**

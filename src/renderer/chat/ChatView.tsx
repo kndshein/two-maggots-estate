@@ -13,6 +13,7 @@ import type { Agent, ChatMessage, IssueRef, QueuedMessage, Room } from '../../sh
 import { APP_SENDER, sameIssue } from '../../shared/models';
 import { READ_ONLY_ENGINES } from '../../shared/agent-events';
 import { useTimeNow } from '../issue-time';
+import { NEAR_BOTTOM } from '../follow-bottom';
 import { useAgents } from '../store/agents';
 import { AskAnswer } from '../needs-you/NeedsYouView';
 import { attempt, useAppState } from '../store/app';
@@ -70,9 +71,6 @@ const NO_THREADING: ChatThreading = {};
 
 /** A path's last folder, on either platform's separators. */
 const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
-
-/** Within this many pixels of the end, the transcript counts as at the bottom and follows new output. */
-const NEAR_BOTTOM = 40;
 
 /** How long a message shown from a room's page stays highlighted. */
 const FOCUS_MS = 2000;

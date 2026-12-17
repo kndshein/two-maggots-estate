@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRepos, openDatabase } from '../../src/core/db';
 import type { IThreadService, ThreadPeers } from '../../src/core/threads/types';
 import { APP_SENDER, type ChatMessage } from '../../src/shared/models';
-import { roomsWaiting, waitsOnPapa, type AskRow } from '../../src/shared/threads';
+import { roomsWaiting, waitingSince, waitsOnPapa, type AskRow } from '../../src/shared/threads';
 import { fakeThreadPeers, testThreads, type TestThreads } from '../fakes/fake-threads';
 
 type Made = { svc: IThreadService; messages: Map<string, ChatMessage> };
@@ -260,13 +260,14 @@ describe.each([
     svc.raise('Madea', u.id, question('Screws or nails?'));
     svc.raise('lead', v.id, question('Insulate?'));
     const waiting = svc.waiting().flatMap((r) => (r.kind === 'thread' ? [r.summary.thread.id] : []));
-    expect(waiting).toEqual(
+    expect([...waiting].sort()).toEqual(
       svc
         .summaries()
         .filter(waitsOnPapa)
-        .map((s) => s.thread.id),
+        .map((s) => s.thread.id)
+        .sort(),
     );
-    expect(waiting.sort()).toEqual([t.id, v.id].sort());
+    expect(waiting).toEqual([t.id, v.id]);
     expect([...roomsWaiting(svc.summaries())].sort()).toEqual(['barn', 'yard']);
   });
 
@@ -449,7 +450,33 @@ describe.each([
     expect(changed).not.toHaveBeenCalled();
   });
 
-  it("shows the majordomo's error first, until it's dismissed", () => {
+  it('lists the rows oldest first, as a thread’s history runs, so what’s new comes in at the bottom (ME-204)', () => {
+    let error: { messageId: string; message: string; at: number } | null = null;
+    const { svc } = make(fakeThreadPeers({ lastError: () => error }).peers);
+    const t = svc.resolve({ new: 'Porch' });
+    const u = svc.resolve({ new: 'Attic' });
+    svc.raise('lead', t.id, question('Which wood?'));
+    svc.raise('lead', u.id, question('Insulate?'));
+    const ids = () =>
+      svc.waiting().map((r) => (r.kind === 'thread' ? r.summary.thread.id : r.error.messageId));
+    expect(ids()).toEqual([t.id, u.id]);
+    // Each by since when it's waited, the time its row shows: a newer ask joins its row, where it is.
+    const later = svc.raise('lead', t.id, question('Which stain?'));
+    expect(ids()).toEqual([t.id, u.id]);
+    const since = (id: string) =>
+      svc
+        .waiting()
+        .flatMap((r) =>
+          r.kind === 'thread' && r.summary.thread.id === id ? [waitingSince(r.summary)] : [],
+        )[0];
+    expect(since(t.id)).toBeLessThan(later.createdAt);
+    expect(since(t.id)).toBeLessThanOrEqual(since(u.id)!);
+    // The majordomo's error comes in at its time, after what came before it.
+    error = { messageId: 'e1', message: 'Overloaded', at: Date.now() + 1000 };
+    expect(ids()).toEqual([t.id, u.id, 'e1']);
+  });
+
+  it("shows the majordomo's error in its place by time, until it's dismissed", () => {
     let dismissed: string | null = null;
     const { peers } = fakeThreadPeers({
       lastError: () => (dismissed === 'e1' ? null : { messageId: 'e1', message: 'Overloaded', at: 9 }),

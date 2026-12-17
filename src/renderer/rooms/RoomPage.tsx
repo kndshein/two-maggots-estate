@@ -15,6 +15,7 @@ import {
 import { inFlightKey, type InFlightIssue, type QueuedWork, type Room } from '../../shared/models';
 import { papaAsks, roomThreads, waitsOnPapa, type ThreadSummary } from '../../shared/threads';
 import { summaryLine } from '../chat/report';
+import { whenShort } from '../chat/transcript';
 import { estate } from '../estate';
 import { NeedsYouRows, ThreadTitle } from '../needs-you/NeedsYouView';
 import { useAgents } from '../store/agents';
@@ -317,7 +318,7 @@ function ThreadLine({ summary }: { summary: ThreadSummary }) {
         {summary.latest && <span className="rp-meta">{summaryLine(summary.latest.text, 160)}</span>}
         <span className="rp-meta">
           {waitsOnMajordomo ? 'An agent waits on the majordomo · ' : ''}
-          {new Date(summary.lastAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}
+          {whenShort(summary.lastAt)}
         </span>
       </div>
       <div className="rp-actions">

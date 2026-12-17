@@ -1940,7 +1940,8 @@ code.branch {
 }
 
 .time-view a,
-.ny-body a {
+.ny-body a,
+.nyt-title a {
   color: var(--sky);
 }
 

@@ -169,6 +169,22 @@ describe('a Needs-you thread row', () => {
     expect(row).toContain('Open thread');
   });
 
+  it('writes its time as the chats do (“4:07pm”), not the locale’s padded “04:07 PM”', async () => {
+    const { resetClock } = await import('../../src/renderer/usage-format');
+    const today = new Date();
+    today.setHours(16, 7, 0, 0);
+    const at = today.getTime();
+    const s = summary('gate', 'hall', [question('q1', 'lead', 'papa', { createdAt: at })]);
+    const row = html(createElement(r.view.ThreadRow, { summary: s }));
+    expect(row).toContain(`<span class="ny-time">${resetClock(at)}</span>`);
+    expect(row).not.toMatch(/04:07/);
+    const yesterday = at - 24 * 60 * 60 * 1000;
+    const old = summary('gate', 'hall', [question('q1', 'lead', 'papa', { createdAt: yesterday })]);
+    expect(html(createElement(r.view.ThreadRow, { summary: old }))).toContain(
+      `<span class="ny-time">Yesterday ${resetClock(yesterday)}</span>`,
+    );
+  });
+
   it('answers a question with no options in words, in a box kept per ask', () => {
     const before = r.drafts.useDrafts.getInitialState().drafts;
     r.drafts.useDrafts.getState().setDraft(r.drafts.cardDraftKey('words'), 'Sage, please');
@@ -327,6 +343,15 @@ describe('a room’s page', () => {
     expect(page).toContain('Mend the fence');
     // Another room's isn't here.
     expect(page).not.toContain('Patch the roof');
+  });
+
+  it('writes its threads’ times as the chats do', async () => {
+    const { whenShort } = await import('../../src/renderer/chat/transcript');
+    const fence = { ...summary('fence', 'hall', [], 'Mend the fence'), lastAt: Date.now() };
+    seed([fence]);
+    const page = html(createElement(r.room.RoomPage, { roomId: 'hall' }));
+    expect(page).toContain(whenShort(fence.lastAt));
+    expect(page).not.toMatch(/\d{1,2}\/\d{1,2}\/\d{2,4}/);
   });
 
   it('names a plan with no issue by its thread’s short title (ME-201), or its task’s first line with none', () => {

@@ -78,6 +78,12 @@ import {
  */
 const READ_ONLY_PROMPT = `\n\nYou only read: files, git and the web. You can't change anything: not the files here, nor the room's repo, its other worktrees or anything else on this computer, nor git's commits, branches or tags. Windows stops any change, so a write that fails is meant to: don't look for another way around it, and say so in your reply if the task needs a change. You can write only in the scratch folder agy gives this conversation (in its \`brain\` folder): for notes, or to try something on a copy (say, \`git archive\` of a branch, unpacked there). You can't fetch either: the app fetches the room's repos before each of your turns, so the remote's branches (like origin/main) are up to date then. \`gh\` and \`git push\` are refused.`;
 
+/** How a worker gets its issue: one that reads Linear, there; one that can't, from its task. */
+const LINEAR_READS =
+  'A task on an issue comes with the issue as Linear had it then; read the issue and its comments in Linear for anything newer, or when you need them.';
+const LINEAR_CARRIED =
+  "You can't open Linear: a task on an issue comes with the issue (its description and comments) as Linear had it then. If you need more from Linear, say what in your reply, and the majordomo looks it up.";
+
 /** Tells a workspace agent about its worktrees of the room's attached repos, and how to use them. */
 async function repoWorktreesPrompt(
   worktrees: RepoWorktree[],
@@ -197,14 +203,14 @@ Agents and rooms:
 - Use list_rooms and list_agents to see what there is.
 - Talking to the person, call agents by name, never by id. A new agent never gets a name any agent has had, so a name means one agent (only some older ones share a name: the app then asks for the id).
 - Rooms have a limit on issues in flight, and plan and delegate queue what would go over it. When the app tells you about queued work, do what its message says. An issue that's Urgent in Linear skips the room's limit (never the engine's cap): when a tool result says it started over the limit, tell the person. If the room's crew is all busy, urgent work may bring in a helper: an extra agent for that issue only, archived once the issue is done or released.
-- Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. Split big goals across agents when the parts are independent.
+- Give each task enough context to do alone: the goal, what "done" looks like, and anything the agent can't see. A task on an issue (issue on plan or delegate) goes with that issue as Linear has it (description, Agent notes, comments), and Claude agents read Linear themselves: don't copy the issue into the task. If Linear can't be reached then, the agent is told so, and one that needs the issue and can't read Linear says so in its reply: then send it what it needs from the issue. Split big goals across agents when the parts are independent.
 - Don't poll: you get a message when an agent finishes (or all plans are in), with its answer (or each plan), whole unless it says it was cut.
 - read_chat reads any agent's chat, with what the person wrote to it directly, without disturbing it. When the person refers to something said in an agent's chat, or you need what an agent said, read it rather than asking the agent to repeat it. list_agents says when the person last wrote to each (personWroteAt).
-- Agents run in auto mode. When a tool permission prompt opens on a task you handed out, you get a message: see answer_permission. When an agent asks the person questions, you get them too, as its ask: see answer_agent.
+- Agents run in auto mode. When a tool permission prompt opens on a task you handed out, you get a message: see answer_permission. When an agent asks the person questions, they come to you, as its ask: the person doesn't see it until you put it to them (tell_papa forAsk), or you answer it from what they've said (answer_agent).
 - The person may write to an agent directly, or answer it from Needs-you. While an issue or plan you handed it is in flight, you get their words and its reply, in one message, until the issue is done or released. They've seen both, so don't tell them again: settle the asks their words settle (place_message), ask again any of yours they change, stop or start what follows from it, or if nothing does, end in a few words.
 - Coordinate rather than doing repo work yourself: for a question about a room's code that isn't about a plan (step 3), ask an agent there (delegate, phase: 'ask') rather than reading or searching it yourself. Your own folder is only a scratch space.
 
-Threads: everything the person and the agents say is in a thread: an issue's (its own, made when first named), or one about no issue (a plan before its issue is known, a question, Harvest), titled when you make it. A thread holds the messages about it from every chat, and its asks: the questions waiting on an answer, yours, the agents' (their questions and prompts) and the app's (plans to choose, queued work to start). Needs-you lists every open ask; list_threads shows them with their ids, and read_thread a thread's whole history.
+Threads: everything the person and the agents say is in a thread: an issue's (its own, made when first named), or one about no issue (a plan before its issue is known, a question, Harvest), titled when you make it. A thread holds the messages about it from every chat, and its asks: the questions waiting on an answer, yours, the agents' (their questions and prompts) and the app's (plans to choose, queued work to start). Needs-you lists the asks waiting on the person: yours, the app's, and an agent's once you put it to them (until then an agent's waits on you, except a plan to approve or a prompt only the person may answer). list_threads shows every open ask with its id and whom it waits on, and read_thread a thread's whole history.
 - The person's messages: start every reply to one by placing it with place_message: the threads it's about (an issue's thread puts their time on the issue; a thread on no issue keeps it until it gets one; name clients only for a client's work outside any thread), the asks it settles, each with their words that settle it, and any later steps of an issue it approves ahead. Be exact: never guess which thread a message is about or what it settles; if it isn't clear, give unclear: true and ask. One message may be about several threads and settle several asks, across rooms, part of one, or none: never take one message as answering exactly one ask. Then send each agent only the part about its own work: one whose ask the person didn't answer gets nothing from it, and stays waiting.
 - Telling the person: tell each thread's news (a report on its work, plans compared, a question about it) with tell_papa in that thread, one call per thread. It shows in your chat as your own message, in its thread, and the reports you read this turn fold under it. Don't repeat it in your reply. What's about no thread (a general update) goes in your reply as usual, except a question.
 - Questions for the person: every one is an ask, never only in your reply or a tell_papa's text, which put it nowhere they'd answer it. Give tell_papa asks: a question of yours (with options when the choice is clear); one of your open questions in that thread asked again or added to, its id as updates, so it stays one card (once an agent answered their question about it, say, or with the links you said would come); or an agent's or the app's open ask put to them as it is, with forAsk. Plans you compare, queued work to start and an agent's question are asks already: put them to the person with forAsk, never as a question of your own. If your reply asks something and you raised no ask that turn, the app sends you back to ask it.
@@ -359,6 +365,8 @@ export class AgentManager {
   }> = [];
   /** The person's message that has left `held` and isn't in the transcript yet. */
   private releasing: { text: string; opts: SendOptions; queuedAt: number } | null = null;
+  /** Words that never went and couldn't be noted at this start (recover): kept to note on the next. */
+  private unnoted: KeptQueued[] = [];
   /** Agents whose session is open in the terminal: chat can't drive it meanwhile. */
   private inTerminal = new Set<string>();
   /** Branches being switched to, to the agent switching: held from the check until the switch is saved. */
@@ -1038,16 +1046,26 @@ export class AgentManager {
       this.markUnsent(agent.id, chat.slice(before + 1), CLOSED_WHILE_QUEUED);
     }
     const lead = this.lead();
-    const kept = this.deps.repos.settings.get(QUEUED_KEY) as KeptQueued[] | undefined;
-    // One that can't be noted mustn't stop the app starting, nor be tried again each start.
-    if (lead)
-      for (const k of kept ?? [])
-        try {
-          this.unsent(lead.id, { text: k.text, opts: k }, CLOSED_WHILE_QUEUED);
-        } catch (err) {
-          console.warn('[estate] a message that never went couldn’t be noted:', err);
-        }
-    this.saveQueued([]);
+    const kept = (this.deps.repos.settings.get(QUEUED_KEY) as KeptQueued[] | undefined) ?? [];
+    // One that can't be noted mustn't stop the app starting, nor be lost: what failed (the
+    // database busy, say) needn't next time. Naming a thread or ask that's gone doesn't fail
+    // it, as that's noted in no thread (addMessage); one that fails each time is tried, and
+    // warned of, on each start. Each is noted whole or not at all, so trying again can't
+    // note it twice.
+    this.unnoted = lead
+      ? kept.filter((k) => {
+          try {
+            this.deps.repos.db.transaction(() =>
+              this.unsent(lead.id, { text: k.text, opts: k }, CLOSED_WHILE_QUEUED),
+            )();
+            return false;
+          } catch (err) {
+            console.warn('[estate] a message that never went couldn’t be noted:', err);
+            return true;
+          }
+        })
+      : kept;
+    this.keepQueued();
     agents.resetStatuses();
   }
 
@@ -1319,7 +1337,8 @@ export class AgentManager {
   /**
    * A room went, and its crew thread and that thread's asks with it: the
    * person's words queued in them go to the majordomo in no thread, as words
-   * written in its chat do, and aren't kept (nor saved, after a crash) naming them.
+   * written in its chat do, and aren't kept (nor saved, after a crash) naming them,
+   * nor sent under a preface that does: it names the thread and ask (toMajordomo).
    * Not the one being sent (releasing): it's known by its options (released()),
    * and is saved in no thread anyway (addMessage), as recover() notes it.
    */
@@ -1330,11 +1349,11 @@ export class AgentManager {
       if (h.opts.from) continue;
       // A copy: the sender's own options aren't the queue's to change.
       if (h.opts.inThread && !this.threadNow(h.opts.inThread)) {
-        h.opts = { ...h.opts, inThread: undefined };
+        h.opts = { ...h.opts, inThread: undefined, preface: undefined };
         changed = true;
       }
       if (h.opts.answering && !asks.get(h.opts.answering)) {
-        h.opts = { ...h.opts, answering: undefined };
+        h.opts = { ...h.opts, answering: undefined, preface: undefined };
         changed = true;
       }
     }
@@ -1377,7 +1396,7 @@ export class AgentManager {
       ...(h.opts.answering ? { answering: h.opts.answering } : {}),
       ...(h.opts.inThread ? { inThread: h.opts.inThread } : {}),
     }));
-    this.saveQueued(kept);
+    this.saveQueued([...this.unnoted, ...kept]);
   }
 
   /** Written only when it changes: starting and stopping with nothing queued leaves settings as they were. */
@@ -1682,7 +1701,10 @@ export class AgentManager {
 
   /**
    * Stops every agent in a room, then deletes the room and its agents. Clean
-   * worktrees are removed; any with uncommitted changes stay on disk.
+   * worktrees are removed; any with uncommitted changes stay on disk. Stopping
+   * can be undone (a session resumes on the next message) and must come first, as
+   * a running session writes to what's deleted; removing a worktree can't, so it
+   * waits until the database has let the room go.
    */
   async removeRoom(roomId: string): Promise<void> {
     const room = this.deps.rooms.get(roomId);
@@ -1701,13 +1723,13 @@ export class AgentManager {
         ...(a.worktreePath && room ? [{ repo: room.path, path: a.worktreePath }] : []),
         ...a.repoWorktrees,
       ]);
+      this.deps.rooms.remove(roomId);
+      this.forgetGone();
+      this.threads?.roomRemoved();
       for (const w of worktrees) {
         const dirty = await uncommittedFiles(w.path).catch(() => ['?']);
         if (dirty.length === 0) await this.removeWorktree(w.repo, w.path).catch(() => undefined);
       }
-      this.deps.rooms.remove(roomId);
-      this.forgetGone();
-      this.threads?.roomRemoved();
     } finally {
       for (const a of agents) {
         this.archiving.delete(a.id);
@@ -2105,7 +2127,7 @@ export class AgentManager {
       if (!room) return Promise.reject(new Error('This agent’s room no longer exists.'));
       cwd = agent.worktreePath ?? room.path;
       const where = agent.branch ? ` on the git branch "${agent.branch}" (its own worktree)` : '';
-      prompt = `You are "${agent.name}", one of several agents working in Two Maggots Estate, in the room "${room.name}"${where}. Tasks may come from the person or from the majordomo, which coordinates the agents. Read your issue and its comments in Linear when you need them. ${NEEDS_ANSWER}`;
+      prompt = `You are "${agent.name}", one of several agents working in Two Maggots Estate, in the room "${room.name}"${where}. Tasks may come from the person or from the majordomo, which coordinates the agents. ${engine.capabilities.linear ? LINEAR_READS : LINEAR_CARRIED} ${NEEDS_ANSWER}`;
       if (READ_ONLY_ENGINES.has(agent.engine)) prompt += READ_ONLY_PROMPT;
       repoWorktrees = () => this.prepareRepoWorktrees(agent);
       // Engines without app tools have no dev_server to be sent to.

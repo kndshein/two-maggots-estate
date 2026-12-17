@@ -1231,6 +1231,13 @@ describe('database', () => {
       part: null,
     });
     const offer = repos.asks.add(lead.id, crew.id, { kind: 'crew', agentIds: [a.id] });
+    const task = repos.delegations.create({
+      leadAgentId: lead.id,
+      workerAgentId: a.id,
+      goalId: 'g',
+      task: 'Sweep the path',
+      threadId: crew.id,
+    });
     const note = repos.messages.add(lead.id, { type: 'assistant', text: 'Archive A?' });
     repos.threadLinks.add({
       messageId: note.id,
@@ -1251,6 +1258,10 @@ describe('database', () => {
     expect(repos.asks.get(offer.id)).toBeUndefined();
     expect(repos.threadLinks.of(note.id)).toEqual([]);
     expect(repos.threadLinks.of(spare.id)).toEqual([]);
+    // A task tied to it stays, in no thread: its foreign key held the room up.
+    expect(repos.db.prepare('SELECT thread_id FROM delegations WHERE id = ?').get(task.id)).toEqual({
+      thread_id: null,
+    });
     // The room's other thread stays, room and all; the removed agent's ask there is closed.
     expect(repos.threads.get(thread.id)?.roomId).toBe(room.id);
     expect(repos.asks.get(theirs.id)?.resolvedAt).not.toBeNull();

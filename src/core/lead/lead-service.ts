@@ -290,7 +290,10 @@ const ASK_NOTE = `Answer only: ${READ_ONLY} Keep the answer short and point to f
 const WORK_NOTE = `(From the majordomo. When you're done, end with a short summary of what you did and anything left open. ${NEEDS_ANSWER} Work you start in the background (a command, a subagent) keeps your task open until it ends, but nothing watches an outside check like CI: don't end a reply waiting on one; wait for it in your turn, or watch it in the background.)`;
 const NOTE: Record<Delegation['phase'], string> = { plan: PLAN_NOTE, ask: ASK_NOTE, work: WORK_NOTE };
 /** Heads the issue as Linear had it, in a task's message. */
-const ISSUE_NOW = 'The issue in Linear as it is now (read it there again for anything newer):';
+const ISSUE_NOW = 'The issue in Linear as it is now:';
+/** When Linear can't say (signed out, failing, slow, no such issue), so the task goes without the issue. */
+const ISSUE_UNREACHED = (id: string) =>
+  `Linear couldn't give ${id} just now (it couldn't be reached, or has no such issue), so the issue isn't here: if you need it and can't read Linear, say so in your reply.`;
 /** What a paused task's agent is told when it carries on (resumeDue). */
 const CARRY_ON =
   'Your task was paused (the usage limit, or the person paused it) and can carry on now: pick it up from where you stopped. Any work you ran in the background was stopped at the pause; start it again if you still need it.';
@@ -945,7 +948,7 @@ export class LeadService {
       {
         name: 'answer_permission',
         description:
-          "Answers a tool permission prompt for the person, on work you handed out to an agent in auto mode (list_agents and check show open prompts, with the auto-mode classifier's reason; onlyThePerson says why one isn't yours to answer). Allow only what is clearly part of the task the person gave; deny, or leave it to the person, when it's risky, irreversible or outside it. It refuses plans (an agent asking to go ahead with its plan, or a planner's tools), agents only answering a question (phase: 'ask'), agents' questions to the person (see answer_agent), the person's own ask rules, Linear and Harvest actions, and agents set to ask the person. The agent's chat notes that you answered.",
+          "Answers a tool permission prompt for the person, on work you handed out to an agent in auto mode (list_agents and check show open prompts, with the auto-mode classifier's reason; onlyThePerson says why one isn't yours to answer). Allow only what is clearly part of the task the person gave; when it's risky, irreversible or outside it, deny it, or put it to the person with tell_papa forAsk (its ask id is in list_threads): it waits on you, and they don't see it until you do. It refuses plans (an agent asking to go ahead with its plan, or a planner's tools), agents only answering a question (phase: 'ask'), agents' questions to the person (see answer_agent), the person's own ask rules, Linear and Harvest actions, and agents set to ask the person. The agent's chat notes that you answered.",
         input: {
           requestId: z.string().min(1).max(100).describe('From the prompt in list_agents or check.'),
           allow: z.boolean(),
@@ -3949,9 +3952,11 @@ export class LeadService {
   }
 
   /**
-   * Every agent's prompt is an ask in Needs-you and its thread (the task's,
-   * else one of its own). A worker on a task you handed out waits on a tool
-   * prompt the majordomo may answer: tell it. Others wait for the person (see notYours).
+   * Every agent's prompt is an ask in its thread (the task's, else one of its
+   * own), in Needs-you only once it waits on the person (Ask's waitsOn). A
+   * worker's tool prompt on a task the majordomo handed out waits on the
+   * majordomo, to answer or put to the person: tell it. Others wait for the
+   * person (see notYours).
    */
   private promptOpened(p: OpenPermission): void {
     const ask = this.promptRaised(p);
@@ -3965,7 +3970,7 @@ export class LeadService {
       `${p.agentName} is waiting on a tool permission prompt in delegation ${d.id}: ${p.title ?? p.tool}.`,
       p.reason ? `Why auto mode asks: ${p.reason}` : '',
       `Request id: ${p.requestId}. Input: ${clip(JSON.stringify(p.input) ?? '', 1500)}`,
-      'Answer it with answer_permission if it clearly belongs to the task the person gave; otherwise leave it to the person and say so.',
+      "Answer it with answer_permission if it clearly belongs to the task the person gave; otherwise put it to the person with tell_papa forAsk: it waits on you, and they don't see it until you do.",
     ]
       .filter(Boolean)
       .join('\n');
@@ -4279,11 +4284,15 @@ export class LeadService {
     return true;
   }
 
-  /** The issue as Linear has it now, to go with a task's message; '' when there's none or Linear can't say. */
+  /**
+   * The issue as Linear has it now, to go with a task's message ('' with no
+   * issue); when Linear can't say, that it couldn't, so an agent that can't
+   * read Linear itself knows to ask for it.
+   */
   private async issueNow(issue: { id: string } | null | undefined): Promise<string> {
     if (!issue || !this.deps.issueBrief) return '';
     const brief = await this.deps.issueBrief(issue.id).catch(() => null);
-    return brief ? `\n\n${ISSUE_NOW}\n\n${brief}` : '';
+    return brief ? `\n\n${ISSUE_NOW}\n\n${brief}` : `\n\n${ISSUE_UNREACHED(issue.id)}`;
   }
 
   /** One message for the tasks that carried on together; `why` starts it. */
@@ -4708,7 +4717,7 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
         : `${worker.name} said more in its chat with the person (it's on ${name}).`,
       ...(theirs ? [theirs] : []),
       replied,
-      `They have this in ${worker.name}'s chat and Needs-you, so don't tell them again. ${
+      `They have this in ${worker.name}'s chat, so don't tell them again. ${
         open.length
           ? `If their words to it settle ${open.join(' or ')}, close it with place_message (settles), quoting them; if this changes one of your questions, ask it again (tell_papa, its id as updates).`
           : 'Nothing it or you asked is open.'
@@ -4817,7 +4826,7 @@ ${reported(reply ?? '(No reply.)', PLAN_REPORT_MAX, '; collect has only what it 
       console.warn(`[lead] ${worker.name}'s question couldn't be raised:`, err);
       return undefined;
     }
-    return `It needs an answer from the person: "${question}". It's ask ${ask.id}, in Needs-you and its thread already. If they answered it already in what they told you, pass that on with answer_agent (ask ${ask.id}), quoting them; else put it to them with tell_papa in its thread (forAsk ${ask.id}).`;
+    return `It needs an answer from the person: "${question}". It's ask ${ask.id}, in its thread, waiting on you: the person doesn't see it until you put it to them. If they answered it already in what they told you, pass that on with answer_agent (ask ${ask.id}), quoting them; else put it to them with tell_papa in its thread (forAsk ${ask.id}).`;
   }
 
   /**

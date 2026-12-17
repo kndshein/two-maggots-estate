@@ -106,6 +106,29 @@ describe('LeadService (the majordomo’s tools)', () => {
   const transcript = (id: string): MessageBody[] => repos.messages.list(id).map((m) => m.body);
   const delegationId = (out: string) => /Delegation id: (\S+)/.exec(out)?.[1] as string;
 
+  it('tells the majordomo an agent’s question waits on it, not in Needs-you, until it puts it to the person', async () => {
+    const out = await lead.delegate({
+      direct: true,
+      room: 'Garden',
+      name: 'Pip',
+      task: 'Paint the gate.\n\nNeeds an answer: Blue or green?',
+      issue: { id: 'QQ-5', title: 'Gate', url: 'https://linear.app/x/issue/QQ-5' },
+    });
+    await until(() => lead.check(delegationId(out)).status === 'done');
+    const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
+    const [ask] = threads.openAsks({ agentId: pip.id });
+    expect(ask).toMatchObject({ question: 'Blue or green?', waitsOn: 'majordomo' });
+    const told = () =>
+      transcript(majordomo.id).flatMap((b) =>
+        b.type === 'user' && b.text.includes(`ask ${ask!.id}`) ? [b.text] : [],
+      );
+    await until(() => told().length > 0);
+    expect(told()[0]).toContain(
+      "in its thread, waiting on you: the person doesn't see it until you put it to them",
+    );
+    expect(told()[0]).not.toContain('Needs-you');
+  });
+
   it('gives only the majordomo its tools', async () => {
     const pip = await agents.create({ roomId: workshop.id, name: 'Pip' });
     await agents.send(pip.id, PROMPTS.hello);
@@ -208,6 +231,17 @@ describe('LeadService (the majordomo’s tools)', () => {
             m.body.text.includes(prompt!.requestId),
         ),
     );
+    // Its ask waits on the majordomo, so what it isn't to answer goes to the person through it, not left.
+    const toldOf = repos.messages
+      .list(majordomo.id)
+      .flatMap((m) =>
+        m.body.type === 'user' && m.body.text.includes(prompt!.requestId) ? [m.body.text] : [],
+      );
+    expect(toldOf[0]).toContain('otherwise put it to the person with tell_papa forAsk: it waits on you');
+    expect(toldOf[0]).not.toContain('leave it to the person');
+    expect(threads.openAsks({ agentId: lead.listAgents()[0]!.id })).toEqual([
+      expect.objectContaining({ kind: 'permission', waitsOn: 'majordomo' }),
+    ]);
     expect(lead.check(delegationId(out)).permissionPrompts).toEqual([prompt]);
     await expect(
       answer({ requestId: prompt!.requestId, allow: true, reason: 'Part of the task' }),
@@ -1655,7 +1689,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       const handOut = transcript(wrenId()).find((b) => b.type === 'user' && b.from === 'Majordomo');
       expect(handOut).toMatchObject({
         text: expect.stringContaining(
-          `${FAKE_PROMPTS.limited}\n\nThe issue in Linear as it is now (read it there again for anything newer):\n\nQQ-9: Limited\n\nPaint it green.\n\n`,
+          `${FAKE_PROMPTS.limited}\n\nThe issue in Linear as it is now:\n\nQQ-9: Limited\n\nPaint it green.\n\n`,
         ),
       });
       version = 'Paint it blue.';
@@ -1669,7 +1703,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(asked).toEqual(['QQ-9', 'QQ-9']);
     });
 
-    it("hands out and carries on a task as before when Linear can't say (signed out, the sign-in lapsed)", async () => {
+    it("hands out and carries on a task saying Linear couldn't be reached when it can't say (signed out, the sign-in lapsed)", async () => {
       const id = await limitedTask();
       due(id);
       lead.resumePaused();
@@ -1679,6 +1713,11 @@ describe('LeadService (the majordomo’s tools)', () => {
       for (const m of sent) expect(m).toMatchObject({ text: expect.stringContaining(FAKE_PROMPTS.limited) });
       for (const m of sent)
         expect(m).toMatchObject({ text: expect.not.stringContaining('The issue in Linear') });
+      // An agent that can't read Linear itself knows to ask for the issue.
+      for (const m of sent)
+        expect(m).toMatchObject({
+          text: expect.stringContaining("Linear couldn't give QQ-9 just now"),
+        });
     });
 
     it("doesn't carry a task on that was stopped while Linear was asked for its issue", async () => {

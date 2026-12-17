@@ -109,6 +109,18 @@ describe('issues in flight per room', () => {
       .list(app.agents.lead()!.id)
       .flatMap((m) => (m.body.type === 'user' || m.body.type === 'note' ? [m.body.text] : []));
 
+  it('hands a task out with its issue as Linear has it', async () => {
+    const brief = vi.spyOn(app.linear, 'issueBrief').mockResolvedValue('QQ-1: Issue 1\n\nPaint the gate.');
+    await finished(await work(pip, 1));
+    expect(brief).toHaveBeenCalledWith('QQ-1');
+    const handOut = app.repos.messages
+      .list(pip.id)
+      .flatMap((m) => (m.body.type === 'user' && m.body.from ? [m.body.text] : []));
+    expect(handOut).toEqual([
+      expect.stringContaining('The issue in Linear as it is now:\n\nQQ-1: Issue 1\n\nPaint the gate.'),
+    ]);
+  });
+
   it('counts an issue from its hand-out until it’s done, and again through rework', async () => {
     expect(inFlight()).toEqual([]);
     await finished(await work(pip, 1));

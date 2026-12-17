@@ -257,6 +257,12 @@ export const papaAsks = (s: ThreadSummary): Ask[] => s.asks.filter((a) => a.wait
 /** Whether a thread waits on the person. */
 export const waitsOnPapa = (s: ThreadSummary): boolean => papaAsks(s).length > 0;
 
+/** Since when a thread has waited on the person: its oldest ask that does (null: none does). */
+export const waitingSince = (s: ThreadSummary): number | null => {
+  const asks = papaAsks(s);
+  return asks.length ? Math.min(...asks.map((a) => a.createdAt)) : null;
+};
+
 /**
  * What an agent waits on, for its pill: the person if any of its asks does,
  * else the majordomo if any waits on it; null: nothing.

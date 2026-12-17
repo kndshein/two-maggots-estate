@@ -26,9 +26,7 @@ import { useView } from '../store/view';
 import { askAnswer, askLine, historyRows, splitPart } from './threading';
 import { Details } from './ThreadParts';
 import { AskAnswer } from '../needs-you/NeedsYouView';
-
-/** Within this many pixels of the end, the history follows what's added. */
-const NEAR_BOTTOM = 40;
+import { useFollowBottom } from '../follow-bottom';
 
 /** How long a message shown from elsewhere stays highlighted. */
 const FOCUS_MS = 2000;
@@ -81,26 +79,17 @@ export function ThreadHistoryView({ history, fresh = true }: { history: ThreadHi
   );
   const open = summary?.asks.length ?? history.asks.filter((a) => a.resolvedAt === null).length;
 
-  const scroller = useRef<HTMLDivElement>(null);
-  const following = useRef(true);
-  const onScroll = () => {
-    const el = scroller.current;
-    if (el) following.current = el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM;
-  };
-  // Opening a thread starts at the newest; what's added after shows while they're at the bottom.
-  useLayoutEffect(() => {
-    following.current = true;
-  }, [thread.id]);
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    if (el && following.current) el.scrollTop = el.scrollHeight;
-  }, [thread.id, rows.length]);
+  const {
+    ref: scrollerRef,
+    following: followingRef,
+    onScroll,
+  } = useFollowBottom<HTMLDivElement>(thread.id, rows.length);
 
   // A message picked elsewhere (a room's page, a notification): after the jump to the newest above.
   const focus = useView((s) => s.focusMessage);
   const unfocus = useRef<ReturnType<typeof setTimeout>>(undefined);
   useLayoutEffect(() => {
-    const el = scroller.current;
+    const el = scrollerRef.current;
     if (!focus || !el) return;
     // A report folded as details is found by the message it's under.
     const shown = history.entries.find((e) => e.details.some((d) => d.id === focus))?.message.id ?? focus;
@@ -111,11 +100,11 @@ export function ThreadHistoryView({ history, fresh = true }: { history: ThreadHi
     useView.getState().setFocusMessage(null);
     if (!target) return;
     target.scrollIntoView({ block: 'center' });
-    following.current = false;
+    followingRef.current = false;
     target.classList.add('focused');
     clearTimeout(unfocus.current);
     unfocus.current = setTimeout(() => target.classList.remove('focused'), FOCUS_MS);
-  }, [focus, fresh, history, rows]);
+  }, [focus, fresh, history, rows, scrollerRef, followingRef]);
   useEffect(() => () => clearTimeout(unfocus.current), []);
 
   return (
@@ -130,12 +119,12 @@ export function ThreadHistoryView({ history, fresh = true }: { history: ThreadHi
           {thread.title}
         </h2>
         <div className="header-details">
-          {room && <span>{room.name}</span>}
+          {room && <span className="thread-room">{room.name}</span>}
           {open > 0 && <span className="thread-open">{open} open</span>}
         </div>
       </header>
       <div className="transcript-wrap">
-        <div className="transcript" ref={scroller} onScroll={onScroll}>
+        <div className="transcript" ref={scrollerRef} onScroll={onScroll}>
           {rows.length === 0 && (
             <div className="empty">
               <p>Nothing in this thread yet.</p>
@@ -168,7 +157,7 @@ export function ThreadHistoryView({ history, fresh = true }: { history: ThreadHi
         </div>
       </div>
       <ThreadQueue threadId={thread.id} />
-      <ThreadComposer threadId={thread.id} onSent={() => (following.current = true)} />
+      <ThreadComposer threadId={thread.id} onSent={() => (followingRef.current = true)} />
     </section>
   );
 }

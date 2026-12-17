@@ -21,6 +21,7 @@ import {
   type ThreadSummary,
   type ThreadTarget,
   waitsOnPapa,
+  waitingSince,
 } from '../../shared/threads';
 import type { AskFilter, IAskRepo, IThreadLinkRepo, IThreadRepo, IThreadService, ThreadPeers } from './types';
 
@@ -198,14 +199,20 @@ export class ThreadService implements IThreadService {
     return { messageId: m.id, text: m.body.text, at: m.createdAt, from: mine ? 'majordomo' : 'person' };
   }
 
+  /**
+   * Oldest first, as a thread's history is, so what's new comes in at the bottom
+   * (ME-204): each thread by since when it's waited on the person, the time its
+   * row shows, so a newer message in it doesn't move it out of that order.
+   */
   waiting(summaries = this.summaries()): NeedsYouRow[] {
     const rows: NeedsYouRow[] = summaries.filter(waitsOnPapa).map((summary) => ({ kind: 'thread', summary }));
     const { peers } = this.deps;
     const error = peers.lastError();
     const lead = peers.leadId();
     this.errorShown = (lead && error?.messageId) || null;
-    if (error && lead) rows.unshift({ kind: 'error', error: { agentId: lead, ...error } });
-    return rows;
+    if (error && lead) rows.push({ kind: 'error', error: { agentId: lead, ...error } });
+    const at = (r: NeedsYouRow) => (r.kind === 'thread' ? (waitingSince(r.summary) ?? 0) : r.error.at);
+    return rows.sort((a, b) => at(a) - at(b));
   }
 
   majordomoWrote() {

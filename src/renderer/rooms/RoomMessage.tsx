@@ -5,6 +5,7 @@
 // mark when it asks the person.
 
 import { Markdown } from '../chat/Markdown';
+import { whenShort } from '../chat/transcript';
 import { useAgents } from '../store/agents';
 import type { ReactNode } from 'react';
 import { useMemo } from 'react';
@@ -44,7 +45,7 @@ export function LatestFromMajordomo({ roomId }: { roomId: string }) {
         </div>
         <div className="rp-latest-meta">
           <span>{latest.from === 'person' ? 'You' : 'The majordomo'}</span>
-          <span>{new Date(latest.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</span>
+          <span>{whenShort(latest.at)}</span>
           <button className="link" onClick={() => showThread(thread.id, latest.messageId)}>
             Open the thread: {thread.title}
           </button>

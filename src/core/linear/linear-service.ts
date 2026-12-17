@@ -303,7 +303,7 @@ export class LinearService {
    * The issue as an agent's task carries it (issueBrief): its description
    * (with its Agent notes), related issues and comments, as Linear has them
    * now. Null when Linear can't say (signed out or the sign-in lapsed, failing,
-   * slow, no such issue): the task goes with its brief only, as before.
+   * slow, no such issue): the task goes without it, saying so (ISSUE_UNREACHED).
    */
   async issueBrief(issueId: string): Promise<string | null> {
     if (this.state.state !== 'signed-in') return null;

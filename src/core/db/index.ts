@@ -372,8 +372,9 @@ export class RoomRepo {
    * Deletes the room with its agents, their transcripts and the work waiting
    * for it. Its threads stay, room id and all (threads.room_id has no foreign key):
    * what they were about still holds. Its crew thread goes: it offers only the
-   * room's agents, who go with it. Their asks elsewhere stay, closed, as what
-   * was asked: nobody is left to answer them.
+   * room's agents, who go with it; a task tied to it stays, in no thread (no time is
+   * put on a crew thread, person-time.ts, and none is merged, so nothing else points at
+   * it). Their asks elsewhere stay, closed, as what was asked: nobody is left to answer them.
    */
   remove(id: string): void {
     this.db.transaction(() => {
@@ -394,6 +395,7 @@ export class RoomRepo {
         )
         .run({ id });
       this.db.prepare(`DELETE FROM needs_you WHERE thread_id IN (${crew})`).run({ id });
+      this.db.prepare(`UPDATE delegations SET thread_id = NULL WHERE thread_id IN (${crew})`).run({ id });
       this.db.prepare(`DELETE FROM threads WHERE id IN (${crew})`).run({ id });
       this.db
         .prepare(

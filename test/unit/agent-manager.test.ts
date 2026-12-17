@@ -191,7 +191,7 @@ describe('AgentManager', () => {
     expect(engine.started[0]).toMatchObject({ cwd: join(dir, 'repo') });
     expect(engine.started[0]?.systemPromptAppend).toContain('Pip');
     expect(engine.started[0]?.systemPromptAppend).toContain(
-      'Read your issue and its comments in Linear when you need them.',
+      'read the issue and its comments in Linear for anything newer',
     );
     expect(transcript(agent.id)).toEqual([
       { type: 'user', text: PROMPTS.hello },
@@ -204,6 +204,25 @@ describe('AgentManager', () => {
     expect(
       events.some((e) => e.type === 'agent-event' && e.event.kind === 'assistant_text' && e.event.partial),
     ).toBe(false);
+  });
+
+  it('tells an agent whose engine can’t read Linear that its issue comes with its task', async () => {
+    const blind = new FakeEngine({ noLinear: true });
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: blind },
+      loginStatus: () => login,
+    });
+    const agent = await m.create({ roomId, name: 'Pip' });
+    await m.send(agent.id, PROMPTS.hello);
+    await until(() => blind.started.length > 0);
+    expect(blind.started[0]?.systemPromptAppend).toContain(
+      "You can't open Linear: a task on an issue comes with the issue",
+    );
+    expect(blind.started[0]?.systemPromptAppend).not.toContain('in Linear for anything newer');
+    await m.shutdown();
   });
 
   it('routes permission prompts to the UI and only a response approves', async () => {
@@ -1155,14 +1174,13 @@ describe('AgentManager', () => {
     await until(() => repos.agents.get(lead.id)?.status === 'thinking');
     const crew = repos.threads.forCrew(roomId);
     const d = repos.asks.add(lead.id, crew.id, { kind: 'question', question: 'Merge?' });
-    await m.send(lead.id, 'Merge it.', { answering: d.id });
-    await m.send(lead.id, 'And tell the crew.', { inThread: crew.id });
+    await m.send(lead.id, 'Merge it.', { answering: d.id, preface: `The person's answer to ${d.id}:` });
+    await m.send(lead.id, 'And tell the crew.', { inThread: crew.id, preface: `The person, in ${crew.id}:` });
     await m.removeRoom(roomId);
     expect(m.queued(lead.id)).toEqual([
       expect.not.objectContaining({ answering: expect.anything() }),
       expect.not.objectContaining({ inThread: expect.anything() }),
     ]);
-
     // The app crashed: no shutdown.
     const notes = () =>
       repos.messages.list(lead.id).flatMap((x) => (x.body.type === 'note' && x.body.unsent ? [x] : []));
@@ -1176,6 +1194,16 @@ describe('AgentManager', () => {
     expect(repos.settings.get('majordomo.queuedUnsaved')).toEqual([]);
     after.recover();
     expect(notes()).toHaveLength(2);
+
+    // Had it not crashed, they'd go as words written in its chat do: under no preface naming what's gone.
+    const session = engine.sessions.at(-1)!;
+    const sent = vi.spyOn(session, 'send');
+    session.finishLong();
+    const out = () => sent.mock.calls.map(([text]) => text).join('\n');
+    await until(() => out().includes('Merge it.') && out().includes('And tell the crew.'));
+    expect(out()).not.toContain(d.id);
+    expect(out()).not.toContain(crew.id);
+    sent.mockRestore();
     await m.shutdown();
     await after.shutdown();
   });
@@ -1211,40 +1239,72 @@ describe('AgentManager', () => {
     expect(repos.settings.get('majordomo.queuedUnsaved')).toEqual([]);
   });
 
-  it('starts even when a saved queued message can’t be noted, and doesn’t try it again', () => {
+  it('starts even when a saved queued message can’t be noted, and keeps it to note, once, on the next start', async () => {
+    const crew = repos.threads.forCrew(roomId);
     repos.settings.set('majordomo.queuedUnsaved', [
       { text: 'This one fails.', queuedAt: 1 },
-      { text: 'This one goes.', queuedAt: 2 },
+      { text: 'This one fails half way.', queuedAt: 2, inThread: crew.id },
+      { text: 'This one goes.', queuedAt: 3 },
     ]);
-    const m = new AgentManager({
-      repos,
-      rooms: new RoomRegistry(repos.rooms),
-      hub,
-      engines: { claude: engine },
-      loginStatus: () => login,
-      leadDir: join(dir, 'majordomo'),
-    });
+    const make = () =>
+      new AgentManager({
+        repos,
+        rooms: new RoomRegistry(repos.rooms),
+        hub,
+        engines: { claude: engine },
+        loginStatus: () => login,
+        leadDir: join(dir, 'majordomo'),
+      });
+    const m = make();
     const lead = m.ensureLead();
-    const add = repos.messages.add.bind(repos.messages);
-    const spy = vi.spyOn(repos.messages, 'add').mockImplementationOnce(() => {
-      throw new Error('disk full');
+    // A transient failure each: the first before it's saved, the second after (its link).
+    const adds = vi.spyOn(repos.messages, 'add').mockImplementationOnce(() => {
+      throw new Error('database is locked');
     });
-    spy.mockImplementation(add);
+    const links = vi.spyOn(repos.threadLinks, 'add').mockImplementationOnce(() => {
+      throw new Error('database is locked');
+    });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       expect(() => m.recover()).not.toThrow();
     } finally {
       warn.mockRestore();
-      spy.mockRestore();
+      adds.mockRestore();
+      links.mockRestore();
     }
     const texts = () =>
       repos.messages
         .list(lead.id)
         .flatMap((x) => (x.body.type === 'note' && x.body.unsent ? [x.body.text] : []));
+    // The half-way one isn't left saved without its link.
     expect(texts()).toEqual(['This one goes.']);
+    const failed = [
+      { text: 'This one fails.', queuedAt: 1 },
+      { text: 'This one fails half way.', queuedAt: 2, inThread: crew.id },
+    ];
+    expect(repos.settings.get('majordomo.queuedUnsaved')).toEqual(failed);
+    // The person's words queued meanwhile don't push them out.
+    await m.send(lead.id, PROMPTS.long);
+    await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+    await m.send(lead.id, 'Meanwhile.');
+    expect(repos.settings.get('majordomo.queuedUnsaved')).toEqual([
+      ...failed,
+      expect.objectContaining({ text: 'Meanwhile.' }),
+    ]);
+    await m.shutdown();
+
+    // The next start notes each once, in its thread.
+    const after = make();
+    after.recover();
+    expect(texts()).toEqual(['This one goes.', 'Meanwhile.', 'This one fails.', 'This one fails half way.']);
+    const half = repos.messages
+      .list(lead.id)
+      .find((x) => x.body.type === 'note' && x.body.text === 'This one fails half way.');
+    expect(repos.threadLinks.of(half!.id)).toEqual([expect.objectContaining({ threadId: crew.id })]);
     expect(repos.settings.get('majordomo.queuedUnsaved')).toEqual([]);
-    m.recover();
-    expect(texts()).toEqual(['This one goes.']);
+    after.recover();
+    expect(texts()).toHaveLength(4);
+    await after.shutdown();
   });
 
   it('turns the person’s saved words into one note that they never went, when sending them fails', async () => {

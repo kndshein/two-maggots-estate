@@ -64,6 +64,8 @@ export interface EngineInfo {
     interrupt: boolean;
     resume: boolean;
     mcpTools: boolean; // can be the lead / receive app MCP tools
+    /** Reads Linear itself (the person's connector); without it, an agent has only the issue its task carries. */
+    linear: boolean;
   };
   /**
    * Command + args to open the real TUI in a PTY, resuming a session if given,

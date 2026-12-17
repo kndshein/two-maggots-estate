@@ -8,6 +8,7 @@ import { agentWorktrees, APP_SENDER } from '../../shared/models';
 import {
   askQuestions,
   papaAsks,
+  waitingSince,
   type Ask,
   type MajordomoError,
   type NeedsYouRow,
@@ -29,6 +30,8 @@ import { showInChat } from '../rooms/RoomMessage';
 import { NamePill } from '../rooms/AgentPill';
 import { ReplyBox, useUnsentLine } from './ReplyBox';
 import { crewAgents } from './crew';
+import { useFollowBottom } from '../follow-bottom';
+import { whenShort } from '../chat/transcript';
 import '../styles-needsyou.css';
 
 /** Do-not-disturb as a switch, as every on/off in the app is; its hours are set in Settings. */
@@ -222,13 +225,6 @@ export function AskAnswer({ ask, roomName }: { ask: Ask; roomName: string | null
   );
 }
 
-const when = (at: number) => {
-  const d = new Date(at);
-  return d.toDateString() === new Date().toDateString()
-    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    : d.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
-};
-
 /** The thread's title: its issue's (linked), or its own (a plan with no issue's short one, ME-201). */
 export function ThreadTitle({ summary: { thread } }: { summary: ThreadSummary }) {
   return (
@@ -259,12 +255,13 @@ export function ThreadRow({ summary, hideRoom }: { summary: ThreadSummary; hideR
   const roomName = useRooms((s) => s.rooms.find((r) => r.id === roomId)?.name ?? null);
   const showThread = useView((s) => s.showThread);
   const first = asks[0];
+  const since = waitingSince(summary);
   return (
     <li className="ny-item nyt-row">
       <div className="ny-head">
         <ThreadTitle summary={summary} />
         {roomName && !hideRoom && <span className="ny-room">{roomName}</span>}
-        {first && <span className="ny-time">{when(first.createdAt)}</span>}
+        {since !== null && <span className="ny-time">{whenShort(since)}</span>}
       </div>
       <ul className="nyt-asks">
         {asks.map((a) => (
@@ -295,7 +292,7 @@ export function ErrorRow({ error }: { error: MajordomoError }) {
       <div className="ny-head">
         {lead ? <NamePill agent={lead} /> : <strong>The majordomo</strong>}
         <span className="ny-kind">Hit an error</span>
-        <span className="ny-time">{when(error.at)}</span>
+        <span className="ny-time">{whenShort(error.at)}</span>
       </div>
       {/* Error messages come from the app and engines, not Markdown: shown as written. */}
       <p className="ny-error-text msg-error">{error.message}</p>
@@ -334,6 +331,7 @@ export function NeedsYouRows({ rows, hideRoom }: { rows: NeedsYouRow[]; hideRoom
 
 export function NeedsYouView() {
   const rows = useThreads((s) => s.waiting);
+  const { ref, onScroll } = useFollowBottom<HTMLUListElement>(null, rows);
   return (
     <section className="needs-you">
       <header className="chat-header">
@@ -349,7 +347,7 @@ export function NeedsYouView() {
           <p className="hint">You&apos;ll get a notification when something does.</p>
         </div>
       ) : (
-        <ul className="ny-list nyt-list">
+        <ul className="ny-list nyt-list" ref={ref} onScroll={onScroll}>
           <NeedsYouRows rows={rows} />
         </ul>
       )}

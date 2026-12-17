@@ -361,6 +361,7 @@ export class ClaudeEngine implements EngineInfo {
     interrupt: true,
     resume: true,
     mcpTools: true,
+    linear: true,
   };
 
   private executable: Promise<string | null> | undefined;
