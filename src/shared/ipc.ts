@@ -37,6 +37,7 @@ import {
   type RoomLoad,
   type RoomMessage,
 } from './models';
+import type { NeedsYouRow, ThreadHistory, ThreadSummary } from './threads';
 import { SETTING_KEYS, roomLimitOverride, type SettingKey, type Settings } from './settings';
 import type { IssueSearch, LinearSignIn, LinearSourceOption, PrLink, RoomIssues } from './linear';
 import { roomDevPatch, type DevServerInfo, type DevSetupInfo } from './dev-servers';
@@ -151,11 +152,38 @@ export const schemas = {
   'needsYou.dismiss': z.object({ id }),
   'needsYou.answer': z.object({ id, answer: z.string().trim().min(1).max(20_000) }),
   'needsYou.reply': z.object({ id, text: z.string().trim().min(1).max(20_000) }),
+  /** Threads (ME-224): every thread with anything in it, newest first. */
+  'threads.list': z.object({}),
+  /** A thread's whole history, from every chat. */
+  'threads.history': z.object({ id }),
+  /** The person writes in a thread (its reply box): to the majordomo, already placed in it. */
+  'threads.reply': z.object({ id, text: z.string().trim().min(1).max(20_000) }),
+  /** The person moves a message the majordomo placed in the wrong thread. */
+  'threads.move': z.object({ messageId: id, from: id, to: id }),
+  /** What Needs-you shows: a row per thread waiting on the person, and the majordomo's error. */
+  'threads.waiting': z.object({}),
+  /**
+   * The person answers one ask (a question's text, or one answer per question
+   * of an AskUserQuestion): it closes, and goes to whoever asked.
+   */
+  'asks.answer': z.object({
+    id,
+    answer: z.union([
+      z.string().trim().min(1).max(20_000),
+      z.array(z.string().trim().min(1).max(20_000)).min(1).max(10),
+    ]),
+  }),
+  /** Closes an ask unanswered (a crew offer: keeps the agents). Not a live prompt. */
+  'asks.dismiss': z.object({ id }),
+  /** Clears the majordomo's error row from Needs-you (`messageId`: the error's message). */
+  'majordomo.dismissError': z.object({ messageId: id }),
   /** Which agent's chat the person has open, or the panel showing in its place (and whose, if a room's), and whether the window has focus. */
   'ui.viewing': z.object({
     agentId: id.nullable(),
     panel: z.enum(PANELS).nullable(),
     roomId: id.nullable(),
+    /** The thread showing, with the 'thread' panel. */
+    threadId: id.nullable().optional(),
     focused: z.boolean(),
   }),
   /** The person used the window (sent at most every so often while they do). */
@@ -320,6 +348,14 @@ export interface Outputs {
   'needsYou.dismiss': void;
   'needsYou.answer': void;
   'needsYou.reply': void;
+  'threads.list': ThreadSummary[];
+  'threads.history': ThreadHistory;
+  'threads.reply': void;
+  'threads.move': void;
+  'threads.waiting': NeedsYouRow[];
+  'asks.answer': void;
+  'asks.dismiss': void;
+  'majordomo.dismissError': void;
   'ui.viewing': void;
   'ui.activity': void;
   'ui.setBadge': void;
@@ -397,6 +433,10 @@ export type AppEvent =
   | { type: 'long-running-changed'; work: LongRunningWork[] }
   /** The open Needs-you items changed. */
   | { type: 'needs-you-changed'; items: NeedsYouItem[] }
+  /** The threads, or what waits on the person in them, changed: all of each, as listed now. */
+  | { type: 'threads-changed'; threads: ThreadSummary[]; waiting: NeedsYouRow[] }
+  /** Show this thread (a notification about it was clicked). */
+  | { type: 'show-thread'; threadId: string }
   /** Show this agent (a notification was clicked). */
   | { type: 'open-agent'; agentId: string }
   /** Show the Needs-you panel (the app was launched again, e.g. from a notification). */

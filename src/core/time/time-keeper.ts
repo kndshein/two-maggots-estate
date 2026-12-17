@@ -390,6 +390,9 @@ export class TimeKeeper {
         return 'estate';
       case 'needs-you':
         return 'needs-you';
+      // Until the threads are wired in, reading one counts as the majordomo's chat.
+      case 'thread':
+        return 'majordomo';
       case 'room':
         return roomId ? `room:${roomId}` : null;
       case null:

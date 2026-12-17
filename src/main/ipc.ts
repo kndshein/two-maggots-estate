@@ -18,6 +18,10 @@ import { throughHold } from './hold';
 // The app has one window.
 const appWindow = () => BrowserWindow.getAllWindows()[0];
 
+function notWired(channel: Channel): never {
+  throw new Error(`${channel} isn't wired in yet.`);
+}
+
 type Handlers = { [C in Channel]: (input: never) => Outputs[C] | Promise<Outputs[C]> };
 
 function handlers(app: App): Handlers {
@@ -172,6 +176,15 @@ function handlers(app: App): Handlers {
       app.time.respondToQuestion(input.id);
     },
     'needsYou.reply': (input: { id: string; text: string }) => app.needsYou.reply(input.id, input.text),
+    // Threads (ME-224): wired in once the threads service lands.
+    'threads.list': () => notWired('threads.list'),
+    'threads.history': () => notWired('threads.history'),
+    'threads.reply': () => notWired('threads.reply'),
+    'threads.move': () => notWired('threads.move'),
+    'threads.waiting': () => notWired('threads.waiting'),
+    'asks.answer': () => notWired('asks.answer'),
+    'asks.dismiss': () => notWired('asks.dismiss'),
+    'majordomo.dismissError': () => notWired('majordomo.dismissError'),
     'ui.viewing': (input: {
       agentId: string | null;
       panel: Panel | null;

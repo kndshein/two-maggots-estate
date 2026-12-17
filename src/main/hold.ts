@@ -68,6 +68,16 @@ const RULES: { [C in Channel]: Rule<C> } = {
   'needsYou.dismiss': 'block',
   'needsYou.answer': 'block',
   'needsYou.reply': 'block',
+  // Blocked while they aren't wired in (ME-224): their stubs throw. Wiring them
+  // in makes threads.list, threads.history and threads.waiting 'look'.
+  'threads.list': 'block',
+  'threads.history': 'block',
+  'threads.reply': 'block',
+  'threads.move': 'block',
+  'threads.waiting': 'block',
+  'asks.answer': 'block',
+  'asks.dismiss': 'block',
+  'majordomo.dismissError': 'block',
   // The window sends these three by itself, and minds no error.
   'ui.viewing': 'block',
   'ui.activity': 'block',

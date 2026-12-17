@@ -1,0 +1,168 @@
+// The contracts between the parts that build threads (ME-224): the repos (in
+// src/core/db, over migration 031), the threads service (worked-out asks,
+// Needs-you rows, history), and what that service needs from the agents and
+// the majordomo. In-memory fakes of each are in test/fakes/fake-threads.ts.
+
+import type { ChatMessage, IssueRef } from '../../shared/models';
+import type {
+  Ask,
+  AskPayload,
+  AskRow,
+  AskWaitsOn,
+  NeedsYouRow,
+  NewThreadLink,
+  Thread,
+  ThreadHistory,
+  ThreadLink,
+  ThreadRow,
+  ThreadSummary,
+  ThreadTarget,
+} from '../../shared/threads';
+
+/** The `threads` table. */
+export interface IThreadRepo {
+  get(id: string): ThreadRow | undefined;
+  /** The issue's thread, made (with the issue's row in `issues`) if it has none yet. */
+  forIssue(issue: IssueRef): ThreadRow;
+  /** A thread about no issue. */
+  create(input: { title: string; roomId: string | null }): ThreadRow;
+  /**
+   * A thread about no issue gets one (a plan with no issue got its issue): its
+   * own title and room go. If the issue has a thread already, this one merges
+   * into it (its asks and links move there, and it's removed), so an issue
+   * never has two. The thread kept.
+   */
+  setIssue(threadId: string, issue: IssueRef): ThreadRow;
+  /** Every thread, oldest first. */
+  list(): ThreadRow[];
+}
+
+/** needs_you rows, as asks: every one has a thread. */
+export interface IAskRepo {
+  add(agentId: string, threadId: string, payload: AskPayload, id?: string): AskRow;
+  get(id: string): AskRow | undefined;
+  /** Open ones, oldest first. */
+  open(): AskRow[];
+  /** A thread's, open and closed, oldest first. */
+  inThread(threadId: string): AskRow[];
+  update(id: string, payload: AskPayload): void;
+  /** Keeps the answer with the ask (its payload's `answer`), whatever its kind but crew. */
+  setAnswer(id: string, answer: string): void;
+  /** Closes those still open; how many it closed. */
+  resolve(ids: readonly string[], at?: number): number;
+  reopen(ids: readonly string[]): void;
+}
+
+/** message_links, rebuilt with threads. */
+export interface IThreadLinkRepo {
+  /** Adds it unless the same link is there already; the link as kept. */
+  add(link: NewThreadLink): ThreadLink;
+  /** Takes a message out of a thread (`in` only), for moving it. */
+  removeIn(messageId: string, threadId: string): void;
+  /** A message's links, by seq. */
+  of(messageId: string): ThreadLink[];
+  /**
+   * Everything in a thread, by seq: its `in` links, the links to its asks, and
+   * the `details` under its messages.
+   */
+  inThread(threadId: string): ThreadLink[];
+  /** The links to an ask, by seq. */
+  forAsk(askId: string): ThreadLink[];
+  /** The highest seq ever given (removing a link doesn't lower it). */
+  lastSeq(): number;
+}
+
+/** What the threads service needs from the rest of the app (the agents, the majordomo's service). */
+export interface ThreadPeers {
+  /** The majordomo's agent id, if there is one. */
+  leadId(): string | null;
+  issue(issueId: string): IssueRef | undefined;
+  /** Where an issue is in flight or queued (null: neither). */
+  roomOfIssue(issueId: string): string | null;
+  /** An agent's prompt is still open (else its ask is late). */
+  isLive(ask: AskRow): boolean;
+  /** Only the person may answer it (a plan to approve, `personOnly`, or the app's own say). */
+  onlyThePerson(ask: AskRow): boolean;
+  /** It settled by itself (AskSettle's rules). */
+  settled(ask: AskRow): boolean;
+  /**
+   * An answer to an agent's ask: answers its live prompt, else goes to it as a
+   * message. Throws if it couldn't go (the ask then stays open).
+   */
+  toAgent(ask: AskRow, answer: string | string[]): Promise<void>;
+  /**
+   * The person's words to the majordomo, from a thread or an ask's form: the
+   * message as sent (or queued). The service links it (`in` the thread, or
+   * `answers` the ask), not this.
+   */
+  toMajordomo(text: string, to: { threadId: string; answering?: string }): Promise<ChatMessage>;
+  /** The person's latest answer to an ask that never went (the app closed while it was queued). */
+  unsent(ask: AskRow): Ask['unsent'];
+  /**
+   * The latest turn-ending error in the majordomo's chat since its last good
+   * reply, unless the person dismissed it.
+   */
+  lastError(): { messageId: string; message: string; at: number } | null;
+  /** Keeps (across restarts) that the person dismissed this error. */
+  dismissError(messageId: string): void;
+}
+
+/** What listing asks takes, for list_threads and list_agents. */
+export interface AskFilter {
+  agentId?: string;
+  threadId?: string;
+  waitsOn?: AskWaitsOn;
+}
+
+/** The threads service: what waits, in which thread, worked out each time it's asked. */
+export interface IThreadService {
+  /** Every thread with anything in it, newest first. */
+  summaries(): ThreadSummary[];
+  /** What Needs-you shows. */
+  waiting(): NeedsYouRow[];
+  history(threadId: string): ThreadHistory;
+  /** Open asks, worked out (waitsOn, messageId, late, unsent). */
+  openAsks(filter?: AskFilter): Ask[];
+  get(threadId: string): Thread | undefined;
+  /** The thread a target names, made if it's an issue's with none yet, or new. Throws for an unknown id. */
+  resolve(target: ThreadTarget): Thread;
+
+  /** Opens an ask in a thread: the majordomo's, the app's, an agent's. An equal open one there is kept, not doubled. */
+  raise(agentId: string, threadId: string, payload: AskPayload): Ask;
+  /** The majordomo's message asks these of the person (`asks`), or again (`updates`). */
+  asked(messageId: string, askIds: readonly string[], again?: boolean): void;
+  /** Places a message in threads (`in`), the person's words about each as `part`. */
+  place(messageId: string, placements: ReadonlyArray<{ threadId: string; part?: [number, number] }>): void;
+  /** The person's words (`messageId`) close these, as the majordomo said. */
+  settle(messageId: string, askIds: readonly string[]): void;
+  /** Agents' reports, folded under the majordomo's message about them. */
+  fold(reportIds: readonly string[], under: string): void;
+  /** Closes what settled by itself (ThreadPeers.settled). */
+  settleMoot(): void;
+
+  /**
+   * The person answers an ask: it goes to whoever asked it, then closes with
+   * the answer kept (an answer to the majordomo's is a message, linked
+   * `answers`). Throws for an unknown or closed ask, or if it couldn't go (then
+   * it stays open).
+   */
+  answer(askId: string, answer: string | string[]): Promise<void>;
+  /**
+   * The majordomo answers an agent's ask (answer_agent) with the person's
+   * words: `quoting` is their message it's from, anywhere in the thread (linked
+   * `settles`). Goes to the agent, then closes. Throws as `answer` does.
+   */
+  relay(askId: string, answer: string | string[], quoting: string): Promise<void>;
+  /** An agent's prompt was answered where it showed (its chat): its ask closes. */
+  closePrompt(requestId: string): void;
+  /** Closes one unanswered (a crew offer kept). Throws for a live prompt, or an unknown or closed ask. */
+  dismiss(askId: string): void;
+  /** The person writes in a thread. */
+  reply(threadId: string, text: string): Promise<void>;
+  /** Moves a message the majordomo placed in the wrong thread. */
+  move(messageId: string, from: string, to: string): void;
+  dismissError(messageId: string): void;
+
+  /** Called with each change, to publish threads-changed. */
+  onChange(listener: () => void): () => void;
+}

@@ -1,11 +1,15 @@
-// How an agent of any engine says its reply leaves a question to the person: a
+// How an agent of any engine says its reply leaves a question open: a
 // line of its own, read from the reply as it's shown. (Only Claude Code has a
 // tool that asks questions, and not every question is asked with it.)
 
 const LABEL = 'Needs an answer:';
 
-/** What every agent is told, so its questions reach the person. */
-export const NEEDS_ANSWER = `If you can't go on, or aren't done, without an answer to a question, end your reply with a line "${LABEL} <the question, complete on its own>", one line per question. Leave it out when nothing needs answering.`;
+/**
+ * What every agent but the majordomo is told. Its questions go to the
+ * majordomo, which answers from what the person has said or asks them in the
+ * question's thread (ME-224): agents never open a card of their own.
+ */
+export const NEEDS_ANSWER = `If you can't go on, or aren't done, without an answer to a question, end your reply with a line "${LABEL} <the question, complete on its own>", one line per question. Each goes to the majordomo, which answers it or asks the person. Leave it out when nothing needs answering.`;
 
 /** The label at the start of a line, maybe in a list or a quote, bold or a heading. */
 const LINE = /^[\s>]*(?:(?:[-*+]|\d+[.)]|#{1,6})\s+)?[*_]*needs an answer[*_]*\s*:[*_]*\s*(.*)$/i;

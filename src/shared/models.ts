@@ -168,6 +168,9 @@ export type MessageBody =
   | { type: 'note'; text: string; agentId?: string; unsent?: { reason: string } };
 
 /**
+ * Replaced by ThreadLink (src/shared/threads.ts, ME-224): removed once the
+ * threads are wired in, with NeedsYouPayload's 'error', 'done' and 'decision'.
+ *
  * How a message in the majordomo's chat is linked to what it's about: it asked
  * a decision, or asked it again; or it's the person's, and answers one from its
  * Needs-you card, is about one or a room (about_issue), or settled one (decided).
@@ -410,7 +413,8 @@ export interface TimeHistory {
 }
 
 /** What shows in place of an agent's chat. */
-export const PANELS = ['needs-you', 'time', 'settings', 'room'] as const;
+/** 'thread': a thread's whole history (src/shared/threads.ts), with the thread in the view's `threadId`. */
+export const PANELS = ['needs-you', 'time', 'settings', 'room', 'thread'] as const;
 export type Panel = (typeof PANELS)[number];
 
 /** How many days what agents used in tokens is kept. */
@@ -490,7 +494,10 @@ export interface Hold {
   from: string | null;
 }
 
-/** What a Needs-you item is about. */
+/**
+ * What a Needs-you item is about. Being replaced by AskPayload (src/shared/threads.ts,
+ * ME-224): needs_you rows narrow to 'question', 'permission' and 'crew', each in a thread.
+ */
 export type NeedsYouPayload =
   | ({ kind: 'permission' } & ShownPermission)
   /** `rooms`: the rooms the question is about, which show it waits on the person.
