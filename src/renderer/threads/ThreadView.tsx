@@ -4,7 +4,7 @@
 // with its answer; a box to write in the thread; and a way to move a message
 // the majordomo placed in the wrong one.
 
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ChatMessage } from '../../shared/models';
 import { repliedInThread } from '../../shared/replied';
 import type { Ask, ThreadEntry, ThreadHistory } from '../../shared/threads';
@@ -21,6 +21,7 @@ import { selectThread, useThreads } from '../store/threads';
 import { useView } from '../store/view';
 import { askAnswer, askLine, historyRows, splitPart } from './threading';
 import { Details } from './ThreadParts';
+import { AskAnswer } from '../needs-you/NeedsYouView';
 
 /** Within this many pixels of the end, the history follows what's added. */
 const NEAR_BOTTOM = 40;
@@ -31,8 +32,15 @@ const FOCUS_MS = 2000;
 export function ThreadView() {
   const threadId = useView((s) => s.threadId);
   const history = useThreads((s) => (threadId ? s.histories[threadId] : undefined));
+  // The thread this opening's load is done for: a copy kept from before may lack the message to show.
+  const [loadedFor, setLoadedFor] = useState<string | null>(null);
   useEffect(() => {
-    if (threadId) void attempt(() => useThreads.getState().load(threadId));
+    if (!threadId) return;
+    let current = true;
+    void attempt(() => useThreads.getState().load(threadId)).finally(() => current && setLoadedFor(threadId));
+    return () => {
+      current = false;
+    };
   }, [threadId]);
   if (!threadId) return null;
   if (!history)
@@ -45,11 +53,14 @@ export function ThreadView() {
         </div>
       </section>
     );
-  return <ThreadHistoryView history={history} />;
+  return <ThreadHistoryView history={history} fresh={loadedFor === threadId} />;
 }
 
-/** The history once loaded: what ThreadView shows, and what tests render. */
-export function ThreadHistoryView({ history }: { history: ThreadHistory }) {
+/**
+ * The history once loaded: what ThreadView shows, and what tests render.
+ * `fresh`: loaded since the thread opened, so a message to show that isn't in it isn't in the thread.
+ */
+export function ThreadHistoryView({ history, fresh = true }: { history: ThreadHistory; fresh?: boolean }) {
   const { thread } = history;
   const summary = useThreads(selectThread(thread.id));
   const room = useRooms((s) => s.rooms.find((r) => r.id === thread.roomId));
@@ -90,6 +101,8 @@ export function ThreadHistoryView({ history }: { history: ThreadHistory }) {
     // A report folded as details is found by the message it's under.
     const shown = history.entries.find((e) => e.details.some((d) => d.id === focus))?.message.id ?? focus;
     const target = el.querySelector<HTMLElement>(`[data-msg="${CSS.escape(shown)}"]`);
+    // Not in an older copy: kept until the fresh one is in.
+    if (!target && !fresh) return;
     // Not in this thread: dropped, not left for another view to jump to later.
     useView.getState().setFocusMessage(null);
     if (!target) return;
@@ -98,7 +111,7 @@ export function ThreadHistoryView({ history }: { history: ThreadHistory }) {
     target.classList.add('focused');
     clearTimeout(unfocus.current);
     unfocus.current = setTimeout(() => target.classList.remove('focused'), FOCUS_MS);
-  }, [focus, history, rows]);
+  }, [focus, fresh, history, rows]);
   useEffect(() => () => clearTimeout(unfocus.current), []);
 
   return (
@@ -126,14 +139,24 @@ export function ThreadHistoryView({ history }: { history: ThreadHistory }) {
           )}
           {rows.map((r) =>
             r.kind === 'ask' ? (
-              <AskInline key={`ask-${r.ask.id}`} ask={r.ask} answeredHere={answeredHere.has(r.ask.id)} />
+              <AskInline
+                key={`ask-${r.ask.id}`}
+                ask={r.ask}
+                answeredHere={answeredHere.has(r.ask.id)}
+                roomName={room?.name ?? null}
+              />
             ) : (
               <Fragment key={r.entry.message.id}>
                 <TranscriptRow meta={metaOf.get(r.entry.message.id)!}>
                   <Entry entry={r.entry} threadId={thread.id} asks={asks} />
                 </TranscriptRow>
                 {r.asks.map((a) => (
-                  <AskInline key={`ask-${a.id}`} ask={a} answeredHere={answeredHere.has(a.id)} />
+                  <AskInline
+                    key={`ask-${a.id}`}
+                    ask={a}
+                    answeredHere={answeredHere.has(a.id)}
+                    roomName={room?.name ?? null}
+                  />
                 ))}
               </Fragment>
             ),
@@ -214,9 +237,31 @@ function EntryBody({ m, part }: { m: ChatMessage; part: ThreadEntry['part'] }) {
 /**
  * An ask, inline: what it asks, who it waits on while open, and its answer once
  * given. `answeredHere`: a message of the person's in the thread answers it,
- * which shows the answer already.
+ * which shows the answer already. While it waits on the person it's answered
+ * here as in Needs-you, going by the threads' list (fresher than the history,
+ * which loads again after it).
  */
-export function AskInline({ ask, answeredHere }: { ask: Ask; answeredHere?: boolean }) {
+export function AskInline({
+  ask,
+  answeredHere,
+  roomName,
+}: {
+  ask: Ask;
+  answeredHere?: boolean;
+  roomName: string | null;
+}) {
+  const live = useThreads((s) =>
+    s.threads.find((t) => t.thread.id === ask.threadId)?.asks.find((a) => a.id === ask.id),
+  );
+  if (live?.waitsOn === 'papa')
+    return (
+      <div className="thread-ask waits">
+        <div className="thread-ask-q">
+          <span className="waiting-mark">Waits on you</span>
+        </div>
+        <AskAnswer ask={live} roomName={roomName} />
+      </div>
+    );
   const answer = answeredHere ? null : askAnswer(ask);
   const options = ask.kind === 'question' ? ask.options : undefined;
   const waits = ask.resolvedAt === null && ask.waitsOn === 'papa';

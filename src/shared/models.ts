@@ -623,12 +623,6 @@ export function isBlocking(item: NeedsYouItem): boolean {
   );
 }
 
-/** Whether one of the majordomo's items waits on the person as the majordomo's own: anything
-    blocking, or a decision not about a room (one about a room shows on that room instead). */
-export function waitsOnMajordomo(item: NeedsYouItem): boolean {
-  return isBlocking(item) || (item.kind === 'decision' && !item.room);
-}
-
 /** Whether an open item waits on the person now: an answered one being seen to doesn't. */
 export function waitsOnPerson(item: NeedsYouItem): boolean {
   return !item.inHand;

@@ -9,20 +9,8 @@ import { describePermission } from './permission-format';
 import { QuestionForm } from './QuestionForm';
 import { DiffView } from './ToolCard';
 
-/**
- * An agent's questions (AskUserQuestion): answered, or skipped (denied). With
- * `lateId`, their Needs-you item, the agent waits on them no more: the answer
- * goes to it as a message, and skipping only drops them.
- */
-function QuestionPrompt({
-  p,
-  questions,
-  lateId,
-}: {
-  p: PendingPermission;
-  questions: Question[];
-  lateId?: string;
-}) {
+/** An agent's questions (AskUserQuestion): answered, or skipped (denied). */
+function QuestionPrompt({ p, questions }: { p: PendingPermission; questions: Question[] }) {
   return (
     <QuestionForm
       questions={questions}
@@ -31,21 +19,18 @@ function QuestionPrompt({
       }
       onSkip={() =>
         attempt(() =>
-          lateId
-            ? estate.invoke('needsYou.dismiss', { id: lateId })
-            : estate.invoke('permissions.respond', {
-                requestId: p.requestId,
-                decision: { behavior: 'deny', message: 'The person skipped the question.' },
-              }),
+          estate.invoke('permissions.respond', {
+            requestId: p.requestId,
+            decision: { behavior: 'deny', message: 'The person skipped the question.' },
+          }),
         )
       }
-      note={lateId && 'Its turn has ended since, so your answer goes to it as a message.'}
     />
   );
 }
 
-export function PermissionPrompt({ p, lateId }: { p: PendingPermission; lateId?: string }) {
-  if (p.questions) return <QuestionPrompt p={p} questions={p.questions} lateId={lateId} />;
+export function PermissionPrompt({ p }: { p: PendingPermission }) {
+  if (p.questions) return <QuestionPrompt p={p} questions={p.questions} />;
   return <ToolPrompt p={p} />;
 }
 
