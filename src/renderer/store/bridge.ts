@@ -8,6 +8,7 @@ import { useChat } from './chat';
 import { useNeedsYou } from './needs-you';
 import { useRooms } from './rooms';
 import { useSettings } from './settings';
+import { useThreads } from './threads';
 import { useView } from './view';
 
 export function handleEvent(e: AppEvent): void {
@@ -52,6 +53,17 @@ export function handleEvent(e: AppEvent): void {
     case 'needs-you-changed':
       useNeedsYou.getState().setItems(e.items);
       break;
+    case 'threads-changed': {
+      threadsChanged = true;
+      useThreads.getState().set(e.threads, e.waiting);
+      // The history showing is kept fresh; the rest load again as they're opened.
+      const { panel, threadId } = useView.getState();
+      if (panel === 'thread' && threadId) void attempt(() => useThreads.getState().load(threadId));
+      break;
+    }
+    case 'show-thread':
+      useView.getState().showThread(e.threadId);
+      break;
     case 'update-status':
       useAppState.getState().setUpdate(e.status);
       break;
@@ -88,10 +100,13 @@ export function handleEvent(e: AppEvent): void {
 
 /** A time change came in while connecting: it's newer than the snapshot being loaded. */
 let timeChanged = false;
+/** The same for the threads. */
+let threadsChanged = false;
 
 /** Subscribes to main's events and loads the initial state. Returns the unsubscribe. */
 export function connect(): () => void {
   timeChanged = false;
+  threadsChanged = false;
   const off = estate.onEvent(handleEvent);
   // On its own, so the bar that says so shows whatever the rest does. It never changes while the app runs.
   void attempt(async () => useAppState.getState().setHold(await estate.invoke('hold.status', {})));
@@ -145,6 +160,14 @@ export function connect(): () => void {
   void attempt(async () => {
     const linear = await estate.invoke('linear.status', {});
     if (!useAppState.getState().linear) useAppState.getState().setLinear(linear);
+  });
+  // On its own, so the rest shows if the threads fail to load.
+  void attempt(async () => {
+    const [threads, waiting] = await Promise.all([
+      estate.invoke('threads.list', {}),
+      estate.invoke('threads.waiting', {}),
+    ]);
+    if (!threadsChanged) useThreads.getState().set(threads, waiting);
   });
   // On its own: it reads the majordomo's whole transcript, and the rest needn't wait on it.
   void attempt(async () => {

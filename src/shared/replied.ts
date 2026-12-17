@@ -1,6 +1,9 @@
 // Which of an agent's own words the person has replied to: its chat greys them.
+// repliedInMajordomosChat reads the old decision links, for core/notify until the
+// threads replace them (ME-224); the window reads threads (repliedByThreads).
 
 import type { ChatLinks, ChatMessage, MessageLink, NeedsYouItem } from './models';
+import type { ThreadHistory, ThreadLinkRole } from './threads';
 
 /** When the person wrote it: a queued message counts from when it was written. */
 export const writtenAt = (m: ChatMessage): number =>
@@ -62,5 +65,54 @@ export function repliedInMajordomosChat(
         ? [m.id]
         : [],
     ),
+  );
+}
+
+/** A message as threads place it: a ThreadEntry's, or the chat's worked out from its thread links. */
+export interface ThreadSaid {
+  message: ChatMessage;
+  role: ThreadLinkRole;
+  /** The asks it asked, answered or settled. */
+  askIds: readonly string[];
+  /** The threads it's in (through its asks for asks, updates, answers and settles). */
+  threadIds: readonly string[];
+}
+
+/**
+ * Which of the majordomo's messages the person has replied to, by threads
+ * (ME-224). One that asks something is replied to once each of its asks closed
+ * or was answered after it (an `answers` link; a later ask again keeps it
+ * open); any other once the person wrote in its thread after it. One in no
+ * thread is never counted: what it's about isn't known.
+ */
+export function repliedByThreads(said: readonly ThreadSaid[], isOpen: (askId: string) => boolean): Set<string> {
+  /** When the person last wrote in each thread, and last answered each ask. */
+  const wrote = new Map<string, number>();
+  const answered = new Map<string, number>();
+  for (const s of said) {
+    if (!isPersons(s.message)) continue;
+    const at = writtenAt(s.message);
+    for (const t of s.threadIds) wrote.set(t, Math.max(wrote.get(t) ?? 0, at));
+    if (s.role === 'answers')
+      for (const a of s.askIds) answered.set(a, Math.max(answered.get(a) ?? 0, at));
+  }
+  const replied = new Set<string>();
+  for (const { message: m, role, askIds, threadIds } of said) {
+    if (m.body.type !== 'assistant') continue;
+    const asks = role === 'asks' || role === 'updates';
+    const done = asks
+      ? askIds.every((a) => !isOpen(a) || (answered.get(a) ?? 0) > m.createdAt)
+      : threadIds.length > 0 && threadIds.every((t) => (wrote.get(t) ?? 0) > m.createdAt);
+    if (done) replied.add(m.id);
+  }
+  return replied;
+}
+
+/** What the person has replied to in one thread's history. */
+export function repliedInThread(history: ThreadHistory): Set<string> {
+  const open = new Set(history.asks.flatMap((a) => (a.resolvedAt === null ? [a.id] : [])));
+  return repliedByThreads(
+    history.entries.map((e) => ({ ...e, threadIds: [history.thread.id] })),
+    (id) => open.has(id),
   );
 }

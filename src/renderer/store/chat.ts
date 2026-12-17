@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { ShownPermission } from '../../shared/agent-events';
 import type { ChatLinks, ChatMessage, MessageLink, QueuedMessage } from '../../shared/models';
+import type { ChatThreading } from '../threads/threading';
 
 export type PendingPermission = ShownPermission;
 
@@ -9,6 +10,8 @@ interface ChatState {
   messages: Record<string, ChatMessage[]>;
   /** What each message is about, per agent: filled in with its transcript. */
   links: Record<string, ChatLinks>;
+  /** The majordomo's chat placed in threads (ME-224), by agent: its headers, folded details and what's replied to. */
+  threading: Record<string, ChatThreading>;
   /** Open permission prompts per agent. */
   permissions: Record<string, PendingPermission[]>;
   loaded: Record<string, boolean>;
@@ -18,6 +21,7 @@ interface ChatState {
   setTranscript(agentId: string, messages: ChatMessage[], links: ChatLinks): void;
   /** Replaces one message's links. */
   setLinks(agentId: string, messageId: string, links: MessageLink[]): void;
+  setThreading(agentId: string, threading: ChatThreading): void;
   upsertMessage(message: ChatMessage): void;
   addPermission(agentId: string, p: PendingPermission): void;
   removePermission(agentId: string, requestId: string): void;
@@ -27,6 +31,7 @@ interface ChatState {
 export const useChat = create<ChatState>((set) => ({
   messages: {},
   links: {},
+  threading: {},
   permissions: {},
   loaded: {},
   queued: {},
@@ -42,6 +47,8 @@ export const useChat = create<ChatState>((set) => ({
         loaded: { ...s.loaded, [agentId]: true },
       };
     }),
+
+  setThreading: (agentId, threading) => set((s) => ({ threading: { ...s.threading, [agentId]: threading } })),
 
   setLinks: (agentId, messageId, links) =>
     set((s) => {

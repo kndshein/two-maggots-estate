@@ -45,46 +45,28 @@ export function LatestFromMajordomo({ roomId }: { roomId: string }) {
 }
 
 /**
- * On a message in the majordomo's chat: the room it's about (`room`, tell_papa's),
- * the rooms it's the latest about, and those it asks an open decision for (`asks`,
- * null for one about no room), highlighted. Each room's opens its page.
+ * On a message in the majordomo's chat about no thread: the room it's about
+ * (tell_papa's, or the one a report is from), which opens its page; who sent
+ * it, after the tab; and a mark when it asks something waiting on the person.
  */
-export function RoomChips({
-  room: about,
-  latest = [],
-  asks = [],
-  sender,
-}: {
-  room?: string;
-  latest?: string[];
-  asks?: Array<string | null>;
-  /** Who sent it, after the tabs. */
-  sender?: ReactNode;
-}) {
-  const rooms = useRooms((s) => s.rooms);
+export function RoomChips({ room: id, waits, sender }: { room?: string; waits?: boolean; sender?: ReactNode }) {
+  const room = useRooms((s) => s.rooms.find((r) => r.id === id));
   const showRoom = useView((s) => s.showRoom);
-  const ids = [
-    ...new Set([...(about ? [about] : []), ...latest, ...asks.filter((a): a is string => a !== null)]),
-  ];
-  // "Waiting on you" isn't a name, so it isn't a tab but a status mark after them.
   return (
     <div className="room-chips">
-      {ids.map((id) => {
-        const room = rooms.find((r) => r.id === id);
-        if (!room) return null;
-        const what = [
-          latest.includes(id) ? `The latest about ${room.name}` : `About ${room.name}`,
-          ...(asks.includes(id) ? ['waits on your decision here'] : []),
-        ].join(', ');
-        return <RoomTab key={id} room={room} title={`${what}. Open its page`} onClick={() => showRoom(id)} />;
-      })}
+      {room && <RoomTab room={room} title={`About ${room.name}. Open its page`} onClick={() => showRoom(room.id)} />}
       {sender}
-      {asks.length > 0 && (
-        <span className="waiting-mark tab-aside" title="This message waits on your decision">
-          Waiting on you
-        </span>
-      )}
+      {waits && <WaitingMark />}
     </div>
+  );
+}
+
+/** "Waiting on you" isn't a name, so it isn't a tab but a status mark after them. */
+export function WaitingMark() {
+  return (
+    <span className="waiting-mark tab-aside" title="This message asks something waiting on you">
+      Waiting on you
+    </span>
   );
 }
 
