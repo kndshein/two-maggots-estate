@@ -1,73 +1,76 @@
-import { create } from 'zustand';
-import { estate } from '../estate';
-import { useDrafts } from './drafts';
+// What waits on the person, for the window. Since ME-224 it's worked out from
+// the threads (useThreads): Needs-you's rows, the pills, the rooms' yellow
+// cards, the taskbar badge.
+
+import { useMemo } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { answerInForm, askBackKey, putAnswerBack, useDrafts } from './drafts';
+import { useThreads } from './threads';
 import {
-  isBlocking,
-  waitsIn,
-  waitsOnPerson,
-  type AskedDecision,
-  type NeedsYouItem,
-} from '../../shared/models';
+  agentWaitsOn,
+  roomsWaiting,
+  roomWaitingAsk,
+  type AskWaitsOn,
+  type ThreadSummary,
+} from '../../shared/threads';
 
-export { isBlocking };
-
-type Asked = AskedDecision;
-export type DecisionItem = NeedsYouItem & { kind: 'decision' };
-/** As many as needsYou.decisions takes at once. */
-const LOOKUP_BATCH = 500;
-
-interface NeedsYouState {
-  /** What waits on the person now, oldest first. */
-  items: NeedsYouItem[];
-  /** By id, every open decision: an answered one being seen to isn't in `items`. */
-  openDecisions: ReadonlyMap<string, DecisionItem>;
-  /** The ids of all that's open, in `items` or not (a reply to it is queued, say). */
-  openCards: ReadonlySet<string>;
-  /** Everything open: replies half-typed to cards not among them are dropped. */
-  setItems(items: NeedsYouItem[]): void;
-  /** Decisions looked up by id, open or closed (null: no such decision). */
-  asked: Record<string, Asked | null>;
-  /** Fetches the decisions not looked up yet. */
-  lookUp(ids: string[]): void;
+/**
+ * Drops half-typed answers to asks no longer open, and puts an answer that
+ * never went back in its ask's form, unless something's typed or picked
+ * there. Once only, across restarts too (askBackKey): one cleared stays clear
+ * until the ask closes or another answer to it is lost.
+ */
+function keepDrafts(): void {
+  const open = new Set<string>();
+  const { drafts, keepCards, setDraft } = useDrafts.getState();
+  for (const s of useThreads.getState().threads)
+    for (const a of s.asks) {
+      open.add(a.id);
+      if (!a.unsent) continue;
+      const mark = String(a.unsent.createdAt);
+      if (drafts[askBackKey(a.id)] === mark) continue;
+      setDraft(askBackKey(a.id), mark);
+      if (answerInForm(drafts, a, a.unsent.text).empty) putAnswerBack(a, a.unsent.text);
+    }
+  keepCards(open);
 }
 
-export const useNeedsYou = create<NeedsYouState>((set, get) => ({
-  items: [],
-  openDecisions: new Map(),
-  openCards: new Set(),
-  asked: {},
-  lookUp: (ids) => {
-    const missing = [...new Set(ids)].filter((id) => !(id in get().asked));
-    if (!missing.length) return;
-    // Marked first, so a re-render doesn't ask again while this one's out.
-    set((s) => ({ asked: { ...s.asked, ...Object.fromEntries(missing.map((id) => [id, null])) } }));
-    for (let i = 0; i < missing.length; i += LOOKUP_BATCH)
-      void estate.invoke('needsYou.decisions', { ids: missing.slice(i, i + LOOKUP_BATCH) }).then(
-        (found) => set((s) => ({ asked: { ...s.asked, ...found } })),
-        // Left as not found: asking again on every render would never stop if it keeps failing.
-        () => undefined,
-      );
-  },
-  setItems: (items) => {
-    const openDecisions = new Map(
-      items.flatMap((i) => (i.kind === 'decision' ? [[i.id, i as DecisionItem] as const] : [])),
-    );
-    const openCards = new Set(items.map((i) => i.id));
-    set({ items: items.filter(waitsOnPerson), openDecisions, openCards });
-    useDrafts.getState().keepCards(openCards);
-  },
-}));
+// Only once the threads come (never on a history fetched): an empty list before then isn't "nothing open".
+useThreads.subscribe((s, prev) => {
+  if (s.threads !== prev.threads) keepDrafts();
+});
 
-/** Whether a decision or question about the room waits on the person. */
-export function useWaitsIn(roomId: string): boolean {
-  return useNeedsYou((s) => s.items.some((i) => waitsIn(i).includes(roomId)));
+/** The rooms with a thread waiting on the person (their card turns yellow, their tile too). */
+export function useRoomsWaiting(): Set<string> {
+  const threads = useThreads((s) => s.threads);
+  return useMemo(() => roomsWaiting(threads), [threads]);
 }
 
-/** Whether the agent waits on the person: a permission prompt of theirs, or an item that blocks it. */
-export function agentNeedsYou(
-  agentId: string,
-  permissions: Record<string, unknown[]>,
-  items: NeedsYouItem[],
-): boolean {
-  return (permissions[agentId]?.length ?? 0) > 0 || items.some((i) => i.agentId === agentId && isBlocking(i));
+/**
+ * The ask a room's card takes the person to, while a thread about the room
+ * waits on them (the card is yellow then); null while nothing does.
+ */
+export function useRoomWaitingAsk(roomId: string): ReturnType<typeof roomWaitingAsk> {
+  // Shallow: a new object for the same ask isn't a change.
+  return useThreads(useShallow((s) => roomWaitingAsk(roomId, s.threads)));
+}
+
+/** How many rows Needs-you shows: the sidebar's count and the taskbar badge. */
+export const useNeedsYouCount = (): number => useThreads((s) => s.waiting.length);
+
+/**
+ * What the majordomo's pill says it waits on. Its asks in a room's thread are
+ * the room's (its card turns yellow), so only those about no room count, and
+ * its own live prompts wherever they are (nothing else answers those). One
+ * of its own that waits on the majordomo has the person's answer on its way
+ * to it: it waits on nobody, not on itself.
+ */
+export function majordomoWaitsOn(leadId: string, threads: readonly ThreadSummary[]): AskWaitsOn | null {
+  return agentWaitsOn(
+    leadId,
+    threads.map((s) => ({
+      ...s,
+      asks: s.asks.filter((a) => a.waitsOn === 'papa' && (!s.thread.roomId || a.kind === 'permission')),
+    })),
+  );
 }

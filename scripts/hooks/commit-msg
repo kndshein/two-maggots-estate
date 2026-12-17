@@ -1,0 +1,4 @@
+#!/bin/sh
+# Blocks a commit message that looks like real data, or holds an entry of the
+# deny-list kept outside the repo. See the top of scripts/real-data.mjs.
+exec node scripts/real-data.mjs --message "$1"

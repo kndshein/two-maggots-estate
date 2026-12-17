@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { byDay, firstOf, IDLE_MS, totalMs, type Span } from '../../src/core/time/spans';
+import { byDay, firstOf, LEGACY_JOIN_MS, totalMs, type Span } from '../../src/core/time/spans';
 
 const MIN = 60_000;
 const H = 60 * MIN;
@@ -7,7 +7,7 @@ const H = 60 * MIN;
 const NOON = new Date(2026, 11, 3, 12).getTime();
 
 describe('time from activity', () => {
-  it('counts a gap only when activity came back within ten minutes', () => {
+  it('(legacy, the server report) counts a gap only when activity came back within ten minutes', () => {
     // Active at 0, again at 8 min (counts 8), then nothing for 25 min (doesn't count), then 5 more.
     expect(
       totalMs([
@@ -19,13 +19,13 @@ describe('time from activity', () => {
     expect(
       totalMs([
         [0, 0],
-        [IDLE_MS, IDLE_MS],
+        [LEGACY_JOIN_MS, LEGACY_JOIN_MS],
       ]),
-    ).toBe(IDLE_MS);
+    ).toBe(LEGACY_JOIN_MS);
     expect(
       totalMs([
         [0, 0],
-        [IDLE_MS + 1, IDLE_MS + 1],
+        [LEGACY_JOIN_MS + 1, LEGACY_JOIN_MS + 1],
       ]),
     ).toBe(0);
   });

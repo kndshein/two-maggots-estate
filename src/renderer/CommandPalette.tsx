@@ -4,7 +4,7 @@ import { linearQuery, matches } from './palette-match';
 import { useAgents } from './store/agents';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
-import type { IssueRef, PickIssue } from '../shared/models';
+import { sameIssue, type IssueRef, type PickIssue } from '../shared/models';
 import { clientCode } from '../shared/linear';
 import { ClientCode } from './issue-time';
 import { useIssueSearch } from './IssuePicker';
@@ -98,7 +98,7 @@ function Palette({ onClose }: { onClose: () => void }) {
         : []),
       // Before Stop: a card that opens this on "Time UAT" means to time an issue, so Enter shouldn't stop the timer.
       ...(issues ?? [])
-        .filter((p) => p.issue.id !== uat?.issue.id)
+        .filter((p) => !sameIssue(p.issue.id, uat?.issue.id))
         .map((p) => uatCommand(p.issue, p.project, 'Action')),
       ...(uat
         ? [
@@ -129,7 +129,7 @@ function Palette({ onClose }: { onClose: () => void }) {
   const fromLinear =
     search !== null && search !== 'busy' && search.state === 'ok'
       ? search.issues
-          .filter((i) => i.id !== uat?.issue.id && !issues?.some((p) => p.issue.id === i.id))
+          .filter((i) => !sameIssue(i.id, uat?.issue.id) && !issues?.some((p) => sameIssue(p.issue.id, i.id)))
           .map((i) => uatCommand(i, i.project, 'From Linear'))
       : [];
   const shown = [...matched, ...fromLinear];

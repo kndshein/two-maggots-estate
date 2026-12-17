@@ -1,0 +1,46 @@
+/* Needs-you rows by thread, a room's threads, and the pill waiting on the majordomo (ME-224).
+   Imported by the components that use it, so it loads before styles.css: rules that
+   override one there are written a step more specific. */
+
+/* A thread row: its title takes the room left by the room's name and the time. */
+.nyt-row .ny-head {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.nyt-title {
+  min-width: 0;
+  font-weight: 600;
+}
+
+/* Its asks, one under another, split by the app's divider. */
+.nyt-asks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.nyt-ask + .nyt-ask {
+  border-top: 1px solid var(--paper-dim);
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+}
+.nyt-from {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+.nyt-ask .ny-question {
+  margin: 4px 0;
+}
+.nyt-ask .ny-question p {
+  margin: 0;
+}
+
+/* Waiting on the majordomo: the waiting pill's yellow as an outline, not a fill, so
+   only what the person must answer is solid yellow. */
+/* .selected included: its transparent border, loaded later, would hide the outline. */
+.pill.pill-asking,
+.pill.pill-asking:hover,
+.pill.pill-asking.selected {
+  border-color: var(--honey);
+}

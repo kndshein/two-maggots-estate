@@ -2,38 +2,51 @@
 // agent's AskUserQuestion prompt or the majordomo's ask_papa.
 
 import { useState } from 'react';
-import { joinChoices, type Question } from '../../shared/questions';
+import { useShallow } from 'zustand/react/shallow';
+import { formAnswer, pickedOf, type Question } from '../../shared/questions';
+import { askBoxKey as boxKey, askPicksKey as picksKey, picksIn, useDrafts } from '../store/drafts';
 import { Markdown } from './Markdown';
-
-interface Pick {
-  chosen: string[];
-  other: string;
-}
-
-/** The answer a pick gives: the options chosen, and the person's own words after them. */
-function answerOf(p: Pick): string {
-  return joinChoices([...p.chosen, ...(p.other.trim() ? [p.other.trim()] : [])]);
-}
 
 export function QuestionForm({
   questions,
   onAnswer,
   onSkip,
   note,
+  draftId,
 }: {
   questions: Question[];
-  /** One answer per question, in order. */
-  onAnswer: (answers: string[]) => Promise<void>;
+  /** One answer per question, in order. False if it didn't go. */
+  onAnswer: (answers: string[]) => Promise<boolean | void>;
   onSkip?: () => Promise<void>;
   /** Shown under the buttons. */
   note?: string;
+  /** The Needs-you ask it answers: what's typed in each question's box is kept as its draft until the ask closes. */
+  draftId?: string;
 }) {
-  const [picks, setPicks] = useState<Pick[]>(() => questions.map(() => ({ chosen: [], other: '' })));
+  // On an ask, each box's words and picks are its draft itself, so whatever else puts them there (a reply taken back, a lost answer) shows at once.
+  const drafted = useDrafts(
+    useShallow((s) => (draftId ? questions.map((_, i) => s.drafts[boxKey(draftId, i)] ?? '') : [])),
+  );
+  const draftedPicks = useDrafts(
+    useShallow((s) => (draftId ? questions.map((_, i) => s.drafts[picksKey(draftId, i)] ?? '') : [])),
+  );
+  const [ownChosen, setOwnChosen] = useState<string[][]>(() => questions.map(() => []));
+  const chosen = draftId ? draftedPicks.map(picksIn) : ownChosen;
+  const setChosen = (i: number, picks: string[]) =>
+    draftId
+      ? useDrafts.getState().setDraft(picksKey(draftId, i), picks.length ? JSON.stringify(picks) : '')
+      : setOwnChosen((all) => all.map((c, j) => (j === i ? picks : c)));
+  const [own, setOwn] = useState<string[]>(() => questions.map(() => ''));
+  const others = draftId ? drafted : own;
+  const setOther = (i: number, text: string) =>
+    draftId
+      ? useDrafts.getState().setDraft(boxKey(draftId, i), text)
+      : setOwn((all) => all.map((o, j) => (j === i ? text : o)));
   const [busy, setBusy] = useState(false);
   // One question with one choice: an option answers it at once, as a button would.
   const oneClick = questions.length === 1 && !questions[0]!.multiSelect;
 
-  const run = async (fn: () => Promise<void>) => {
+  const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     try {
       await fn();
@@ -41,32 +54,39 @@ export function QuestionForm({
       setBusy(false);
     }
   };
-  const answers = picks.map(answerOf);
+  const answers = questions.map((q, i) => formAnswer(q, chosen[i]!, others[i]!));
+  const send = async () => {
+    // On an ask, out of its form as it goes, as a reply box's: taken back from the queue, each answer comes back to its own question, picks and words (takeBack).
+    const typed = draftId ? others : null;
+    const picked = draftId ? chosen : null;
+    typed?.forEach((_, i) => setOther(i, ''));
+    picked?.forEach((_, i) => setChosen(i, []));
+    const went = await onAnswer(answers);
+    // It didn't go: the answers back, unless something new was typed or picked meanwhile.
+    if (went === false && typed && picked)
+      questions.forEach((_, i) => {
+        const { drafts } = useDrafts.getState();
+        if (drafts[boxKey(draftId!, i)] || drafts[picksKey(draftId!, i)]) return;
+        setOther(i, typed[i]!);
+        setChosen(i, picked[i]!);
+      });
+  };
   const ready = answers.every((a) => a !== '');
 
   const choose = (i: number, label: string) => {
     if (oneClick) return void run(() => onAnswer([label]));
-    setPicks((all) =>
-      all.map((p, j) => {
-        if (j !== i) return p;
-        if (questions[i]!.multiSelect) {
-          // In the order offered, as Claude Code's own form gives them.
-          const chosen = questions[i]!.options.map((o) => o.label).filter((l) =>
-            l === label ? !p.chosen.includes(l) : p.chosen.includes(l),
-          );
-          return { ...p, chosen };
-        }
-        // One choice: picking an option replaces any typed answer, and the reverse.
-        return { chosen: p.chosen[0] === label ? [] : [label], other: '' };
-      }),
-    );
+    const q = questions[i]!;
+    const was = pickedOf(q, chosen[i]!, others[i]!);
+    // In the order offered, as Claude Code's own form gives them.
+    const now = q.multiSelect
+      ? q.options.map((o) => o.label).filter((l) => (l === label ? !was.includes(l) : was.includes(l)))
+      : was[0] === label
+        ? []
+        : [label];
+    setChosen(i, now);
+    // One choice: picking an option replaces any typed answer, and typing replaces the option (pickedOf).
+    if (!q.multiSelect) setOther(i, '');
   };
-  const type = (i: number, other: string) =>
-    setPicks((all) =>
-      all.map((p, j) =>
-        j !== i ? p : { chosen: questions[i]!.multiSelect || !other.trim() ? p.chosen : [], other },
-      ),
-    );
 
   return (
     <form
@@ -74,7 +94,7 @@ export function QuestionForm({
       aria-label={questions.length > 1 ? 'Questions' : 'Question'}
       onSubmit={(e) => {
         e.preventDefault();
-        if (ready) void run(() => onAnswer(answers));
+        if (ready) void run(send);
       }}
     >
       {questions.map((q, i) => (
@@ -87,7 +107,7 @@ export function QuestionForm({
           {q.options.length > 0 && (
             <div className="question-options">
               {q.options.map((o, j) => {
-                const on = picks[i]!.chosen.includes(o.label);
+                const on = pickedOf(q, chosen[i]!, others[i]!).includes(o.label);
                 return (
                   <button
                     key={j}
@@ -107,8 +127,8 @@ export function QuestionForm({
           <input
             className="question-other"
             aria-label={`Your own answer to: ${q.question}`}
-            value={picks[i]!.other}
-            onChange={(e) => type(i, e.target.value)}
+            value={others[i]}
+            onChange={(e) => setOther(i, e.target.value)}
             placeholder={q.options.length > 0 ? 'Or type your own answer…' : 'Type an answer…'}
             maxLength={20_000}
           />

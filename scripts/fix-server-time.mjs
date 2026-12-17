@@ -1,7 +1,7 @@
 // ME-153's one-off fix for time counted while an agent had only a server
 // running (see src/core/time/server-time.ts).
 //
-//   node scripts/fix-server-time.mjs report --db <estate.sqlite> --logs <dir> --out <report.md> [--from <ms>]
+//   node scripts/fix-server-time.mjs report --db <estate.sqlite> --logs <dir> --out <report.md> --from <ms>
 //     Reads the database (read-only) and the backed-up session logs; writes the
 //     report and, beside it, <report>.confirm.json listing the runs that look
 //     like servers, for Papa to correct and confirm. Rerun once that file
@@ -17,9 +17,6 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { runnerImport } from 'vite';
-
-/** When Papa's app first ran 0.15.0, the release that started counting background waits. */
-const SINCE_0_15_0 = 1796859946815;
 
 const [cmd, ...rest] = process.argv.slice(2);
 const args = Object.fromEntries(
@@ -40,7 +37,10 @@ const { module: fix } = await runnerImport(resolve(root, 'src/core/time/server-f
 });
 
 const dbFile = need('db');
-const from = Number(args.from ?? SINCE_0_15_0);
+// The first report needs --from: when the app first ran 0.15.0, the release
+// that started counting background waits. That's a fact about Papa's machine,
+// so it isn't kept in the repo (no real data here).
+const from = Number(args.from);
 
 function appRunning() {
   if (process.platform !== 'win32') return false;
@@ -62,7 +62,8 @@ if (cmd === 'report') {
   const db = new Database(dbFile, { readonly: true, fileMustExist: true });
   const confirmFile = `${out}.confirm.json`;
   const confirmed = existsSync(confirmFile) ? JSON.parse(readFileSync(confirmFile, 'utf8')) : null;
-  if (!confirmed && !Number.isFinite(from)) fail('--from must be a time in milliseconds.');
+  if (!confirmed && !Number.isFinite(from))
+    fail('--from (when the app first ran 0.15.0) must be a time in milliseconds.');
   if (confirmed && args.from !== undefined)
     console.warn(`Ignoring --from: ${confirmFile} sets the window. Delete it to start over.`);
   // A rerun keeps the confirm file's window, the one apply uses, so it shows

@@ -6,6 +6,7 @@
 // waiting (ME-186): the time before that, like a slow first build, was work.
 
 import type { BackgroundTask } from '../../shared/agent-events';
+import { longRunningPart } from '../dev/serve-guard';
 import { subtract, union, type Span } from '../time/spans';
 
 /**
@@ -15,6 +16,14 @@ import { subtract, union, type Span } from '../time/spans';
  */
 const FIRST_CHECKS_MS = [0, 15_000, 60_000, 5 * 60_000];
 export const SERVING_EVERY_MS = 5 * 60_000;
+
+/**
+ * Commands that watch for changes and never end by themselves, listening on no
+ * port, so no check finds them: they're servers from the start (a watcher left
+ * running would otherwise count as work for as long as it runs). The shell
+ * guard's list (serve-guard): what keeps running but serves on no port.
+ */
+export const isWatcher = (command: string): boolean => longRunningPart(command)?.serves === false;
 
 /** How long after a command starts its check number `n` is. */
 const checkAt = (n: number): number =>
@@ -80,9 +89,11 @@ export class Waits {
     const named = !w?.task.command && task.command;
     if (w) Object.assign(w, { task, role });
     else waits.now.set(task.id, (w = { task, role, since: now }));
-    if (named) this.watch(agentId, w);
     if (task.waitsOn?.length) this.pause(waits, w, now);
     else w.since ??= now;
+    if (!named) return;
+    if (isWatcher(task.command!)) w.servingSince ??= w.since ?? now;
+    else this.watch(agentId, w);
   }
 
   /** It's not waited on from now; until now it was, unless it had been found a server. */

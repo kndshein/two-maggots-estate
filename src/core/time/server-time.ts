@@ -5,7 +5,7 @@
 // (found in Claude Code's session logs). The report and the fix both use it, so
 // what Papa confirms is what gets taken off.
 
-import type { DayTime } from '../../shared/models';
+import { sameIssue, type DayTime } from '../../shared/models';
 import { byDay, intersect, JOIN_MS, subtract, totalMs, union, type Span } from './spans';
 
 export interface BackgroundRun {
@@ -211,7 +211,7 @@ export function fixGroups(
 ): GroupFix[] {
   const out: GroupFix[] = [];
   for (const group of groups) {
-    const cut = union(removals.filter((r) => r.issueId === group.issueId).map((r) => r.span));
+    const cut = union(removals.filter((r) => sameIssue(r.issueId, group.issueId)).map((r) => r.span));
     const spans = group.rows.map((r) => r.span);
     const trimmed = group.rows.map((r) => ({ id: r.id, spans: subtract([r.span], cut) }));
     const removedMs =

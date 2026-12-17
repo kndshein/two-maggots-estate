@@ -10,6 +10,8 @@ import {
   QUICK_MODEL,
   type QueryFn,
   type QueryLike,
+  WORKER_LINEAR_WRITE,
+  workerLinearWrite,
 } from '../../../src/core/engines/claude/engine';
 import { parseAuthStatus } from '../../../src/core/engines/claude/login';
 import { ClaudeEventMapper } from '../../../src/core/engines/claude/mapper';
@@ -698,8 +700,8 @@ describe('ClaudeEventMapper', () => {
       rate({
         status: 'allowed',
         unifiedWindows: {
-          five_hour: { utilization: 0.03, resetsAt: 1796416200, status: 'allowed' },
-          seven_day: { utilization: 0.04, resetsAt: 1796958000, status: 'allowed' },
+          five_hour: { utilization: 0.03, resetsAt: 1_800_000_000, status: 'allowed' },
+          seven_day: { utilization: 0.04, resetsAt: 1_800_500_000, status: 'allowed' },
           seven_day_opus: { utilization: 0.5 },
         },
       }),
@@ -708,8 +710,8 @@ describe('ClaudeEventMapper', () => {
         kind: 'usage',
         usage: {
           limits: [
-            { window: '5-hour', leftPercent: 97, resetsAt: 1796416200000 },
-            { window: 'weekly', leftPercent: 96, resetsAt: 1796958000000 },
+            { window: '5-hour', leftPercent: 97, resetsAt: 1_800_000_000_000 },
+            { window: 'weekly', leftPercent: 96, resetsAt: 1_800_500_000_000 },
           ],
         },
       },
@@ -815,6 +817,51 @@ describe('ClaudeEngine options', () => {
     const agent = connectorSettings(false);
     expect(agent.deniedMcpServers).toEqual([{ serverName: 'claude.ai Harvest' }]);
     expect(agent.permissions?.allow?.filter((t) => t.includes('Harvest'))).toEqual([]);
+  });
+
+  it('lets agents read Linear but refuses them every write, without a prompt; the majordomo keeps save_issue', async () => {
+    const agent = connectorSettings(false);
+    expect(agent.permissions?.allow).toEqual(
+      expect.arrayContaining(['mcp__claude_ai_Linear__get_issue', 'mcp__claude_ai_Linear__list_comments']),
+    );
+    expect(agent.permissions?.allow).not.toContain('mcp__claude_ai_Linear__save_issue');
+    expect(agent.permissions?.deny).toEqual(
+      expect.arrayContaining([
+        'mcp__claude_ai_Linear__save_issue',
+        'mcp__claude_ai_Linear__save_comment',
+        'mcp__claude_ai_Linear__delete_attachment',
+      ]),
+    );
+    // A deny rule wins over an allow: none may name a read.
+    expect(agent.permissions?.deny?.filter((t) => agent.permissions?.allow?.includes(t))).toEqual([]);
+    const majordomo = connectorSettings(true);
+    expect(majordomo.permissions?.allow).toContain('mcp__claude_ai_Linear__save_issue');
+    expect(majordomo.permissions?.deny).toBeUndefined();
+
+    // A write the connector adds later is refused too, for agents only.
+    expect(workerLinearWrite('mcp__claude_ai_Linear__save_sample_widget', false)).toBe(true);
+    expect(workerLinearWrite('mcp__claude_ai_Linear__save_sample_widget', true)).toBe(false);
+    expect(workerLinearWrite('mcp__claude_ai_Linear__get_issue', false)).toBe(false);
+    expect(workerLinearWrite('Bash', false)).toBe(false);
+
+    const asked: PermissionRequest[] = [];
+    const ctx = { signal: new AbortController().signal, toolUseID: 't' } as never;
+    for (const harvest of [false, true]) {
+      const query = fakeClaudeQuery();
+      await new ClaudeEngine({ query }).start({
+        agentId: harvest ? 'lead' : 'a1',
+        cwd: process.cwd(),
+        harvest,
+        onPermission: async (req) => {
+          asked.push(req);
+          return { behavior: 'deny', message: 'No' };
+        },
+      });
+      const result = await query.calls[0]!.canUseTool!('mcp__claude_ai_Linear__save_comment', {}, ctx);
+      if (!harvest) expect(result).toEqual({ behavior: 'deny', message: WORKER_LINEAR_WRITE });
+    }
+    // Only the majordomo's went on to a prompt.
+    expect(asked.map((r) => r.agentId)).toEqual(['lead']);
   });
 
   it('serves app tools from an in-process MCP server, allowing only those', async () => {

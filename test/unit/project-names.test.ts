@@ -12,9 +12,9 @@ describe("a client's code (ME-205)", () => {
   });
 
   it("is shown only when it isn't the issue's own team prefix", () => {
-    expect(clientCode('MB: 2026-Q4', 'FL-41')).toBe('MB');
-    expect(clientCode('me: 2026-Q4', 'ME-12')).toBeNull();
-    expect(clientCode(null, 'FL-41')).toBeNull();
+    expect(clientCode('MB: 2026-Q4', 'QQ-41')).toBe('MB');
+    expect(clientCode('qq: 2026-Q4', 'QQ-12')).toBeNull();
+    expect(clientCode(null, 'QQ-41')).toBeNull();
   });
 });
 

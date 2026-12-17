@@ -1,6 +1,7 @@
 // A room in the sidebar: its name, buttons to open its folder, its agents as pills,
 // its dev servers and its workers' background work, and how many issues it has in
-// flight. The whole card turns honey while something about the room waits on the person.
+// flight. The card turns yellow while something about the room waits on the person, with
+// a strip on top that goes to it: in its thread, or in the majordomo's chat.
 
 import type { MouseEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
@@ -12,14 +13,16 @@ import { Icon, type IconName } from '../icons';
 import { Menu } from '../Menu';
 import { onRoomCard, useAgents } from '../store/agents';
 import { attempt, useAppState } from '../store/app';
-import { useWaitsIn } from '../store/needs-you';
+import { useRoomWaitingAsk } from '../store/needs-you';
 import { useRooms } from '../store/rooms';
+import { useThreads } from '../store/threads';
 import { useSettings } from '../store/settings';
 import { useView } from '../store/view';
 import { AgentPill } from './AgentPill';
 import { loadText, loadTitle } from './RoomWork';
 import { useServerActions, useWorkActions } from './RunningPanel';
 import { NewAgentForm } from './NewAgentForm';
+import { showInChat } from './RoomMessage';
 
 const stop = (e: MouseEvent) => e.stopPropagation();
 
@@ -39,6 +42,36 @@ function IconButton({
     <button className="icon-btn" title={label} aria-label={label} data-intent={intent} onClick={onClick}>
       <Icon name={icon} />
     </button>
+  );
+}
+
+/**
+ * Joined to the top of a yellow card: goes to the oldest ask about the room
+ * that waits on the person, in its thread (the arrow) or in the majordomo's
+ * chat (the crown). The crown shows only when a message of the majordomo's
+ * asked it: an agent's prompt or a crew offer it never put to them has none
+ * there to go to, and the arrow still opens its thread.
+ */
+export function WaitingStrip({ target }: { target: NonNullable<ReturnType<typeof useRoomWaitingAsk>> }) {
+  const { threadId, messageId } = target;
+  const showThread = () => useView.getState().showThread(threadId, messageId);
+  return (
+    <div className="room-card-waiting">
+      <span className="room-card-waiting-label">Waiting on you</span>
+      <div className="room-card-waiting-go" onClick={stop}>
+        <IconButton label="Go to it in its thread" icon="up" onClick={showThread} />
+        {messageId && (
+          <button
+            className="icon-btn"
+            title="Go to it in the majordomo’s chat"
+            aria-label="Go to it in the majordomo’s chat"
+            onClick={() => showInChat(messageId)}
+          >
+            <span className="crown" aria-hidden />
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -156,9 +189,11 @@ export function RoomCard({ room }: { room: Room }) {
   const servers = useAppState(useShallow((s) => s.devServers.filter((d) => d.roomId === room.id)));
   const agentIds = new Set(agents.map((a) => a.id));
   const work = useAppState(useShallow((s) => s.longRunning.filter((w) => agentIds.has(w.agentId))));
-  const waits = useWaitsIn(room.id);
+  const waiting = useRoomWaitingAsk(room.id);
   const load = useRooms((s) => s.load[room.id]);
   const count = load && loadText(load);
+  // A string, so a thread changing re-renders the card only when its plans' titles do.
+  const loadTip = useThreads((s) => load && loadTitle(load, s.threads));
   const pageOpen = useView((s) => s.panel === 'room' && s.roomId === room.id);
   const showRoom = useView((s) => s.showRoom);
   const adding = useView((s) => s.adding?.kind === 'agent' && s.adding.roomId === room.id);
@@ -169,9 +204,10 @@ export function RoomCard({ room }: { room: Room }) {
 
   return (
     <li
-      className={`room-card${waits ? ' waits' : ''}${pageOpen ? ' selected' : ''}`}
+      className={`room-card${waiting ? ' waits' : ''}${pageOpen ? ' selected' : ''}`}
       onClick={() => showRoom(room.id)}
     >
+      {waiting && <WaitingStrip target={waiting} />}
       <div className="room-card-head">
         <button
           className="room-card-title"
@@ -225,7 +261,7 @@ export function RoomCard({ room }: { room: Room }) {
         <TaskLine key={w.agentId} work={w} />
       ))}
       {count && (
-        <div className="load-count" title={loadTitle(load)}>
+        <div className="load-count" title={loadTip ?? undefined}>
           Issues {count}
         </div>
       )}

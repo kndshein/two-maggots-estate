@@ -14,7 +14,7 @@ export function isRepoRoot(folder: string): boolean {
 
 /**
  * The folder's full, real path. On Windows this expands short names like
- * C:\Users\AURARO~1: Claude Code compares paths against its working folder,
+ * C:\Users\JOHNDO~1: Claude Code compares paths against its working folder,
  * and a short form makes files in the room look like they're outside it.
  */
 export function realFolder(folder: string): string {

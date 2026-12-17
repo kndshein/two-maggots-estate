@@ -22,6 +22,7 @@ import {
   windowsProcesses,
   type ProcessInfo,
 } from '../../src/core/util/processes';
+import { REAL_WORK_MS } from '../real-work';
 
 const BASH = 'C:\\Program Files\\Git\\usr\\bin\\bash.exe';
 
@@ -41,7 +42,8 @@ describe.runIf(process.platform === 'win32' && existsSync(BASH))('Git Bash on Wi
     }
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
     dirs = [];
-  });
+    // killTree scans the processes for real.
+  }, REAL_WORK_MS);
 
   /**
    * An agent's worktree with a server and a script that runs it, as npx's is
@@ -76,7 +78,7 @@ describe.runIf(process.platform === 'win32' && existsSync(BASH))('Git Bash on Wi
   };
 
   const until = async <T>(get: () => Promise<T | undefined> | T | undefined, what: string): Promise<T> => {
-    for (let i = 0; i < 80; i++) {
+    for (const end = Date.now() + REAL_WORK_MS; Date.now() < end;) {
       const got = await get();
       if (got !== undefined) return got;
       await new Promise((r) => setTimeout(r, 250));
@@ -96,37 +98,45 @@ describe.runIf(process.platform === 'win32' && existsSync(BASH))('Git Bash on Wi
 
   const pids = (list: ProcessInfo[]) => list.map((p) => p.pid);
 
-  it('leaves a run alone while its shell runs, and stops it once the shell has gone', async () => {
-    const r = agentRun();
-    const server = await serverUp(r.ready);
-    const list = await windowsProcesses();
-    expect(pids(descendants(r.shell, list))).toContain(server);
-    expect(orphansUnder(r.worktrees, list)).toEqual([]);
+  it(
+    'leaves a run alone while its shell runs, and stops it once the shell has gone',
+    async () => {
+      const r = agentRun();
+      const server = await serverUp(r.ready);
+      const list = await windowsProcesses();
+      expect(pids(descendants(r.shell, list))).toContain(server);
+      expect(orphansUnder(r.worktrees, list)).toEqual([]);
 
-    execFileSync('taskkill', ['/pid', String(r.shell), '/F'], { stdio: 'ignore', windowsHide: true });
-    const orphans = await until(async () => {
-      const found = orphansUnder(r.worktrees, await windowsProcesses());
-      return found.length ? found : undefined;
-    }, 'the run to be left');
-    expect(orphans).toHaveLength(1);
-    const root = orphans[0]!;
-    expect(root.commandLine).toContain('launch.sh');
-    expect(pids(descendants(root.pid, await windowsProcesses()))).toContain(server);
+      execFileSync('taskkill', ['/pid', String(r.shell), '/F'], { stdio: 'ignore', windowsHide: true });
+      const orphans = await until(async () => {
+        const found = orphansUnder(r.worktrees, await windowsProcesses());
+        return found.length ? found : undefined;
+      }, 'the run to be left');
+      expect(orphans).toHaveLength(1);
+      const root = orphans[0]!;
+      expect(root.commandLine).toContain('launch.sh');
+      expect(pids(descendants(root.pid, await windowsProcesses()))).toContain(server);
 
-    await killTree(root.pid, root);
-    const left = await windowsProcesses(`ProcessId=${server} OR ProcessId=${root.pid}`);
-    expect(left).toEqual([]);
-  }, 60_000);
+      await killTree(root.pid, root);
+      const left = await windowsProcesses(`ProcessId=${server} OR ProcessId=${root.pid}`);
+      expect(left).toEqual([]);
+    },
+    REAL_WORK_MS,
+  );
 
-  it('finds a server Git Bash started as the command’s, under the session that runs it', async () => {
-    const r = agentRun();
-    await serverUp(r.ready);
-    const found = servingTasks(
-      [{ id: 'serve', command: r.command }],
-      process.pid,
-      await windowsProcesses(),
-      await systemProcesses.listening(),
-    );
-    expect([...found.keys()]).toEqual(['serve']);
-  }, 60_000);
+  it(
+    'finds a server Git Bash started as the command’s, under the session that runs it',
+    async () => {
+      const r = agentRun();
+      await serverUp(r.ready);
+      const found = servingTasks(
+        [{ id: 'serve', command: r.command }],
+        process.pid,
+        await windowsProcesses(),
+        await systemProcesses.listening(),
+      );
+      expect([...found.keys()]).toEqual(['serve']);
+    },
+    REAL_WORK_MS,
+  );
 });

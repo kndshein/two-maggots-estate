@@ -12,8 +12,8 @@ import {
   type Room,
 } from '../../shared/models';
 import type { OpenTerminal } from '../../shared/ipc';
-import { issueMs } from '../issue-clock';
-import { formatMs, IssueLink } from '../issue-time';
+import { formatMs, issueMs } from '../issue-clock';
+import { IssueLink } from '../issue-time';
 import { Icon } from '../icons';
 import { Menu } from '../Menu';
 import { acronyms } from '../rooms/acronyms';

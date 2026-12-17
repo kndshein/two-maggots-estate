@@ -40,18 +40,18 @@ export interface EntryOptions {
   sender?: (body: UserBody & { from: string }) => string;
   /** A room's name, for the agent's replies about one (tell_papa); undefined once it's gone. */
   roomName?: (roomId: string) => string | undefined;
-  /** What the decision asked that the person's message answers from Needs-you, if it does. */
+  /** What the majordomo's question asked that the person's message answers, if it does. */
   question?: (m: ChatMessage) => string | undefined;
 }
 
-/** What the decision (open or closed) asked that the message answers from Needs-you, if it does. */
+/** What the majordomo's question (open or closed) asked that the message answers, if it does. */
 export function answeredQuestion(
-  repos: Pick<Repos, 'needsYou' | 'links'>,
+  repos: Pick<Repos, 'asks' | 'threadLinks'>,
   messageId: string,
 ): string | undefined {
-  const id = repos.links.answering(messageId);
-  const item = id ? repos.needsYou.get(id) : undefined;
-  return item?.kind === 'decision' ? item.question : undefined;
+  const askId = repos.threadLinks.of(messageId).find((l) => l.role === 'answers')?.askId;
+  const ask = askId ? repos.asks.get(askId) : undefined;
+  return ask?.kind === 'question' ? ask.question : undefined;
 }
 
 export function clip(text: string, max: number): string {

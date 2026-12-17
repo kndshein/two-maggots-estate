@@ -19,6 +19,7 @@ import type {
   OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { OAuthError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { issueKey } from '../../shared/models';
 import {
   ISSUE_ID,
   isOpen,
@@ -41,6 +42,12 @@ const ISSUES_FRESH_MS = 60_000;
 const CLIENTS_RETRY_MS = 10 * 60_000;
 /** How long a priority lookup waits on Linear before giving up (priority: last known, else null). */
 const PRIORITY_TIMEOUT_MS = 5_000;
+/** How long fetching an issue for an agent's task waits on Linear before the task goes without it. */
+const BRIEF_TIMEOUT_MS = 10_000;
+/** Characters of an issue an agent's task carries, at most: the rest is a link away. */
+export const ISSUE_BRIEF_CAP = 8_000;
+/** Comments an agent's task carries, at most, oldest first. */
+const BRIEF_COMMENTS = 50;
 /** Pages of issues per project, at most: plenty for a quarter's work. */
 const MAX_PAGES = 8;
 /** Issues a lookup by words lists, at most. */
@@ -207,7 +214,7 @@ export class LinearService {
       if (!hit || refresh || Date.now() - hit.at > ISSUES_FRESH_MS) {
         hit = { at: Date.now(), issues: await this.fetchIssues(source) };
         this.issues.set(key, hit);
-        for (const i of hit.issues) this.priorities.set(i.id, { at: hit.at, priority: i.priority });
+        for (const i of hit.issues) this.priorities.set(issueKey(i.id), { at: hit.at, priority: i.priority });
         this.told(hit.issues, hit.at);
       }
       // A refresh also picks up a renamed or new source.
@@ -231,6 +238,7 @@ export class LinearService {
    * issue): as last told (knownPriority), else null.
    */
   async priority(issueId: string): Promise<number | null> {
+    issueId = issueKey(issueId);
     const known = this.priorities.get(issueId);
     if (known && Date.now() - known.at <= ISSUES_FRESH_MS) return known.priority;
     if (this.state.state !== 'signed-in') return known?.priority ?? null;
@@ -278,8 +286,8 @@ export class LinearService {
           .filter(isOpen);
       }
       for (const i of issues) {
-        this.found.delete(i.id);
-        this.found.set(i.id, i);
+        this.found.delete(issueKey(i.id));
+        this.found.set(issueKey(i.id), i);
       }
       for (const id of [...this.found.keys()].slice(0, Math.max(0, this.found.size - FOUND_MAX)))
         this.found.delete(id);
@@ -291,9 +299,37 @@ export class LinearService {
     }
   }
 
+  /**
+   * The issue as an agent's task carries it (issueBrief): its description
+   * (with its Agent notes), related issues and comments, as Linear has them
+   * now. Null when Linear can't say (signed out or the sign-in lapsed, failing,
+   * slow, no such issue): the task goes with its brief only, as before.
+   */
+  async issueBrief(issueId: string): Promise<string | null> {
+    if (this.state.state !== 'signed-in') return null;
+    issueId = issueKey(issueId);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const [issue, comments] = await Promise.race([
+        Promise.all([
+          this.call('get_issue', { id: issueId, includeRelations: true }),
+          this.call('list_comments', { issueId, orderBy: 'createdAt', limit: BRIEF_COMMENTS }),
+        ]),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Linear took too long.')), BRIEF_TIMEOUT_MS);
+        }),
+      ]);
+      return issueBrief(issue, Array.isArray(comments.comments) ? comments.comments : []);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** An issue a lookup of the person's found, as Linear told it. */
   lookedUp(issueId: string): LinearIssue | null {
-    return this.found.get(issueId) ?? null;
+    return this.found.get(issueKey(issueId)) ?? null;
   }
 
   /**
@@ -303,7 +339,7 @@ export class LinearService {
    * the rest on every run. Stops at the first other failure, throwing.
    */
   async fetchProjects(ids: readonly string[]): Promise<void> {
-    for (const id of ids) {
+    for (const id of ids.map(issueKey)) {
       let project: string | null;
       try {
         project = toIssue(await this.call('get_issue', { id, fields: ['id', 'project'] })).project;
@@ -318,7 +354,7 @@ export class LinearService {
 
   /** An issue's priority as Linear last told it, without asking: for checks that can't wait. Null if never told. */
   knownPriority(issueId: string): number | null {
-    return this.priorities.get(issueId)?.priority ?? null;
+    return this.priorities.get(issueKey(issueId))?.priority ?? null;
   }
 
   /**
@@ -352,7 +388,7 @@ export class LinearService {
   }
 
   private async attachments(issueId: string): Promise<PrLink[]> {
-    const res = await this.call('get_issue', { id: issueId, fields: ['id', 'attachments'] });
+    const res = await this.call('get_issue', { id: issueKey(issueId), fields: ['id', 'attachments'] });
     const list = Array.isArray(res.attachments) ? (res.attachments as Record<string, unknown>[]) : [];
     return list
       .filter((a) => /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+/.test(str(a.url)))
@@ -688,6 +724,82 @@ function signInRefused(err: unknown): boolean {
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+/** A name Linear gives as a string or as an object with one (a status, a person, an issue). */
+function named(v: unknown): string {
+  if (typeof v === 'string') return v;
+  if (!v || typeof v !== 'object') return '';
+  const o = v as Record<string, unknown>;
+  return str(o.name) || str(o.displayName) || str(o.identifier) || str(o.title);
+}
+
+/** An issue a relation points at, as "GRN-42 (its title)". */
+function relatedIssue(v: unknown): string {
+  if (!v || typeof v !== 'object') return str(v);
+  const o = v as Record<string, unknown>;
+  const id = str(o.identifier) || str(o.id);
+  const title = str(o.title);
+  return title ? `${id} (${title})` : id;
+}
+
+/**
+ * One line per related issue. Linear's MCP doesn't document the shape, so it
+ * takes either a list of relations ({type, issue | relatedIssue}) or lists of
+ * issues by kind ({blocks: [...], relatedTo: [...]}).
+ */
+function relationLines(rel: unknown): string[] {
+  if (Array.isArray(rel))
+    return rel.flatMap((r) => {
+      if (!r || typeof r !== 'object') return [];
+      const o = r as Record<string, unknown>;
+      const other = relatedIssue(o.relatedIssue ?? o.issue);
+      return other ? [`- ${str(o.type) || 'related'}: ${other}`] : [];
+    });
+  if (rel && typeof rel === 'object')
+    return Object.entries(rel as Record<string, unknown>).flatMap(([kind, list]) =>
+      (Array.isArray(list) ? list : [list]).flatMap((i) => {
+        const other = relatedIssue(i);
+        return other ? [`- ${kind}: ${other}`] : [];
+      }),
+    );
+  return [];
+}
+
+/**
+ * An issue as an agent's task carries it, from get_issue (with relations) and
+ * list_comments: what it says first, as the cap cuts from the end, with a link
+ * to the rest. Agent notes are in the description, so they come with it.
+ */
+export function issueBrief(
+  issue: Record<string, unknown>,
+  comments: unknown[],
+  cap = ISSUE_BRIEF_CAP,
+): string {
+  const id = str(issue.identifier) || str(issue.id);
+  const url = str(issue.url);
+  const status = named(issue.status);
+  const parts = [
+    `${id}: ${str(issue.title)}${status ? ` (${status})` : ''}${url ? `\n${url}` : ''}`,
+    str(issue.description).trim() || '(No description.)',
+  ];
+  const related = relationLines(issue.relations);
+  if (related.length) parts.push(`Related issues:\n${related.join('\n')}`);
+  const said = comments.flatMap((c) => {
+    if (!c || typeof c !== 'object') return [];
+    const o = c as Record<string, unknown>;
+    const body = str(o.body).trim();
+    if (!body) return [];
+    const quoted = str(o.quotedText).trim();
+    const who = named(o.author) || 'Someone';
+    const when = str(o.createdAt).slice(0, 10);
+    return [`${who}${when ? `, ${when}` : ''}:${quoted ? ` (on "${quoted}")` : ''}\n${body}`];
+  });
+  if (said.length) parts.push(`Comments, oldest first:\n\n${said.join('\n\n')}`);
+  const text = parts.join('\n\n');
+  if (text.length <= cap) return text;
+  const more = `\n\n… That's the first ${cap.toLocaleString('en-US')} characters: read the rest in Linear${url ? ` (${url})` : ''}.`;
+  return text.slice(0, Math.max(0, cap - more.length)).trimEnd() + more;
+}
 const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 function parseSaved(raw: string | null): Saved {

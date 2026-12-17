@@ -133,6 +133,18 @@ A dev build (`npm start`) never uses your real data:
 
 Only one copy runs per data folder, so a second dev build needs its own `ESTATE_USER_DATA`.
 
+### No real data in the repo
+
+The repo is public, so it holds no real data of any kind: names, issue ids, hours, service ids, emails. Tests use made-up data, and a one-off fix that needs real data reads it from a file outside the repo. `npm test` fails on the shapes real data takes: long service ids or copied timestamps, email addresses, account names in paths, the owner's handle outside the repo's address, and the real Linear team keys used as test data. The rules are in `scripts/real-data.mjs`, with a small allowlist for made-up values that look real. No rule can tell a real name from a made-up one; the hooks below catch those.
+
+To also catch it before a commit, install the hooks in your clone:
+
+```sh
+git config core.hooksPath scripts/hooks
+```
+
+They run the same check on what's staged and on the commit message, and check both against a deny-list kept outside the repo, for what no rule can catch, like client names: `real-data-deny-list.txt` in the app's data folder (`%APPDATA%\Two Maggots Estate` on Windows), or the file `ESTATE_DENY_LIST` names. One entry per line, matched case-insensitively; blank lines and `#` lines are skipped. Without the file, only the rules run.
+
 ## Known issues
 
 - `npm audit` reports moderate warnings in build tools only, none of which ship in the app: old `glob` copies in the installer makers (Squirrel, deb, rpm), with no fixed version upstream. Forcing a newer `tar` into `node-gyp` to clear its warning breaks rebuilding native modules (`tar` 8 dropped the streaming extract `node-gyp` uses), so `node-gyp` keeps `tar` 7 until it updates.

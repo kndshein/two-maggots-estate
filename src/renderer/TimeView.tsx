@@ -9,7 +9,7 @@ import { OwnTimeSection, clientName } from './OwnTime';
 
 const hours = (h: number) => `${h.toFixed(2)} h`;
 
-/** What was handed over to log, newest first: a line per day, and per client for Business Operations. */
+/** What was handed over to log, newest first: a line per issue (per month), and per client for Business Operations. */
 function loggedLines(history: TimeHistory) {
   const issues = history.entries.map((e) => ({
     ...e,
@@ -93,8 +93,8 @@ export function TimeView() {
       <h3>Logged</h3>
       {!logged.length ? (
         <p className="muted">
-          Nothing yet. When an issue is done, its time shows here, one line per day, as does each day&apos;s
-          Business Operations time.
+          Nothing yet. When an issue is done, its time shows here, one line for it (one per month, if it ran
+          over a month&apos;s end), as does your Business Operations time.
         </p>
       ) : (
         <table className="time-table">

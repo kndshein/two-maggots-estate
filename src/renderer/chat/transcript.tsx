@@ -64,9 +64,16 @@ export function follow(s: Follow, e: FollowEvent): Follow {
  * earlier, so the jump to it finds it. `canJump`: the jump can run now (the history is loaded and
  * the chat is showing). Only then: the jump hands it to `from` and clears the focus, and drawn from it
  * before (the load failed, say), each new message would add a row with none let go.
+ * `focusPinned`: it's drawn above the window anyway (it waits on the person), so the jump finds it
+ * without every message since being drawn.
  */
-export function firstDrawn(drawnFrom: number, focusAt: number, canJump: boolean): number {
-  return canJump && focusAt !== -1 && focusAt < drawnFrom ? focusAt : drawnFrom;
+export function firstDrawn(
+  drawnFrom: number,
+  focusAt: number,
+  canJump: boolean,
+  focusPinned = false,
+): number {
+  return canJump && !focusPinned && focusAt !== -1 && focusAt < drawnFrom ? focusAt : drawnFrom;
 }
 
 const DAY_LABEL: Intl.DateTimeFormatOptions = { weekday: 'short', day: 'numeric', month: 'short' };
@@ -120,7 +127,7 @@ function kindOf(m: ChatMessage): Kind {
 
 /** Each message with what's drawn around it; `replied`: those the person has replied to, which are greyed. */
 export function useTranscriptMeta(
-  messages: ChatMessage[],
+  messages: readonly ChatMessage[],
   replied = NONE_REPLIED,
 ): { message: ChatMessage; meta: RowMeta }[] {
   // Day labels count from today, which moves on at midnight while the chat stays open.
@@ -156,10 +163,10 @@ export function useTranscriptMeta(
   }, [messages, replied, now, made]);
 }
 
-/** A message with its time beside it. */
-export function TranscriptRow({ meta, children }: { meta: RowMeta; children: ReactNode }) {
+/** A message with its time beside it. `row`: its id, for the chat to find the row by. */
+export function TranscriptRow({ meta, row, children }: { meta: RowMeta; row?: string; children: ReactNode }) {
   return (
-    <div className={`msg-row from-${meta.side}${meta.replied ? ' replied' : ''}`}>
+    <div className={`msg-row from-${meta.side}${meta.replied ? ' replied' : ''}`} data-row={row}>
       {meta.time ? (
         <div className="msg-side">
           {children}

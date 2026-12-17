@@ -10,15 +10,9 @@ import type { DevServerService } from '../../src/core/dev/dev-servers';
 import { LeadService, RESUME_RETRY_MS, resetsIn } from '../../src/core/lead/lead-service';
 import { DEFAULT_ENGINE_CAP } from '../../src/shared/settings';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
-import type {
-  Agent,
-  ChatMessage,
-  Decision,
-  IssueRef,
-  MessageBody,
-  NeedsYouItem,
-  Room,
-} from '../../src/shared/models';
+import { ThreadService } from '../../src/core/threads/thread-service';
+import type { AskRow } from '../../src/shared/threads';
+import type { Agent, MessageBody, Room } from '../../src/shared/models';
 import type { MessageAbout, TimeKeeper } from '../../src/core/time/time-keeper';
 import type { UsageLimit } from '../../src/core/engines/types';
 import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
@@ -42,6 +36,7 @@ describe('LeadService (the majordomo’s tools)', () => {
   let engine: FakeEngine;
   let agents: AgentManager;
   let lead: LeadService;
+  let threads: ThreadService;
   let majordomo: Agent;
   let workshop: Room;
   let loginOk: boolean;
@@ -51,6 +46,8 @@ describe('LeadService (the majordomo’s tools)', () => {
   let wakeMs: number;
   /** The engine's usage limits, as the status bar has them. */
   let limits: UsageLimit[];
+  /** The issue as Linear has it now, for a task's message: none unless a test says. */
+  let issueBrief: (issueId: string) => Promise<string | null>;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'estate-lead-'));
@@ -74,17 +71,27 @@ describe('LeadService (the majordomo’s tools)', () => {
     checkEveryMs = 60_000;
     wakeMs = 30;
     limits = [];
+    issueBrief = async () => null;
     lead = new LeadService({
       agents,
       repos,
       rooms,
       limits: () => limits,
+      issueBrief: (id) => issueBrief(id),
       get checkEveryMs() {
         return checkEveryMs;
       },
       get wakeMs() {
         return wakeMs;
       },
+      threads: () => threads,
+    });
+    threads = new ThreadService({
+      threads: repos.threads,
+      asks: repos.asks,
+      links: repos.threadLinks,
+      peers: lead.threadPeers(),
+      message: (id) => repos.messages.get(id),
     });
     agents.setLeadTools(() => lead.tools());
     majordomo = agents.ensureLead();
@@ -125,20 +132,23 @@ describe('LeadService (the majordomo’s tools)', () => {
       'add_to_task',
       'release_tasks',
       'stop_background',
-      'about_issue',
-      'issue_done',
-      'ask_papa',
       'tell_papa',
+      'place_message',
+      'list_threads',
+      'bill_client',
+      'read_thread',
+      'answer_agent',
+      'issue_done',
+      'harvest_logged',
       'answer_permission',
-      'pass_on_answer',
     ]);
   });
 
   it('starts an agent on a fresh session, with a recap, for another issue, and resumes otherwise', async () => {
     const issue = (n: number) => ({
-      id: `ME-${n}`,
+      id: `QQ-${n}`,
       title: `Issue ${n}`,
-      url: `https://linear.app/x/issue/ME-${n}`,
+      url: `https://linear.app/x/issue/QQ-${n}`,
     });
     let pip: Agent | undefined;
     const run = async (issueN?: number) => {
@@ -168,7 +178,7 @@ describe('LeadService (the majordomo’s tools)', () => {
     expect(engine.started).toHaveLength(starts + 1);
     expect(fresh.resumeSessionId).toBeUndefined();
     expect(fresh.systemPromptAppend).toContain(
-      "This task is for ME-2, another issue than your earlier session's, so it starts a fresh session.",
+      "This task is for QQ-2, another issue than your earlier session's, so it starts a fresh session.",
     );
     expect(fresh.systemPromptAppend).toContain('You: pong');
     // The recap is what came before: the new task is its first message, not part of the recap.
@@ -267,7 +277,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       const pass = (args: Record<string, unknown>) =>
         lead
           .tools()
-          .find((t) => t.name === 'pass_on_answer')!
+          .find((t) => t.name === 'answer_agent')!
           .run(args, toolCall());
       const said = async (text: string, from?: string) => {
         repos.messages.add(majordomo.id, { type: 'user', text, ...(from ? { from } : {}) });
@@ -287,6 +297,14 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(prompt).toMatchObject({ tool: 'AskUserQuestion', questions: FAKE_QUESTIONS });
       expect(prompt).not.toHaveProperty('onlyThePerson');
       expect(lead.check(delegationId(out)).permissionPrompts).toEqual([prompt]);
+      // Its ask, in the thread of its task, with the questions.
+      const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
+      const [ask] = threads.openAsks({ agentId: pip.id });
+      expect(ask).toMatchObject({
+        kind: 'permission',
+        requestId: prompt!.requestId,
+        questions: FAKE_QUESTIONS,
+      });
       // The majordomo hears the questions as they're asked, from the agent.
       await until(() =>
         repos.messages
@@ -295,7 +313,7 @@ describe('LeadService (the majordomo’s tools)', () => {
             (m) =>
               m.body.type === 'user' &&
               m.body.from === 'Pip' &&
-              m.body.text.includes(prompt!.requestId) &&
+              m.body.text.includes(`ask ${ask!.id}`) &&
               m.body.text.includes('Which database?') &&
               m.body.text.includes('"Postgres" (The usual)'),
           ),
@@ -306,10 +324,10 @@ describe('LeadService (the majordomo’s tools)', () => {
           .tools()
           .find((t) => t.name === 'answer_permission')!
           .run({ requestId, allow: true }, toolCall()),
-      ).rejects.toThrow(/pass_on_answer/);
+      ).rejects.toThrow(/answer_agent/);
 
       const refused = (quote: string, answers: string[], why: RegExp) =>
-        expect(pass({ requestId, answers, quote })).rejects.toThrow(why);
+        expect(pass({ ask: ask!.id, answers, quote })).rejects.toThrow(why);
       // Only from the message that led to the task on.
       await refused('use MySQL', ['SQLite', 'Lint'], /didn't write/);
       // Whole words only.
@@ -325,12 +343,13 @@ describe('LeadService (the majordomo’s tools)', () => {
       await refused('Postgres, and run the lint', ['Postgres', 'Lint, deploy it'], /isn't in your quote/);
       await expect(
         pass({
-          requestId,
+          ask: ask!.id,
           answers: ['Postgres', 'Lint, the e2e suite'],
           quote: 'Postgres, and run the lint and the e2e suite',
         }),
       ).resolves.toBe("Passed the person's answer on to Pip.");
-      const pip = agents.list().find((a) => a.name === 'Pip') as Agent;
+      // Answered, so it's closed in Needs-you and its thread too.
+      expect(threads.openAsks({ agentId: pip.id })).toEqual([]);
       await until(() =>
         transcript(pip.id).some(
           (b) =>
@@ -412,24 +431,24 @@ describe('LeadService (the majordomo’s tools)', () => {
 
   it("tells the agent, and the majordomo to pass on, when its branch couldn't come from the remote", async () => {
     const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
-    const note = "The remote couldn't be reached (offline), so me-9-x is the remote's copy as last fetched.";
+    const note = "The remote couldn't be reached (offline), so qq-9-x is the remote's copy as last fetched.";
     // The switch itself is tested with real git (worktrees.test.ts): here, only what's said about it.
     const useBranch = vi.spyOn(agents, 'useBranch').mockImplementation(async (id, branch) => {
       repos.agents.setWorktree(id, null, branch);
       return { agent: agents.get(id)!, note };
     });
-    const issue = { id: 'ME-9', title: 'X', url: 'https://linear.app/x/issue/ME-9', branch: 'me-9-x' };
+    const issue = { id: 'QQ-9', title: 'X', url: 'https://linear.app/x/issue/QQ-9', branch: 'qq-9-x' };
     const out = await lead.delegate({ direct: true, agent: 'pip', task: PROMPTS.hello, issue });
-    expect(useBranch).toHaveBeenCalledWith(pip.id, 'me-9-x');
+    expect(useBranch).toHaveBeenCalledWith(pip.id, 'qq-9-x');
     expect(out).toContain(`${note} Pip has been told; tell the person.`);
     const task = transcript(pip.id).find((b) => b.type === 'user');
     expect(task && 'text' in task ? task.text : '').toContain(
-      `Linear's branch for ME-9. ${note} Once it can be reached, merge in any work the remote has on it before you push.`,
+      `Linear's branch for QQ-9. ${note} Once it can be reached, merge in any work the remote has on it before you push.`,
     );
   });
 
   it("tells a workspace agent the issue's branch to switch its attached repos' worktrees to, and reports them", async () => {
-    const issue = { id: 'ME-9', title: 'X', url: 'https://linear.app/x/issue/ME-9', branch: 'me-9-x' };
+    const issue = { id: 'QQ-9', title: 'X', url: 'https://linear.app/x/issue/QQ-9', branch: 'qq-9-x' };
     const taskOf = (agentId: string) => {
       const task = transcript(agentId).find((b) => b.type === 'user');
       return task && 'text' in task ? task.text : '';
@@ -447,7 +466,7 @@ describe('LeadService (the majordomo’s tools)', () => {
     new RoomRegistry(repos.rooms).update(garden.id, { repos: [app] });
     const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
     const id = delegationId(await lead.delegate({ direct: true, agent: 'pip', task: PROMPTS.hello, issue }));
-    expect(taskOf(pip.id)).toContain(`Linear's branch for ME-9 is "me-9-x".`);
+    expect(taskOf(pip.id)).toContain(`Linear's branch for QQ-9 is "qq-9-x".`);
     const worktree = { repo: app, path: join(dir, 'worktrees', 'pip', 'app') };
     repos.agents.addRepoWorktrees(pip.id, [worktree]);
     expect(await lead.collect(id)).toMatchObject({ worktree: null, repoWorktrees: [worktree] });
@@ -455,16 +474,16 @@ describe('LeadService (the majordomo’s tools)', () => {
 
   it('reports a task with its branch, and says when its answer was cut', async () => {
     const moss = await agents.create({ roomId: garden.id, name: 'Moss' });
-    repos.agents.setWorktree(moss.id, null, 'me-1-water-the-plants');
+    repos.agents.setWorktree(moss.id, null, 'qq-1-water-the-plants');
     const task = `Water the plants ${'x'.repeat(4000)}`;
     const id = delegationId(await lead.delegate({ direct: true, agent: 'moss', task }));
     await until(() => transcript(majordomo.id).some((b) => b.type === 'user' && b.from === 'Moss'));
     const report = transcript(majordomo.id).find((b) => b.type === 'user' && b.from === 'Moss');
     const text = report && 'text' in report ? report.text : '';
     expect(text).toMatch(/Cut at 3,000 of \d[\d,]* characters: collect with full: true for the rest\./);
-    expect(text).toContain('Branch: me-1-water-the-plants');
+    expect(text).toContain('Branch: qq-1-water-the-plants');
     await until(() => repos.delegations.get(id)?.reportedAt !== null);
-    expect(await lead.collect(id)).toMatchObject({ branch: 'me-1-water-the-plants' });
+    expect(await lead.collect(id)).toMatchObject({ branch: 'qq-1-water-the-plants' });
     expect((await lead.collect(id, { full: true })).answer).toContain(task);
   });
 
@@ -491,11 +510,12 @@ describe('LeadService (the majordomo’s tools)', () => {
   });
 
   describe('names and ids', () => {
+    // A hand-out with no issue names its thread.
     const run = (name: string, args: Record<string, unknown>, call = toolCall()) =>
       lead
         .tools()
         .find((t) => t.name === name)!
-        .run(args, call);
+        .run({ ...(name === 'delegate' ? { thread: { new: 'Say hello' } } : {}), ...args }, call);
 
     it('never reuses a name, and once the app’s own run out names agents from standby, made up when none are', async () => {
       const pip = await agents.create({ roomId: workshop.id, name: 'Pip' });
@@ -657,10 +677,10 @@ describe('LeadService (the majordomo’s tools)', () => {
     const reportedEarly = async () => {
       checkEveryMs = 40;
       const pip = await agents.create({ roomId: workshop.id, name: 'Pip' });
-      repos.agents.setWorktree(pip.id, null, 'me-1-review-it');
+      repos.agents.setWorktree(pip.id, null, 'qq-1-review-it');
       const started = await start({
         agent: 'Pip',
-        issue: { id: 'ME-1', title: 'Review it', url: 'https://linear.app/x/issue/ME-1' },
+        issue: { id: 'QQ-1', title: 'Review it', url: 'https://linear.app/x/issue/QQ-1' },
       });
       await until(() => repos.delegations.get(started.id)?.status === 'done');
       await until(() => reportsFrom('Pip').length === 1);
@@ -684,26 +704,23 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(reportsFrom('Pip')).toHaveLength(2);
       expect(finishedMessages()).toHaveLength(1);
       const text = (finishedMessages()[0] as { text: string }).text;
-      expect(text).toContain(`Pip finished the task on ME-1 "Review it" (delegation ${id})`);
+      expect(text).toContain(`Pip finished the task on QQ-1 "Review it" (delegation ${id})`);
       expect(text).toContain('The reviewer found nothing.');
       expect(text).toMatch(/Cut at 3,000 of \d[\d,]* characters: collect with full: true for the rest\./);
-      expect(text).toContain('Branch: me-1-review-it');
+      expect(text).toContain('Branch: qq-1-review-it');
       // collect has the final answer, not the one at the check.
       expect((await lead.collect(id, { full: true })).answer).toBe(answer);
       expect(lead.longRunningWork()).toEqual([]);
     });
 
-    it('is still work on its issue until the majordomo has read both that it was reported and that it finished', async () => {
-      const decision = {
-        id: 'd1',
-        room: { id: workshop.id, name: 'Workshop' },
-        question: 'Merge it?',
-        issue: { id: 'ME-1', title: 'Review it', url: 'https://linear.app/x/issue/ME-1' },
-      };
+    it('tells the majordomo that it was reported and that it finished, each in a turn of its own', async () => {
       checkEveryMs = 40;
       await agents.create({ roomId: workshop.id, name: 'Pip' });
       await agents.send(majordomo.id, PROMPTS.long);
-      const { session } = await start({ agent: 'Pip', issue: decision.issue });
+      const { session } = await start({
+        agent: 'Pip',
+        issue: { id: 'QQ-1', title: 'Review it', url: 'https://linear.app/x/issue/QQ-1' },
+      });
       await until(() => agents.queued(majordomo.id).length === 1);
       // Between the two, so they're read in turns of their own.
       await agents.send(majordomo.id, PROMPTS.long);
@@ -712,10 +729,8 @@ describe('LeadService (the majordomo’s tools)', () => {
       await agents.interrupt(majordomo.id);
       await until(() => agents.queued(majordomo.id).length === 1 && agents.isBusy(majordomo.id));
       expect(reportsFrom('Pip')).toHaveLength(1);
-      expect(lead.workingOn(decision)).toBe(true);
       await agents.interrupt(majordomo.id);
       await until(() => reportsFrom('Pip').length === 2 && !agents.isBusy(majordomo.id));
-      expect(lead.workingOn(decision)).toBe(false);
     });
 
     it('background work that ends after the turn did, with no pickup: it’s told, then the majordomo hears once', async () => {
@@ -1014,397 +1029,318 @@ describe('LeadService (the majordomo’s tools)', () => {
     );
   });
 
-  describe('decisions left to the person', () => {
-    type Open = NeedsYouItem & { kind: 'decision' };
-    let open: Open[];
-    let asked: unknown[][];
-    let decide: LeadService;
-    const run = (name: string, args: Record<string, unknown>, call = toolCall()) =>
-      decide
+  describe('threads: telling the person, and placing their messages', () => {
+    const run = (name: string, args: Record<string, unknown>, call = toolCall(), on = lead) =>
+      on
         .tools()
         .find((t) => t.name === name)!
         .run(args, call);
-    /** What Needs-you does at the reply's end: opens what was coming, stored as it stores them. */
-    let coming: Array<Decision & { id: string }>;
-    let askedIn: string[];
-    const replyEnds = () => {
-      for (const d of coming.splice(0)) {
-        const { id, ...stored } = d;
-        const item: Open = {
-          ...stored,
-          kind: 'decision',
-          id,
-          agentId: majordomo.id,
-          createdAt: Date.now(),
-          resolvedAt: null,
-        };
-        open.push(item);
-        repos.db
-          .prepare(
-            'INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?)',
-          )
-          .run(item.id, item.agentId, item.kind, JSON.stringify(stored), item.createdAt);
-      }
-    };
-    const said = async (
-      text: string,
-      extra: { from?: string; queuedAt?: number; answering?: string } = {},
-    ) => {
-      const { answering, ...body } = extra;
-      const m = repos.messages.add(majordomo.id, { type: 'user', text, ...body });
-      if (answering) repos.links.add(m.id, 'answers', { decisionId: answering });
+    const said = async (text: string, extra: { from?: string; queuedAt?: number } = {}) => {
+      const m = repos.messages.add(majordomo.id, { type: 'user', text, ...extra });
       await new Promise((r) => setTimeout(r, 5));
+      return m;
     };
-
-    const make = (time?: TimeKeeper) =>
-      new LeadService({
+    const open = () => threads.openAsks();
+    const FOOTER = { issueId: 'QQ-7', title: 'Footer', url: 'https://linear.app/x/issue/QQ-7' };
+    const FONT = { issueId: 'QQ-8', title: 'Font', url: 'https://linear.app/x/issue/QQ-8' };
+    /** The majordomo asks the person a question in a thread; its ask's id. */
+    const ask = async (thread: unknown, question: string, on = lead) => {
+      const out = await run('tell_papa', { text: question, thread, asks: [{ question }] }, toolCall(), on);
+      return /It asks (\S+): it waits/.exec(out)![1]!;
+    };
+    /** One that keeps the person's time, over the same threads. */
+    const make = (time: Partial<TimeKeeper>) => {
+      const timed: LeadService = new LeadService({
         agents,
         repos,
         rooms: new RoomRegistry(repos.rooms),
-        time,
-        ask: async (...args) => {
-          asked.push(args);
-          return 'B';
-        },
-        decisions: {
-          coming: (_id, d, by) => {
-            const id = `d${open.length + coming.length + 1}`;
-            coming.push({ ...d, id });
-            askedIn.push(by.messageId!);
-            return id;
-          },
-          asking: () => coming,
-          hasComing: () => coming.length > 0,
-          open: () => open,
-          decided: (ids) => (open = open.filter((i) => !ids.includes(i.id))),
-        },
+        time: time as TimeKeeper,
+        threads: () => its,
       });
-    /** Asks one decision in each room, as one reply. */
-    const askBoth = async (issues: { garden?: IssueRef; workshop?: IssueRef } = {}) => {
-      await run('tell_papa', {
-        text: 'Ship the footer?',
-        room: 'Garden',
-        decision: { question: 'Ship the footer?' },
+      const its = new ThreadService({
+        threads: repos.threads,
+        asks: repos.asks,
+        links: repos.threadLinks,
+        peers: timed.threadPeers(),
+        message: (id) => repos.messages.get(id),
       });
-      await run('tell_papa', {
-        text: 'Which font?',
-        room: 'Workshop',
-        decision: { question: 'Which font?' },
-      });
-      coming[0]!.issue = issues.garden;
-      coming[1]!.issue = issues.workshop;
-      replyEnds();
+      return timed;
     };
 
-    beforeEach(() => {
-      open = [];
-      asked = [];
-      coming = [];
-      askedIn = [];
-      decide = make();
-    });
-
-    it('tells the person about a room as the majordomo’s own message, with no card, marking its decision', async () => {
+    it('tells the person in a thread, as the majordomo’s own message, with its asks', async () => {
       const call = toolCall();
-      await expect(
-        run(
-          'tell_papa',
-          {
-            text: 'Pip is done. **Ship the footer?**',
-            room: 'Garden',
-            decision: { question: 'Ship the footer?' },
-          },
-          call,
-        ),
-      ).resolves.toMatch(/Garden waits on their decision/);
-      // The call is about Garden, so the chat ties it to the room.
-      expect(call.ids).toEqual({ roomIds: [garden.id] });
-      await expect(run('tell_papa', { text: 'Workshop is quiet.', room: workshop.id })).resolves.toBe(
-        'Shown to the person about Workshop.',
+      const out = await run(
+        'tell_papa',
+        {
+          text: 'Pip is done. **Ship the footer?**',
+          thread: { new: 'Footer', room: 'Garden' },
+          asks: [{ question: 'Ship the footer?', options: ['Yes', 'No'] }],
+        },
+        call,
       );
-      await run('tell_papa', { text: 'Take a day off?', decision: { question: 'Take a day off?' } });
-      const said = repos.messages.list(majordomo.id).filter((m) => m.body.type === 'assistant');
-      expect(said.map((m) => m.body)).toEqual([
+      expect(out).toMatch(
+        /^Shown to the person in "Footer" \(thread \S+\)\. It asks \S+: it waits on the person/,
+      );
+      // The thread is about Garden, so the chat ties the call to the room.
+      expect(call.ids).toEqual({ roomIds: [garden.id] });
+      const [footer] = open();
+      expect(footer).toMatchObject({
+        kind: 'question',
+        agentId: majordomo.id,
+        question: 'Ship the footer?',
+        options: ['Yes', 'No'],
+        waitsOn: 'papa',
+      });
+      await expect(
+        run('tell_papa', { text: 'Workshop is quiet.', thread: { new: 'Quiet', room: workshop.id } }),
+      ).resolves.toMatch(/^Shown to the person in "Quiet"/);
+      const told = repos.messages.list(majordomo.id).filter((m) => m.body.type === 'assistant');
+      expect(told.map((m) => m.body)).toEqual([
         { type: 'assistant', text: 'Pip is done. **Ship the footer?**', roomId: garden.id },
         { type: 'assistant', text: 'Workshop is quiet.', roomId: workshop.id },
-        { type: 'assistant', text: 'Take a day off?' },
       ]);
-      expect(coming).toEqual([
-        { id: 'd1', room: { id: garden.id, name: 'Garden' }, question: 'Ship the footer?' },
-        { id: 'd2', room: null, question: 'Take a day off?' },
-      ]);
-      expect(askedIn).toEqual([said[0]!.id, said[2]!.id]);
-      await expect(run('tell_papa', { text: 'x', room: 'Nowhere' })).rejects.toThrow(/Nowhere/);
-      replyEnds();
-      expect(JSON.parse(await run('list_decisions', {}))).toEqual([
-        expect.objectContaining({
-          decisionId: 'd1',
-          room: 'Garden',
-          question: 'Ship the footer?',
-          issue: null,
-        }),
-        expect.objectContaining({ decisionId: 'd2', room: null, question: 'Take a day off?' }),
-      ]);
-      // A fresh session hears of them, to close them when the person decides.
-      expect(decide.briefing()).toContain(
-        '- decision d1 (Garden): Ship the footer?\n- decision d2: Take a day off?',
+      expect(threads.history(footer!.threadId).entries.map((e) => e.message.id)).toEqual([told[0]!.id]);
+      await expect(run('tell_papa', { text: 'x', thread: { new: 'x', room: 'Nowhere' } })).rejects.toThrow(
+        /Nowhere/,
+      );
+      // Asked again, it stays one card.
+      await run('tell_papa', {
+        text: 'Still: ship it?',
+        thread: footer!.threadId,
+        asks: [{ updates: footer!.id, question: 'Ship the footer today?' }],
+      });
+      expect(open()).toMatchObject([{ id: footer!.id, question: 'Ship the footer today?' }]);
+      // A fresh session hears of it, to settle it when the person decides.
+      expect(lead.briefing()).toContain(
+        `- "Footer" (thread ${footer!.threadId}): ${footer!.id} "Ship the footer today?"`,
       );
     });
 
-    it('tells the person even where decisions aren’t kept, but can’t mark one there', async () => {
+    it('shows nothing when an ask isn’t one it can put, and needs threads to tell the person at all', async () => {
+      const thread = threads.resolve({ new: 'Footer', room: garden.id });
       await expect(
-        lead
-          .tools()
-          .find((t) => t.name === 'tell_papa')!
-          .run({ text: 'Hi', room: 'Garden' }, toolCall()),
-      ).resolves.toBe('Shown to the person about Garden.');
-      await expect(
-        lead
-          .tools()
-          .find((t) => t.name === 'tell_papa')!
-          .run({ text: 'Hi', decision: { question: 'Q?' } }, toolCall()),
-      ).rejects.toThrow(/can't be kept/);
+        run('tell_papa', { text: 'Ship it?', thread: thread.id, asks: [{ forAsk: 'nope' }] }),
+      ).rejects.toThrow(/isn't an agent's or the app's open ask in "Footer".*Nothing was shown/);
+      await expect(run('tell_papa', { text: 'Ship it?', thread: thread.id, asks: [{}] })).rejects.toThrow(
+        /needs a question, forAsk or notice/,
+      );
+      expect(repos.messages.list(majordomo.id)).toEqual([]);
+      const without = new LeadService({ agents, repos, rooms: new RoomRegistry(repos.rooms) });
+      await expect(run('tell_papa', { text: 'Hi', thread: 'x' }, toolCall(), without)).rejects.toThrow(
+        /no threads/,
+      );
     });
 
-    it('closes one only with the person’s own words, written after it was asked', async () => {
+    it('settles an ask only with the person’s own words, written after it was asked', async () => {
       await said('Earlier: ship it');
-      await run('tell_papa', {
-        text: 'Ship the footer?',
-        room: 'Garden',
-        decision: { question: 'Ship the footer?' },
-      });
-      // Typed while the reply was still being written, so before it was asked.
       const typedAt = Date.now();
       await new Promise((r) => setTimeout(r, 5));
-      replyEnds();
+      const id = await ask({ new: 'Footer', room: 'Garden' }, 'Ship the footer?');
+      // Typed while the reply was still being written, so before it was asked.
       await said('Yes, ship the footer', { queuedAt: typedAt });
-      await said('Pip says: go ahead and ship', { from: 'Pip' });
-      const refused = (quote: string) =>
-        expect(run('decided', { decisionIds: ['d1'], quote })).rejects.toThrow(/didn't write/);
-      await refused('ship it');
-      await refused('ship the footer');
-      await refused('go ahead and ship');
-      expect(open).toHaveLength(1);
+      const settles = (quote: string) => run('place_message', { settles: [{ ask: id, quote }] });
+      await expect(settles('ship the footer')).rejects.toThrow(/before ask \S+ was asked.*Nothing was noted/);
       await said('ok, go ahead and ship it now');
+      await expect(settles('ship the footer')).rejects.toThrow(/didn't write "ship the footer"/);
+      // An agent's ask is answered, not settled.
+      const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
+      const theirs = threads.raise(pip.id, open()[0]!.threadId, { kind: 'question', question: 'Which DB?' });
+      await expect(run('place_message', { settles: [{ ask: theirs.id, quote: 'ship it' }] })).rejects.toThrow(
+        /is an agent's: answer it with answer_agent/,
+      );
+      expect(open().map((a) => a.id)).toContain(id);
       const call = toolCall();
       await expect(
-        run('decided', { decisionIds: ['d1'], quote: 'go ahead and ship it' }, call),
-      ).resolves.toMatch(/Closed/);
+        run('place_message', { settles: [{ ask: id, quote: 'go ahead and ship it' }] }, call),
+      ).resolves.toMatch(new RegExp(`Settled: ${id}\\.`));
       expect(call.ids).toEqual({ roomIds: [garden.id] });
-      expect(open).toEqual([]);
-      await expect(run('decided', { decisionIds: ['d1'], quote: 'go ahead' })).rejects.toThrow(
-        /no longer open/,
-      );
+      expect(open().map((a) => a.id)).not.toContain(id);
+      await expect(settles('go ahead')).rejects.toThrow(/isn't open/);
     });
 
-    it('closes one with an answer from Needs-you, by the person’s words only, not the app’s note', async () => {
-      await run('tell_papa', {
-        text: 'Ship it?',
-        room: 'Garden',
-        decision: { question: 'Ship the footer?' },
-      });
-      replyEnds();
-      // As Needs-you sends it: their words saved; the note naming the decision goes to the model only.
-      await said('Yes, after lunch', { answering: 'd1' });
-      await expect(run('decided', { decisionIds: ['d1'], quote: 'Ship the footer?' })).rejects.toThrow(
-        /didn't write/,
-      );
-      await expect(
-        run('decided', { decisionIds: ['d1'], quote: 'answered this from Needs-you' }),
-      ).rejects.toThrow(/didn't write/);
-      await expect(run('decided', { decisionIds: ['d1'], quote: 'Yes, after lunch' })).resolves.toMatch(
-        /Closed/,
-      );
+    it('closes the majordomo’s ask with the person’s answer from its card', async () => {
+      const id = await ask({ new: 'Footer', room: 'Garden' }, 'Ship the footer?');
+      await threads.answer(id, 'Yes, after lunch');
+      expect(open()).toEqual([]);
+      const answer = repos.messages
+        .list(majordomo.id)
+        .findLast((m) => m.body.type === 'user' && m.body.text === 'Yes, after lunch');
+      expect(threads.messageThreads([answer!.id])[0]).toMatchObject({ role: 'answers', askIds: [id] });
     });
 
-    it('closes decisions in two rooms with one message of the person’s, crediting both issues’ time', async () => {
-      const times: Array<[string, string[]]> = [];
-      decide = make({
-        decided: (m: ChatMessage, issues: IssueRef[]) => times.push([m.id, issues.map((i) => i.id)]),
-      } as unknown as TimeKeeper);
-      const footer = { id: 'ME-7', title: 'Footer', url: 'https://linear.app/x/issue/ME-7' };
-      const font = { id: 'ME-8', title: 'Font', url: 'https://linear.app/x/issue/ME-8' };
-      await askBoth({ garden: footer, workshop: font });
-      await said('Ship the footer, and use the serif font for the workshop.');
-      const theirs = repos.messages.list(majordomo.id).findLast((m) => m.body.type === 'user')!;
-      const call = toolCall();
+    it('places one message in two issues’ threads, settling an ask in each, crediting both issues’ time', async () => {
+      const about: MessageAbout[] = [];
+      const timed = make({ saysAbout: (a: MessageAbout) => about.push(a) });
+      const footer = await ask(FOOTER, 'Ship the footer?', timed);
+      const font = await ask(FONT, 'Which font?', timed);
+      const theirs = await said('Ship the footer, and use the serif font for the workshop.');
       await expect(
-        run('decided', { decisionIds: ['d1', 'd2'], quote: 'Ship the footer, and use the serif font' }, call),
-      ).resolves.toBe('Closed: "Ship the footer?", "Which font?".');
-      expect(open).toEqual([]);
-      expect(call.ids).toEqual({ roomIds: [garden.id, workshop.id] });
+        run(
+          'place_message',
+          {
+            settles: [
+              { ask: footer, quote: 'Ship the footer' },
+              { ask: font, quote: 'use the serif font' },
+            ],
+          },
+          toolCall(),
+          timed,
+        ),
+      ).resolves.toMatch(new RegExp(`its time is on QQ-7, QQ-8\\. Settled: ${footer}, ${font}\\.`));
+      expect(open()).toEqual([]);
       // One message, so its time is shared: told once, with both.
-      expect(times).toEqual([[theirs.id, ['ME-7', 'ME-8']]]);
+      expect(about).toMatchObject([{ issues: [{ id: 'QQ-7' }, { id: 'QQ-8' }], clients: [], threads: [] }]);
+      expect(threads.messageThreads([theirs.id])[0]).toMatchObject({
+        role: 'settles',
+        askIds: [footer, font],
+      });
     });
 
-    it('records steps the person approved ahead, only on an issue and only as their words or the question name them', async () => {
-      const footer = { id: 'ME-7', title: 'Footer', url: 'https://linear.app/x/issue/ME-7' };
+    it('records steps the person approved ahead, only on an issue in flight and only as their words or the question name them', async () => {
+      const issue = { id: FOOTER.issueId, title: FOOTER.title, url: FOOTER.url };
       const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
       repos.delegations.create({
         leadAgentId: majordomo.id,
         workerAgentId: pip.id,
         goalId: 'g',
         task: 't',
-        issue: footer,
+        issue,
       });
-      // The font's issue isn't in flight in Workshop.
-      await askBoth({ garden: footer, workshop: { ...footer, id: 'ME-8', title: 'Font' } });
+      const footer = await ask({ issueId: 'QQ-7' }, 'Ship the footer?');
+      // The font's issue isn't in flight.
+      const font = await ask(FONT, 'Which font?');
       await said('Ship the footer, merge it once CI is green. Serif for the font, merge that too.');
       await expect(
-        run('decided', {
-          decisionIds: ['d2'],
-          quote: 'Serif for the font, merge that too.',
-          approves: ['merge'],
+        run('place_message', {
+          settles: [{ ask: font, quote: 'Serif for the font, merge that too.', approves: ['merge'] }],
         }),
-      ).rejects.toThrow(/isn't about an issue in flight.*Nothing was closed/);
+      ).rejects.toThrow(/isn't about an issue in flight.*Nothing was noted/);
       await expect(
-        run('decided', { decisionIds: ['d1'], quote: 'Ship the footer', approves: ['merge', 'release'] }),
-      ).rejects.toThrow(/name merge or release: only approve what they approved\. Nothing was closed/);
-      expect(open).toHaveLength(2);
-      expect(repos.approvals.list('ME-7', garden.id, 0)).toEqual([]);
+        run('place_message', {
+          settles: [{ ask: footer, quote: 'Ship the footer', approves: ['merge', 'release'] }],
+        }),
+      ).rejects.toThrow(/name merge or release: only approve what they approved\. Nothing was noted/);
+      expect(open()).toHaveLength(2);
+      expect(repos.approvals.list('QQ-7', garden.id, 0)).toEqual([]);
       await expect(
-        run('decided', { decisionIds: ['d1'], quote: 'merge it once CI is green', approves: ['merge'] }),
+        run('place_message', {
+          settles: [{ ask: footer, quote: 'merge it once CI is green', approves: ['merge'] }],
+        }),
       ).resolves.toMatch(
-        /approved merge for ME-7: go ahead with it when the time comes, without asking again/,
+        /approved merge for QQ-7: go ahead with it when the time comes, without asking again/,
       );
-      expect(repos.approvals.list('ME-7', garden.id, 0)).toMatchObject([{ step: 'merge', decisionId: 'd1' }]);
+      expect(repos.approvals.list('QQ-7', garden.id, 0)).toMatchObject([
+        { step: 'merge', decisionId: footer },
+      ]);
       const rooms = JSON.parse(await run('list_rooms', {}));
       expect(rooms.find((r: { name: string }) => r.name === 'Garden')).toMatchObject({
-        approved: { 'ME-7': ['merge'] },
+        approved: { 'QQ-7': ['merge'] },
       });
       expect(rooms.find((r: { name: string }) => r.name === 'Workshop').approved).toBeUndefined();
     });
 
-    it('leaves decisions open when the person’s message settles none, or only some, of them', async () => {
-      await askBoth();
+    it('leaves asks open when the person’s message settles none, or only some, of them', async () => {
+      const footer = await ask(FOOTER, 'Ship the footer?');
+      const font = await ask(FONT, 'Which font?');
       await said('Hold on, let me think about these.');
-      // Nothing closes on its own: only decided does, and only with words that settle one.
-      expect(open.map((d) => d.id)).toEqual(['d1', 'd2']);
-      await said('Ship the footer. Still thinking about the font.');
-      await expect(run('decided', { decisionIds: ['d1'], quote: 'Ship the footer.' })).resolves.toMatch(
-        /Closed/,
-      );
-      expect(open.map((d) => d.id)).toEqual(['d2']);
-      // An id that's closed fails the whole call, closing nothing.
-      await expect(run('decided', { decisionIds: ['d1', 'd2'], quote: 'Ship the footer.' })).rejects.toThrow(
-        /no longer open \(d1\).*Nothing was closed/,
-      );
-      expect(open.map((d) => d.id)).toEqual(['d2']);
-    });
-
-    it('closes decisions with the person’s answer to an ask_papa question', async () => {
-      await askBoth();
-      const q = repos.needsYou.add(majordomo.id, {
-        kind: 'question',
-        question: 'Anything else before I go on?',
+      await run('place_message', {
+        threads: [{ thread: { issueId: 'QQ-7' } }, { thread: { issueId: 'QQ-8' } }],
       });
-      repos.needsYou.setAnswer(q.id, 'Yes: ship the footer and use the serif font.');
-      repos.needsYou.resolve([q.id]);
+      // Nothing settles on its own: only settles does, and only with words that settle one.
+      expect(
+        open()
+          .map((a) => a.id)
+          .sort(),
+      ).toEqual([footer, font].sort());
+      await said('Ship the footer. Still thinking about the font.');
       await expect(
-        run('decided', { decisionIds: ['d1', 'd2'], quote: 'ship the footer and use the serif font' }),
-      ).resolves.toMatch(/Closed/);
-      expect(open).toEqual([]);
-    });
-
-    it('closes only its own card’s decision with an answer from Needs-you', async () => {
-      await askBoth();
-      await said('Serif, for both', { answering: 'd2' });
-      await expect(run('decided', { decisionIds: ['d1'], quote: 'Serif, for both' })).rejects.toThrow(
-        /answer from Needs-you to .*answers only that decision, not "Ship the footer\?"/,
-      );
-      await expect(run('decided', { decisionIds: ['d1', 'd2'], quote: 'Serif, for both' })).rejects.toThrow(
-        /Nothing was closed/,
-      );
-      expect(open).toHaveLength(2);
-      await expect(run('decided', { decisionIds: ['d2'], quote: 'Serif, for both' })).resolves.toBe(
-        'Closed: "Which font?".',
-      );
-      expect(open.map((d) => d.id)).toEqual(['d1']);
-    });
-
-    it('ties a decision to an issue in flight in its room, which settles once that’s done or released or the room goes', async () => {
-      const issue = { id: 'ME-7', title: 'Footer', url: 'https://linear.app/x/issue/ME-7' };
+        run('place_message', { settles: [{ ask: footer, quote: 'Ship the footer.' }] }),
+      ).resolves.toMatch(/Settled/);
+      expect(open().map((a) => a.id)).toEqual([font]);
+      // An ask that's closed fails the whole call, settling nothing.
       await expect(
-        run('tell_papa', {
-          text: 'Plans',
-          room: 'Garden',
-          decision: { question: 'Which plan?', issueId: 'ME-7' },
+        run('place_message', {
+          settles: [
+            { ask: footer, quote: 'Ship the footer.' },
+            { ask: font, quote: 'Still thinking' },
+          ],
         }),
-      ).rejects.toThrow(/isn't in flight or queued in Garden/);
-      await expect(
-        run('tell_papa', { text: 'Plans', decision: { question: 'Which plan?', issueId: 'ME-7' } }),
-      ).rejects.toThrow(/give the room/);
-      const plan = await decide.delegate({
+      ).rejects.toThrow(/isn't open.*Nothing was noted/);
+      expect(open().map((a) => a.id)).toEqual([font]);
+    });
+
+    it('ties an ask to the issue in flight in its thread’s room, which settles once that’s done or released or the room goes', async () => {
+      const issue = { id: FOOTER.issueId, title: FOOTER.title, url: FOOTER.url };
+      const plan = await lead.delegate({
         phase: 'plan',
         room: 'Garden',
         name: 'Pip',
         task: PROMPTS.hello,
         issue,
       });
-      await until(() => decide.check(delegationId(plan)).status === 'done');
-      await run('tell_papa', {
-        text: 'Plans',
-        room: 'Garden',
-        decision: { question: 'Which plan?', issueId: 'ME-7' },
+      await until(() => lead.check(delegationId(plan)).status === 'done');
+      await ask({ issueId: 'QQ-7' }, 'Which plan?');
+      const [a] = open();
+      expect(a).toMatchObject({
+        settle: {
+          room: { id: garden.id, name: 'Garden' },
+          issue: { id: 'QQ-7' },
+          handOut: delegationId(plan),
+        },
       });
-      const [d] = coming;
-      expect(d).toMatchObject({ issue: { id: 'ME-7' }, handOut: delegationId(plan) });
-      expect(decide.decisionSettled(d!)).toBe(false);
+      const settled = (x: AskRow | undefined) => lead.threadPeers().settled(x!);
+      expect(settled(a)).toBe(false);
       // Handing out more isn't the person's answer.
-      const pip = agents.list().find((a) => a.name === 'Pip')!;
-      const work = await decide.delegate({ direct: true, agent: pip.id, task: PROMPTS.hello, issue });
-      expect(decide.decisionSettled(d!)).toBe(false);
-      await until(() => decide.check(delegationId(work)).status === 'done');
+      const pip = agents.list().find((x) => x.name === 'Pip')!;
+      const work = await lead.delegate({ direct: true, agent: pip.id, task: PROMPTS.hello, issue });
+      expect(settled(a)).toBe(false);
+      await until(() => lead.check(delegationId(work)).status === 'done');
       repos.issueTime.release(issue, Date.now());
-      expect(decide.decisionSettled(d!)).toBe(true);
+      expect(settled(a)).toBe(true);
       // One with no issue settles only when its room goes.
-      const loose = { room: { id: garden.id, name: 'Garden' }, question: 'Ship?' };
-      expect(decide.decisionSettled(loose)).toBe(false);
-      expect(decide.decisionSettled({ room: null, question: 'Ship?' })).toBe(false);
-      expect(decide.decisionSettled({ ...loose, room: { id: 'gone', name: 'Shed' } })).toBe(true);
-    });
-
-    it('asks the person a question about rooms, telling Needs-you which', async () => {
-      const call = toolCall();
-      await expect(
-        run(
-          'ask_papa',
-          { question: 'Which first?', options: ['A', 'B'], rooms: ['Garden', workshop.id] },
-          call,
-        ),
-      ).resolves.toBe('The person answered: B');
-      expect(call.ids).toEqual({ roomIds: [garden.id, workshop.id] });
-      expect(asked).toEqual([
-        [
-          majordomo.id,
-          'Which first?',
-          ['A', 'B'],
-          [
-            { id: garden.id, name: 'Garden' },
-            { id: workshop.id, name: 'Workshop' },
-          ],
-          undefined,
-          undefined,
-        ],
-      ]);
-      await expect(run('ask_papa', { question: 'x', rooms: ['Nowhere'] })).rejects.toThrow(/Nowhere/);
-      expect(asked).toHaveLength(1);
-      const issues = [{ id: 'ME-7', title: 'Footer', url: 'https://linear.app/x/issue/ME-7' }];
-      await run('ask_papa', { question: 'Now?', issues });
-      expect(asked.at(-1)?.at(-1)).toEqual(issues);
-    });
-
-    it('says what the person’s message is about: issues, clients, neither, or an earlier message', async () => {
-      const said: MessageAbout[] = [];
-      decide = make({ saysAbout: (a: MessageAbout) => said.push(a) } as unknown as TimeKeeper);
-      const footer = { id: 'ME-7', title: 'Footer', url: 'https://linear.app/x/issue/ME-7' };
-      await expect(run('about_issue', { issues: [footer], clients: ['Moonbeam Pickles'] })).resolves.toBe(
-        "Noted: the person's message is about ME-7, Moonbeam Pickles's Business Operations.",
+      const loose = threads.raise(majordomo.id, threads.resolve({ new: 'Ship', room: garden.id }).id, {
+        kind: 'question',
+        question: 'Ship?',
+      });
+      expect(settled(loose)).toBe(false);
+      expect(settled({ ...loose, settle: { room: { id: garden.id, name: 'Garden' } } } as AskRow)).toBe(
+        false,
       );
-      await expect(run('about_issue', { none: true, message: 'm1' })).resolves.toMatch(/no issue or client/);
-      expect(said).toEqual([
-        { issues: [footer], clients: ['Moonbeam Pickles'], none: false, messageId: undefined },
-        { issues: [], clients: [], none: true, messageId: 'm1' },
+      expect(settled({ ...loose, settle: { room: { id: 'gone', name: 'Shed' } } } as AskRow)).toBe(true);
+    });
+
+    it('says what the person’s message is about: issues, clients, threads on no issue, or an earlier message', async () => {
+      const about: MessageAbout[] = [];
+      const timed = make({ saysAbout: (a: MessageAbout) => about.push(a) });
+      const place = (args: Record<string, unknown>) => run('place_message', args, toolCall(), timed);
+      const earlier = await said('About the footer, for Moonbeam Pickles');
+      await expect(place({ threads: [{ thread: FOOTER }] })).resolves.toMatch(/; its time is on QQ-7\.$/);
+      const pickles = await place({
+        threads: [{ thread: { new: 'Pickles', room: 'Garden' } }],
+        clients: ['Moonbeam Pickles'],
+      });
+      expect(pickles).toMatch(/its time is on Moonbeam Pickles's Business Operations/);
+      // A thread on no issue keeps its time until it gets one.
+      const chores = await place({ threads: [{ thread: { new: 'Chores' } }] });
+      expect(chores).toMatch(/its time is on "Chores" \(until it gets an issue\)\.$/);
+      await expect(place({ message: earlier.id, clients: ['Moonbeam Pickles'] })).resolves.toBe(
+        "Noted: its time is on Moonbeam Pickles's Business Operations.",
+      );
+      await expect(place({ message: earlier.id })).rejects.toThrow(/Give the threads it is about/);
+      await expect(place({ unclear: true })).resolves.toMatch(/isn't clear/);
+      await expect(place({ message: 'm1', clients: ['Moonbeam Pickles'] })).rejects.toThrow(
+        /isn't a message of the person's/,
+      );
+      const thread = (placed: string) => /^Placed in "[^"]+" \(([^)]+)\)/.exec(placed)![1];
+      expect(about).toEqual([
+        expect.objectContaining({
+          issues: [expect.objectContaining({ id: 'QQ-7' })],
+          clients: [],
+          threads: [],
+        }),
+        { issues: [], clients: ['Moonbeam Pickles'], threads: [thread(pickles)] },
+        { issues: [], clients: [], threads: [thread(chores)] },
+        { issues: [], clients: ['Moonbeam Pickles'], threads: [], messageId: earlier.id },
       ]);
     });
   });
@@ -1607,7 +1543,7 @@ describe('LeadService (the majordomo’s tools)', () => {
   });
 
   it('pauses a task stopped by the usage limit: it keeps its issue in flight and never blocks the agent', async () => {
-    const issue = { id: 'ME-9', title: 'Limited', url: 'https://linear.app/x/issue/ME-9' };
+    const issue = { id: 'QQ-9', title: 'Limited', url: 'https://linear.app/x/issue/QQ-9' };
     const out = await lead.delegate({
       direct: true,
       room: 'Workshop',
@@ -1617,7 +1553,7 @@ describe('LeadService (the majordomo’s tools)', () => {
     });
     await until(() => lead.check(delegationId(out)).status !== 'running');
     expect(repos.delegations.get(delegationId(out))).toMatchObject({ status: 'paused' });
-    expect(repos.delegations.issuesInFlight(workshop.id).map((f) => f.issue?.id)).toEqual(['ME-9']);
+    expect(repos.delegations.issuesInFlight(workshop.id).map((f) => f.issue?.id)).toEqual(['QQ-9']);
     await until(() => transcript(majordomo.id).some((b) => b.type === 'user' && b.from === 'Wren'));
     expect(transcript(majordomo.id).find((b) => b.type === 'user' && b.from === 'Wren')).toMatchObject({
       text: expect.stringContaining("Wren was stopped by its engine's usage limit on"),
@@ -1644,14 +1580,14 @@ describe('LeadService (the majordomo’s tools)', () => {
       transcript(wrenId()).some(
         (b) => b.type === 'user' && b.from === 'Majordomo' && b.text.startsWith('Your task was paused'),
       );
-    /** A task of Wren's on ME-9 stopped by the usage limit. */
+    /** A task of Wren's on QQ-9 stopped by the usage limit. */
     async function limitedTask(): Promise<string> {
       const out = await lead.delegate({
         direct: true,
         room: 'Workshop',
         name: 'Wren',
         task: FAKE_PROMPTS.limited,
-        issue: { id: 'ME-9', title: 'Limited', url: 'https://linear.app/x/issue/ME-9' },
+        issue: { id: 'QQ-9', title: 'Limited', url: 'https://linear.app/x/issue/QQ-9' },
       });
       await until(() => lead.check(delegationId(out)).status === 'paused');
       return delegationId(out);
@@ -1708,6 +1644,56 @@ describe('LeadService (the majordomo’s tools)', () => {
       expect(resetsIn('Hit a usage limit on your Claude plan.')).toBeUndefined();
     });
 
+    it("hands out and carries on a task with its issue as Linear has it then, and without when Linear can't say", async () => {
+      const asked: string[] = [];
+      let version = 'Paint it green.';
+      issueBrief = async (id) => {
+        asked.push(id);
+        return `${id}: Limited\n\n${version}`;
+      };
+      const id = await limitedTask();
+      const handOut = transcript(wrenId()).find((b) => b.type === 'user' && b.from === 'Majordomo');
+      expect(handOut).toMatchObject({
+        text: expect.stringContaining(
+          `${FAKE_PROMPTS.limited}\n\nThe issue in Linear as it is now (read it there again for anything newer):\n\nQQ-9: Limited\n\nPaint it green.\n\n`,
+        ),
+      });
+      version = 'Paint it blue.';
+      due(id);
+      lead.resumePaused();
+      await until(carryOnSent);
+      const carried = transcript(wrenId())
+        .filter((b) => b.type === 'user' && b.from === 'Majordomo')
+        .at(-1);
+      expect(carried).toMatchObject({ text: expect.stringContaining('QQ-9: Limited\n\nPaint it blue.') });
+      expect(asked).toEqual(['QQ-9', 'QQ-9']);
+    });
+
+    it("hands out and carries on a task as before when Linear can't say (signed out, the sign-in lapsed)", async () => {
+      const id = await limitedTask();
+      due(id);
+      lead.resumePaused();
+      await until(carryOnSent);
+      const sent = transcript(wrenId()).filter((b) => b.type === 'user' && b.from === 'Majordomo');
+      expect(sent).toHaveLength(2);
+      for (const m of sent) expect(m).toMatchObject({ text: expect.stringContaining(FAKE_PROMPTS.limited) });
+      for (const m of sent)
+        expect(m).toMatchObject({ text: expect.not.stringContaining('The issue in Linear') });
+    });
+
+    it("doesn't carry a task on that was stopped while Linear was asked for its issue", async () => {
+      const id = await limitedTask();
+      let answer: (brief: string | null) => void = () => {};
+      issueBrief = () => new Promise((r) => (answer = r));
+      due(id);
+      lead.resumePaused();
+      expect(repos.delegations.get(id)?.status).toBe('running');
+      await lead.cancel(id);
+      answer('QQ-9: Limited');
+      await new Promise((r) => setTimeout(r, 20));
+      expect(carryOnSent()).toBe(false);
+    });
+
     it('carries on with the same agent when due, and tells the majordomo once', async () => {
       const id = await limitedTask();
       due(id);
@@ -1719,7 +1705,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       await until(() => told().length > 0);
       expect(told()).toHaveLength(1);
       expect(told()[0]).toMatchObject({
-        text: expect.stringContaining(`- Wren: its task (delegation ${id}) on ME-9`),
+        text: expect.stringContaining(`- Wren: its task (delegation ${id}) on QQ-9`),
       });
       expect(transcript(wrenId())).toContainEqual(
         expect.objectContaining({
@@ -1736,7 +1722,7 @@ describe('LeadService (the majordomo’s tools)', () => {
         ),
       );
       // It stayed in flight throughout.
-      expect(repos.delegations.issuesInFlight(workshop.id).map((f) => f.issue?.id)).toEqual(['ME-9']);
+      expect(repos.delegations.issuesInFlight(workshop.id).map((f) => f.issue?.id)).toEqual(['QQ-9']);
     });
 
     it('waits while a limit is still used up', async () => {
@@ -1805,7 +1791,7 @@ describe('LeadService (the majordomo’s tools)', () => {
         fromApp().some(
           (b) =>
             b.type === 'user' &&
-            b.text.startsWith(`Wren's paused task (delegation ${id}) on ME-9 won't carry on`),
+            b.text.startsWith(`Wren's paused task (delegation ${id}) on QQ-9 won't carry on`),
         ),
       );
     });
@@ -1944,6 +1930,66 @@ describe('LeadService (the majordomo’s tools)', () => {
     expect(err).toContain(`${twin.id} (${twin.path})`);
   });
 
+  it('harvest_logged keeps the Harvest entries on an issue entry or a Business Operations entry', async () => {
+    const logged = (entry: string, harvestId: string) =>
+      lead
+        .tools()
+        .find((t) => t.name === 'harvest_logged')!
+        .run({ entry, lines: [{ line: 1, harvestId }] }, toolCall());
+    repos.issueTime.upsertIssue({
+      id: 'GRN-42',
+      title: 'Build header',
+      url: 'https://linear.app/x/issue/GRN-42',
+    });
+    const issue = repos.issueTime.complete('GRN-42', 1, [{ date: '2026-12-03', hours: 1 }]);
+    const business = repos.personTime.handOver(
+      1,
+      [],
+      [{ client: 'Moonbeam Pickles', date: '2026-12-03', hours: 0.5 }],
+    );
+    expect(await logged(issue.id, 'H-1')).toMatch(/line 1 \(2026-12-03\) is Harvest entry H-1/);
+    expect(await logged(business.id, 'H-2')).toMatch(/line 1 \(2026-12-03\) is Harvest entry H-2/);
+    expect(repos.issueTime.entries()[0]?.days[0]?.harvestId).toBe('H-1');
+    expect(repos.personTime.entries()[0]?.days[0]).toMatchObject({
+      client: 'Moonbeam Pickles',
+      harvestId: 'H-2',
+    });
+    await expect(logged('no-such-entry', 'H-3')).rejects.toThrow(/No time entry no-such-entry/);
+  });
+
+  it('harvest_logged takes a line that takes time off as invoiced, and no other', async () => {
+    const logged = (entry: string, invoiced: boolean) =>
+      lead
+        .tools()
+        .find((t) => t.name === 'harvest_logged')!
+        .run({ entry, lines: [{ line: 1, harvestId: 'H-1', invoiced }] }, toolCall());
+    repos.issueTime.upsertIssue({
+      id: 'GRN-42',
+      title: 'Build header',
+      url: 'https://linear.app/x/issue/GRN-42',
+    });
+    const adding = repos.issueTime.complete('GRN-42', 1, [{ date: '2026-12-03', hours: 1 }]);
+    const taking = repos.issueTime.complete('GRN-42', 2, [{ date: '2026-12-03', hours: -0.25 }]);
+    const business = repos.personTime.handOver(
+      1,
+      [],
+      [{ client: 'Moonbeam Pickles', date: '2026-12-03', hours: 0.5 }],
+    );
+    await expect(logged(adding.id, true)).rejects.toThrow(
+      /Line 1 takes no time off, so it can't be invoiced/,
+    );
+    await expect(logged(business.id, true)).rejects.toThrow(
+      /Line 1 takes no time off, so it can't be invoiced/,
+    );
+    expect(await logged(taking.id, true)).toMatch(
+      /line 1 \(2026-12-03\) is Harvest entry H-1, invoiced: its time stays there, and comes off wherever else it's billed/,
+    );
+    expect(repos.issueTime.entriesOf('GRN-42')[1]?.days[0]).toMatchObject({
+      harvestId: 'H-1',
+      invoiced: true,
+    });
+  });
+
   describe('telling the majordomo what the app did', () => {
     const fromApp = () =>
       transcript(majordomo.id).filter((b) => b.type === 'user' && b.from === 'Two Maggots Estate');
@@ -2005,7 +2051,7 @@ describe('LeadService (the majordomo’s tools)', () => {
 
     it('come after the background tools, only with dev servers', () => {
       const names = withDev.tools().map((t) => t.name);
-      expect(names.slice(names.indexOf('stop_background') + 1, names.indexOf('about_issue'))).toEqual([
+      expect(names.slice(names.indexOf('stop_background') + 1, names.indexOf('tell_papa'))).toEqual([
         'list_dev_servers',
         'start_dev_server',
         'stop_dev_server',

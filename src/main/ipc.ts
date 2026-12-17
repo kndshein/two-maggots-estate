@@ -21,7 +21,12 @@ const appWindow = () => BrowserWindow.getAllWindows()[0];
 type Handlers = { [C in Channel]: (input: never) => Outputs[C] | Promise<Outputs[C]> };
 
 function handlers(app: App): Handlers {
-  const { agents, rooms, hub, repos } = app;
+  const { agents, rooms, hub, repos, threads } = app;
+  const openAsk = (id: string) => {
+    const ask = threads.openAsks().find((a) => a.id === id);
+    if (!ask) throw new Error('That has been answered already.');
+    return ask;
+  };
   const roomOf = (id: string) => {
     const room = rooms.get(id);
     if (!room) throw new Error('That room no longer exists.');
@@ -128,10 +133,6 @@ function handlers(app: App): Handlers {
     'agents.create': (input: { roomId: string; name: string; model?: string; engine?: EngineId }) =>
       agents.create(input),
     'agents.messages': (input: { id: string }) => agents.messages(input.id),
-    'agents.links': ({ id }: { id: string }) => ({
-      links: repos.links.forAgent(id),
-      since: repos.links.since(),
-    }),
     'agents.send': (input: { id: string; text: string; now?: boolean }) =>
       agents.send(input.id, input.text, { now: input.now }),
     'agents.queued': (input: { id: string }) => agents.queued(input.id),
@@ -161,25 +162,39 @@ function handlers(app: App): Handlers {
     'agents.uncommitted': (input: { id: string }) => agents.uncommitted(input.id),
     'agents.setPermissionMode': (input: { id: string; mode: PermissionMode }) =>
       agents.setPermissionMode(input.id, input.mode),
-    'needsYou.list': () => app.needsYou.list(),
-    'needsYou.decisions': (input: { ids: string[] }) => app.needsYou.decisionsById(input.ids),
-    'needsYou.dismiss': (input: { id: string }) => {
-      app.needsYou.dismiss(input.id);
-      app.time.respondToCard(input.id);
+    'threads.list': () => threads.summaries(),
+    // None for a thread that's gone (its room removed): the window closes it, as there's nothing to show.
+    'threads.history': (input: { id: string }) => (threads.get(input.id) ? threads.history(input.id) : null),
+    'threads.reply': (input: { id: string; text: string }) => threads.reply(input.id, input.text),
+    'threads.move': (input: { messageId: string; from: string; to: string }) =>
+      threads.move(input.messageId, input.from, input.to),
+    'threads.waiting': () => threads.waiting(),
+    'threads.links': (input: { ids: string[] }) => threads.messageThreads(input.ids),
+    // The same wherever the ask shows (Needs-you, its thread, a room's page): it closes in all of them.
+    'asks.answer': async (input: { id: string; answer: string | string[] }) => {
+      const ask = openAsk(input.id);
+      await threads.answer(input.id, input.answer);
+      app.time.respondToAsk(ask, 'answer');
     },
-    'needsYou.answer': (input: { id: string; answer: string }) => {
-      app.needsYou.answer(input.id, input.answer);
-      app.time.respondToQuestion(input.id);
+    'asks.dismiss': (input: { id: string }) => {
+      const ask = openAsk(input.id);
+      threads.dismiss(input.id);
+      app.time.respondToAsk(ask, 'dismiss');
     },
-    'needsYou.reply': (input: { id: string; text: string }) => app.needsYou.reply(input.id, input.text),
+    'majordomo.dismissError': (input: { messageId: string }) => threads.dismissError(input.messageId),
     'ui.viewing': (input: {
       agentId: string | null;
       panel: Panel | null;
       roomId: string | null;
+      threadId?: string | null;
       focused: boolean;
     }) => {
-      app.needsYou.setViewing(input.agentId, input.focused);
-      app.time.setViewing(input.agentId, input.focused, input.panel, input.roomId);
+      app.needsYou.setViewing(
+        input.agentId,
+        input.focused,
+        input.panel === 'thread' ? (input.threadId ?? null) : null,
+      );
+      app.time.setViewing(input.agentId, input.focused, input.panel, input.roomId, input.threadId ?? null);
     },
     'ui.activity': () => app.time.personActive(),
     'ui.setBadge': (input: { count: number; image: string | null }) => setBadge(input.count, input.image),
@@ -198,11 +213,18 @@ function handlers(app: App): Handlers {
       agents.respondPermission(input.requestId, input.decision);
       if (agentId) app.time.respondToAgent(agentId);
     },
+    // An agent's questions, answered in its chat: through their ask, so it closes in Needs-you and
+    // the thread too. An agent's prompt nobody raised as an ask is answered straight.
     'permissions.answer': async (input: { requestId: string; answers: string[] }) => {
+      const ask = threads.openAsks().find((a) => a.kind === 'permission' && a.requestId === input.requestId);
+      if (ask) {
+        await threads.answer(ask.id, input.answers);
+        app.time.respondToAsk(ask, 'answer');
+        return;
+      }
       const agentId = askedBy(input.requestId);
-      const waited = await app.needsYou.answerQuestions(input.requestId, input.answers);
-      // Answered late, it went as a message, which the time counts itself.
-      if (waited && agentId) app.time.respondToAgent(agentId);
+      agents.answerQuestion(input.requestId, input.answers);
+      if (agentId) app.time.respondToAgent(agentId);
     },
     'permissions.context': (input: { requestId: string }) => agents.permissionContext(input.requestId),
     'engines.loginStatus': (input: { refresh?: boolean }) =>
@@ -219,8 +241,8 @@ function handlers(app: App): Handlers {
       await app.time.done(input.issueId, 'person');
     },
     'time.uat': () => app.time.uat(),
-    'time.uatStart': (input: { issueId: string } | { needsYouId: string }) =>
-      'issueId' in input ? app.time.startUatOn(input.issueId) : app.time.startUatFor(input.needsYouId),
+    'time.uatStart': (input: { issueId: string } | { askId: string }) =>
+      'issueId' in input ? app.time.startUatOn(input.issueId) : app.time.startUatFor(input.askId),
     'time.uatStop': () => app.time.stopUat(),
     'time.issues': () => app.time.pickable(),
     'time.away': () => app.time.aways(),
@@ -231,6 +253,11 @@ function handlers(app: App): Handlers {
     'time.uncountAway': (input: { awayId: string; issueId: string }) =>
       app.time.uncountAway(input.awayId, input.issueId),
     'time.dismissAway': (input: { awayId: string }) => app.time.dismissAway(input.awayId),
+    'time.keepUat': (input: { awayId: string; minutes?: number }) =>
+      app.time.keepUat(input.awayId, input.minutes),
+    'time.deskAway': (input: { awayId: string; minutes?: number }) =>
+      app.time.deskAway(input.awayId, input.minutes),
+    'time.undeskAway': (input: { awayId: string }) => app.time.undeskAway(input.awayId),
     'time.own': () => app.time.own(),
     'time.place': (input: { messageId: string; to: { issueId: string } | { client: string | null } }) =>
       app.time.place(input.messageId, input.to),

@@ -6,7 +6,7 @@ import { useEffect, useId, useState } from 'react';
 import type { OwnTime, PickIssue } from '../shared/models';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
-import { formatMs } from './issue-time';
+import { formatMs } from './issue-clock';
 import { IssuePicker } from './IssuePicker';
 
 /** Whose Business Operations it is, in words. */

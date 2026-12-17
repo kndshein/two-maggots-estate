@@ -190,6 +190,9 @@ describe('AgentManager', () => {
     await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
     expect(engine.started[0]).toMatchObject({ cwd: join(dir, 'repo') });
     expect(engine.started[0]?.systemPromptAppend).toContain('Pip');
+    expect(engine.started[0]?.systemPromptAppend).toContain(
+      'Read your issue and its comments in Linear when you need them.',
+    );
     expect(transcript(agent.id)).toEqual([
       { type: 'user', text: PROMPTS.hello },
       { type: 'assistant', text: 'pong' },
@@ -414,9 +417,9 @@ describe('AgentManager', () => {
       await capped.send(b.id, PROMPTS.hello);
       await until(() => transcript(b.id).some((m) => m.type === 'turn_end'));
       await capped.send(a.id, PROMPTS.long);
-      await capped.send(b.id, 'Start ME-2', {
+      await capped.send(b.id, 'Start QQ-2', {
         from: 'Majordomo',
-        newIssue: 'ME-2',
+        newIssue: 'QQ-2',
       });
       // Its old session ended as the task came, though the task waits.
       expect(repos.agents.get(b.id)?.sessionId).toBeNull();
@@ -426,9 +429,9 @@ describe('AgentManager', () => {
       const fresh = engine.started.at(-1)!;
       expect(fresh.agentId).toBe(b.id);
       expect(fresh.resumeSessionId).toBeUndefined();
-      expect(fresh.systemPromptAppend).toContain('This task is for ME-2, another issue');
+      expect(fresh.systemPromptAppend).toContain('This task is for QQ-2, another issue');
       expect(fresh.systemPromptAppend).toContain('You: pong');
-      expect(fresh.systemPromptAppend).not.toContain('Start ME-2');
+      expect(fresh.systemPromptAppend).not.toContain('Start QQ-2');
     } finally {
       await capped.shutdown();
     }
@@ -440,21 +443,21 @@ describe('AgentManager', () => {
     await until(() => transcript(agent.id).some((m) => m.type === 'turn_end'));
     login = { ok: false, detail: 'logged out' };
     await expect(
-      manager.send(agent.id, 'Start ME-2', { from: 'Majordomo', newIssue: 'ME-2' }),
+      manager.send(agent.id, 'Start QQ-2', { from: 'Majordomo', newIssue: 'QQ-2' }),
     ).rejects.toThrow();
     login = { ok: true, detail: 'ok' };
-    await manager.send(agent.id, 'Back to ME-1', { from: 'Majordomo', newIssue: 'ME-1' });
+    await manager.send(agent.id, 'Back to QQ-1', { from: 'Majordomo', newIssue: 'QQ-1' });
     const fresh = engine.started.at(-1)!;
     expect(fresh.resumeSessionId).toBeUndefined();
-    expect(fresh.systemPromptAppend).toContain('This task is for ME-1');
-    expect(fresh.systemPromptAppend).not.toContain('ME-2');
+    expect(fresh.systemPromptAppend).toContain('This task is for QQ-1');
+    expect(fresh.systemPromptAppend).not.toContain('QQ-2');
   });
 
   it("won't archive an agent whose session is being reset for a task on another issue", async () => {
     const agent = await manager.create({ roomId, name: 'Pip' });
     await manager.send(agent.id, PROMPTS.hello);
     await until(() => transcript(agent.id).some((m) => m.type === 'turn_end'));
-    const handOff = manager.send(agent.id, 'Start ME-2', { from: 'Majordomo', newIssue: 'ME-2' });
+    const handOff = manager.send(agent.id, 'Start QQ-2', { from: 'Majordomo', newIssue: 'QQ-2' });
     await expect(manager.archive(agent.id)).rejects.toThrow(/is working/);
     await handOff;
   });
@@ -1076,7 +1079,8 @@ describe('AgentManager', () => {
     await m.send(lead.id, PROMPTS.long);
     await until(() => repos.agents.get(lead.id)?.status === 'thinking');
     await m.send(lead.id, 'Do this next.');
-    const d = repos.needsYou.add(lead.id, { kind: 'decision', room: null, question: 'Ship?' });
+    const thread = repos.threads.create({ title: 'Shipping', roomId: null });
+    const d = repos.asks.add(lead.id, thread.id, { kind: 'question', question: 'Ship?' });
     await m.send(lead.id, 'Ship it.', { answering: d.id });
     await m.shutdown();
     const notes = repos.messages.list(lead.id).flatMap((x) => (x.body.type === 'note' ? [x.body] : []));
@@ -1085,13 +1089,54 @@ describe('AgentManager', () => {
       text: 'Do this next.',
       unsent: { reason: 'the app closed while it was queued' },
     });
-    // An answer to a decision keeps its link, for Needs-you to put back in its box.
+    // An answer to an ask keeps its link, for the ask's form to put back in its box.
     expect(notes).toContainEqual({
       type: 'note',
       text: 'Ship it.',
       unsent: { reason: 'the app closed while it was queued' },
     });
-    expect(repos.links.unsentAnswers().get(d.id)?.body).toMatchObject({ text: 'Ship it.' });
+    const answers = repos.threadLinks.forAsk(d.id).filter((l) => l.role === 'answers');
+    expect(answers.map((l) => repos.messages.get(l.messageId)?.body)).toMatchObject([{ text: 'Ship it.' }]);
+  });
+
+  it("keeps the person's queued words as a note they never went after a crash, once, its answer still the ask's", async () => {
+    const make = () =>
+      new AgentManager({
+        repos,
+        rooms: new RoomRegistry(repos.rooms),
+        hub,
+        engines: { claude: engine },
+        loginStatus: () => login,
+        leadDir: join(dir, 'majordomo'),
+      });
+    const m = make();
+    const lead = m.ensureLead();
+    await m.send(lead.id, PROMPTS.long);
+    await until(() => repos.agents.get(lead.id)?.status === 'thinking');
+    const thread = repos.threads.create({ title: 'Shipping', roomId: null });
+    const d = repos.asks.add(lead.id, thread.id, { kind: 'question', question: 'Ship?' });
+    await m.send(lead.id, 'Ship it.', { answering: d.id });
+    await m.send(lead.id, 'Then the gate.', { inThread: thread.id });
+    await m.send(lead.id, 'Never mind that.');
+    m.unqueue(lead.id, m.queued(lead.id).at(-1)!.id);
+
+    // The app crashed: no shutdown. It starts again over what it saved.
+    const notes = () =>
+      repos.messages.list(lead.id).flatMap((x) => (x.body.type === 'note' && x.body.unsent ? [x] : []));
+    const after = make();
+    after.recover();
+    expect(notes().map((x) => x.body)).toEqual([
+      { type: 'note', text: 'Ship it.', unsent: { reason: 'the app closed while it was queued' } },
+      { type: 'note', text: 'Then the gate.', unsent: { reason: 'the app closed while it was queued' } },
+    ]);
+    expect(repos.threadLinks.forAsk(d.id).map((l) => [l.messageId, l.role])).toEqual([
+      [notes()[0]!.id, 'answers'],
+    ]);
+    expect(repos.threadLinks.of(notes()[1]!.id)).toMatchObject([{ role: 'in', threadId: thread.id }]);
+    after.recover();
+    expect(notes()).toHaveLength(2);
+    await m.shutdown();
+    await after.shutdown();
   });
 
   it('turns the person’s saved words into one note that they never went, when sending them fails', async () => {
@@ -1106,7 +1151,15 @@ describe('AgentManager', () => {
     const lead = m.ensureLead();
     await m.send(lead.id, PROMPTS.long);
     await until(() => repos.agents.get(lead.id)?.status === 'thinking');
-    const d = repos.needsYou.add(lead.id, { kind: 'decision', room: null, question: 'Ship?' });
+    const neverWent: string[] = [];
+    m.setThreads({
+      get: () => undefined,
+      neverWent: (id) => neverWent.push(id),
+      roomRemoved: () => {},
+      majordomoWrote: () => {},
+    });
+    const thread = repos.threads.create({ title: 'Shipping', roomId: null });
+    const d = repos.asks.add(lead.id, thread.id, { kind: 'question', question: 'Ship?' });
     await m.send(lead.id, 'Ship it.', { answering: d.id });
     // A report queued with it: what it would raise needs the majordomo to have had it.
     const delivered: string[] = [];
@@ -1128,6 +1181,9 @@ describe('AgentManager', () => {
     ]);
     const saved = repos.messages.list(lead.id).find((x) => x.body.type === 'note')!;
     expect(saved.role).toBe(roleForBody(saved.body));
+    // Handed back, so whatever it settled opens again; its answer stays linked for the form.
+    expect(neverWent).toEqual([saved.id]);
+    expect(repos.threadLinks.forAsk(d.id).map((l) => [l.messageId, l.role])).toEqual([[saved.id, 'answers']]);
     expect(delivered).toEqual([]);
     await m.shutdown();
   });

@@ -14,7 +14,7 @@ const SERVERS: RegExp[] = [
   /\b(astro|nuxt|remix|wxt)\s+(dev|preview)\b/,
   /\bnext\s+(dev|start)\b/,
   /\b(ng|vue-cli-service|webpack|ember|jekyll|hugo|gatsby|docusaurus|storybook)\s+(serve|server|develop|dev|start)\b/,
-  /\b(webpack-dev-server|start-storybook|nodemon)\b/,
+  /\b(webpack-dev-server|start-storybook)\b/,
   // vite run as a command (alone, or to serve or preview); vite build and vitest don't serve.
   /(^|[(]\s*|\b(npx|pnpx|bunx|exec|dlx)\s+)vite(?![\w./-])(?!\s+(build|optimize|--version|-v)\b)/,
   // Static file servers.
@@ -28,8 +28,10 @@ const OTHERS: RegExp[] = [
   /\belectron-forge\s+start\b/,
   /\belectron-vite\s+(dev|preview)\b/,
   /(^|[(]\s*|\b(npx|pnpx|bunx|exec)\s+)electron(\.cmd|\.exe)?\s+(?!-v\b|--version\b)\S/,
-  // gh's --watch waits for checks, then ends.
-  /^(?!(\w+=\S*\s+)*gh(\.exe)?\s).*(^|\s)--watch(All)?(?![=\w-])/,
+  // Watchers by name, and package scripts called watch (npm run watch, yarn watch:css).
+  // nodemon listens on no port itself: what it restarts may, and is found by it.
+  /(^|[(]\s*|\b(npx|pnpx|bunx|exec|dlx)\s+)(watch|nodemon|chokidar|watchexec|entr|fswatch)(\.cmd|\.exe)?(?![\w./-])/,
+  /\b(npm|pnpm|yarn|bun)\s+(run\s+)?watch\b/,
   /\btsc(\.cmd)?\s(.*\s)?-w(?![\w-])/,
   /\btail(\.exe)?\s+(\S+\s+)*?(-\w*[fF]\w*|--follow)\b/,
   /\bGet-Content\b.*\s-Wait\b/i,
@@ -38,6 +40,37 @@ const OTHERS: RegExp[] = [
   // --print-secret prints the webhook secret and exits.
   /\bstripe(\.exe)?\s+listen\b(?!.*--print-secret)/,
 ];
+
+/** A watch-mode flag: vitest's and node's --watch, jest's --watchAll, node's --watch-path. */
+const WATCH_FLAG = /^--(no-)?(watch|watchAll|watch-all|watch-path)(?:=(.*))?$/i;
+const FLAG_OFF = /^(false|0|no|off)$/i;
+const FLAG_ON = /^(true|1|yes|on)$/i;
+
+/**
+ * Whether a command (one part, VAR=value prefixes and all) runs in watch mode
+ * by a flag: on unless turned off (--watch=false, --watchAll FALSE, --watch 0,
+ * a quoted value too, --no-watch); the last one given wins. gh's --watch waits
+ * for checks, then ends. `blank`: the part as masked has it (same length), so a
+ * flag inside quotes (a commit message) isn't one.
+ */
+export function watchFlagOn(part: string, blank = part): boolean {
+  // Each word as masked has it, for what's a flag, and as written, unquoted, for its value.
+  const words = [...blank.matchAll(/\S+/g)].map((m) => ({
+    masked: m[0],
+    text: part.slice(m.index, m.index + m[0].length).replace(/["']/g, ''),
+  }));
+  const program = words.find((w) => !/^\w+=/.test(w.masked))?.text ?? '';
+  if (/^gh(\.exe)?$/i.test(program)) return false;
+  let on = false;
+  words.forEach((word, i) => {
+    const flag = WATCH_FLAG.exec(word.masked) && WATCH_FLAG.exec(word.text);
+    if (!flag) return;
+    const next = words[i + 1]?.text ?? '';
+    const value = flag[3] ?? (FLAG_ON.test(next) || FLAG_OFF.test(next) ? next : '');
+    on = !flag[1] && !FLAG_OFF.test(value);
+  });
+  return on;
+}
 
 /** The shell's own separators: what's between them runs as a command of its own. */
 const SEPARATORS = /&&|\|\||;|\n|\|(?!\|)|(?<![<>&])&(?![>&])/g;
@@ -96,7 +129,11 @@ export function longRunningPart(command: string, devScript?: string | null): Lon
     if (!part) continue;
     if (script && part === script) return { part, devScript: true, serves: true };
     if (SERVERS.some((re) => re.test(test))) return { part, devScript: false, serves: true };
-    if (OTHERS.some((re) => re.test(test))) return { part, devScript: false, serves: false };
+    if (
+      OTHERS.some((re) => re.test(test)) ||
+      watchFlagOn(command.slice(starts[k], ends[k]), blank.slice(starts[k], ends[k]))
+    )
+      return { part, devScript: false, serves: false };
   }
   return null;
 }

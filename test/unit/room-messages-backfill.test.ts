@@ -26,7 +26,7 @@ const person = (text: string, at: number) => msg({ type: 'user', text }, at);
 const lookup: RoomLookup = {
   room: (id) => ({ r1: 'r1', r2: 'r2' })[id],
   agentRoom: (id) => ({ a1: 'r1', a2: 'r2' })[id],
-  issueRoom: (id) => ({ 'ME-1': 'r1' })[id],
+  issueRoom: (id) => ({ 'QQ-1': 'r1' })[id],
 };
 const HALL = { roomIds: ['r1'] };
 const YARD = { roomIds: ['r2'] };
@@ -38,7 +38,7 @@ describe('giving older replies their room', () => {
   it('gives a turn’s last reply the one room its reports and tool calls acted on', () => {
     const plan = tool('plan', { task: 'x', room: 'Hall' }, 2, HALL);
     const last = say('Bramble is planning it.', 4);
-    expect(run([person('Plan ME-1', 1), plan, say('Asking for plans.', 3), last, end(5)])).toEqual([
+    expect(run([person('Plan QQ-1', 1), plan, say('Asking for plans.', 3), last, end(5)])).toEqual([
       [last.id, 'r1'],
     ]);
   });
@@ -82,10 +82,10 @@ describe('giving older replies their room', () => {
     expect(
       run([
         about,
-        tool('about_issue', { issue: { id: 'ME-1', title: 't', url: 'u' } }, 2),
+        tool('about_issue', { issue: { id: 'QQ-1', title: 't', url: 'u' } }, 2),
         tool('stop_dev_server', { room: 'Nowhere' }, 3, { roomIds: ['gone'] }),
         tool('delegate', { task: 'x', agent: 'Pip' }, 3.1),
-        tool('plan', { task: 'x', room: 'Yard', issue: { id: 'ME-1', title: 't', url: 'u' } }, 3.2),
+        tool('plan', { task: 'x', room: 'Yard', issue: { id: 'QQ-1', title: 't', url: 'u' } }, 3.2),
         reply,
         end(5),
       ]),
@@ -106,8 +106,8 @@ describe('giving older replies their room', () => {
   });
 
   it('ties the app’s message about a room to it, and skips turns with no reply or a room already', () => {
-    const reply = say('Yard can take ME-2. Start it?', 2);
-    const app = msg({ type: 'user', text: 'Start ME-2?', from: 'App', fromRoomIds: ['r2'] }, 1);
+    const reply = say('Yard can take QQ-2. Start it?', 2);
+    const app = msg({ type: 'user', text: 'Start QQ-2?', from: 'App', fromRoomIds: ['r2'] }, 1);
     expect(run([app, reply, end(3)])).toEqual([[reply.id, 'r2']]);
     expect(run([tool('check', { agent: 'Pip' }, 4, PIP), end(5)])).toEqual([]);
     const tagged = msg({ type: 'assistant', text: 'Done.', roomId: 'r2' }, 2);
@@ -135,7 +135,7 @@ describe('backfillRoomMessages', () => {
       workerAgentId: pip.id,
       goalId: 'g',
       task: 't',
-      issue: { id: 'ME-9', title: 'T', url: 'u' },
+      issue: { id: 'QQ-9', title: 'T', url: 'u' },
     });
     const look = repoLookup(repos);
     expect(look.room(hall.id)).toBe(hall.id);
@@ -143,8 +143,8 @@ describe('backfillRoomMessages', () => {
     expect(look.agentRoom(pip.id)).toBe(hall.id);
     expect(look.agentRoom(old.id)).toBe(hall.id);
     expect(look.agentRoom('Pip')).toBeUndefined();
-    expect(look.issueRoom('ME-9')).toBe(hall.id);
-    expect(look.issueRoom('ME-10')).toBeUndefined();
+    expect(look.issueRoom('QQ-9')).toBe(hall.id);
+    expect(look.issueRoom('QQ-10')).toBeUndefined();
   });
 
   it('writes the room onto older replies once, crediting the agent a call acted on, and changes nothing else', () => {

@@ -12,8 +12,9 @@ import { estate } from './estate';
 import { NeedsYouView } from './needs-you/NeedsYouView';
 import { Icon } from './icons';
 import { SettingsView } from './settings/SettingsView';
-import { useNeedsYou } from './store/needs-you';
+import { useNeedsYouCount } from './store/needs-you';
 import { useView } from './store/view';
+import { ThreadView } from './threads/ThreadView';
 import { TimeView } from './TimeView';
 import { AwayBar } from './TimeAway';
 import { HoldBar } from './HoldBar';
@@ -62,7 +63,8 @@ function useNeedsYouSync() {
   const selectedId = useAgents((s) => s.selectedId);
   const panel = useView((s) => s.panel);
   const roomId = useView((s) => s.roomId);
-  const count = useNeedsYou((s) => s.items.length);
+  const threadId = useView((s) => s.threadId);
+  const count = useNeedsYouCount();
   const [focused, setFocused] = useState(document.hasFocus());
 
   useEffect(() => {
@@ -78,9 +80,9 @@ function useNeedsYouSync() {
 
   useEffect(() => {
     void estate
-      .invoke('ui.viewing', { agentId: panel ? null : selectedId, panel, roomId, focused })
+      .invoke('ui.viewing', { agentId: panel ? null : selectedId, panel, roomId, threadId, focused })
       .catch(() => undefined);
-  }, [selectedId, panel, roomId, focused]);
+  }, [selectedId, panel, roomId, threadId, focused]);
 
   useEffect(() => {
     void estate
@@ -142,6 +144,7 @@ function Main() {
   if (panel === 'time') return <TimeView />;
   if (panel === 'settings') return <SettingsView />;
   if (panel === 'room' && roomId) return <RoomPage key={roomId} roomId={roomId} />;
+  if (panel === 'thread') return <ThreadView />;
   if (agent) return <ChatView key={agent.id} agent={agent} />;
   return (
     <section className="main-empty">

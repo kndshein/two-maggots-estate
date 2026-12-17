@@ -22,6 +22,42 @@ export interface Question {
 /** Joins the options chosen for a multi-select question, as Claude Code expects. */
 export const joinChoices = (labels: string[]): string => labels.join(', ');
 
+/**
+ * The options a question has picked, as its answer sees them: with one choice,
+ * words in its box take the place of the option (whoever put them there: the
+ * person, or a lost answer put back).
+ */
+export const pickedOf = (q: Question, chosen: string[], other: string) =>
+  q.multiSelect || !other.trim() ? chosen : [];
+
+/** The answer a question's form gives: the options picked, and the person's own words after them. */
+export function formAnswer(q: Question, chosen: string[], other: string): string {
+  return joinChoices([...pickedOf(q, chosen, other), ...(other.trim() ? [other.trim()] : [])]);
+}
+
+/**
+ * An answer the form gave, back as its picks and words ({@link formAnswer}
+ * of them gives it again): the options it starts with, in the order offered,
+ * and the rest as words. Words that read as an option are that option, the
+ * same answer either way.
+ */
+export function splitAnswer(q: Question, answer: string): { chosen: string[]; other: string } {
+  if (!q.multiSelect)
+    return q.options.some((o) => o.label === answer)
+      ? { chosen: [answer], other: '' }
+      : { chosen: [], other: answer };
+  const chosen: string[] = [];
+  let rest = answer;
+  for (const { label } of q.options) {
+    if (rest === label) return { chosen: [...chosen, label], other: '' };
+    if (rest.startsWith(`${label}, `)) {
+      chosen.push(label);
+      rest = rest.slice(label.length + 2);
+    }
+  }
+  return { chosen, other: rest };
+}
+
 /** The questions of an AskUserQuestion call, or null if its input isn't one. */
 export function askedQuestions(tool: string, input: unknown): Question[] | null {
   if (tool !== ASK_TOOL || !input || typeof input !== 'object') return null;

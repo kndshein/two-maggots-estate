@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRepos, migrate, openDatabase, runOnce, type Repos } from '../../src/core/db';
 import { FIX_NAME } from '../../src/core/time/server-fix';
-import { totalMs } from '../../src/core/time/spans';
+import { deskTime, totalMs } from '../../src/core/time/spans';
 import { createApp } from '../../src/main/app';
 import { DB_FILE } from '../../src/main/legacy-data';
 import { FakeEngine } from '../fakes/fake-engine';
@@ -108,14 +108,21 @@ describe('database', () => {
       { name: '028_dev_server_identity.sql' },
       { name: '029_issue_project.sql' },
       { name: '030_dev_server_names.sql' },
+      { name: '031_threads.sql' },
+      { name: '032_desk_time.sql' },
+      { name: '033_away_uat_cut.sql' },
+      { name: '034_december_harvest_ids.sql' },
+      { name: '035_invoiced_rework.sql' },
+      { name: '036_thread_merges.sql' },
+      { name: '037_rework_kept.sql' },
     ]);
   });
 
   it("upgrades a database ME-153's fix was run on before its migration: the fix's mark stays, and so does its time", () => {
     // 0.21.0 had migrations up to 020; the fix script doesn't run migrations.
     const old = oldDatabase('021', (db) => {
-      db.exec(`INSERT INTO issues (id, title, url) VALUES ('ME-1', 'One', 'u');
-        INSERT INTO issue_time (issue_id, kind, start_at, end_at) VALUES ('ME-1', 'activity', 1000, 61000);`);
+      db.exec(`INSERT INTO issues (id, title, url) VALUES ('QQ-1', 'One', 'u');
+        INSERT INTO issue_time (issue_id, kind, start_at, end_at) VALUES ('QQ-1', 'activity', 1000, 61000);`);
       runOnce(db, FIX_NAME, () => {});
     });
 
@@ -126,8 +133,47 @@ describe('database', () => {
     expect(names).toEqual([...fresh, FIX_NAME]);
     expect(runOnce(old, FIX_NAME, () => expect.unreachable())).toBe(false);
     const upgraded = createRepos(old);
-    expect(upgraded.issueTime.open('ME-1').spans).toEqual([[1000, 61000]]);
+    expect(upgraded.issueTime.open('QQ-1').spans).toEqual([[1000, 61000]]);
     expect(old.prepare('SELECT source FROM issue_time').pluck().all()).toEqual([null]);
+    old.close();
+  });
+
+  it("bills an agent's run from before the person's presence was kept, not logged yet, by their messages then", () => {
+    const MIN = 60_000;
+    const T = new Date(2026, 11, 8, 10).getTime();
+    const old = oldDatabase('032', (db) => {
+      db.exec(`INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
+          ('lead', NULL, 'Majordomo', 'claude', 'lead', 'idle', 1);
+        INSERT INTO issues (id, title, url) VALUES ('QQ-1', 'Footer', 'u');`);
+      db.prepare(
+        "INSERT INTO issue_time (issue_id, kind, start_at, end_at, source, exact) VALUES ('QQ-1', 'activity', ?, ?, 'agent', 0)",
+      ).run(T, T + 20 * MIN);
+      const say = db.prepare(
+        "INSERT INTO messages (id, agent_id, role, body_json, created_at) VALUES (?, 'lead', 'user', ?, ?)",
+      );
+      // Written as the run started, sent when the majordomo was free.
+      say.run('m1', JSON.stringify({ type: 'user', text: 'Footer?', queuedAt: T }), T + 2 * MIN);
+      say.run('m2', JSON.stringify({ type: 'user', text: 'Done', from: 'Pip' }), T + 3 * MIN);
+      say.run('m3', JSON.stringify({ type: 'user', text: 'Looks good' }), T + 20 * MIN);
+      say.run('m4', JSON.stringify({ type: 'user', text: 'Later' }), T + 200 * MIN);
+      say.run('torn', '{"type":"user","te', T + 4 * MIN);
+      db.prepare("INSERT INTO person_time (start_at, end_at, place) VALUES (?, ?, 'held')").run(
+        T + 100 * MIN,
+        T + 101 * MIN,
+      );
+    });
+
+    migrate(old);
+    expect(old.prepare("SELECT start_at, end_at FROM person_time WHERE place = 'loose'").raw().all()).toEqual(
+      [
+        [T, T],
+        [T + 20 * MIN, T + 20 * MIN],
+      ],
+    );
+    const { runs, handsOn, present } = createRepos(old).issueTime.deskInputs();
+    const desk = deskTime(runs, handsOn, present).get('QQ-1');
+    // Present at its start and its end (within IDLE_MS), so all of the run bills.
+    expect([...(desk?.values() ?? [])]).toEqual([20 * MIN]);
     old.close();
   });
 
@@ -141,7 +187,7 @@ describe('database', () => {
         db.prepare(`INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at, resolved_at)
         VALUES (?, 'lead', ?, ?, ?, ?)`);
       ask.run('merge', 'decision', decision({ question: 'Merge it?', messageId: 'm1' }), 10, null);
-      ask.run('plan', 'decision', decision({ question: 'Choose a plan for ME-1 "Footer"' }), 11, null);
+      ask.run('plan', 'decision', decision({ question: 'Choose a plan for QQ-1 "Footer"' }), 11, null);
       ask.run(
         'queued',
         'decision',
@@ -149,7 +195,7 @@ describe('database', () => {
         12,
         50,
       );
-      ask.run('done', 'done', '{"text":"Choose a plan for ME-2"}', 13, null);
+      ask.run('done', 'done', '{"text":"Choose a plan for QQ-2"}', 13, null);
       const say = db.prepare(`INSERT INTO messages (id, agent_id, role, body_json, created_at)
         VALUES (?, 'lead', ?, ?, ?)`);
       say.run('m1', 'assistant', '{"type":"assistant","text":"Merge it?","roomId":"r1"}', 9);
@@ -173,18 +219,17 @@ describe('database', () => {
 
     migrate(old);
     migrate(old);
-    const { links, messages, needsYou } = createRepos(old);
-    expect(links.forAgent('lead').map((l) => [l.messageId, l.role, l.decisionId, l.roomId, l.at])).toEqual([
-      ['m1', 'asks', 'merge', 'r1', 9],
-      ['m1', 'asks', 'queued', 'r1', 9],
-      ['m2', 'answers', 'merge', 'r1', 19],
+    // Then on into threads (031): each decision an ask, each link one to its ask.
+    const { asks, threadLinks, messages } = createRepos(old);
+    const linked = (askId: string) => threadLinks.forAsk(askId).map((l) => [l.messageId, l.role, l.at]);
+    expect(linked('merge')).toEqual([
+      ['m1', 'asks', 9],
+      ['m2', 'answers', 19],
+      ['m3', 'answers', 21],
     ]);
-    expect(links.answeredAt()).toEqual(new Map([['merge', 19]]));
-    expect(links.unsentAnswers().get('merge')?.id).toBe('m3');
-    expect(links.asked('merge')).toMatchObject({ messageId: 'm1', at: 10 });
-    // Its card's thread, from what was said before the upgrade: not what never went.
-    expect(links.thread('merge').map((m) => m.id)).toEqual(['m1', 'm2']);
-    expect(links.thread('plan')).toEqual([]);
+    expect(linked('queued')).toEqual([['m1', 'asks', 9]]);
+    expect(linked('plan')).toEqual([]);
+    expect(threadLinks.of('m5')).toEqual([]);
     expect(messages.list('lead').map((m) => m.body)).toEqual([
       { type: 'assistant', text: 'Merge it?', roomId: 'r1' },
       { type: 'user', text: 'Yes', queuedAt: 19 },
@@ -192,23 +237,27 @@ describe('database', () => {
       { type: 'user', text: 'Hello' },
       { type: 'user', text: 'Lost' },
     ]);
-    expect(needsYou.get('merge')).toMatchObject({ question: 'Merge it?', room: { id: 'r1' } });
-    expect(needsYou.get('merge')).not.toHaveProperty('messageId');
-    expect(needsYou.get('merge')).not.toHaveProperty('plan');
-    expect(needsYou.get('plan')).toMatchObject({ plan: true });
-    expect(needsYou.get('queued')).not.toHaveProperty('plan');
-    expect(needsYou.get('done')).not.toHaveProperty('plan');
-    expect(links.since()).toBeGreaterThan(23);
-    expect(old.prepare(`SELECT payload_json FROM needs_you WHERE id = 'torn'`).pluck().get()).toBe(
-      '{"question":"Choose a plan for',
-    );
+    expect(asks.get('merge')).toMatchObject({
+      kind: 'question',
+      question: 'Merge it?',
+      settle: { room: { id: 'r1' } },
+      resolvedAt: null,
+    });
+    expect(asks.get('merge')).not.toHaveProperty('messageId');
+    expect(asks.get('merge')).not.toHaveProperty('settle.plan');
+    expect(asks.get('plan')).toMatchObject({ settle: { plan: true }, resolvedAt: null });
+    expect(asks.get('queued')).toMatchObject({ settle: { queuedId: 'q1' }, resolvedAt: 50 });
+    expect(asks.get('queued')).not.toHaveProperty('settle.plan');
+    expect(threadLinks.lastSeq()).toBeGreaterThan(3);
+    // The torn row is kept, still closed, rather than stopping the upgrade.
+    expect(asks.get('torn')).toMatchObject({ resolvedAt: 15 });
     expect(old.pragma('foreign_key_check')).toEqual([]);
     old.close();
   });
 
   it('counts nothing new when plans start to count: only what was in flight before stays', () => {
     const issue = (n: number) =>
-      JSON.stringify({ id: `ME-${n}`, title: `Issue ${n}`, url: `https://x/ME-${n}` });
+      JSON.stringify({ id: `QQ-${n}`, title: `Issue ${n}`, url: `https://x/QQ-${n}` });
     const old = oldDatabase('011', (db) => {
       db.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES ('r1', 'R', 'repo', '/r', 1);
         INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
@@ -230,7 +279,7 @@ describe('database', () => {
     migrate(old);
     const upgraded = createRepos(old);
     expect(upgraded.delegations.issuesInFlight().map((f) => [f.issue?.id, f.worked, f.since])).toEqual([
-      ['ME-2', true, 11],
+      ['QQ-2', true, 11],
     ]);
     // A new plan on the planned-only issue counts from now (a hand-out in the
     // migration's own millisecond wouldn't: it's released at that time).
@@ -244,7 +293,7 @@ describe('database', () => {
       phase: 'plan',
       issue: JSON.parse(issue(1)),
     });
-    expect(upgraded.delegations.issuesInFlight().map((f) => f.issue?.id)).toEqual(['ME-2', 'ME-1']);
+    expect(upgraded.delegations.issuesInFlight().map((f) => f.issue?.id)).toEqual(['QQ-2', 'QQ-1']);
     upgraded.db.close();
   });
 
@@ -274,14 +323,18 @@ describe('database', () => {
     });
     try {
       // Nobody is on either now, so both wait on the person.
-      expect(
-        app.needsYou
-          .waiting()
-          .map((i) => i.kind === 'decision' && [i.id, i.answeredAt, i.thread?.map((m) => m.id)]),
-      ).toEqual([
-        ['answered', 20, ['m1', 'm2']],
-        ['new', undefined, ['m3']],
+      const open = app.threads.openAsks({ waitsOn: 'papa' });
+      expect(open.map((a) => a.id)).toEqual(['answered', 'new']);
+      const said = (askId: string) =>
+        app.threads
+          .history(open.find((a) => a.id === askId)!.threadId)
+          .entries.filter((e) => e.askIds.includes(askId))
+          .map((e) => [e.message.id, e.role]);
+      expect(said('answered')).toEqual([
+        ['m1', 'asks'],
+        ['m2', 'answers'],
       ]);
+      expect(said('new')).toEqual([['m3', 'asks']]);
     } finally {
       await app.close();
       rmSync(dir, { recursive: true, force: true });
@@ -358,7 +411,7 @@ describe('database', () => {
     old.close();
   });
 
-  it('keeps finished work, errors and questions from before the upgrade, to be answered', async () => {
+  it('keeps questions from before the upgrade, to be answered, and drops tool prompts that are gone', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'estate-upgrade-'));
     const old = oldDatabase('026', (db) => {
       db.exec(`INSERT INTO rooms (id, name, kind, path, created_at) VALUES ('r1', 'Garden', 'workspace', '${dir}', 1);
@@ -384,19 +437,17 @@ describe('database', () => {
       askModel: fakeNameModel().ask,
     });
     try {
-      // Not the tool prompt: nothing is left to allow.
-      expect(app.needsYou.waiting()).toMatchObject([
-        { id: 'done', kind: 'done', summary: 'Swept the path.' },
-        { id: 'error', kind: 'error', message: 'It broke' },
-        { id: 'asks', kind: 'permission', late: true },
+      // Not the tool prompt: nothing is left to allow. Nor the finished work, or the error: those
+      // were the agents' own news, which the majordomo reads in their chats now.
+      expect(app.threads.openAsks().map((a) => [a.id, a.kind, a.late])).toEqual([
+        ['asks', 'permission', true],
       ]);
+      expect(app.repos.asks.get('error')?.resolvedAt).not.toBeNull();
       await app.refreshLogins();
-      await app.needsYou.reply('done', 'Now the steps');
-      await app.needsYou.answerQuestions('q', ['Front']);
+      await app.threads.answer('asks', ['Front']);
       const sent = (id: string) => app.repos.messages.list(id).map((m) => m.body);
-      expect(sent('pip')).toContainEqual({ type: 'user', text: 'Now the steps' });
-      expect(sent('fern')).toContainEqual({ type: 'user', text: 'Front' });
-      expect(app.needsYou.waiting().map((i) => i.id)).toEqual(['error']);
+      expect(sent('fern')).toContainEqual(expect.objectContaining({ type: 'user', text: 'Front' }));
+      expect(app.threads.openAsks().filter((a) => a.kind !== 'crew')).toEqual([]);
     } finally {
       await app.close();
       rmSync(dir, { recursive: true, force: true });
@@ -465,28 +516,20 @@ describe('database', () => {
     upgraded.db.close();
   });
 
-  it("closes open offers to archive a done issue's agents, and finds the latest crew kept per room", () => {
+  it("closes open offers to archive a done issue's agents", () => {
     const old = oldDatabase('012', (db) =>
       db.exec(`INSERT INTO agents (id, room_id, name, engine, role, status, created_at) VALUES
           ('a1', NULL, 'Pip', 'claude', 'worker', 'idle', 1);
         INSERT INTO needs_you (id, agent_id, kind, payload_json, created_at) VALUES
-          ('t1', 'a1', 'tidy', '{"kind":"tidy","issue":{"id":"ME-1","title":"x","url":"u"},"agentIds":["a1"]}', 1),
+          ('t1', 'a1', 'tidy', '{"kind":"tidy","issue":{"id":"QQ-1","title":"x","url":"u"},"agentIds":["a1"]}', 1),
           ('d1', 'a1', 'done', '{"kind":"done","summary":"Did it."}', 1);`),
     );
 
     migrate(old);
     const upgraded = createRepos(old);
-    expect(upgraded.needsYou.open().map((i) => i.id)).toEqual(['d1']);
-    const room = { id: 'r1', name: 'Garden' };
-    const kept = upgraded.needsYou.add('a1', { kind: 'crew', room, agentIds: ['a1'] });
-    expect(upgraded.needsYou.lastKeptCrew('r1')).toBeUndefined();
-    upgraded.needsYou.update(kept.id, 'a1', { kind: 'crew', room, agentIds: ['a1'], kept: true });
-    upgraded.needsYou.resolve([kept.id]);
-    // Archived instead of kept: not counted as kept.
-    const archived = upgraded.needsYou.add('a1', { kind: 'crew', room, agentIds: ['a2'] });
-    upgraded.needsYou.resolve([archived.id]);
-    expect(upgraded.needsYou.lastKeptCrew('r1')?.agentIds).toEqual(['a1']);
-    expect(upgraded.needsYou.lastKeptCrew('r2')).toBeUndefined();
+    // Kept closed through threads (031); the finished work left the person nothing to answer.
+    expect(upgraded.asks.get('t1')?.resolvedAt).not.toBeNull();
+    expect(upgraded.asks.open()).toEqual([]);
     upgraded.db.close();
   });
 
@@ -533,6 +576,7 @@ describe('database', () => {
       uatSpans: [],
       awaySpans: [],
       adjustMs: 60000,
+      deskDays: new Map(),
     });
     expect(() =>
       old
@@ -556,7 +600,17 @@ describe('database', () => {
     const rows = () => old.prepare('SELECT * FROM issue_time ORDER BY id').all() as Array<{ id: number }>;
     const before = rows();
     migrate(old);
-    expect(rows()).toEqual(before.map((r) => ({ ...r, exact: 0, waiting_agent: null })));
+    expect(rows()).toEqual(
+      before.map((r) => ({
+        ...r,
+        exact: 0,
+        waiting_agent: null,
+        kept_ms: 0,
+        claim: null,
+        instead_of: null,
+        kept_onto: 0,
+      })),
+    );
     const { issueTime } = createRepos(old);
     const open = issueTime.open('GRN-1');
     expect(totalMs(open.spans, open.exactSpans)).toBe(420_000);
@@ -597,10 +651,144 @@ describe('database', () => {
     // Logged time is open no more, but it's still activity the issue had.
     expect(open.get('ZZ-2')?.spans).toEqual([[500_000, 560_000]]);
     expect(all.get('ZZ-2')?.spans).toHaveLength(2);
-    expect(open.get('ZZ-9')).toEqual({ spans: [], exactSpans: [], uatSpans: [], awaySpans: [], adjustMs: 0 });
+    expect(open.get('ZZ-9')).toEqual({
+      spans: [],
+      exactSpans: [],
+      uatSpans: [],
+      awaySpans: [],
+      adjustMs: 0,
+      deskDays: new Map(),
+    });
     expect([...issueTime.issues(ids).keys()].sort()).toEqual(['ZZ-1', 'ZZ-2', 'ZZ-3']);
     expect(issueTime.issues(ids).get('ZZ-2')).toEqual(issueTime.issue('ZZ-2'));
     expect(issueTime.issues([]).size).toBe(0);
+  });
+
+  it('takes time on an issue it keeps unless that issue is done (logged, nothing open on it since)', () => {
+    const { issueTime } = repos;
+    for (const id of ['ZZ-1', 'ZZ-2', 'ZZ-3']) issueTime.upsertIssue({ id, title: id, url: 'u' });
+    issueTime.setWaiting('ZZ-3', 1_000);
+    issueTime.addAgentTime('ZZ-2', 0, 60_000);
+    issueTime.complete('ZZ-2', 100_000, [{ date: '1970-01-01', hours: 0.02 }]);
+    // Kept and never logged, open or not; waiting on the person; not kept at all; done.
+    expect(['ZZ-1', 'ZZ-3', 'ZZ-9', 'ZZ-2'].map((id) => issueTime.takesTime(id))).toEqual([
+      true,
+      true,
+      false,
+      false,
+    ]);
+    // Desk time its logged runs billed since is the agents', not the person's: still done.
+    issueTime.reworkDesk('ZZ-2', '1970-01-01', 60_000, 0, null);
+    expect(issueTime.takesTime('ZZ-2')).toBe(false);
+    // Time open on it again (rework): it takes more.
+    issueTime.addAgentTime('ZZ-2', 200_000, 260_000);
+    expect(issueTime.takesTime('zz-2 ')).toBe(true);
+  });
+
+  it('keeps a done issue closed when its desk rework nets to nothing in each month, and open when a month has a line', () => {
+    const { issueTime } = repos;
+    const MIN = 60_000;
+    issueTime.upsertIssue({ id: 'ZZ-1', title: 'ZZ-1', url: 'u' });
+    issueTime.addAgentTime('ZZ-1', 0, 60 * MIN);
+    issueTime.complete('ZZ-1', 100 * MIN, [{ date: '1970-01-01', hours: 1 }]);
+    const open = () => issueTime.openIssues().map((i) => i.id);
+    // Two changes, each with its own row: one took 15 minutes off, the other put back 15 and 10 seconds.
+    issueTime.reworkDesk('ZZ-1', '1970-01-01', -15 * MIN, 1, 'ZZ-2');
+    expect(open()).toEqual(['ZZ-1']);
+    issueTime.reworkDesk('ZZ-1', '1970-01-01', 15 * MIN + 10_000, 2, null);
+    expect(open()).toEqual([]);
+    // Nets to nothing over both months, but each month has its line.
+    issueTime.reworkDesk('ZZ-1', '1970-02-01', 30 * MIN, 3, null);
+    issueTime.reworkDesk('ZZ-1', '1970-01-01', -30 * MIN, 3, null);
+    expect(open()).toEqual(['ZZ-1']);
+  });
+
+  it('has each claim a line netted give up its share of what an invoiced entry kept', () => {
+    const { issueTime } = repos;
+    for (const id of ['ZZ-1', 'ZZ-2', 'ZZ-3']) issueTime.upsertIssue({ id, title: id, url: 'u' });
+    const MIN = 60_000;
+    // Two claims took 15 minutes each off ZZ-1, and a change with none billed it 15 more: a line of -0.25 h.
+    issueTime.reworkDesk('ZZ-1', '1970-01-01', -15 * MIN, 1, 'ZZ-2');
+    issueTime.reworkDesk('ZZ-1', '1970-01-01', -15 * MIN, 1, 'ZZ-3');
+    issueTime.reworkDesk('ZZ-1', '1970-01-01', 15 * MIN, 2, null);
+    const entry = issueTime.complete('ZZ-1', 100_000, [{ date: '1970-01-01', hours: -0.25 }]);
+    issueTime.setHarvestIds(entry.id, [{ line: 1, harvestId: 'H-1', invoiced: true }]);
+    const desk = (id: string) => issueTime.open(id).deskDays.get('1970-01-01');
+    expect([desk('ZZ-1'), desk('ZZ-2'), desk('ZZ-3')]).toEqual([undefined, -7.5 * MIN, -7.5 * MIN]);
+  });
+
+  it("cuts the UAT timer's time off only the issue named, splitting rows it cuts through", () => {
+    const { issueTime } = repos;
+    for (const id of ['ZZ-1', 'ZZ-2']) issueTime.upsertIssue({ id, title: id, url: 'u' });
+    issueTime.addPersonTime('ZZ-1', [[0, 600_000]], 'uat');
+    issueTime.addPersonTime('ZZ-2', [[700_000, 900_000]], 'uat');
+    issueTime.dropUat('ZZ-1', 120_000, 800_000);
+    expect(issueTime.open('ZZ-1').uatSpans).toEqual([[0, 120_000]]);
+    expect(issueTime.open('ZZ-2').uatSpans).toEqual([[700_000, 900_000]]);
+    issueTime.dropUat('ZZ-2', 750_000, 800_000);
+    expect(issueTime.open('ZZ-2').uatSpans).toEqual([
+      [700_000, 750_000],
+      [800_000, 900_000],
+    ]);
+  });
+
+  it('gives desk time from as far back as runs not saved yet start, when that is before any saved run', () => {
+    const { issueTime, personTime } = repos;
+    const H = 3_600_000;
+    // Hours into a local day, so the person's time is never split at midnight.
+    const day = new Date(2026, 11, 3).getTime();
+    const h = (n: number) => day + n * H;
+    issueTime.upsertIssue({ id: 'ZZ-1', title: 'Shed', url: 'u' });
+    // Nothing saved: nothing to work out, unless a run under way says from when.
+    personTime.add([[h(7), h(7) + 60_000]], { place: 'desk' });
+    expect(issueTime.deskInputs()).toEqual({ runs: [], handsOn: [], present: [] });
+    expect(issueTime.deskInputs(h(8)).present).toEqual([[h(7), h(7) + 60_000]]);
+    // A run saved at 10: its inputs reach back an hour (IDLE_MS + TAIL_MS), not to 7.
+    issueTime.addAgentTime('ZZ-1', h(10), h(11));
+    expect(issueTime.deskInputs().present).toEqual([]);
+    expect(issueTime.deskInputs(h(12))).toEqual(issueTime.deskInputs());
+    expect(issueTime.deskInputs(h(8))).toMatchObject({
+      runs: [{ issueId: 'ZZ-1', span: [h(10), h(11)], open: true }],
+      present: [[h(7), h(7) + 60_000]],
+    });
+  });
+
+  it('gives "at my desk" only within the time asked about, and undoes only that, keeping desk time it joined', () => {
+    const { personTime } = repos;
+    const T = new Date(2026, 11, 3, 10).getTime();
+    const M = 60_000;
+    const desk = () =>
+      personTime
+        .deskIn(T, T + 100 * M)
+        .map(([a, b]) => [a - T, b - T])
+        .sort((a, b) => a[0]! - b[0]!);
+    const at = (spans: Array<[number, number]>) => spans.map(([a, b]): [number, number] => [T + a, T + b]);
+    personTime.add(at([[0, 10 * M]]), { place: 'desk' });
+    personTime.add(at([[10 * M, 40 * M]]), { place: 'desk' }); // Joins the row before.
+    personTime.add(at([[40 * M, 50 * M]]), { place: 'desk' }); // And the one after it.
+    personTime.add(at([[60 * M, 70 * M]]), { place: 'desk' });
+    personTime.add(at([[10 * M, 40 * M]]), { place: 'loose' });
+    expect(desk()).toEqual([
+      [0, 50 * M],
+      [60 * M, 70 * M],
+    ]);
+    expect(personTime.deskIn(T + 10 * M, T + 40 * M)).toEqual(at([[10 * M, 40 * M]]));
+    personTime.removeDesk(T + 10 * M, T + 40 * M);
+    expect(desk()).toEqual([
+      [0, 10 * M],
+      [40 * M, 50 * M],
+      [60 * M, 70 * M],
+    ]);
+    expect(personTime.deskIn(T + 10 * M, T + 40 * M)).toEqual([]);
+    // Desk time on its own within what's undone goes whole; other places stay.
+    personTime.removeDesk(T + 55 * M, T + 75 * M);
+    expect(desk()).toEqual([
+      [0, 10 * M],
+      [40 * M, 50 * M],
+    ]);
+    expect(repos.db.prepare("SELECT start_at, end_at FROM person_time WHERE place = 'loose'").all()).toEqual([
+      { start_at: T + 10 * M, end_at: T + 40 * M },
+    ]);
   });
 
   it("keeps issues' Linear projects, and says whose are due to be asked again (ME-205)", () => {
@@ -685,24 +873,35 @@ describe('database', () => {
   it('marks a helper at creation, and keeps approvals per issue and room from a time on', () => {
     const room = repos.rooms.create({ name: 'R', kind: 'repo', path: '/r' });
     expect(repos.agents.create({ roomId: room.id, name: 'A', engine: 'claude' }).helperFor).toBeNull();
-    const h = repos.agents.create({ roomId: room.id, name: 'H', engine: 'claude', helperFor: 'ME-9' });
-    expect(repos.agents.get(h.id)?.helperFor).toBe('ME-9');
-    const decision = (issueId: string) =>
-      repos.needsYou.add(h.id, {
-        kind: 'decision',
+    const h = repos.agents.create({ roomId: room.id, name: 'H', engine: 'claude', helperFor: 'QQ-9' });
+    expect(repos.agents.get(h.id)?.helperFor).toBe('QQ-9');
+    const decision = (issueId: string) => {
+      const issue = { id: issueId, title: 'T', url: 'u' };
+      return repos.asks.add(h.id, repos.threads.forIssue(issue).id, {
+        kind: 'question',
         question: 'Merge?',
-        room: { id: room.id, name: 'R' },
-        issue: { id: issueId, title: 'T', url: 'u' },
+        settle: { room: { id: room.id, name: 'R' }, issue },
       }).id;
-    const d9 = decision('ME-9');
+    };
+    const d9 = decision('QQ-9');
     repos.approvals.add([{ step: 'merge', decisionId: d9, messageId: 'm' }], 10);
     repos.approvals.add([{ step: 'release', decisionId: d9, messageId: 'm' }], 20);
-    repos.approvals.add([{ step: 'merge', decisionId: decision('ME-8'), messageId: 'm' }], 20);
-    expect(repos.approvals.list('ME-9', room.id, 0).map((x) => [x.step, x.createdAt])).toEqual([
+    repos.approvals.add([{ step: 'merge', decisionId: decision('QQ-8'), messageId: 'm' }], 20);
+    // An ask's issue is stored keyed, so its approvals count for the issue however the ask wrote it.
+    repos.approvals.add([{ step: 'merge', decisionId: decision(' qq-9'), messageId: 'm' }], 30);
+    expect(repos.approvals.list('QQ-9', room.id, 0).map((x) => [x.step, x.createdAt])).toEqual([
       ['merge', 10],
       ['release', 20],
+      ['merge', 30],
     ]);
-    expect(repos.approvals.list('ME-9', room.id, 15).map((x) => x.step)).toEqual(['release']);
+    expect(repos.approvals.list('QQ-9', room.id, 15).map((x) => x.step)).toEqual(['release', 'merge']);
+    // And when the ask is rewritten.
+    repos.asks.update(d9, {
+      kind: 'question',
+      question: 'Merge now?',
+      settle: { room: { id: room.id, name: 'R' }, issue: { id: 'qq-9 ', title: 'T', url: 'u' } },
+    });
+    expect(repos.approvals.list('QQ-9', room.id, 15).map((x) => x.step)).toEqual(['release', 'merge']);
     expect(() =>
       repos.db
         .prepare(
@@ -718,7 +917,7 @@ describe('database', () => {
     const a = repos.agents.create({ roomId: room.id, name: 'A', engine: 'claude' });
     const b = repos.agents.create({ roomId: room.id, name: 'B', engine: 'claude' });
     const c = repos.agents.create({ roomId: shed.id, name: 'C', engine: 'claude' });
-    const issue = { id: 'ME-1', title: 'One', url: 'https://linear.app/x/issue/ME-1' };
+    const issue = { id: 'QQ-1', title: 'One', url: 'https://linear.app/x/issue/QQ-1' };
     const plan = (worker: string, over: { issue?: typeof issue; phase?: 'plan' | 'work' } = {}) =>
       repos.delegations.create({
         leadAgentId: 'l',
@@ -729,15 +928,49 @@ describe('database', () => {
         issue,
         ...over,
       });
-    expect(repos.delegations.latestPlan('ME-1', room.id)).toBeUndefined();
+    expect(repos.delegations.latestPlan('QQ-1', room.id)).toBeUndefined();
     plan(a.id);
     const second = plan(b.id);
     plan(a.id, { phase: 'work' });
-    plan(a.id, { issue: { ...issue, id: 'ME-2' } });
+    plan(a.id, { issue: { ...issue, id: 'QQ-2' } });
     plan(c.id);
-    expect(repos.delegations.latestPlan('ME-1', room.id)?.id).toBe(second.id);
+    expect(repos.delegations.latestPlan('QQ-1', room.id)?.id).toBe(second.id);
     repos.agents.archive(b.id);
-    expect(repos.delegations.latestPlan('ME-1', room.id)?.id).toBe(second.id);
+    expect(repos.delegations.latestPlan('QQ-1', room.id)?.id).toBe(second.id);
+  });
+
+  it('stores every issue id as issueKey has it: hand-outs, helpers and queued work', () => {
+    const room = repos.rooms.create({ name: 'R', kind: 'repo', path: '/r' });
+    const w = repos.agents.create({ roomId: room.id, name: 'W', engine: 'claude', helperFor: ' qq-9' });
+    expect(repos.agents.get(w.id)?.helperFor).toBe('QQ-9');
+    const issue = { id: 'qq-3 ', title: 'Three', url: 'u' };
+    const d = repos.delegations.create({
+      leadAgentId: 'l',
+      workerAgentId: w.id,
+      goalId: 'g',
+      task: 't',
+      issue,
+    });
+    expect(d.issue?.id).toBe('QQ-3');
+    repos.delegations.create({
+      leadAgentId: 'l',
+      workerAgentId: w.id,
+      goalId: 'g',
+      task: 't',
+      phase: 'plan',
+      draft: 'x',
+    });
+    repos.delegations.giveIssue('x', { ...issue, id: 'qq-4' });
+    expect(repos.delegations.latestPlan('QQ-4', room.id)?.issue?.id).toBe('QQ-4');
+    // Done under its keyed id, it's out of flight however the hand-out had it.
+    repos.issueTime.upsertIssue(issue);
+    repos.issueTime.complete('QQ-3', Date.now() + 1_000, []);
+    expect(repos.delegations.issuesInFlight().map((f) => f.issue?.id)).toEqual(['QQ-4']);
+    const q = repos.workQueue.add(room.id, { task: 't', engine: 'claude', goalId: 'g', issue });
+    expect(repos.workQueue.get(q.id)?.args).toMatchObject({ issue: { id: 'QQ-3' } });
+    repos.workQueue.remove(q.id);
+    repos.workQueue.restore({ ...q, args: { ...q.args, issue } });
+    expect(repos.workQueue.get(q.id)?.args).toMatchObject({ issue: { id: 'QQ-3' } });
   });
 
   it('has tasks paused before resume times were kept carry on at the next start', () => {
@@ -908,9 +1141,9 @@ describe('database', () => {
   it("stores and clears a room's Linear source", () => {
     const room = repos.rooms.create({ name: 'R', kind: 'repo', path: '/r' });
     expect(room.linear).toBeNull();
-    const linked = repos.rooms.update(room.id, { linear: { kind: 'project', id: 'P-ME-23' } });
-    expect(linked.linear).toEqual({ kind: 'project', id: 'P-ME-23' });
-    expect(repos.rooms.update(room.id, { name: 'S' }).linear).toEqual({ kind: 'project', id: 'P-ME-23' });
+    const linked = repos.rooms.update(room.id, { linear: { kind: 'project', id: 'P-QQ-23' } });
+    expect(linked.linear).toEqual({ kind: 'project', id: 'P-QQ-23' });
+    expect(repos.rooms.update(room.id, { name: 'S' }).linear).toEqual({ kind: 'project', id: 'P-QQ-23' });
     expect(repos.rooms.update(room.id, { linear: null }).linear).toBeNull();
   });
 
@@ -964,25 +1197,67 @@ describe('database', () => {
     expect(list[1]?.body).toMatchObject({ ok: true });
   });
 
-  it('removes a room with its agents, transcripts and approvals', () => {
+  it('removes a room with its agents, transcripts, approvals and crew thread, keeping its other threads', () => {
     const room = repos.rooms.create({ name: 'R', kind: 'repo', path: '/r' });
     const a = repos.agents.create({ roomId: room.id, name: 'A', engine: 'claude' });
-    repos.messages.add(a.id, { type: 'user', text: 'hi' });
-    const d = repos.needsYou.add(a.id, {
-      kind: 'decision',
+    const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
+    const hi = repos.messages.add(a.id, { type: 'user', text: 'hi' });
+    const issue = { id: 'QQ-1', title: 'T', url: 'u' };
+    const thread = repos.threads.create({ title: 'Garden path', roomId: room.id });
+    const d = repos.asks.add(lead.id, thread.id, {
+      kind: 'question',
       question: 'Merge?',
-      room: { id: room.id, name: 'R' },
-      issue: { id: 'ME-1', title: 'T', url: 'u' },
+      settle: { room: { id: room.id, name: 'R' }, issue },
     });
     repos.approvals.add([{ step: 'merge', decisionId: d.id, messageId: 'm' }], 1);
+    const theirs = repos.asks.add(a.id, thread.id, { kind: 'question', question: 'Which way?' });
+    repos.threadLinks.add({
+      messageId: hi.id,
+      role: 'in',
+      threadId: thread.id,
+      askId: null,
+      under: null,
+      part: null,
+    });
+    const crew = repos.threads.forCrew(room.id);
+    const spare = repos.messages.add(lead.id, { type: 'assistant', text: 'Two spare.' });
+    repos.threadLinks.add({
+      messageId: spare.id,
+      role: 'in',
+      threadId: crew.id,
+      askId: null,
+      under: null,
+      part: null,
+    });
+    const offer = repos.asks.add(lead.id, crew.id, { kind: 'crew', agentIds: [a.id] });
+    const note = repos.messages.add(lead.id, { type: 'assistant', text: 'Archive A?' });
+    repos.threadLinks.add({
+      messageId: note.id,
+      role: 'asks',
+      threadId: null,
+      askId: offer.id,
+      under: null,
+      part: null,
+    });
+
     repos.rooms.remove(room.id);
     expect(repos.db.prepare('SELECT COUNT(*) AS n FROM issue_approvals').get()).toEqual({ n: 0 });
     expect(repos.rooms.list()).toEqual([]);
-    expect(repos.agents.list({ includeArchived: true })).toEqual([]);
+    expect(repos.agents.list({ includeArchived: true }).map((x) => x.id)).toEqual([lead.id]);
     expect(repos.messages.list(a.id)).toEqual([]);
+    // The crew thread goes with its offer and the links to it.
+    expect(repos.threads.get(crew.id)).toBeUndefined();
+    expect(repos.asks.get(offer.id)).toBeUndefined();
+    expect(repos.threadLinks.of(note.id)).toEqual([]);
+    expect(repos.threadLinks.of(spare.id)).toEqual([]);
+    // The room's other thread stays, room and all; the removed agent's ask there is closed.
+    expect(repos.threads.get(thread.id)?.roomId).toBe(room.id);
+    expect(repos.asks.get(theirs.id)?.resolvedAt).not.toBeNull();
+    expect(repos.asks.get(d.id)?.resolvedAt).toBeNull();
+    expect(repos.threadLinks.inThread(thread.id)).toEqual([]);
   });
 
-  it('finds an agent’s latest reply about a room, and when each decision was last answered', () => {
+  it('finds an agent’s latest reply about a room', () => {
     const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
     const add = (body: Parameters<typeof repos.messages.add>[1]) => repos.messages.add(lead.id, body);
     const hall = add({ type: 'assistant', text: 'Hall news', roomId: 'r1' });
@@ -991,89 +1266,6 @@ describe('database', () => {
     expect(repos.messages.latest(lead.id, 'reply', 'r1')?.id).toBe(hall.id);
     expect(repos.messages.latest(lead.id, 'reply')?.id).toBe(last.id);
     expect(repos.messages.latest(lead.id, 'reply', 'r3')).toBeUndefined();
-
-    const decision = () =>
-      repos.needsYou.add(lead.id, { kind: 'decision', room: null, question: 'Ship it?' }).id;
-    const [d1, d2, d3] = [decision(), decision(), decision()];
-    const answer = (decisionId: string, queuedAt?: number) => {
-      const m = add({ type: 'user', text: 'Yes', ...(queuedAt ? { queuedAt } : {}) });
-      repos.links.add(m.id, 'answers', { decisionId });
-      return m;
-    };
-    for (const decisionId of [d1, d2, d3]) repos.links.add(last.id, 'asks', { decisionId });
-    const late = Date.now() + 1000;
-    answer(d1);
-    answer(d1, late);
-    answer(d2, 5);
-    add({ type: 'user', text: 'Not an answer' });
-    expect(repos.links.answeredAt()).toEqual(
-      new Map([
-        [d1, late],
-        [d2, 5],
-      ]),
-    );
-    // Asked again since: what they said before answers the older question.
-    repos.links.add(hall.id, 'updates', { decisionId: d1 });
-    expect([...repos.links.answeredAt().keys()]).toEqual([d2]);
-    repos.needsYou.resolve([d2]);
-    expect(repos.links.answeredAt().size).toBe(0);
-  });
-
-  it('keeps a decision’s thread oldest first, with an answer to a question of the majordomo’s among the messages', () => {
-    const now = vi.spyOn(Date, 'now').mockReturnValue(1);
-    const at = (n: number) => now.mockReturnValue(n);
-    try {
-      const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
-      const decisionId = repos.needsYou.add(lead.id, {
-        kind: 'decision',
-        room: null,
-        question: 'Merge it?',
-      }).id;
-      const say = (role: 'user' | 'assistant', text: string) =>
-        repos.messages.add(lead.id, { type: role, text }).id;
-      const asked = say('assistant', 'Merge it?');
-      at(2);
-      const question = repos.needsYou.add(lead.id, { kind: 'question', question: 'Before lunch?' }).id;
-      at(3);
-      repos.needsYou.update(question, lead.id, {
-        kind: 'question',
-        question: 'Before lunch?',
-        answer: 'After',
-      });
-      repos.needsYou.resolve([question]);
-      at(4);
-      const again = say('assistant', 'Really merge it?');
-      at(5);
-      const reply = say('user', 'Yes');
-      say('user', 'Something else');
-      // Linked out of order, and one twice: the majordomo says what a message is about after it’s read.
-      repos.links.add(reply, 'about', { decisionId });
-      repos.links.add(asked, 'asks', { decisionId });
-      repos.links.add(again, 'updates', { decisionId });
-      repos.links.setAbout(question, [{ decisionId }]);
-      repos.links.add(reply, 'settles', { decisionId });
-      expect(repos.links.thread(decisionId)).toMatchObject([
-        { id: asked, body: { type: 'assistant', text: 'Merge it?' } },
-        { id: question, role: 'user', createdAt: 3, body: { type: 'user', text: 'After' } },
-        { id: again },
-        { id: reply, body: { type: 'user', text: 'Yes' } },
-      ]);
-      expect(repos.links.thread(decisionId)).toHaveLength(4);
-    } finally {
-      now.mockRestore();
-    }
-  });
-
-  it('counts a message said anew to be about a decision as linked later than everything before', () => {
-    const lead = repos.agents.create({ roomId: null, name: 'Majordomo', engine: 'claude', role: 'lead' });
-    const ask = (question: string) =>
-      repos.needsYou.add(lead.id, { kind: 'decision', room: null, question }).id;
-    const [merge, gate] = [ask('Merge it?'), ask('Which colour?')];
-    const reply = repos.messages.add(lead.id, { type: 'user', text: 'Green' }).id;
-    repos.links.setAbout(reply, [{ decisionId: merge }]);
-    const before = repos.links.lastSeq();
-    repos.links.setAbout(reply, [{ decisionId: gate }]);
-    expect(repos.links.replies().get(gate)?.seq).toBeGreaterThan(before);
   });
 
   it('runs a one-off data change once, recording it, and not at all if it throws', () => {

@@ -1,11 +1,15 @@
-// "Count the time away?" (ME-152): the bar above the status bar shows the
-// latest time away, and the Time page lists them all, with the same controls.
+// "What were you doing?" when the person comes back (ME-152, ME-224): the bar
+// above the status bar shows the latest time away, and the Time page lists
+// them all, with the same controls. One question: testing (the UAT timer ran),
+// at my desk (an agent ran), working on an issue, or away. Each counts all of
+// the gap, or a step of it from when they left.
 
 import { useEffect, useState } from 'react';
 import { AWAY_MIN_MS, type AwayOffer, type TimeAway } from '../shared/models';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
-import { IssueLink, dayWords, formatMs } from './issue-time';
+import { formatMs } from './issue-clock';
+import { IssueLink, dayWords } from './issue-time';
 import { IssuePicker, loggedWords } from './IssuePicker';
 import { countAllPrimary, stepLabel } from './away-offer';
 import { useView } from './store/view';
@@ -17,6 +21,55 @@ export function awayWhen(start: number, end: number, now: number): string {
   return ds === de
     ? `from ${resetClock(start)} to ${resetClock(end)}${de}`
     : `from ${resetClock(start)}${ds} to ${resetClock(end)}${de}`;
+}
+
+/** A choice's buttons: all of it, or a step of it from when they left; what's counted, with Undo. */
+function CountButtons({
+  maxMs,
+  minutes,
+  countedMs,
+  busy,
+  all,
+  count,
+  undo,
+}: {
+  maxMs: number;
+  minutes: number[];
+  countedMs: number;
+  busy: boolean;
+  /** The "all of it" button's word: Count, Keep. */
+  all: string;
+  count: (minutes?: number) => void;
+  undo?: () => void;
+}) {
+  const canCount = maxMs >= AWAY_MIN_MS;
+  return (
+    <>
+      {canCount && (
+        <button
+          className={countAllPrimary(maxMs) ? 'btn small primary' : 'btn small'}
+          disabled={busy}
+          onClick={() => count()}
+        >
+          {all} {formatMs(maxMs)}
+        </button>
+      )}
+      {canCount &&
+        minutes.map((m) => (
+          <button key={m} className="btn small" disabled={busy} onClick={() => count(m)}>
+            {stepLabel(m)}
+          </button>
+        ))}
+      {countedMs > 0 && undo && (
+        <span className="muted">
+          {formatMs(countedMs)} counted ·{' '}
+          <button className="link" disabled={busy} onClick={undo}>
+            Undo
+          </button>
+        </span>
+      )}
+    </>
+  );
 }
 
 function OfferRow({
@@ -34,46 +87,27 @@ function OfferRow({
 }) {
   const count = (minutes?: number) =>
     run(() => estate.invoke('time.countAway', { awayId: away.id, issueId: offer.issue.id, minutes }));
-  const canCount = offer.maxMs >= AWAY_MIN_MS;
-  const note = offer.covered
-    ? "An agent's time on it already covers this, so it can't count twice."
-    : offer.loggedAt !== null && offer.countedMs === 0
+  const note =
+    offer.loggedAt !== null && offer.countedMs === 0
       ? `Its time was ${loggedWords(offer.loggedAt, now)}: counting it is rework.`
       : null;
   return (
-    <div className={offer.covered ? 'away-offer covered' : 'away-offer'}>
+    <div className="away-offer">
+      <span className="away-choice">Working on</span>
       <IssueLink issue={offer.issue} project={offer.project} />
       <div className="away-offer-btns">
         {note && <span className="muted">{note}</span>}
-        {canCount && (
-          <button
-            className={countAllPrimary(offer.maxMs) ? 'btn small primary' : 'btn small'}
-            disabled={busy}
-            onClick={() => count()}
-          >
-            Count {formatMs(offer.maxMs)}
-          </button>
-        )}
-        {canCount &&
-          offer.minutes.map((m) => (
-            <button key={m} className="btn small" disabled={busy} onClick={() => count(m)}>
-              {stepLabel(m)}
-            </button>
-          ))}
-        {offer.countedMs > 0 && (
-          <span className="muted">
-            {formatMs(offer.countedMs)} counted ·{' '}
-            <button
-              className="link"
-              disabled={busy}
-              onClick={() =>
-                run(() => estate.invoke('time.uncountAway', { awayId: away.id, issueId: offer.issue.id }))
-              }
-            >
-              Undo
-            </button>
-          </span>
-        )}
+        <CountButtons
+          maxMs={offer.maxMs}
+          minutes={offer.minutes}
+          countedMs={offer.countedMs}
+          busy={busy}
+          all="Count"
+          count={count}
+          undo={() =>
+            run(() => estate.invoke('time.uncountAway', { awayId: away.id, issueId: offer.issue.id }))
+          }
+        />
       </div>
     </div>
   );
@@ -126,16 +160,11 @@ export function AwayPrompt({ away }: { away: TimeAway }) {
   const capped = away.countEndAt < away.endAt;
   const cap = formatMs(away.countEndAt - away.startAt);
   const counted = away.countEndAt - away.startAt - away.leftMs >= AWAY_MIN_MS;
-  const left = away.leftMs >= AWAY_MIN_MS;
-  // leftMs is what an issue no agent worked on could take: maybe none the app knows.
-  const noneKnown = shown.every((o) => o.covered) && others.every((o) => o.covered);
-  const ask = noneKnown
-    ? away.offers.length
-      ? "Agents' time already covers it on every issue the app knows. Count it on another issue from Linear?"
-      : 'Count it on an issue from Linear?'
-    : capped
-      ? `Up to ${cap} of it can count, from when you left${counted ? `, and ${formatMs(away.leftMs)} of that isn't counted yet` : ''}. Count it on an issue?`
-      : `${counted ? `${formatMs(away.leftMs)} of it isn't counted yet. ` : ''}Count it on an issue? Part of it counts from when you left.`;
+  const left = away.leftMs >= AWAY_MIN_MS || away.testing !== null;
+  const { testing, desk } = away;
+  const ask = capped
+    ? `Up to ${cap} of it can count, from when you left${counted ? `, and ${formatMs(away.leftMs)} of that isn't counted yet` : ''}. What were you doing?`
+    : `${counted ? `${formatMs(away.leftMs)} of it isn't counted yet. ` : ''}What were you doing? A step counts that much from when you left.`;
 
   return (
     <div className="away-prompt">
@@ -143,16 +172,50 @@ export function AwayPrompt({ away }: { away: TimeAway }) {
         <strong>
           You were away {formatMs(away.endAt - away.startAt)} ({awayWhen(away.startAt, away.endAt, now)}).
         </strong>{' '}
+        {testing && `The UAT timer ran on ${testing.issue.id} for ${formatMs(testing.ms)} of it. `}
         {left ? ask : capped ? `All ${cap} of it that can count is counted.` : 'All of it is counted.'}
       </p>
+      {testing && (
+        <div className="away-offer">
+          <span className="away-choice">Testing</span>
+          <IssueLink issue={testing.issue} />
+          <div className="away-offer-btns">
+            <CountButtons
+              maxMs={testing.ms}
+              minutes={testing.minutes}
+              countedMs={0}
+              busy={busy}
+              all="Keep"
+              count={(minutes) => run(() => estate.invoke('time.keepUat', { awayId: away.id, minutes }))}
+            />
+          </div>
+        </div>
+      )}
+      {desk && (desk.maxMs >= AWAY_MIN_MS || desk.countedMs > 0) && (
+        <div className="away-offer">
+          <span className="away-choice">At my desk</span>
+          <span className="muted">agents ran: their time counts, shared by their issues</span>
+          <div className="away-offer-btns">
+            <CountButtons
+              maxMs={desk.maxMs}
+              minutes={desk.minutes}
+              countedMs={desk.countedMs}
+              busy={busy}
+              all="Count"
+              count={(minutes) => run(() => estate.invoke('time.deskAway', { awayId: away.id, minutes }))}
+              undo={() => run(() => estate.invoke('time.undeskAway', { awayId: away.id }))}
+            />
+          </div>
+        </div>
+      )}
       {shown.map((o) => (
         <OfferRow key={o.issue.id} away={away} offer={o} busy={busy} run={run} now={now} />
       ))}
       <div className="away-foot">
-        {left && (
+        {away.leftMs >= AWAY_MIN_MS && (
           <IssuePicker
             items={others}
-            label={shown.length ? 'Another issue…' : 'Pick an issue…'}
+            label={shown.length ? 'Working on another issue…' : 'Working on an issue…'}
             disabled={busy}
             onPick={(id) => setPicked((p) => [...p, id])}
             onFound={(i) => pickFound(i.id)}
@@ -163,7 +226,7 @@ export function AwayPrompt({ away }: { away: TimeAway }) {
           disabled={busy}
           onClick={() => run(() => estate.invoke('time.dismissAway', { awayId: away.id }))}
         >
-          {!left ? 'Done' : counted ? "The rest wasn't work" : "Wasn't work"}
+          {!left ? 'Done' : counted ? 'The rest: away' : 'Away'}
         </button>
       </div>
     </div>

@@ -25,9 +25,9 @@ async function until(pred: () => boolean, ms = 2000): Promise<void> {
 }
 
 const issue = (n: number): IssueRef => ({
-  id: `ME-${n}`,
+  id: `QQ-${n}`,
   title: `Issue ${n}`,
-  url: `https://linear.app/x/issue/ME-${n}`,
+  url: `https://linear.app/x/issue/QQ-${n}`,
 });
 const delegationId = (out: string) => /Delegation id: (\S+)/.exec(out)?.[1] as string;
 const queuedId = (out: string) => /Queued id: (\S+)/.exec(out)?.[1] as string;
@@ -97,8 +97,8 @@ describe('issues in flight per room', () => {
       return !app.agents.isBusy(lead) && app.agents.queued(lead).length === 0;
     });
   const slotText = (q: string, n: number, extra = '') =>
-    `A slot is free in Garden: ME-${n} "Issue ${n}" is next in its queue${extra} (queued id ${q})`;
-  const startedFor = (n: number) => app.repos.delegations.list().filter((d) => d.issue?.id === `ME-${n}`);
+    `A slot is free in Garden: QQ-${n} "Issue ${n}" is next in its queue${extra} (queued id ${q})`;
+  const startedFor = (n: number) => app.repos.delegations.list().filter((d) => d.issue?.id === `QQ-${n}`);
   const tool = (name: string, args: Record<string, unknown> = {}) =>
     app.lead
       .tools()
@@ -113,14 +113,14 @@ describe('issues in flight per room', () => {
     expect(inFlight()).toEqual([]);
     await finished(await work(pip, 1));
     // Its task is finished, but the issue isn't done: still in flight.
-    expect(inFlight(garden)).toEqual(['ME-1']);
+    expect(inFlight(garden)).toEqual(['QQ-1']);
     expect(inFlight(shed)).toEqual([]);
-    await app.time.done('ME-1', 'majordomo');
+    await app.time.done('QQ-1', 'majordomo');
     expect(inFlight()).toEqual([]);
 
     await finished(await work(pip, 1));
-    expect(inFlight(garden)).toEqual(['ME-1']);
-    await app.time.done('ME-1', 'majordomo');
+    expect(inFlight(garden)).toEqual(['QQ-1']);
+    await app.time.done('QQ-1', 'majordomo');
     expect(inFlight()).toEqual([]);
   });
 
@@ -138,7 +138,7 @@ describe('issues in flight per room', () => {
       issue: issue(3),
     });
     app.repos.delegations.finish(failed.id, 'failed', 'It never got going.');
-    expect(inFlight()).toEqual(['ME-2']);
+    expect(inFlight()).toEqual(['QQ-2']);
   });
 
   it('marks an issue with no time done, so it leaves its room', async () => {
@@ -151,32 +151,51 @@ describe('issues in flight per room', () => {
       task: 't',
       issue: issue(4),
     });
-    expect(app.repos.issueTime.open('ME-4')).toMatchObject({
+    expect(app.repos.issueTime.open('QQ-4')).toMatchObject({
       spans: [],
       exactSpans: [],
       uatSpans: [],
       awaySpans: [],
       adjustMs: 0,
     });
-    expect(inFlight()).toEqual(['ME-4']);
-    expect(await app.time.done('ME-4', 'majordomo')).toMatch(/No time was kept/);
+    expect(inFlight()).toEqual(['QQ-4']);
+    expect(await app.time.done('QQ-4', 'majordomo')).toMatch(/No time was kept/);
     expect(inFlight()).toEqual([]);
-    expect(app.repos.issueTime.lastCompletedAt('ME-4')).not.toBeNull();
+    expect(app.repos.issueTime.lastCompletedAt('QQ-4')).not.toBeNull();
     // Done again with nothing since: no second entry.
-    expect(await app.time.done('ME-4', 'majordomo')).toMatch(/nothing to log/);
-    expect(app.repos.issueTime.entries().filter((e) => e.issueId === 'ME-4')).toHaveLength(1);
+    expect(await app.time.done('QQ-4', 'majordomo')).toMatch(/nothing to log/);
+    expect(app.repos.issueTime.entries().filter((e) => e.issueId === 'QQ-4')).toHaveLength(1);
   });
 
   it('stops counting a released issue until it’s handed out again', async () => {
     await finished(await work(pip, 5));
     // The majordomo, when the person says it was abandoned.
-    expect(await tool('release_issue', { issueId: 'ME-5' })).toBe(
-      "ME-5 no longer counts toward Garden's limit. It counts again if it's handed out again.",
+    expect(await tool('release_issue', { issueId: 'QQ-5' })).toBe(
+      "QQ-5 no longer counts toward Garden's limit. It counts again if it's handed out again.",
     );
     expect(inFlight()).toEqual([]);
-    await expect(tool('release_issue', { issueId: 'ME-5' })).rejects.toThrow(/isn't in flight/);
+    await expect(tool('release_issue', { issueId: 'QQ-5' })).rejects.toThrow(/isn't in flight/);
     await finished(await work(pip, 5));
-    expect(inFlight()).toEqual(['ME-5']);
+    expect(inFlight()).toEqual(['QQ-5']);
+  });
+
+  it('takes an issue id in any case, or with stray spaces, as that issue', async () => {
+    await finished(await work(pip, 4));
+    expect(await tool('release_issue', { issueId: 'qq-4' })).toBe(
+      "QQ-4 no longer counts toward Garden's limit. It counts again if it's handed out again.",
+    );
+    expect(inFlight()).toEqual([]);
+    await finished(await work(pip, 4));
+    // Handed out again as " qq-4": the same issue, counted once.
+    await finished(
+      await tool('delegate', {
+        agent: pip.id,
+        task: PROMPTS.hello,
+        direct: true,
+        issue: { ...issue(4), id: ' qq-4' },
+      }),
+    );
+    expect(inFlight()).toEqual(['QQ-4']);
   });
 
   it('queues new work for a full room, lets follow-ups through, and never starts it on its own', async () => {
@@ -184,16 +203,16 @@ describe('issues in flight per room', () => {
     const first = await work(pip, 1);
     await finished(first);
     const out = await work(moss, 2);
-    expect(out).toMatch(/Garden is full: 1 of 1 issues are in flight there \(ME-1\), so this is queued/);
+    expect(out).toMatch(/Garden is full: 1 of 1 issues are in flight there \(QQ-1\), so this is queued/);
     // Queued work hasn't started.
     expect(out).not.toMatch(/starts now/);
     expect(app.repos.workQueue.list(garden)).toMatchObject([
       { position: 1, args: { agent: moss.id, issue: issue(2), engine: 'claude', direct: true } },
     ]);
-    expect(app.repos.delegations.list().filter((d) => d.issue?.id === 'ME-2')).toEqual([]);
+    expect(app.repos.delegations.list().filter((d) => d.issue?.id === 'QQ-2')).toEqual([]);
     expect(toMajordomo()).toContainEqual(expect.stringMatching(/^Queued in Garden \(#1\) for Moss/));
     // The same issue again is refused, not queued twice.
-    await expect(work(pip, 2)).rejects.toThrow(/ME-2 is already queued in Garden/);
+    await expect(work(pip, 2)).rejects.toThrow(/QQ-2 is already queued in Garden/);
     // More work or a plan on an issue in flight there, and work without an issue, aren't held back.
     await finished(await work(pip, 1));
     await finished(await app.lead.delegate({ direct: true, agent: pip.id, task: PROMPTS.hello }));
@@ -207,20 +226,20 @@ describe('issues in flight per room', () => {
       await app.lead.delegate({ phase: 'plan', agent: pip.id, task: PROMPTS.hello, issue: issue(9) }),
     ).toMatch(/Garden is full: .*\(#2 in its queue\)/);
     expect(app.repos.workQueue.list(garden)[1]?.args).toMatchObject({ agent: pip.id, phase: 'plan' });
-    expect(inFlight(garden)).toEqual(['ME-1']);
+    expect(inFlight(garden)).toEqual(['QQ-1']);
     // Another room has its own space.
     await finished(
       await app.lead.delegate({ direct: true, room: shed, task: PROMPTS.hello, issue: issue(3) }),
     );
-    expect(inFlight(shed)).toEqual(['ME-3']);
+    expect(inFlight(shed)).toEqual(['QQ-3']);
     // A room with work already waiting queues new work behind it.
     app.settings.set('rooms.issueLimit', 2);
     expect(await work(pip, 4)).toMatch(/queued behind it \(#3\)/);
 
     // Space, but nothing starts by itself.
-    await app.time.done('ME-1', 'majordomo');
+    await app.time.done('QQ-1', 'majordomo');
     await new Promise((r) => setTimeout(r, 50));
-    expect(app.repos.delegations.list().filter((d) => d.issue?.id === 'ME-2')).toEqual([]);
+    expect(app.repos.delegations.list().filter((d) => d.issue?.id === 'QQ-2')).toEqual([]);
     expect(app.repos.workQueue.list(garden)).toHaveLength(3);
   });
 
@@ -233,10 +252,14 @@ describe('issues in flight per room', () => {
     expect(slots()).toEqual([]);
 
     // Space in the room: one message, for it to ask the person.
-    await app.time.done('ME-1', 'majordomo');
+    await app.time.done('QQ-1', 'majordomo');
     await until(() => slots().length === 1);
+    const start = 'Start QQ-2 "Issue 2" in Garden?';
+    // Raised as the message reaches the majordomo.
+    const asked = () => app.threads.openAsks().find((a) => a.kind === 'question' && a.question === start);
+    await until(() => !!asked());
     expect(slots()[0]).toBe(
-      `${slotText(q, 2)}, and 1 more is queued. Ask the person whether to start it, with tell_papa for Garden (the app has marked the decision already: give it none), and call start_queued only if they say yes.`,
+      `${slotText(q, 2)}, and 1 more is queued. The app asks the person "${start}" in "Issue 2" (thread ${asked()!.threadId}): put it to them with tell_papa in that thread (forAsk: the app's ask there, in list_threads), and call start_queued only if they say yes.`,
     );
 
     // Its engine fills up and frees, the limit is saved again: no second message.
@@ -257,9 +280,9 @@ describe('issues in flight per room', () => {
 
     // The room fills up (the person starts the other one) and frees: told again.
     await finished(await app.lead.startQueued(c, { by: 'person' }));
-    await app.time.done('ME-3', 'majordomo');
+    await app.time.done('QQ-3', 'majordomo');
     await until(() => slots().length === 2);
-    expect(slots()[1]).toMatch(new RegExp(`^${slotText(q, 2).replace(/[()]/g, '\\$&')}\\. Ask`));
+    expect(slots()[1]).toMatch(new RegExp(`^${slotText(q, 2).replace(/[()]/g, '\\$&')}\\. The app asks`));
     // Still nothing started on its own.
     await new Promise((r) => setTimeout(r, 100));
     expect(startedFor(2)).toEqual([]);
@@ -270,7 +293,7 @@ describe('issues in flight per room', () => {
     await finished(await work(pip, 1));
     const a = queuedId(await work(moss, 2));
     const b = queuedId(await work(moss, 3));
-    await app.time.done('ME-1', 'majordomo');
+    await app.time.done('QQ-1', 'majordomo');
     await until(() => slots().length === 1);
     await settled();
     await tool('move_queued', { queuedId: b, direction: 'up' });
@@ -281,7 +304,7 @@ describe('issues in flight per room', () => {
     await tool('move_queued', { queuedId: a, direction: 'down' });
     await tool('drop_queued', { queuedId: b });
     await until(() => slots().length === 3);
-    expect(slots()[2]).toContain(`(queued id ${a}). Ask`);
+    expect(slots()[2]).toContain(`(queued id ${a}). The app asks`);
     await new Promise((r) => setTimeout(r, 100));
     expect(slots()).toHaveLength(3);
     expect([...startedFor(2), ...startedFor(3)]).toEqual([]);
@@ -292,21 +315,24 @@ describe('issues in flight per room', () => {
     await finished(await work(pip, 1));
     const a = queuedId(await work(moss, 2));
     const b = queuedId(await work(moss, 3));
-    await app.time.done('ME-1', 'majordomo');
+    await app.time.done('QQ-1', 'majordomo');
     await until(() => slots().length === 1);
     await settled();
     const asked = app.repos.messages
       .list(app.agents.lead()!.id)
       .find((m) => m.body.type === 'user' && m.body.text.startsWith('A slot is free'))!;
     expect(asked.body).toMatchObject({ from: APP_SENDER, fromRoomIds: [garden] });
-    const waiting = () => app.needsYou.decisions().map((d) => [d.room?.name, d.queuedId]);
+    const queuedAsks = () =>
+      app.threads
+        .openAsks({ waitsOn: 'papa' })
+        .flatMap((a) => (a.kind === 'question' && a.settle?.queuedId ? [a] : []));
+    const waiting = () => queuedAsks().map((a) => [a.settle?.room.name, a.settle?.queuedId]);
     await until(() => waiting().length === 1);
-    expect(app.needsYou.list().find((i) => i.kind === 'decision')).toMatchObject({
-      room: { id: garden, name: 'Garden' },
-      question: 'Start ME-2 "Issue 2" in Garden?',
-      issue: { id: 'ME-2' },
-      // The majordomo's reply said nothing tagged with Garden: the app's own ask raised it.
-      messageId: asked.id,
+    expect(queuedAsks()[0]).toMatchObject({
+      question: 'Start QQ-2 "Issue 2" in Garden?',
+      settle: { room: { id: garden, name: 'Garden' }, issue: { id: 'QQ-2' } },
+      // Raised by the app: none of the majordomo's messages has asked it of the person yet.
+      agentId: APP_SENDER,
     });
     expect(waiting()).toEqual([['Garden', a]]);
 
@@ -321,7 +347,7 @@ describe('issues in flight per room', () => {
     const other = queuedId(await work(pip, 4));
     await finished(await app.lead.startQueued(other, { by: 'person' }));
     expect(waiting()).toEqual([]);
-    await app.time.done('ME-4', 'majordomo');
+    await app.time.done('QQ-4', 'majordomo');
     await until(() => waiting().length === 1);
     expect(waiting()).toEqual([['Garden', b]]);
 
@@ -338,21 +364,21 @@ describe('issues in flight per room', () => {
     await finished(await work(pip, 1));
     const q = queuedId(await work(moss, 2));
     await expect(app.lead.startQueued(q, { by: 'person' })).rejects.toThrow(
-      /Garden is full: 1 of 1 issues are in flight there \(ME-1\)\. Wait for one to be done. To go over the limit, the person can ask the Majordomo to start it anyway/,
+      /Garden is full: 1 of 1 issues are in flight there \(QQ-1\)\. Wait for one to be done. To go over the limit, the person can ask the Majordomo to start it anyway/,
     );
-    await app.time.done('ME-1', 'majordomo');
+    await app.time.done('QQ-1', 'majordomo');
     await until(() => slots().length === 1);
 
     const out = await app.lead.startQueued(q, { by: 'person' });
     expect(out).toMatch(/^Delegated to Moss/);
     expect(out).toContain(
-      "ME-2 starts now: if it hasn't started in Linear (unstarted or backlog), set it to its team's started status.",
+      "QQ-2 starts now: if it hasn't started in Linear (unstarted or backlog), set it to its team's started status.",
     );
     await finished(out);
     expect(app.repos.workQueue.list()).toEqual([]);
-    expect(inFlight(garden)).toEqual(['ME-2']);
+    expect(inFlight(garden)).toEqual(['QQ-2']);
     await until(() =>
-      toMajordomo().some((t) => t.startsWith('The person started queued work on ME-2 in Garden.')),
+      toMajordomo().some((t) => t.startsWith('The person started queued work on QQ-2 in Garden.')),
     );
     await expect(app.lead.startQueued(q, { by: 'person' })).rejects.toThrow(/gone/);
   });
@@ -385,7 +411,7 @@ describe('issues in flight per room', () => {
     await expect(app.agents.create({ roomId: shed, name: 'Quillwort' })).rejects.toThrow(
       /Queued work will make/,
     );
-    await app.time.done('ME-1', 'majordomo');
+    await app.time.done('QQ-1', 'majordomo');
     const out = await app.lead.startQueued(q, { by: 'person' });
     expect(out).toMatch(/^Delegated to Quillwort/);
     await finished(out);
@@ -415,7 +441,7 @@ describe('issues in flight per room', () => {
       const q = await queueThenRunOut();
       const next = standby()[0]!;
       const asked = nameModel.asks.length;
-      await app.time.done('ME-1', 'majordomo');
+      await app.time.done('QQ-1', 'majordomo');
       const out = await app.lead.startQueued(q, { by: 'person' });
       expect(out).toMatch(new RegExp(`^Delegated to ${next}`));
       expect(standby()).not.toContain(next);
@@ -427,7 +453,7 @@ describe('issues in flight per room', () => {
 
     it('the majordomo’s start_queued names it too, noting its id', async () => {
       const q = await queueThenRunOut();
-      await app.time.done('ME-1', 'majordomo');
+      await app.time.done('QQ-1', 'majordomo');
       const call = toolCall();
       const out = await app.lead
         .tools()
@@ -445,7 +471,7 @@ describe('issues in flight per room', () => {
       await queueThenRunOut();
       const had = standby();
       app.repos.namePool.remove('plants', had);
-      await app.time.done('ME-1', 'majordomo');
+      await app.time.done('QQ-1', 'majordomo');
       await until(() => startedFor(2).length === 1);
       const agent = app.agents.get(startedFor(2)[0]!.workerAgentId)!;
       expect(agent.name).toMatch(/^Made/);
@@ -457,7 +483,7 @@ describe('issues in flight per room', () => {
       await queueThenRunOut();
       app.repos.namePool.remove('plants', standby());
       nameModel.fail = new Error('fetch failed');
-      await app.time.done('ME-1', 'majordomo');
+      await app.time.done('QQ-1', 'majordomo');
       await until(() =>
         toMajordomo().some(
           (t) =>
@@ -483,7 +509,7 @@ describe('issues in flight per room', () => {
     await app.lead.cancel(delegationId(busy));
 
     await finished(await app.lead.startQueued(q, { by: 'person', anyway: true }));
-    expect(inFlight(garden)).toEqual(['ME-1', 'ME-2']);
+    expect(inFlight(garden)).toEqual(['QQ-1', 'QQ-2']);
     expect(load(garden)).toMatchObject({ limit: 1, queue: [] });
   });
 
@@ -516,20 +542,20 @@ describe('issues in flight per room', () => {
     await app.close();
 
     await start();
-    expect(inFlight(garden)).toEqual(['ME-1']);
+    expect(inFlight(garden)).toEqual(['QQ-1']);
     expect(app.repos.workQueue.list(garden)).toMatchObject([{ id: q, args: { issue: issue(2) } }]);
     expect(slots()).toEqual([]);
-    await app.time.done('ME-1', 'majordomo');
+    await app.time.done('QQ-1', 'majordomo');
     await until(() => slots().length === 1);
     await finished(await app.lead.startQueued(q, { by: 'person' }));
-    expect(inFlight(garden)).toEqual(['ME-2']);
+    expect(inFlight(garden)).toEqual(['QQ-2']);
   });
 
   it('tells the majordomo again after a restart while there’s still space', async () => {
     app.settings.set('rooms.issueLimit', 1);
     await finished(await work(pip, 1));
     const q = queuedId(await work(moss, 2));
-    await app.time.done('ME-1', 'majordomo');
+    await app.time.done('QQ-1', 'majordomo');
     await until(() => delivered().length === 1);
     await app.close();
     await start();
@@ -544,30 +570,30 @@ describe('issues in flight per room', () => {
     const a = queuedId(await work(moss, 2));
     const b = queuedId(await work(moss, 3));
     expect(await tool('move_queued', { queuedId: b, direction: 'up' })).toBe(
-      "ME-3 is now #1 in its room's queue.",
+      "QQ-3 is now #1 in its room's queue.",
     );
     expect(app.repos.workQueue.list(garden).map((q) => q.id)).toEqual([b, a]);
     const run = tool;
     expect(JSON.parse(await run('list_rooms'))).toContainEqual(
-      expect.objectContaining({ name: 'Garden', inFlight: ['ME-1'], limit: 1, queued: 2 }),
+      expect.objectContaining({ name: 'Garden', inFlight: ['QQ-1'], limit: 1, queued: 2 }),
     );
     expect(JSON.parse(await run('list_queue'))).toMatchObject([
       {
         room: 'Garden',
         limit: 1,
-        inFlight: ['ME-1'],
+        inFlight: ['QQ-1'],
         queue: [
-          { queuedId: b, position: 1, issue: 'ME-3' },
+          { queuedId: b, position: 1, issue: 'QQ-3' },
           { queuedId: a, position: 2 },
         ],
       },
     ]);
-    expect(await run('drop_queued', { queuedId: b })).toBe('Dropped the queued work on ME-3 in Garden.');
+    expect(await run('drop_queued', { queuedId: b })).toBe('Dropped the queued work on QQ-3 in Garden.');
     expect(app.repos.workQueue.list(garden)).toMatchObject([{ id: a, position: 1 }]);
     await expect(run('start_queued', { queuedId: a })).rejects.toThrow(/Garden is full/);
     // Started anyway, when the person asks for that in chat.
     expect(await run('start_queued', { queuedId: a, force: true })).toMatch(/^Delegated to Moss/);
-    expect(inFlight(garden)).toEqual(['ME-1', 'ME-2']);
+    expect(inFlight(garden)).toEqual(['QQ-1', 'QQ-2']);
   });
 
   it('passes over queued work that can’t start, saying why, so it doesn’t hold the room', async () => {
@@ -587,7 +613,7 @@ describe('issues in flight per room', () => {
     expect((await listed()).find((q) => q.queuedId === stuck)?.blocked).toMatch(
       /agent it was for was archived/,
     );
-    await app.time.done('ME-1', 'majordomo');
+    await app.time.done('QQ-1', 'majordomo');
     // Told about the work that can start, not the head that can't.
     await until(() => slots().length === 1);
     expect(slots()[0]).toContain(`${slotText(next, 3, ' that can start')}, and 1 more is queued.`);
@@ -597,7 +623,7 @@ describe('issues in flight per room', () => {
     // Only the stuck one is left, and it doesn't make new work wait behind it.
     app.settings.set('rooms.issueLimit', 2);
     await finished(await work(pip, 4));
-    expect(inFlight(garden)).toEqual(['ME-3', 'ME-4']);
+    expect(inFlight(garden)).toEqual(['QQ-3', 'QQ-4']);
   });
 
   it('tells the majordomo about queued work for a new agent after a restart, once its engine is signed in', async () => {
@@ -606,7 +632,7 @@ describe('issues in flight per room', () => {
     const q = queuedId(
       await app.lead.delegate({ direct: true, room: garden, task: PROMPTS.hello, issue: issue(2) }),
     );
-    await app.time.done('ME-1', 'majordomo');
+    await app.time.done('QQ-1', 'majordomo');
     await until(() => delivered().length === 1);
     await app.close();
     // start() waits for the sign-in check, as the app does in the background.
@@ -621,11 +647,11 @@ describe('issues in flight per room', () => {
     await work(moss, 2);
     await expect(
       app.lead.delegate({ phase: 'plan', agent: moss.id, task: PROMPTS.hello, issue: issue(7) }),
-    ).rejects.toThrow(/Moss has queued work on ME-2/);
+    ).rejects.toThrow(/Moss has queued work on QQ-2/);
     // A plan on the queued issue would start it counting, so it's refused like more work on it.
     await expect(
       app.lead.delegate({ phase: 'plan', agent: moss.id, task: PROMPTS.hello, issue: issue(2) }),
-    ).rejects.toThrow(/ME-2 is already queued in Garden/);
+    ).rejects.toThrow(/QQ-2 is already queued in Garden/);
   });
 
   it('doesn’t tell the majordomo again as an agent with queued work gets busy and free', async () => {
@@ -636,7 +662,7 @@ describe('issues in flight per room', () => {
     const b = queuedId(
       await app.lead.delegate({ direct: true, room: garden, task: PROMPTS.hello, issue: issue(3) }),
     );
-    await app.time.done('ME-9', 'majordomo');
+    await app.time.done('QQ-9', 'majordomo');
     await until(() => slots().length === 1);
     expect(slots()[0]).toContain(`(queued id ${a})`);
     for (let i = 0; i < 2; i++) {
@@ -671,11 +697,11 @@ describe('issues in flight per room', () => {
       const one = await toRoom(1);
       await finished(one);
       expect(workerOf(one)).toBe('Pip');
-      // Pip holds ME-1 in flight: Moss.
+      // Pip holds QQ-1 in flight: Moss.
       const two = await toRoom(2);
       await finished(two);
       expect(workerOf(two)).toBe('Moss');
-      // More on ME-1: Pip, which worked on it.
+      // More on QQ-1: Pip, which worked on it.
       const again = await toRoom(1);
       await finished(again);
       expect(workerOf(again)).toBe('Pip');
@@ -697,7 +723,7 @@ describe('issues in flight per room', () => {
         direct: true,
         room: garden,
         task: PROMPTS.hello,
-        issue: { ...issue(1), branch: 'me-1-x' },
+        issue: { ...issue(1), branch: 'qq-1-x' },
       });
       await finished(onBranch);
       expect(workerOf(onBranch)).toBe('Moss');
@@ -707,7 +733,7 @@ describe('issues in flight per room', () => {
         direct: true,
         room: garden,
         task: PROMPTS.hello,
-        issue: { ...issue(2), branch: 'me-2-x' },
+        issue: { ...issue(2), branch: 'qq-2-x' },
       });
       await finished(detached);
       expect(workerOf(detached)).toBe('Pip');
@@ -737,11 +763,11 @@ describe('issues in flight per room', () => {
       expect(JSON.parse(await tool('list_queue'))[0].queue).toMatchObject([
         { queuedId: q, agent: '(a crew agent)' },
       ]);
-      await app.time.done('ME-1', 'majordomo');
+      await app.time.done('QQ-1', 'majordomo');
       await until(() => startedFor(2).length === 1);
       await until(() =>
         toMajordomo().some((t) =>
-          t.startsWith('A slot was free in Garden, so the app started queued work on ME-2 by itself'),
+          t.startsWith('A slot was free in Garden, so the app started queued work on QQ-2 by itself'),
         ),
       );
       expect(slots()).toEqual([]);
@@ -749,9 +775,12 @@ describe('issues in flight per room', () => {
 
     it('offers to archive the agents beyond the crew once the limit drops', async () => {
       app.settings.set('rooms.issueLimit', 1);
-      const crew = () => app.needsYou.list().filter((i) => i.kind === 'crew');
+      const crew = () =>
+        app.threads
+          .openAsks({ threadId: app.threads.crew(garden).id })
+          .flatMap((a) => (a.kind === 'crew' ? [a] : []));
       await until(() => crew().length === 1);
-      expect(crew()[0]).toMatchObject({ room: { id: garden, name: 'Garden' }, agentIds: [pip.id] });
+      expect(crew()[0]).toMatchObject({ waitsOn: 'papa', agentIds: [pip.id] });
       // Pip gets new work (off the card) on an issue it holds in flight: Moss is the one spare now.
       await finished(await work(pip, 1));
       await until(() => crew()[0]?.agentIds.join() === moss.id);
@@ -759,7 +788,10 @@ describe('issues in flight per room', () => {
     });
 
     it('offers an agent once its task closes, not at its turn end while the task is still open', async () => {
-      const crew = () => app.needsYou.list().filter((i) => i.kind === 'crew');
+      const crew = () =>
+        app.threads
+          .openAsks({ threadId: app.threads.crew(garden).id })
+          .flatMap((a) => (a.kind === 'crew' ? [a] : []));
       app.settings.set('rooms.issueLimit', 1);
       await until(() => crew().length === 1);
       // New work closes the card; Pip stays busy, so Moss is the one to spare once its task closes.
@@ -786,7 +818,7 @@ describe('issues in flight per room', () => {
       app.settings.set('rooms.issueLimit', 1);
       await finished(await work(pip, 1));
       await toRoom(2);
-      await app.time.done('ME-1', 'majordomo');
+      await app.time.done('QQ-1', 'majordomo');
       await until(() => slots().length === 1);
       expect(startedFor(2)).toEqual([]);
       app.settings.set('rooms.autoStartQueued', true);
@@ -795,10 +827,10 @@ describe('issues in flight per room', () => {
   });
 
   describe('urgent work', () => {
-    /** Linear's priority per issue: ME-9 is Urgent; `null` for one Linear can't say about. */
+    /** Linear's priority per issue: QQ-9 is Urgent; `null` for one Linear can't say about. */
     let priorities: Record<string, number | null>;
     beforeEach(() => {
-      priorities = { 'ME-9': 1 };
+      priorities = { 'QQ-9': 1 };
       const of = (id: string) => (id in priorities ? (priorities[id] ?? null) : 3);
       vi.spyOn(app.linear, 'priority').mockImplementation(async (id) => of(id));
       vi.spyOn(app.linear, 'knownPriority').mockImplementation(of);
@@ -813,16 +845,16 @@ describe('issues in flight per room', () => {
       const q = queuedId(await work(moss, 2));
       const out = await work(moss, 9);
       expect(out).toMatch(
-        /Started over Garden's limit on issues in flight: ME-9 is Urgent in Linear\. Tell the person\./,
+        /Started over Garden's limit on issues in flight: QQ-9 is Urgent in Linear\. Tell the person\./,
       );
       await finished(out);
-      expect(inFlight(garden)).toEqual(['ME-1', 'ME-9']);
+      expect(inFlight(garden)).toEqual(['QQ-1', 'QQ-9']);
       expect(load(garden).queue.map((w) => w.id)).toEqual([q]);
 
       app.settings.set('engines.claude.concurrency', 1);
       const busy = await app.lead.delegate({ direct: true, room: shed, task: PROMPTS.long });
       await expect(work(moss, 9)).rejects.toThrow(
-        /ME-9 is Urgent in Linear, which takes it over a room's limit but never an engine's cap, so it waits on that: .*1 Fake engine task is already out/,
+        /QQ-9 is Urgent in Linear, which takes it over a room's limit but never an engine's cap, so it waits on that: .*1 Fake engine task is already out/,
       );
       await app.lead.cancel(delegationId(busy));
     });
@@ -831,26 +863,26 @@ describe('issues in flight per room', () => {
       app.settings.set('rooms.issueLimit', 1);
       await finished(await work(pip, 1));
       const out = await app.lead.plan({ room: garden, task: PROMPTS.hello, issue: issue(9) });
-      expect(out).toMatch(/Started over Garden's limit on issues in flight: ME-9/);
-      expect(inFlight(garden)).toEqual(['ME-1', 'ME-9']);
+      expect(out).toMatch(/Started over Garden's limit on issues in flight: QQ-9/);
+      expect(inFlight(garden)).toEqual(['QQ-1', 'QQ-9']);
     });
 
     it('starts queued urgent work without force while the room is full', async () => {
       app.settings.set('rooms.issueLimit', 1);
-      priorities['ME-9'] = 3;
+      priorities['QQ-9'] = 3;
       await finished(await work(pip, 1));
       const q = queuedId(await work(moss, 9));
       // It became Urgent in Linear since it was queued.
-      priorities['ME-9'] = 1;
+      priorities['QQ-9'] = 1;
       const out = await app.lead.startQueued(q, { by: 'majordomo' });
       expect(out).toMatch(/Started over Garden's limit/);
       await finished(out);
-      expect(inFlight(garden)).toEqual(['ME-1', 'ME-9']);
+      expect(inFlight(garden)).toEqual(['QQ-1', 'QQ-9']);
     });
 
     it('takes an issue Linear can’t say about as not urgent', async () => {
       app.settings.set('rooms.issueLimit', 1);
-      priorities['ME-9'] = null;
+      priorities['QQ-9'] = null;
       await finished(await work(pip, 1));
       expect(await work(moss, 9)).toMatch(/Queued id/);
     });
@@ -859,35 +891,35 @@ describe('issues in flight per room', () => {
       app.settings.set('rooms.issueLimit', 2);
       const one = await work(pip, 1, PROMPTS.long);
       const two = await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
-      // Garden has room for ME-3, but its crew of 2 is busy, and none may be added.
+      // Garden has room for QQ-3, but its crew of 2 is busy, and none may be added.
       await expect(toRoom(3)).rejects.toThrow(/none is free for this/);
       const out = await toRoom(9);
       expect(out).toMatch(/helper/i);
       await finished(out);
-      const helper = workers().find((a) => a.helperFor === 'ME-9')!;
+      const helper = workers().find((a) => a.helperFor === 'QQ-9')!;
       expect(helper).toBeDefined();
       expect(
         JSON.parse(await tool('list_rooms')).find((r: { name: string }) => r.name === 'Garden'),
       ).toMatchObject({
-        helpers: { [helper.name]: 'ME-9' },
+        helpers: { [helper.name]: 'QQ-9' },
       });
       // Outside the crew: it doesn't fill it, and takes nothing else.
       await expect(
         app.lead.delegate({ direct: true, agent: helper.id, task: PROMPTS.hello, issue: issue(1) }),
-      ).rejects.toThrow(/is a helper brought in for ME-9: it takes plans and work on that issue only/);
+      ).rejects.toThrow(/is a helper brought in for QQ-9: it takes plans and work on that issue only/);
       await expect(app.lead.delegate({ phase: 'ask', agent: helper.id, task: 'Why?' })).rejects.toThrow(
-        /is a helper brought in for ME-9/,
+        /is a helper brought in for QQ-9/,
       );
-      // More on ME-9 goes to it, not a second helper.
+      // More on QQ-9 goes to it, not a second helper.
       const again = await toRoom(9);
       await finished(again);
       expect(app.lead.check(delegationId(again)).agent).toBe(helper.name);
       expect(workers().filter((a) => a.helperFor)).toHaveLength(1);
 
-      await app.time.done('ME-9', 'majordomo');
+      await app.time.done('QQ-9', 'majordomo');
       await until(() => !app.agents.get(helper.id));
       await until(() =>
-        toMajordomo().some((t) => t.startsWith(`Archived ${helper.name}, the helper brought in for ME-9`)),
+        toMajordomo().some((t) => t.startsWith(`Archived ${helper.name}, the helper brought in for QQ-9`)),
       );
       await app.lead.cancel(delegationId(one));
       await app.lead.cancel(delegationId(two));
@@ -898,11 +930,11 @@ describe('issues in flight per room', () => {
       const one = await work(pip, 1, PROMPTS.long);
       const two = await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
       await finished(await toRoom(9));
-      const helper = workers().find((a) => a.helperFor === 'ME-9')!;
+      const helper = workers().find((a) => a.helperFor === 'QQ-9')!;
       // The person asks it for a dev server, so no task is open for it.
       await app.agents.send(helper.id, FAKE_PROMPTS.server);
       await until(() => app.agents.get(helper.id)?.status === 'waiting_background');
-      await app.time.done('ME-9', 'majordomo');
+      await app.time.done('QQ-9', 'majordomo');
       await settled();
       expect(app.agents.get(helper.id)).toBeDefined();
 
@@ -919,15 +951,15 @@ describe('issues in flight per room', () => {
       const one = await work(pip, 1, PROMPTS.long);
       const two = await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
       await finished(await toRoom(9));
-      const helper = workers().find((a) => a.helperFor === 'ME-9')!;
+      const helper = workers().find((a) => a.helperFor === 'QQ-9')!;
       app.lead.retireHelpers();
       expect(app.agents.get(helper.id)).toBeDefined();
       const archive = vi
         .spyOn(app.agents, 'archive')
         .mockRejectedValue(new Error('It has uncommitted changes.'));
-      await app.time.done('ME-9', 'majordomo');
+      await app.time.done('QQ-9', 'majordomo');
       const kept = () =>
-        toMajordomo().filter((t) => t.includes(`${helper.name}, the helper brought in for ME-9`));
+        toMajordomo().filter((t) => t.includes(`${helper.name}, the helper brought in for QQ-9`));
       await until(() => kept().length === 1);
       expect(kept()[0]).toMatch(/wasn't archived .*It has uncommitted changes\. Ask the person/);
       app.lead.retireHelpers();
@@ -945,7 +977,7 @@ describe('issues in flight per room', () => {
       const one = await work(pip, 1, PROMPTS.long);
       const two = await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
       const first = await toRoom(9, PROMPTS.long);
-      const helper = workers().find((a) => a.helperFor === 'ME-9')!;
+      const helper = workers().find((a) => a.helperFor === 'QQ-9')!;
       await expect(toRoom(9)).rejects.toThrow(new RegExp(`none is free for this.*${helper.name} is working`));
       expect(workers().filter((a) => a.helperFor)).toHaveLength(1);
       for (const out of [one, two, first]) await app.lead.cancel(delegationId(out));
@@ -966,12 +998,12 @@ describe('issues in flight per room', () => {
       const one = await work(pip, 1, PROMPTS.long);
       const two = await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
       await finished(await toRoom(9));
-      const helper = workers().find((a) => a.helperFor === 'ME-9')!;
+      const helper = workers().find((a) => a.helperFor === 'QQ-9')!;
       let archived!: () => void;
       const archive = vi
         .spyOn(app.agents, 'archive')
         .mockImplementation(() => new Promise<void>((r) => (archived = r)));
-      await app.time.done('ME-9', 'majordomo');
+      await app.time.done('QQ-9', 'majordomo');
       await until(() => archive.mock.calls.length === 1);
       await expect(toRoom(9)).rejects.toThrow(new RegExp(`${helper.name} is being archived`));
       archived();
@@ -986,7 +1018,7 @@ describe('issues in flight per room', () => {
       const one = await work(pip, 1, PROMPTS.long);
       const two = await app.lead.delegate({ direct: true, agent: moss.id, task: PROMPTS.long });
       await expect(toRoom(9)).rejects.toThrow(
-        /none is free for this.*ME-9 is Urgent in Linear, but bringing in a helper agent for urgent work is off in the person's Settings/,
+        /none is free for this.*QQ-9 is Urgent in Linear, but bringing in a helper agent for urgent work is off in the person's Settings/,
       );
       expect(workers()).toHaveLength(2);
       await app.lead.cancel(delegationId(one));

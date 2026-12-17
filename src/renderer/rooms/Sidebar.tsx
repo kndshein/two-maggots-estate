@@ -4,21 +4,22 @@
 // its acronym, and settings.
 
 import type { ReactNode } from 'react';
-import { waitsIn, type Room } from '../../shared/models';
+import type { Room } from '../../shared/models';
+import { agentWaitsOn } from '../../shared/threads';
 import { Icon } from '../icons';
 import { onRoomCard, useAgents } from '../store/agents';
-import { useChat } from '../store/chat';
-import { agentNeedsYou, useNeedsYou } from '../store/needs-you';
+import { useNeedsYouCount, useRoomsWaiting } from '../store/needs-you';
+import { useThreads } from '../store/threads';
 import { useRooms } from '../store/rooms';
 import { useView } from '../store/view';
 import { acronyms } from './acronyms';
 import { AddRoomDialog } from './AddRoomDialog';
-import { MajordomoPill, pillState, useMajordomoNeedsYou } from './AgentPill';
+import { MajordomoPill, pillState, useMajordomoWaitsOn } from './AgentPill';
 import { RoomCard } from './RoomCard';
 import { RunningPanel } from './RunningPanel';
 
 function PanelButtons() {
-  const count = useNeedsYou((s) => s.items.length);
+  const count = useNeedsYouCount();
   const panel = useView((s) => s.panel);
   const show = useView((s) => s.show);
   return (
@@ -109,23 +110,22 @@ function Strip() {
   const agents = useAgents((s) => s.agents);
   const select = useAgents((s) => s.select);
   const lead = agents.find((a) => a.role === 'lead');
-  const leadNeedsYou = useMajordomoNeedsYou(lead);
+  const leadWaitsOn = useMajordomoWaitsOn(lead);
   const rooms = useRooms((s) => s.rooms);
-  const items = useNeedsYou((s) => s.items);
-  const permissions = useChat((s) => s.permissions);
+  const threads = useThreads((s) => s.threads);
+  const waits = useRoomsWaiting();
+  const count = useNeedsYouCount();
   const show = useView((s) => s.show);
   const showRoom = useView((s) => s.showRoom);
   const panel = useView((s) => s.panel);
   const openRoom = useView((s) => (s.panel === 'room' ? s.roomId : null));
-  const waits = new Set(items.flatMap(waitsIn));
   const short = acronyms(rooms);
-  const count = items.length;
   return (
     <nav className="strip" aria-label="Rooms">
       <MenuToggle collapsed />
       {lead && (
         <button
-          className={`strip-btn strip-lead name-lead-bg${pillState(lead, leadNeedsYou) === 'working' ? ' working' : ''}`}
+          className={`strip-btn strip-lead name-lead-bg${pillState(lead, leadWaitsOn) === 'working' ? ' working' : ''}`}
           title={lead.name}
           aria-label={lead.name}
           onClick={() => select(lead.id)}
@@ -152,7 +152,7 @@ function Strip() {
       <div className="strip-rooms">
         {rooms.map((r) => {
           const working = agents.some(
-            (a) => onRoomCard(a, r.id) && pillState(a, agentNeedsYou(a.id, permissions, items)) === 'working',
+            (a) => onRoomCard(a, r.id) && pillState(a, agentWaitsOn(a.id, threads)) === 'working',
           );
           const label = `${r.name}${waits.has(r.id) ? ': waiting on you' : working ? ': an agent is working' : ''}`;
           return (
