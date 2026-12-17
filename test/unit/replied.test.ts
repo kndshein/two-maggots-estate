@@ -1,11 +1,9 @@
-// Which of an agent's own words its chat dims (shared/replied), and the links it
-// works that out from as they reach the window. What makes the links:
-// message-links.test.ts.
+// Which of an agent's own words its chat dims (shared/replied). What makes the
+// links: message-links.test.ts. The majordomo's chat by threads: threads-view.test.ts.
 
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage, LinkRole, MessageBody, MessageLink } from '../../src/shared/models';
 import { repliedInMajordomosChat, repliedInWorkersChat } from '../../src/shared/replied';
-import { useChat } from '../../src/renderer/store/chat';
 
 /** A message at `at`, its id too. */
 const at = (createdAt: number, body: MessageBody): ChatMessage => ({
@@ -76,23 +74,5 @@ describe('in the majordomo’s chat', () => {
     expect(replied(chat, links, 0, ['a', 'b'])).toEqual([]);
     // Closed since.
     expect(replied(chat, links, 0, ['a'])).toEqual(['1']);
-  });
-});
-
-describe('the links the window holds', () => {
-  it('replaces one message’s as they change, once the chat is loaded', () => {
-    const { setLinks, setTranscript } = useChat.getState();
-    const links = () => useChat.getState().links['a1'];
-    const [asks, about, again] = [
-      link('1', 'asks', { decisionId: 'a' }),
-      link('2', 'about', { roomId: 'garden' }),
-      link('2', 'about', { roomId: 'shed' }),
-    ];
-    setLinks('a1', '1', [asks!]);
-    expect(links()).toBeUndefined();
-    setTranscript('a1', [], { links: [asks!], since: 7 });
-    setLinks('a1', '2', [about!]);
-    setLinks('a1', '2', [again!]);
-    expect(links()).toEqual({ links: [asks, again], since: 7 });
   });
 });

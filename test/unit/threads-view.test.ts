@@ -1,0 +1,339 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChatMessage, MessageBody } from '../../src/shared/models';
+import type { Ask, MessageThreads, ThreadHistory, ThreadSummary } from '../../src/shared/threads';
+import { repliedByThreads, repliedInThread } from '../../src/shared/replied';
+import {
+  chatSaid,
+  foldDetails,
+  historyRows,
+  splitPart,
+  threadHeaders,
+  withLinks,
+  type ChatThreading,
+} from '../../src/renderer/threads/threading';
+
+type Renderer = {
+  view: typeof import('../../src/renderer/threads/ThreadView');
+  parts: typeof import('../../src/renderer/threads/ThreadParts');
+  threads: typeof import('../../src/renderer/store/threads');
+  chat: typeof import('../../src/renderer/store/chat');
+  viewStore: typeof import('../../src/renderer/store/view');
+  bridge: typeof import('../../src/renderer/store/bridge');
+  agents: typeof import('../../src/renderer/store/agents');
+};
+let r: Renderer;
+const invoke = vi.fn();
+
+beforeAll(async () => {
+  // The renderer reads the preload API as it loads.
+  vi.stubGlobal('window', { estate: { invoke } });
+  r = {
+    view: await import('../../src/renderer/threads/ThreadView'),
+    parts: await import('../../src/renderer/threads/ThreadParts'),
+    threads: await import('../../src/renderer/store/threads'),
+    chat: await import('../../src/renderer/store/chat'),
+    viewStore: await import('../../src/renderer/store/view'),
+    bridge: await import('../../src/renderer/store/bridge'),
+    agents: await import('../../src/renderer/store/agents'),
+  };
+  return () => vi.unstubAllGlobals();
+});
+
+const msg = (id: string, body: MessageBody, createdAt: number): ChatMessage => ({
+  id,
+  agentId: 'lead',
+  role: body.type === 'user' ? 'user' : 'assistant',
+  body,
+  createdAt,
+});
+const person = (id: string, text: string, at: number) => msg(id, { type: 'user', text }, at);
+const majordomo = (id: string, text: string, at: number) => msg(id, { type: 'assistant', text }, at);
+const report = (id: string, from: string, text: string, at: number) =>
+  msg(id, { type: 'user', text, from }, at);
+
+const ask = (id: string, over: Partial<Ask> = {}): Ask =>
+  ({
+    kind: 'question',
+    question: `Which porch, ${id}?`,
+    id,
+    agentId: 'lead',
+    threadId: 'porch',
+    createdAt: 1,
+    resolvedAt: null,
+    waitsOn: 'papa',
+    ...over,
+  }) as Ask;
+
+const porch = { id: 'porch', issue: null, title: 'Paint the porch', roomId: null, createdAt: 0 };
+
+const history: ThreadHistory = {
+  thread: porch,
+  entries: [
+    {
+      message: person('p1', 'Paint the porch green. Also fix the gate.', 10),
+      role: 'in',
+      askIds: [],
+      part: [0, 22],
+      details: [],
+    },
+    {
+      message: majordomo('m1', 'Pip says green is done: [see it](http://localhost:4322/?flat&tabs=a)', 20),
+      role: 'in',
+      askIds: [],
+      part: null,
+      details: [report('r1', 'Pip', 'Painted the porch green, two coats.', 15)],
+    },
+    {
+      message: majordomo('m2', 'Gloss or matte?', 30),
+      role: 'asks',
+      askIds: ['a-open', 'a-done'],
+      part: null,
+      details: [],
+    },
+    { message: person('p2', 'Matte', 40), role: 'answers', askIds: ['a-done'], part: null, details: [] },
+  ],
+  asks: [
+    ask('a-open', { question: 'Which brush?', createdAt: 25 }),
+    ask('a-done', {
+      question: 'Gloss or matte?',
+      createdAt: 25,
+      resolvedAt: 40,
+      answer: 'Matte',
+    } as Partial<Ask>),
+    ask('a-agent', { question: 'Sand first?', agentId: 'Pip', createdAt: 12, waitsOn: 'majordomo' }),
+  ],
+};
+
+/** Rendered on a server, as here, a store's hooks give its first state. */
+const seedThreads = (threads: ThreadSummary[]) =>
+  Object.assign(r.threads.useThreads.getInitialState(), { threads });
+
+describe('a thread’s history', () => {
+  beforeEach(() => seedThreads([]));
+
+  const html = () => renderToStaticMarkup(createElement(r.view.ThreadHistoryView, { history }));
+
+  it('shows its messages oldest first, the newest at the bottom', () => {
+    const order = [...html().matchAll(/data-msg="([^"]+)"/g)].map((m) => m[1]);
+    expect(order).toEqual(['p1', 'm1', 'm2', 'p2']);
+  });
+
+  it('marks the person’s words about this thread in a message about several', () => {
+    expect(html()).toContain(
+      '<div class="msg msg-user thread-parts"><mark class="thread-part">Paint the porch green.</mark>',
+    );
+    expect(html()).toContain('<span class="thread-aside"> Also fix the gate.</span>');
+  });
+
+  it('folds the reports under the majordomo’s message, closed', () => {
+    const h = html();
+    expect(h).toMatch(/<details class="thread-details"><summary>Details/);
+    expect(h).not.toMatch(/<details[^>]*open/);
+    expect(h.indexOf('thread-details')).toBeGreaterThan(h.indexOf('data-msg="m1"'));
+  });
+
+  it('shows each ask inline with its answer, under the message that asked it', () => {
+    const h = html();
+    const asked = h.indexOf('data-msg="m2"');
+    expect(h.indexOf('Which brush?')).toBeGreaterThan(asked);
+    expect(h).toMatch(/Which brush\?<span class="waiting-mark">Waits on you<\/span>/);
+    // Answered by the person's message in the thread, which says what: the ask doesn't repeat it.
+    expect(h).toContain('Answering: Gloss or matte?');
+    expect(h).toContain('Gloss or matte?<span class="hint">Answered</span>');
+    expect(h).not.toContain('Answered: Matte');
+    // An agent's ask still with the majordomo, where it was raised: after p1 (10), before m1 (20).
+    expect(h.indexOf('Sand first?')).toBeGreaterThan(h.indexOf('data-msg="p1"'));
+    expect(h.indexOf('Sand first?')).toBeLessThan(h.indexOf('data-msg="m1"'));
+    expect(h).toContain('Waits on the majordomo');
+  });
+
+  it('keeps links clickable, localhost with a query too (ME-158)', () => {
+    expect(html()).toContain('<a href="http://localhost:4322/?flat&amp;tabs=a" target="_blank"');
+  });
+
+  it('has a reply box, and a Move to… only once there’s another thread', () => {
+    expect(html()).toContain('aria-label="Write in this thread"');
+    expect(html()).not.toContain('Move to…');
+    seedThreads([
+      { thread: { ...porch, id: 'gate', title: 'Fix the gate' }, asks: [], latest: null, lastAt: 1 },
+    ]);
+    expect(html()).toContain('<option value="gate">Fix the gate</option>');
+  });
+});
+
+describe('history rows', () => {
+  it('puts each ask once, under the first message that asked it', () => {
+    const rows = historyRows(history);
+    expect(rows.map((x) => (x.kind === 'ask' ? `ask:${x.ask.id}` : x.entry.message.id))).toEqual([
+      'p1',
+      'ask:a-agent',
+      'm1',
+      'm2',
+      'p2',
+    ]);
+    const m2 = rows.find((x) => x.kind === 'entry' && x.entry.message.id === 'm2');
+    expect(m2?.kind === 'entry' && m2.asks.map((a) => a.id)).toEqual(['a-open', 'a-done']);
+  });
+
+  it('splits only a part that isn’t the whole message', () => {
+    expect(splitPart('Hello', [0, 5])).toBeNull();
+    expect(splitPart('Hello', null)).toBeNull();
+    expect(splitPart('Hello there', [6, 99])).toEqual({ before: 'Hello ', part: 'there', after: '' });
+  });
+});
+
+const link = (messageId: string, over: Partial<MessageThreads> = {}): MessageThreads => ({
+  messageId,
+  threadIds: [],
+  role: 'in',
+  askIds: [],
+  under: null,
+  ...over,
+});
+
+describe('the majordomo’s chat by threads', () => {
+  const messages = [
+    person('p1', 'Porch green, and the gate', 1),
+    report('r1', 'Pip', 'Porch painted', 2),
+    majordomo('m1', 'The porch is green', 3),
+    majordomo('m2', 'And it dried', 4),
+    majordomo('m3', 'The gate needs a hinge', 5),
+    report('r2', 'Moss', 'Gate report', 6),
+    majordomo('m4', 'Back to the porch', 7),
+    person('p2', 'Thanks', 8),
+    majordomo('m5', 'More on the porch', 9),
+  ];
+  const threading: ChatThreading = withLinks({}, [
+    link('p1', { threadIds: ['porch', 'gate'] }),
+    link('r1', { role: 'details', under: 'm1' }),
+    link('m1', { threadIds: ['porch'] }),
+    link('m2', { threadIds: ['porch'] }),
+    link('m3', { threadIds: ['gate'] }),
+    // Folded under a message that isn't in the chat: it still shows.
+    link('r2', { role: 'details', under: 'gone' }),
+    link('m4', { threadIds: ['porch'] }),
+    link('p2', { threadIds: ['porch', 'gate'] }),
+    link('m5', { threadIds: ['porch'] }),
+  ]);
+
+  it('hides a report folded under a message it shows, and keeps it as that message’s details', () => {
+    const { listed, details } = foldDetails(messages, threading);
+    expect(listed.map((m) => m.id)).not.toContain('r1');
+    expect(listed.map((m) => m.id)).toContain('r2');
+    expect(details.get('m1')?.map((m) => m.id)).toEqual(['r1']);
+  });
+
+  it('puts a thread’s tab where a run of its answers starts', () => {
+    const { listed } = foldDetails(messages, threading);
+    expect([...threadHeaders(listed, threading)]).toEqual([
+      ['m1', 'porch'],
+      ['m3', 'gate'],
+      ['m4', 'porch'],
+      // The person's message ends a run.
+      ['m5', 'porch'],
+    ]);
+    // The first drawn starts with a tab, though its run began above.
+    expect([...threadHeaders(listed.slice(2), threading)][0]).toEqual(['m2', 'porch']);
+  });
+
+  it('greys what the person replied to in its thread, and asks once they’re closed or answered', () => {
+    const said = chatSaid(
+      [...messages, majordomo('m6', 'Which hinge?', 10), majordomo('m7', 'Brass or steel?', 11)],
+      withLinks(threading, [
+        link('m6', { role: 'asks', askIds: ['hinge'], threadIds: ['gate'] }),
+        link('m7', { role: 'asks', askIds: ['metal'], threadIds: ['gate'] }),
+      ]),
+    );
+    const replied = repliedByThreads(said, (id) => id === 'metal');
+    expect([...replied].sort()).toEqual(['m1', 'm2', 'm3', 'm4', 'm6']);
+  });
+
+  it('drops a message’s links once it has none', () => {
+    expect(withLinks(threading, [link('m1')])['m1']).toBeUndefined();
+  });
+});
+
+describe('replied in one thread', () => {
+  it('counts an ask replied once answered after it, and a message once the person wrote later', () => {
+    expect([...repliedInThread(history)].sort()).toEqual(['m1']);
+  });
+});
+
+describe('the bridge', () => {
+  const summary = (id: string): ThreadSummary => ({
+    thread: { ...porch, id, title: id },
+    asks: [],
+    latest: null,
+    lastAt: 1,
+  });
+
+  it('applies threads-changed, and loads again the history that shows', async () => {
+    invoke.mockReset();
+    invoke.mockResolvedValue({ ...history, entries: [] });
+    r.viewStore.useView.getState().showThread('porch');
+    r.bridge.handleEvent({ type: 'threads-changed', threads: [summary('porch')], waiting: [] });
+    expect(r.threads.useThreads.getState().threads.map((s) => s.thread.id)).toEqual(['porch']);
+    expect(invoke).toHaveBeenCalledWith('threads.history', { id: 'porch' });
+    await vi.waitFor(() => expect(r.threads.useThreads.getState().histories['porch']?.entries).toEqual([]));
+  });
+
+  it('keeps only the latest of two loads of a history, whichever answers last', async () => {
+    const answers: ((h: ThreadHistory) => void)[] = [];
+    invoke.mockReset();
+    invoke.mockImplementation(() => new Promise((res) => answers.push(res)));
+    const older = r.threads.useThreads.getState().load('porch');
+    const newer = r.threads.useThreads.getState().load('porch');
+    answers[1]!({ ...history, entries: history.entries.slice(0, 1) });
+    answers[0]!(history);
+    await Promise.all([older, newer]);
+    expect(r.threads.useThreads.getState().histories['porch']?.entries).toHaveLength(1);
+  });
+
+  it('loads where the majordomo’s messages sit, a change that came in meanwhile winning', async () => {
+    r.agents.useAgents.setState({ agents: [{ id: 'lead', role: 'lead' } as never] });
+    let answer: (links: MessageThreads[]) => void = () => {};
+    invoke.mockReset();
+    invoke.mockImplementation((channel: string) =>
+      channel === 'agents.messages'
+        ? Promise.resolve([majordomo('m1', 'Hi', 1), majordomo('m2', 'There', 2)])
+        : new Promise((res) => (answer = res)),
+    );
+    const loading = r.bridge.loadTranscript('lead');
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('threads.links', { ids: ['m1', 'm2'] }));
+    // Moved out of its last thread while the links loaded: the older answer doesn't bring it back.
+    r.bridge.handleEvent({ type: 'thread-links-changed', links: [link('m1')] });
+    answer([link('m1', { threadIds: ['porch'] }), link('m2', { threadIds: ['gate'] })]);
+    await loading;
+    const { threading } = r.chat.useChat.getState();
+    expect(threading['m1']).toBeUndefined();
+    expect(threading['m2']?.threadIds).toEqual(['gate']);
+  });
+
+  it('applies thread-links-changed and show-thread', () => {
+    r.bridge.handleEvent({ type: 'thread-links-changed', links: [link('m9', { threadIds: ['gate'] })] });
+    expect(r.chat.useChat.getState().threading['m9']?.threadIds).toEqual(['gate']);
+    r.viewStore.useView.getState().show(null);
+    r.bridge.handleEvent({ type: 'show-thread', threadId: 'gate' });
+    expect(r.viewStore.useView.getState()).toMatchObject({ panel: 'thread', threadId: 'gate' });
+  });
+});
+
+describe('a thread’s tab and details in the chat', () => {
+  it('names the thread and how many asks are open, and folds the reports', () => {
+    seedThreads([
+      { thread: porch, asks: [ask('a1'), ask('a2', { waitsOn: 'majordomo' })], latest: null, lastAt: 1 },
+    ]);
+    const tab = renderToStaticMarkup(createElement(r.parts.ThreadTab, { threadId: 'porch', waits: true }));
+    expect(tab).toContain('Paint the porch');
+    expect(tab).toContain('2 open');
+    expect(tab).toContain('Waiting on you');
+    const details = renderToStaticMarkup(
+      createElement(r.parts.Details, {
+        reports: [report('r1', 'Pip', 'Done', 1), report('r2', 'Moss', 'Also', 2)],
+      }),
+    );
+    expect(details).toContain('· Pip &amp; Moss');
+  });
+});
