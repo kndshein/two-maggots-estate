@@ -245,7 +245,9 @@ const threadInput = z.union([
       title: z.string().min(1).max(500).optional(),
       url: z.string().url().max(500).optional(),
     })
-    .describe("An issue's thread: made if it has none yet (give its title then, from get_issue)."),
+    .describe(
+      "An issue's thread: made if it has none yet. One not handed out or queued needs its title and url, from get_issue.",
+    ),
   z
     .object({
       new: z.string().min(1).max(200).describe("The new thread's title, in a few words."),
@@ -924,20 +926,32 @@ export class LeadService {
   private threadOf(arg: ThreadArg): Thread {
     const threads = this.requireThreads();
     if (typeof arg === 'string') return threads.resolve({ id: arg });
-    if ('issueId' in arg) {
-      const known = this.knownIssue(arg.issueId);
-      // As handed out, whatever case the majordomo typed: an issue has one thread.
-      const id = known?.id ?? arg.issueId.toUpperCase();
-      // Not handed out yet: its thread is titled from what the majordomo looked up.
-      if (!known && arg.title && arg.url) this.namedIssues.set(id, { id, title: arg.title, url: arg.url });
-      return threads.resolve({ issueId: id });
-    }
+    if ('issueId' in arg) return threads.resolve({ issueId: this.issueNamed(arg).id });
     return threads.resolve({ new: arg.new, ...(arg.room ? { room: this.findRoom(arg.room).id } : {}) });
+  }
+
+  /**
+   * The issue of an issue's thread the majordomo names. One not handed out or
+   * queued needs its title and url: without them its thread would have no
+   * issue, so the person's time there would go on none.
+   */
+  private issueNamed(arg: { issueId: string; title?: string; url?: string }): IssueRef {
+    const known = this.knownIssue(arg.issueId);
+    if (known) return known;
+    // As handed out, whatever case the majordomo typed: an issue has one thread.
+    const id = arg.issueId.toUpperCase();
+    if (!arg.title || !arg.url)
+      throw new Error(
+        `${id} isn't handed out or queued, so the app doesn't know it: give its title and url too (get_issue). Nothing was done.`,
+      );
+    const issue = { id, title: arg.title, url: arg.url };
+    this.namedIssues.set(id, issue);
+    return issue;
   }
 
   /** Whether the thread the majordomo names is an issue's, without making it. */
   private namesIssue(arg: ThreadArg): boolean {
-    if (typeof arg !== 'string') return 'issueId' in arg;
+    if (typeof arg !== 'string') return 'issueId' in arg && !!this.issueNamed(arg);
     return !!this.requireThreads().resolve({ id: arg }).issue;
   }
 
@@ -1632,7 +1646,9 @@ export class LeadService {
 
   /** An agent's open prompt, as an ask: who alone may answer it is kept with it, so it holds once the prompt is late. */
   private promptAsk(p: OpenPermission) {
-    const personOnly = p.questions ? this.deps.agents.onlyThePerson(p) : this.notYours(p);
+    // A question is only ever answered with the person's own words (answer_agent quotes them), so
+    // the majordomo may pass them on whatever the agent's mode; its own questions are refused by agent.
+    const personOnly = p.questions ? undefined : this.notYours(p);
     return {
       kind: 'permission' as const,
       requestId: p.requestId,
@@ -3519,10 +3535,14 @@ export class LeadService {
         )
         .map((a) => a.id),
     );
+    // An answer to another ask in the thread (from its card) is about that ask, not the plans.
     return history.entries.some(
       (e) =>
-        (e.message.body.type === 'user' && !e.message.body.from && writtenAt(e.message) >= shown) ||
-        (e.role === 'settles' && e.askIds.some((id) => planAsks.has(id))),
+        ((e.role === 'answers' || e.role === 'settles') && e.askIds.some((id) => planAsks.has(id))) ||
+        (e.role !== 'answers' &&
+          e.message.body.type === 'user' &&
+          !e.message.body.from &&
+          writtenAt(e.message) >= shown),
     );
   }
 
