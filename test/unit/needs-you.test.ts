@@ -1008,25 +1008,6 @@ describe('NeedsYouService', () => {
       await until(() => offers().length === 0);
     });
 
-    it('closes crew cards from before crew offers were asks, and offers their agents again as an ask', async () => {
-      const pip = await agents.create({ roomId, name: 'Pip' });
-      repos.needsYou.add(pip.id, { kind: 'crew', room: { id: roomId, name: 'Garden' }, agentIds: [pip.id] });
-      needsYou.close();
-      needsYou = startNeedsYou({
-        repos,
-        hub,
-        agents,
-        notify: (n) => notices.push(n),
-        dnd: () => settings.get('notify.dnd'),
-        now: () => now,
-        threads,
-      });
-      expect(needsYou.list()).toEqual([]);
-      spare = [pip];
-      await watch();
-      expect(offers()).toEqual([expect.objectContaining({ agentIds: [pip.id] })]);
-    });
-
     it('offers nothing without the threads service', async () => {
       needsYou.close();
       needsYou = startNeedsYou({

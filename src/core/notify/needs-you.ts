@@ -231,9 +231,8 @@ export class NeedsYouService {
       // What waits already was notified of in the run before.
       this.threadsWaiting = waitingKeys(threads.waiting());
       this.unsubscribeThreads = threads.onChange((ids) => this.threadsChanged(ids));
-      // Crew cards from before crew offers were asks: nothing narrows or closes them now,
-      // and the first review (watchLead) offers their agents again, as asks.
-      repos.needsYou.resolve(open.filter((i) => i.kind === 'crew').map((i) => i.id));
+      // No crew cards to tidy: migration 031 made each one an ask in its room's crew
+      // thread, kept as it was, and the reviews narrow or withdraw it like any offer.
     }
     this.timer = setInterval(() => this.flushHeld(), 60_000);
     this.timer.unref?.();
