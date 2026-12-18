@@ -2,7 +2,7 @@
 // stream, so UI, office and lead tests never need a real CLI.
 
 import { randomUUID } from 'node:crypto';
-import { LINEAR_HEADS_UP } from '../../src/core/engines/claude/engine';
+import { HeadsUpLog } from '../../src/core/engines/claude/engine';
 import { AsyncQueue } from '../../src/core/util/async-queue';
 import type { EffortLevel } from '../../src/shared/settings';
 import type {
@@ -77,13 +77,15 @@ export interface FakeScript {
   /**
    * App tools by name, run. One with `result` is a connector's, by its full
    * name (like mcp__claude_ai_Linear__save_comment): it isn't run, it just ends
-   * so, told as the engine tells it (linear_write, for one of LINEAR_HEADS_UP
-   * that went through). With `bySubagent` too, a subagent made it: no card.
+   * so, told as the engine tells it (heads_up, for one of HEADS_UP that went
+   * through, by the engine's HeadsUpLog: `response` is what the call returned,
+   * as the engine's hook gets it). With `bySubagent` too, a subagent made it: no card.
    */
   tools?: Array<{
     name: string;
     args?: Record<string, unknown>;
     result?: { ok: boolean; summary?: string };
+    response?: unknown;
     bySubagent?: boolean;
   }>;
   say?: string;
@@ -173,6 +175,8 @@ export class FakeSession implements AgentSession {
   private pending: Turn[] = [];
   private stopping = false;
   private ended = false;
+  /** As the engine keeps it per session: what each heads-up says of a Harvest entry before an update. */
+  private readonly headsUps = new HeadsUpLog();
   /** What it runs in the background now. */
   private background: BackgroundTask[] = [];
   /** Its commands listening on a port, as serving() finds them, each since when (0: can't tell). */
@@ -485,8 +489,8 @@ export class FakeSession implements AgentSession {
       }
       const toolUseId = `tool-${randomUUID()}`;
       if (!t.bySubagent) this.emit({ kind: 'tool_start', toolUseId, tool: t.name, input: t.args ?? {} });
-      if (t.result.ok && LINEAR_HEADS_UP.includes(t.name))
-        this.emit({ kind: 'linear_write', tool: t.name, input: t.args ?? {} });
+      const headsUp = t.result.ok ? this.headsUps.after(t.name, t.args ?? {}, t.response) : undefined;
+      if (headsUp) this.emit(headsUp);
       if (!t.bySubagent) this.emit({ kind: 'tool_end', toolUseId, ...t.result });
     }
     if (script.say) this.emit({ kind: 'assistant_text', text: script.say });

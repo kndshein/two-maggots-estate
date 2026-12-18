@@ -6,7 +6,8 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   ClaudeEngine,
   connectorSettings,
-  LINEAR_HEADS_UP,
+  HEADS_UP,
+  HeadsUpLog,
   personOnly,
   QUICK_MODEL,
   type QueryFn,
@@ -798,16 +799,18 @@ describe('ClaudeEngine options', () => {
     expect(personOnly('mcp__estate__list_rooms', {})).toBeUndefined();
   });
 
-  it('gives only the majordomo Harvest, where it reads and logs time without asking', () => {
+  it('gives only the majordomo Harvest, where it reads, logs time and updates entries without asking', () => {
     const majordomo = connectorSettings(true);
     expect(majordomo.deniedMcpServers).toBeUndefined();
     expect(majordomo.permissions?.allow).toEqual(
       expect.arrayContaining([
         'mcp__claude_ai_Harvest__log_time',
+        'mcp__claude_ai_Harvest__update_time_entry',
         'mcp__claude_ai_Harvest__list_projects',
         'mcp__claude_ai_Linear__get_issue',
       ]),
     );
+    // Harvest can't undo a delete: it asks the person.
     for (const asks of [
       'mcp__claude_ai_Harvest',
       'mcp__claude_ai_Harvest__delete_time_entry',
@@ -843,7 +846,11 @@ describe('ClaudeEngine options', () => {
     expect(worker.calls[0]!.hooks?.PostToolUse).toBeUndefined();
     await workerSession.stop();
     const matcher = query.calls[0]!.hooks!.PostToolUse![0]!;
-    expect(matcher.matcher!.split('|')).toEqual([...LINEAR_HEADS_UP]);
+    // Every Harvest call: its results give an entry's hours before an update.
+    expect(matcher.matcher!.split('|')).toEqual([
+      ...HEADS_UP.filter((t) => t.includes('Linear')),
+      'mcp__claude_ai_Harvest__.*',
+    ]);
     const after = (tool_name: string, tool_input: unknown, agent_id?: string) =>
       matcher.hooks[0]!(
         { hook_event_name: 'PostToolUse', tool_name, tool_input, tool_response: [], agent_id } as never,
@@ -859,10 +866,129 @@ describe('ClaudeEngine options', () => {
     await session.stop();
     const events: AgentEvent[] = [];
     for await (const e of session.events) events.push(e);
-    expect(events.filter((e) => e.kind === 'linear_write')).toEqual([
-      { kind: 'linear_write', tool: save, input: { issueId: 'QQ-1', body: 'Hi.' } },
-      { kind: 'linear_write', tool: save, input: { issueId: 'QQ-1', body: 'Deep.' } },
+    expect(events.filter((e) => e.kind === 'heads_up')).toEqual([
+      { kind: 'heads_up', tool: save, input: { issueId: 'QQ-1', body: 'Hi.' } },
+      { kind: 'heads_up', tool: save, input: { issueId: 'QQ-1', body: 'Deep.' } },
     ]);
+  });
+
+  it('tells of each Harvest entry update, with its hours before from the session’s last Harvest read of it', async () => {
+    const query = fakeClaudeQuery();
+    const session = await new ClaudeEngine({ query }).start({
+      agentId: 'lead',
+      cwd: process.cwd(),
+      harvest: true,
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    const matcher = query.calls[0]!.hooks!.PostToolUse![0]!;
+    const H = 'mcp__claude_ai_Harvest__';
+    const after = (tool: string, tool_input: unknown, tool_response: unknown, agent_id?: string) =>
+      matcher.hooks[0]!(
+        {
+          hook_event_name: 'PostToolUse',
+          tool_name: `${H}${tool}`,
+          tool_input,
+          tool_response,
+          agent_id,
+        } as never,
+        't1',
+        { signal: new AbortController().signal },
+      );
+    // As an MCP result: content blocks with the API's JSON in their text.
+    const text = (o: unknown) => [{ type: 'text', text: JSON.stringify(o) }];
+    const entry = (id: number, hours: number, spent_date: string) => ({
+      id,
+      hours,
+      spent_date,
+      notes: 'Sample widget\nhttps://linear.app/sample/issue/QQ-7',
+      is_invoiced: false,
+    });
+    // A read, by a subagent: no heads-up, but its entries are noted.
+    await after(
+      'list_time_entries',
+      { from: '2026-01-01' },
+      text({ time_entries: [entry(101, 1.5, '2026-01-09'), entry(102, 2, '2026-01-10')] }),
+      'agent-2',
+    );
+    await after('update_time_entry', { time_entry_id: 101, hours: 2 }, text(entry(101, 2, '2026-01-09')));
+    // Its own result is now what the entry was: a second update goes from there.
+    await after(
+      'update_time_entry',
+      { time_entry_id: '101', spent_date: '2026-01-12' },
+      text(entry(101, 2, '2026-01-12')),
+      'agent-2',
+    );
+    // Never read in this session: no hours before.
+    await after('update_time_entry', { time_entry_id: 103, hours: 1 }, text(entry(103, 1, '2026-01-11')));
+    // Not one of HEADS_UP: no heads-up (a delete asks the person instead).
+    await after('delete_time_entry', { time_entry_id: 102 }, text({}));
+    await after('log_time', { hours: 1 }, text(entry(104, 1, '2026-01-11')));
+    await session.stop();
+    const events: AgentEvent[] = [];
+    for await (const e of session.events) events.push(e);
+    const notes = 'Sample widget\nhttps://linear.app/sample/issue/QQ-7';
+    const at = (id: string, hours: number, date: string) => ({ id, hours, date, notes });
+    expect(events.filter((e) => e.kind === 'heads_up')).toEqual([
+      {
+        kind: 'heads_up',
+        tool: `${H}update_time_entry`,
+        input: { time_entry_id: 101, hours: 2 },
+        before: at('101', 1.5, '2026-01-09'),
+        after: at('101', 2, '2026-01-09'),
+      },
+      {
+        kind: 'heads_up',
+        tool: `${H}update_time_entry`,
+        input: { time_entry_id: '101', spent_date: '2026-01-12' },
+        before: at('101', 2, '2026-01-09'),
+        after: at('101', 2, '2026-01-12'),
+      },
+      {
+        kind: 'heads_up',
+        tool: `${H}update_time_entry`,
+        input: { time_entry_id: 103, hours: 1 },
+        after: at('103', 1, '2026-01-11'),
+      },
+    ]);
+  });
+
+  it('reads Harvest entries from a result of any shape, and none from text that isn’t JSON', () => {
+    const log = new HeadsUpLog();
+    const H = 'mcp__claude_ai_Harvest__';
+    // Plain JSON, not in content blocks, and the entry id only in the result.
+    log.after(
+      `${H}list_time_entries`,
+      {},
+      { time_entries: [{ id: 7, hours: 0.25, spent_date: '2026-02-02' }] },
+    );
+    expect(
+      log.after(`${H}update_time_entry`, { hours: 0.5 }, { id: 7, hours: 0.5, spent_date: '2026-02-02' }),
+    ).toEqual({
+      kind: 'heads_up',
+      tool: `${H}update_time_entry`,
+      input: { hours: 0.5 },
+      before: { id: '7', hours: 0.25, date: '2026-02-02' },
+      after: { id: '7', hours: 0.5, date: '2026-02-02' },
+    });
+    // Prose: nothing read, so the note has only what the call set.
+    expect(
+      log.after(`${H}update_time_entry`, { time_entry_id: 8, hours: 1 }, [
+        { type: 'text', text: 'Updated.' },
+      ]),
+    ).toEqual({
+      kind: 'heads_up',
+      tool: `${H}update_time_entry`,
+      input: { time_entry_id: 8, hours: 1 },
+    });
+    // A Linear result is never read for entries.
+    expect(
+      log.after('mcp__claude_ai_Linear__list_issues', {}, { id: 9, hours: 1, spent_date: '2026-02-02' }),
+    ).toBeUndefined();
+    expect(log.after(`${H}update_time_entry`, { time_entry_id: 9 }, [])).toEqual({
+      kind: 'heads_up',
+      tool: `${H}update_time_entry`,
+      input: { time_entry_id: 9 },
+    });
   });
 
   it('lets agents read Linear but refuses them every write, without a prompt; the majordomo keeps save_issue', async () => {
@@ -941,14 +1067,15 @@ describe('ClaudeEngine options', () => {
         (t) => t.startsWith('mcp__claude_ai_Linear') && !/^mcp__claude_ai_Linear__[a-z_]+$/.test(t),
       ),
     ).toEqual([]);
-    expect(LINEAR_HEADS_UP).toEqual([
+    expect(HEADS_UP).toEqual([
       `${L}save_comment`,
       `${L}create_attachment`,
       `${L}create_attachment_from_upload`,
+      'mcp__claude_ai_Harvest__update_time_entry',
     ]);
-    // Agents are still refused every one of them.
+    // Agents are still refused every Linear one, and have no Harvest.
     const agent = connectorSettings(false);
-    for (const t of LINEAR_HEADS_UP) {
+    for (const t of HEADS_UP.filter((t) => t.startsWith(L))) {
       expect(agent.permissions?.deny).toContain(t);
       expect(agent.permissions?.allow).not.toContain(t);
       expect(workerLinearWrite(t, false)).toBe(true);

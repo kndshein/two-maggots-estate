@@ -666,6 +666,77 @@ describe('AgentManager', () => {
     expect(transcript(agent.id).filter((b) => b.type === 'note')).toEqual([]);
   });
 
+  it('gives the person a heads-up for each Harvest entry update the majordomo makes, with its hours before and after', async () => {
+    const H = 'mcp__claude_ai_Harvest__';
+    const notes = 'Sample widget\nhttps://linear.app/sample/issue/QQ-7';
+    const entry = (id: number, hours: number, spent_date: string) => ({ id, hours, spent_date, notes });
+    const text = (o: unknown) => [{ type: 'text', text: JSON.stringify(o) }];
+    const script: FakeScript = {
+      tools: [
+        {
+          name: `${H}list_time_entries`,
+          args: {},
+          result: { ok: true },
+          response: text({ time_entries: [entry(201, 1.5, '2026-01-09'), entry(202, 0.75, '2026-01-10')] }),
+        },
+        {
+          name: `${H}update_time_entry`,
+          args: { time_entry_id: 201, hours: 2 },
+          result: { ok: true },
+          response: text(entry(201, 2, '2026-01-09')),
+        },
+        // A subagent's, moving the entry: told the same.
+        {
+          name: `${H}update_time_entry`,
+          args: { time_entry_id: 202, spent_date: '2026-01-12' },
+          result: { ok: true },
+          response: text(entry(202, 0.75, '2026-01-12')),
+          bySubagent: true,
+        },
+        // Not read in this session.
+        {
+          name: `${H}update_time_entry`,
+          args: { time_entry_id: 203, hours: 1 },
+          result: { ok: true },
+          response: [{ type: 'text', text: 'Updated.' }],
+        },
+        // Refused (or failed), and a delete the person allowed: no heads-up.
+        { name: `${H}update_time_entry`, args: { time_entry_id: 201, hours: 9 }, result: { ok: false } },
+        { name: `${H}delete_time_entry`, args: { time_entry_id: 201 }, result: { ok: true } },
+      ],
+      say: 'Done.',
+    };
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    try {
+      await m.send(lead.id, `${FAKE_PROMPTS.script}${JSON.stringify(script)}`);
+      await until(() => transcript(lead.id).some((b) => b.type === 'turn_end'));
+    } finally {
+      await m.shutdown();
+    }
+    expect(repos.messages.list(lead.id).flatMap((m) => (m.body.type === 'note' ? [m.body] : []))).toEqual([
+      {
+        type: 'note',
+        text: 'Heads-up: Majordomo updated Harvest entry 201 “Sample widget” of 2026-01-09 from 1.5 h to 2 h.',
+      },
+      {
+        type: 'note',
+        text: 'Heads-up: Majordomo updated Harvest entry 202 “Sample widget”, still 0.75 h, and moved it from 2026-01-10 to 2026-01-12.',
+      },
+      {
+        type: 'note',
+        text: 'Heads-up: Majordomo updated Harvest entry 203 to 1 h (its hours before aren’t known: it wasn’t read from Harvest in this session).',
+      },
+    ]);
+  });
+
   describe('agents of a read-only engine', () => {
     let readOnly: FakeEngine;
     let fetched: string[];

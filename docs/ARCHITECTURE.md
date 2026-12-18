@@ -225,7 +225,7 @@ flowchart LR
     MCP["In-process MCP server 'estate'<br/>createSdkMcpServer"]
   end
   SDK["Claude Agent SDK query()<br/>claude_code preset + app prompt"]
-  CAI["Papa's claude.ai connectors<br/>Linear (writes ask first)<br/>Harvest (log_time allowed)"]
+  CAI["Papa's claude.ai connectors<br/>Linear (writes ask first)<br/>Harvest (log_time, update_time_entry allowed)"]
 
   AM -- "start / resume session" --> SDK
   LS -- "tool list" --> MCP
@@ -252,10 +252,10 @@ Its app tools are served from an in-process MCP server named `estate`, so the mo
 | `ensureLead` | `src/core/agents/agent-manager.ts:557-568` |
 | Session options: cwd, prompt, tools, shell guard, Harvest | `src/core/agents/agent-manager.ts:2094-2203` (Harvest only for the lead: `:2175`) |
 | Resume, fresh-session briefing | `src/core/agents/agent-manager.ts:2146-2160`, `src/core/lead/lead-service.ts:2589` |
-| `query()` call and options | `src/core/engines/claude/engine.ts:391-394`, `:643-705` |
-| MCP server `estate` | `src/core/engines/claude/engine.ts:317`, `:347-384`, `:698-702` |
+| `query()` call and options | `src/core/engines/claude/engine.ts:397-400`, `:679-741` |
+| MCP server `estate` | `src/core/engines/claude/engine.ts:323`, `:353-390`, `:734-738` |
 | Tool list | `src/core/lead/lead-service.ts:634-982` (thread tools from `:1098`, dev server tools from `:2009`), wired at `src/main/app.ts:301` |
-| Stop hook → `stopCheck` | `src/core/engines/claude/engine.ts:688-692`, `src/core/lead/lead-service.ts:1079` |
+| Stop hook → `stopCheck` | `src/core/engines/claude/engine.ts:724-728`, `src/core/lead/lead-service.ts:1079` |
 | Model and effort from settings | `src/main/app.ts:161-168` |
 | Messages held while it's busy | `src/core/agents/agent-manager.ts:1269-1306` |
 
@@ -302,8 +302,8 @@ flowchart TB
 | `EngineInfo`, `StartOptions`, `AgentSession` | `src/core/engines/types.ts:51-78`, `:90-130`, `:157-175` |
 | `AgentEvent` union, read-only engines | `src/shared/agent-events.ts:74-121`, `:26` |
 | Engines built | `src/main/app.ts:123-128` |
-| Claude: options, `canUseTool`, hooks | `src/core/engines/claude/engine.ts:643-705`, `:657-664`, `:684-692` |
-| Claude: shell guard hook | `src/core/engines/claude/engine.ts:540-559` |
+| Claude: options, `canUseTool`, hooks | `src/core/engines/claude/engine.ts:679-741`, `:693-700`, `:720-728` |
+| Claude: shell guard hook | `src/core/engines/claude/engine.ts:546-565` |
 | Claude: event mapping, subscription check | `src/core/engines/claude/mapper.ts:138-200`, `:204-215`, `:285-294` |
 | Claude: sign-in | `src/core/engines/claude/cli.ts:14-27`, `src/core/engines/claude/login.ts:19-33` |
 | Antigravity: process, low integrity, read-only answers | `src/core/engines/antigravity/engine.ts:62-64`, `:94-167`, `src/core/engines/antigravity/low-integrity.ts:170-198`, `src/core/engines/antigravity/read-only.ts:53-95` |
@@ -412,7 +412,7 @@ When Papa writes in a thread or answers an ask instead, the route starts at `thr
 | Hold while busy, deliver | `src/core/agents/agent-manager.ts:1269-1306`, `:1426-1513` |
 | `tell_papa` | `src/core/lead/lead-service.ts:1101-1290`; save `:1246`, place `:1249`, raise `:1259`, link `:1264-1265` |
 | `agents.tell` | `src/core/agents/agent-manager.ts:897` |
-| Turn-ending tool | `src/core/engines/claude/engine.ts:326-331` |
+| Turn-ending tool | `src/core/engines/claude/engine.ts:332-337` |
 | `place_message`, settle | `src/core/lead/lead-service.ts:1293`, `:1454-1467`; `src/core/threads/thread-service.ts:347-366` |
 | Reply / answer from the window | `src/main/ipc.ts:168`, `:174-178`; `src/core/threads/thread-service.ts:409-450`, `:524-535` |
 | Where an answer goes | `src/core/lead/lead-service.ts:1870-1918` |
@@ -601,7 +601,7 @@ flowchart LR
 | Command and port defaults | `src/core/dev/dev-config.ts:12-37`, `:91-128` |
 | Node choice | `src/core/dev/node-versions.ts:131-180` |
 | Crash cleanup, table | `src/core/dev/dev-servers.ts:566-596`, `src/core/db/migrations/030_dev_server_names.sql:5-16` |
-| Shell guard | `src/core/dev/serve-guard.ts:9-180`, `src/core/engines/claude/engine.ts:540-559` |
+| Shell guard | `src/core/dev/serve-guard.ts:9-180`, `src/core/engines/claude/engine.ts:546-565` |
 | Janitor | `src/core/dev/janitor.ts:39-75`, triggers `src/main/app.ts:246-299` |
 | Process scan, orphans, kill tree | `src/core/util/processes.ts:563-589`, `src/core/util/kill-tree.ts:96-200` |
 | Waits, long-running watch | `src/core/agents/waits.ts:17-185`, `src/core/agents/background-watch.ts:10-33` |
@@ -646,7 +646,7 @@ flowchart TB
 - **Away time.** A gap over 30 minutes becomes a "time away" that Papa places: on an issue, as desk time, as UAT, or not at all.
 - **Done** closes the issue's open spans into an `issue_entries` row, one line per calendar month, rounded to hundredths of an hour.
 - **Held Done.** A Done from the majordomo (or after an earlier held one) is held: it's logged only once Papa has been seen since, any time away over it is answered, and messages before it are placed.
-- **Harvest.** The app never calls Harvest. It sends the majordomo a message listing what to log (a new entry, an update to an existing one unless invoiced, or hours to take off), with the issue title and URL as notes. The majordomo logs it through Papa's claude.ai Harvest connector, then reports the entry ids back with `harvest_logged`. Unsent entries are resent at the next start. The Harvest project and task are the majordomo's choice, from its prompt; no app code picks them.
+- **Harvest.** The app never calls Harvest. It sends the majordomo a message listing what to log (a new entry, an update to an existing one unless invoiced, or hours to take off), with the issue title and URL as notes. The majordomo logs it through Papa's claude.ai Harvest connector, then reports the entry ids back with `harvest_logged`. Its entry updates run without asking, each with a heads-up note giving the hours before (from the session's last Harvest read of that entry) and after; deleting an entry asks Papa. Unsent entries are resent at the next start. The Harvest project and task are the majordomo's choice, from its prompt; no app code picks them.
 - **Business time.** On Papa's first activity each day, time on no issue is handed over per client, one line per month (under 0.1 h waits for the month's end).
 - **App closed.** The app records when it last ran and when it was closed; closed time is taken out of presence and away time.
 
@@ -661,7 +661,7 @@ flowchart TB
 | What's sent, sending | `src/core/time/time-keeper.ts:1701-1817`, `send` `:1559-1567`, `resendUnsent` `:1488-1500` |
 | Business hand-over | `src/core/time/time-keeper.ts:1510-1533` |
 | `issue_done`, `harvest_logged` | `src/core/lead/lead-service.ts:902-950` |
-| Harvest connector for the majordomo only | `src/core/engines/claude/engine.ts:84-101`, `:296-307`, `src/core/agents/agent-manager.ts:2175` |
+| Harvest connector for the majordomo only | `src/core/engines/claude/engine.ts:86-103`, `:302-313`, `src/core/agents/agent-manager.ts:2175` |
 | Repos | `src/core/db/index.ts:1273-2580` (`IssueTimeRepo`), `:2643` (`PersonTimeRepo`) |
 
 `src/core/time/server-time.ts` and `server-fix.ts` are a one-off data fix run by `scripts/fix-server-time.mjs`, not by the app.
@@ -772,7 +772,7 @@ flowchart LR
   end
   subgraph LeadSess["Majordomo's Claude session"]
     LC["claude.ai Linear connector<br/>writes: save_issue, save_comment,<br/>attachments (ask first otherwise)"]
-    HC["claude.ai Harvest connector<br/>log_time + reads"]
+    HC["claude.ai Harvest connector<br/>log_time, update_time_entry + reads"]
   end
   subgraph Agents["Agents' sessions"]
     LR["claude.ai Linear: read only"]
@@ -792,7 +792,7 @@ flowchart LR
 ```
 
 - **Linear, read by the app**: through Linear's hosted MCP server with the MCP SDK client, signed in by OAuth (PKCE, a one-off local callback server), with the tokens encrypted by Electron's `safeStorage` in the data folder. It reads room sources (initiatives, projects), a room's issues with their git branch names, priority (for urgent work), issue briefs for hand-outs, project names for time, and PR attachments.
-- **Linear, written**: only by the majordomo, through Papa's claude.ai Linear connector. Agents' sessions refuse every Linear write, by settings and in `canUseTool`. When the majordomo adds a Linear comment or attachment that names an issue, the app saves a heads-up note in that issue's thread.
+- **Linear, written**: only by the majordomo, through Papa's claude.ai Linear connector. Agents' sessions refuse every Linear write, by settings and in `canUseTool`. When the majordomo adds a Linear comment or attachment that names an issue, the app saves a heads-up note in that issue's thread. Harvest entry updates get a heads-up note too, through the same list (`HEADS_UP`) and hook.
 - **Harvest**: no client, key or token in the app; see [§12](#12-timekeeping-and-what-goes-to-harvest).
 - **GitHub**: the app runs `gh pr list --head <branch>` in each in-flight worktree to show PRs Linear hasn't linked yet, using whatever `gh` is signed in as. Updates come from GitHub releases without auth ([§15](#15-updates-and-releases)). Agents push and open PRs with their own `git`/`gh`, under Papa's rules, not through app code.
 
@@ -803,8 +803,8 @@ flowchart LR
 | Linear secrets | `src/main/linear-secrets.ts:10-37`, wired `src/main/index.ts:119` |
 | Linear IPC | `src/main/ipc.ts:87-105` |
 | Project names poller | `src/core/linear/project-names.ts:9-43`, `src/main/app.ts:374-381` |
-| Connector allow / deny lists | `src/core/engines/claude/engine.ts:84-307` |
-| Linear heads-up | `src/core/engines/claude/engine.ts:562-574`, `src/core/agents/linear-heads-up.ts:36` |
+| Connector allow / deny lists | `src/core/engines/claude/engine.ts:86-313` |
+| Linear and Harvest heads-up | `src/core/engines/claude/engine.ts:568-616`, `src/core/engines/claude/harvest-entries.ts`, `src/core/agents/heads-up.ts:70` |
 | `gh pr list` | `src/core/linear/linear-service.ts:653-671`, `prLinks` `:365-396` |
 
 ---
