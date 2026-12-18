@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.29.0 — Waiting questions are compact at the bottom of the Majordomo's chat, and it updates Harvest entries with a heads-up
+
+- **Waiting questions at the bottom of the chat** are small boxes of two lines.
+  - The first line has the question, cut short with "…" when it's long (the whole question shows on hover), then its thread's title, which opens the thread, and **↑**, which jumps to the message that asked it.
+  - The second line has the options and **Answer in chat** in one row. They wrap onto another row when there are too many, and none are hidden. An option's description shows on hover.
+- **Questions fold under the message that asked them**, and they can be answered in their thread too.
+- **Answer in chat** pins the question to the chat's box, so what you type next answers it. One Esc lets go of the pin; double-Esc still interrupts the Majordomo, but only when nothing is pinned. Once a pinned question is answered, wherever that happens, the box goes back to messaging the Majordomo.
+- **Harvest.** The Majordomo, and any subagent it starts, can change a time entry without asking. Each change posts a heads-up note in its chat with the entry, its hours before and after, and its date if it moved. If it hadn't read the entry first, the note says its hours before aren't known. Deleting an entry still asks first.
+- **Architecture doc.** `docs/ARCHITECTURE.md` is now a map of the whole app in diagrams, with references into the code.
+
 ## 0.28.0 — Talking to the Majordomo happens in threads, and each question is asked once
 
 - **Threads.** Each issue has one thread, work with no issue gets a titled thread of its own, and each room has a crew thread for its agent offers. The Majordomo places your messages and its own in them, and agents' reports fold under the message they answer.
