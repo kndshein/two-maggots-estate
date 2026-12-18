@@ -14,6 +14,7 @@ import type {
   SpawnedProcess,
   SpawnOptions,
 } from '@anthropic-ai/claude-agent-sdk';
+import type { HarvestEntry } from '../../../shared/agent-events';
 import { askedQuestions } from '../../../shared/questions';
 import type { EffortLevel } from '../../../shared/settings';
 import { buildAgentEnv } from '../../env';
@@ -47,6 +48,7 @@ import {
   type ToolAbout,
 } from '../types';
 import { resolveClaudeExecutable, runAuthStatus } from './cli';
+import { entryUpdate, harvestEntries } from './harvest-entries';
 import { parseAuthStatus } from './login';
 import { ClaudeEventMapper } from './mapper';
 
@@ -129,15 +131,16 @@ export function personOnly(tool: string, details: PromptDetails): string | undef
 /**
  * The person's claude.ai Linear and Harvest connectors: these tools run
  * without asking, so agents can look things up, and the majordomo (the only
- * one with Harvest) update issues, comment and attach files (LINEAR_HEADS_UP,
- * each told to the person) and log time. Listed one by one rather than the
- * whole connector, so anything else the majordomo tries (deleting, money,
- * projects, clients, documents, timers, editing entries, sharing, merging),
- * and any tool a connector adds
- * later, asks the person, even in auto mode (askFirstServers); for agents,
- * Linear's writes are refused instead (LINEAR_WRITES). The person's own deny and ask
- * rules still win. These go in each session's own settings layer: the
- * person's settings files aren't touched.
+ * one with Harvest) update issues, comment and attach files, log time and
+ * update time entries (HEADS_UP: each write but issue updates and new
+ * entries is told to the person). Listed one by one rather than the whole
+ * connector, so anything else the majordomo tries (deleting, money,
+ * projects, clients, documents, timers, sharing, merging), and any tool a
+ * connector adds later, asks the person, even in auto mode
+ * (askFirstServers); for agents, Linear's writes are refused instead
+ * (LINEAR_WRITES). The person's own deny and ask rules still win. These go
+ * in each session's own settings layer: the person's settings files aren't
+ * touched.
  */
 const HARVEST_ALLOW = [
   'get_account_settings',
@@ -197,28 +200,32 @@ const LINEAR_READ = [
   'whoami',
 ].map((t) => `${LINEAR}__${t}`);
 
+/** Harvest's time entry update: its heads-up says the hours before and after (HeadsUpLog). */
+export const HARVEST_UPDATE = `${HARVEST}__update_time_entry`;
+
 /**
- * Linear writes the majordomo makes without asking, each told to the person
- * as it's made (linearHeadsUp). Named one by one, never by a pattern: none
- * deletes, unshares or retires anything (save_comment can rewrite a comment,
- * as save_issue can a description), and one the connector adds later asks
- * the person until it's named here.
+ * Linear and Harvest writes the majordomo makes without asking, each told to
+ * the person as it's made (headsUpHook). Named one by one, never by a pattern:
+ * none deletes, unshares or retires anything (save_comment can rewrite a
+ * comment, as save_issue can a description, and update_time_entry an entry:
+ * its heads-up gives the hours before and after, the date if it moved, and
+ * the other fields it set), and one a connector adds later asks the person
+ * until it's named here. Harvest's delete_time_entry always asks: Harvest
+ * can't undo it.
  */
-export const LINEAR_HEADS_UP: readonly string[] = [
-  'save_comment',
-  'create_attachment',
-  'create_attachment_from_upload',
-].map((t) => `${LINEAR}__${t}`);
+export const HEADS_UP: readonly string[] = [
+  ...['save_comment', 'create_attachment', 'create_attachment_from_upload'].map((t) => `${LINEAR}__${t}`),
+  HARVEST_UPDATE,
+];
 
 /**
  * The majordomo's: creating and updating issues (status, branch, the monthly
- * upkeep ones), the writes the person hears of (LINEAR_HEADS_UP), and the
- * uploads those use, which change nothing in Linear by themselves.
+ * upkeep ones), and the uploads its attachments (HEADS_UP) use, which change
+ * nothing in Linear by themselves.
  */
 const LINEAR_ALLOW = [
   ...LINEAR_READ,
   `${LINEAR}__save_issue`,
-  ...LINEAR_HEADS_UP,
   `${LINEAR}__prepare_attachment_upload`,
   `${LINEAR}__prepare_file_upload`,
 ];
@@ -299,7 +306,7 @@ export function workerLinearWrite(tool: string, majordomo: boolean): boolean {
  */
 export function connectorSettings(harvest: boolean): Pick<Settings, 'permissions' | 'deniedMcpServers'> {
   return harvest
-    ? { permissions: { allow: [...LINEAR_ALLOW, ...HARVEST_ALLOW] } }
+    ? { permissions: { allow: [...LINEAR_ALLOW, ...HARVEST_ALLOW, ...HEADS_UP] } }
     : {
         permissions: { allow: LINEAR_READ, deny: LINEAR_WRITES },
         deniedMcpServers: [{ serverName: HARVEST_SERVER }],
@@ -559,20 +566,74 @@ function shellGuardHook(guard: (command: string) => string | null): HookCallback
 }
 
 /**
- * Tells of each LINEAR_HEADS_UP write that went through (PostToolUse fires
- * only then), whoever in the session made it: the session itself or a
- * subagent at any depth, in the foreground or the background. A hook, not the
- * message stream: Claude Code sends only its direct subagents' calls there,
- * not those of subagents they start (forwardNestedSubagentToolCalls, which
- * isn't in the SDK's Options), while it runs hooks for every call.
+ * A session's HEADS_UP writes, as the person hears of them, and the Harvest
+ * time entries its Harvest calls' results showed. An entry's hours before an
+ * update come from those: the update's own result gives the entry as it is
+ * after, and neither the app nor a hook can ask Harvest (only the connector,
+ * inside Claude Code, can). The majordomo reads an entry before it changes it
+ * (to check it isn't invoiced, as its instructions say), so that read is the
+ * one used; an entry it didn't read in this session, or whose read couldn't
+ * be made out, has no hours before.
  */
-function linearWriteHook(emit: (ev: AgentEvent) => void): HookCallbackMatcher {
+export class HeadsUpLog {
+  private readonly seen = new Map<string, HarvestEntry>();
+
+  /** The heads-up for a call that went through, if it's one of HEADS_UP. */
+  after(tool: string, input: unknown, result: unknown): AgentEvent | undefined {
+    const shown = tool.startsWith(`${HARVEST}__`) ? harvestEntries(result) : [];
+    if (tool === HARVEST_UPDATE) return this.update(tool, input, shown);
+    for (const e of shown) this.seen.set(e.id, e);
+    return HEADS_UP.includes(tool) ? { kind: 'heads_up', tool, input } : undefined;
+  }
+
+  /**
+   * The entry after: as the result shows it, else what the call set; a field
+   * neither gives isn't known, never taken as unchanged. So an entry whose
+   * after isn't fully known is forgotten, rather than its next update going
+   * from a stale before.
+   */
+  private update(tool: string, input: unknown, shown: HarvestEntry[]): AgentEvent {
+    const set = entryUpdate(input);
+    const id = set.id ?? (shown.length === 1 ? shown[0]!.id : undefined);
+    const before = id ? this.seen.get(id) : undefined;
+    const now = shown.find((e) => e.id === id);
+    const after: Partial<HarvestEntry> = now ?? {
+      ...(set.hours !== undefined ? { hours: set.hours } : {}),
+      ...(set.date ? { date: set.date } : {}),
+    };
+    for (const e of shown) this.seen.set(e.id, e);
+    if (id && !now) {
+      const known = before && after.hours !== undefined && after.date && !set.others.includes('notes');
+      if (known) this.seen.set(id, { ...before, ...after });
+      else this.seen.delete(id);
+    }
+    return {
+      kind: 'heads_up',
+      tool,
+      input,
+      entry: { ...(id ? { id } : {}), ...(before ? { before } : {}), after, others: set.others },
+    };
+  }
+}
+
+/**
+ * Tells of each HEADS_UP write that went through (PostToolUse fires only
+ * then), whoever in the session made it: the session itself or a subagent at
+ * any depth, in the foreground or the background; and notes every Harvest
+ * call's entries (HeadsUpLog). A hook, not the message stream: Claude Code
+ * sends only its direct subagents' calls there, not those of subagents they
+ * start (forwardNestedSubagentToolCalls, which isn't in the SDK's Options),
+ * while it runs hooks for every call.
+ */
+function headsUpHook(emit: (ev: AgentEvent) => void): HookCallbackMatcher {
+  const log = new HeadsUpLog();
   return {
-    matcher: LINEAR_HEADS_UP.join('|'),
+    matcher: [...HEADS_UP.filter((t) => !t.startsWith(`${HARVEST}__`)), `${HARVEST}__.*`].join('|'),
     hooks: [
       async (input) => {
-        if (input.hook_event_name === 'PostToolUse' && LINEAR_HEADS_UP.includes(input.tool_name))
-          emit({ kind: 'linear_write', tool: input.tool_name, input: input.tool_input });
+        if (input.hook_event_name !== 'PostToolUse') return {};
+        const event = log.after(input.tool_name, input.tool_input, input.tool_response);
+        if (event) emit(event);
         return {};
       },
     ],
@@ -684,7 +745,7 @@ class ClaudeSession implements AgentSession {
     if (opts.shellGuard) options.hooks = { PreToolUse: [shellGuardHook(opts.shellGuard)] };
     // Only the majordomo's writes go through: an agent's are refused.
     if (opts.harvest)
-      options.hooks = { ...options.hooks, PostToolUse: [linearWriteHook((ev) => this.emit([ev]))] };
+      options.hooks = { ...options.hooks, PostToolUse: [headsUpHook((ev) => this.emit([ev]))] };
     if (opts.onStop)
       options.hooks = {
         ...options.hooks,

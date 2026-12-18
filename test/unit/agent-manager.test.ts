@@ -13,6 +13,7 @@ import type { AppEvent } from '../../src/shared/ipc';
 import { roleForBody } from '../../src/shared/models';
 import type { EffortLevel } from '../../src/shared/settings';
 import { FAKE_PROMPTS, FAKE_REVIEWER, FAKE_SERVER, FakeEngine, type FakeScript } from '../fakes/fake-engine';
+import { harvestEntry, listedEntries, updatedEntry } from '../fakes/fake-harvest';
 import { PROMPTS } from '../fakes/scripts';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
@@ -664,6 +665,103 @@ describe('AgentManager', () => {
     );
     await until(() => transcript(agent.id).some((b) => b.type === 'turn_end'));
     expect(transcript(agent.id).filter((b) => b.type === 'note')).toEqual([]);
+  });
+
+  it('gives the person a heads-up for each Harvest entry update the majordomo makes, with its hours before and after', async () => {
+    const H = 'mcp__claude_ai_Harvest__';
+    const script: FakeScript = {
+      tools: [
+        {
+          name: `${H}list_time_entries`,
+          args: {},
+          result: { ok: true },
+          response: listedEntries([
+            harvestEntry(201, 1.5, '2026-01-09'),
+            harvestEntry(202, 0.75, '2026-01-10'),
+          ]),
+        },
+        {
+          name: `${H}update_time_entry`,
+          args: { id: 201, hours: 2 },
+          result: { ok: true },
+          response: updatedEntry(harvestEntry(201, 2, '2026-01-09')),
+        },
+        // A subagent's, moving the entry: told the same.
+        {
+          name: `${H}update_time_entry`,
+          args: { id: 202, spent_at: '2026-01-12' },
+          result: { ok: true },
+          response: updatedEntry(harvestEntry(202, 0.75, '2026-01-12')),
+          bySubagent: true,
+        },
+        // Not read in this session, and a result that can't be made out.
+        {
+          name: `${H}update_time_entry`,
+          args: { id: 203, hours: 1 },
+          result: { ok: true },
+          response: [{ type: 'text', text: 'Updated.' }],
+        },
+        // Read, then given a field it doesn't know, with a result that can't be made out.
+        {
+          name: `${H}update_time_entry`,
+          args: { id: 201, project_id: 9 },
+          result: { ok: true },
+          response: 'Updated.',
+        },
+        // Hours set by a start and end time.
+        {
+          name: `${H}update_time_entry`,
+          args: { id: 202, started_time: '9:00am', ended_time: '10:30am' },
+          result: { ok: true },
+          response: updatedEntry({
+            ...harvestEntry(202, 1.5, '2026-01-12'),
+            started_time: '9:00am',
+            ended_time: '10:30am',
+          }),
+        },
+        // Refused (or failed), and a delete the person allowed: no heads-up.
+        { name: `${H}update_time_entry`, args: { id: 201, hours: 9 }, result: { ok: false } },
+        { name: `${H}delete_time_entry`, args: { id: 201 }, result: { ok: true } },
+      ],
+      say: 'Done.',
+    };
+    const m = new AgentManager({
+      repos,
+      rooms: new RoomRegistry(repos.rooms),
+      hub,
+      engines: { claude: engine },
+      loginStatus: () => login,
+      leadDir: join(dir, 'majordomo'),
+    });
+    const lead = m.ensureLead();
+    try {
+      await m.send(lead.id, `${FAKE_PROMPTS.script}${JSON.stringify(script)}`);
+      await until(() => transcript(lead.id).some((b) => b.type === 'turn_end'));
+    } finally {
+      await m.shutdown();
+    }
+    expect(repos.messages.list(lead.id).flatMap((m) => (m.body.type === 'note' ? [m.body] : []))).toEqual([
+      {
+        type: 'note',
+        text: 'Heads-up: Majordomo updated Harvest entry 201 “Sample widget” of 2026-01-09 from 1.5 h to 2 h.',
+      },
+      {
+        type: 'note',
+        text: 'Heads-up: Majordomo updated Harvest entry 202 “Sample widget”, still 0.75 h, and moved it from 2026-01-10 to 2026-01-12.',
+      },
+      {
+        type: 'note',
+        text: 'Heads-up: Majordomo updated Harvest entry 203 to 1 h (its hours before aren’t known).',
+      },
+      {
+        type: 'note',
+        text: 'Heads-up: Majordomo updated Harvest entry 201 “Sample widget” of 2026-01-09 (it had 2 h; its hours now aren’t known), and set its project.',
+      },
+      {
+        type: 'note',
+        text: 'Heads-up: Majordomo updated Harvest entry 202 “Sample widget” of 2026-01-12 from 0.75 h to 1.5 h, and set its start time and end time.',
+      },
+    ]);
   });
 
   describe('agents of a read-only engine', () => {

@@ -6,7 +6,8 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   ClaudeEngine,
   connectorSettings,
-  LINEAR_HEADS_UP,
+  HEADS_UP,
+  HeadsUpLog,
   personOnly,
   QUICK_MODEL,
   type QueryFn,
@@ -19,6 +20,13 @@ import { ClaudeEventMapper } from '../../../src/core/engines/claude/mapper';
 import type { AgentEvent, PermissionRequest } from '../../../src/core/engines/types';
 import { statusForTool } from '../../../src/core/engines/types';
 import { fakeClaudeQuery } from '../../fakes/fake-claude-query';
+import {
+  harvestEntry,
+  harvestText,
+  listedEntries,
+  SAMPLE_NOTES,
+  updatedEntry,
+} from '../../fakes/fake-harvest';
 import { PROMPTS } from '../../fakes/scripts';
 
 const m = (x: Record<string, unknown>) => x as unknown as SDKMessage;
@@ -798,16 +806,18 @@ describe('ClaudeEngine options', () => {
     expect(personOnly('mcp__estate__list_rooms', {})).toBeUndefined();
   });
 
-  it('gives only the majordomo Harvest, where it reads and logs time without asking', () => {
+  it('gives only the majordomo Harvest, where it reads, logs time and updates entries without asking', () => {
     const majordomo = connectorSettings(true);
     expect(majordomo.deniedMcpServers).toBeUndefined();
     expect(majordomo.permissions?.allow).toEqual(
       expect.arrayContaining([
         'mcp__claude_ai_Harvest__log_time',
+        'mcp__claude_ai_Harvest__update_time_entry',
         'mcp__claude_ai_Harvest__list_projects',
         'mcp__claude_ai_Linear__get_issue',
       ]),
     );
+    // Harvest can't undo a delete: it asks the person.
     for (const asks of [
       'mcp__claude_ai_Harvest',
       'mcp__claude_ai_Harvest__delete_time_entry',
@@ -843,7 +853,11 @@ describe('ClaudeEngine options', () => {
     expect(worker.calls[0]!.hooks?.PostToolUse).toBeUndefined();
     await workerSession.stop();
     const matcher = query.calls[0]!.hooks!.PostToolUse![0]!;
-    expect(matcher.matcher!.split('|')).toEqual([...LINEAR_HEADS_UP]);
+    // Every Harvest call: its results give an entry's hours before an update.
+    expect(matcher.matcher!.split('|')).toEqual([
+      ...HEADS_UP.filter((t) => t.includes('Linear')),
+      'mcp__claude_ai_Harvest__.*',
+    ]);
     const after = (tool_name: string, tool_input: unknown, agent_id?: string) =>
       matcher.hooks[0]!(
         { hook_event_name: 'PostToolUse', tool_name, tool_input, tool_response: [], agent_id } as never,
@@ -859,10 +873,156 @@ describe('ClaudeEngine options', () => {
     await session.stop();
     const events: AgentEvent[] = [];
     for await (const e of session.events) events.push(e);
-    expect(events.filter((e) => e.kind === 'linear_write')).toEqual([
-      { kind: 'linear_write', tool: save, input: { issueId: 'QQ-1', body: 'Hi.' } },
-      { kind: 'linear_write', tool: save, input: { issueId: 'QQ-1', body: 'Deep.' } },
+    expect(events.filter((e) => e.kind === 'heads_up')).toEqual([
+      { kind: 'heads_up', tool: save, input: { issueId: 'QQ-1', body: 'Hi.' } },
+      { kind: 'heads_up', tool: save, input: { issueId: 'QQ-1', body: 'Deep.' } },
     ]);
+  });
+
+  it('tells of each Harvest entry update, with its hours before from the session’s last Harvest read of it', async () => {
+    const query = fakeClaudeQuery();
+    const session = await new ClaudeEngine({ query }).start({
+      agentId: 'lead',
+      cwd: process.cwd(),
+      harvest: true,
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    const matcher = query.calls[0]!.hooks!.PostToolUse![0]!;
+    // As Claude Code reads it: a regex that has every Harvest tool and the Linear heads-up ones.
+    const matches = new RegExp(`^(?:${matcher.matcher})$`);
+    for (const t of [...HEADS_UP, 'mcp__claude_ai_Harvest__list_time_entries'])
+      expect(matches.test(t)).toBe(true);
+    expect(matches.test('mcp__claude_ai_Linear__save_issue')).toBe(false);
+    const H = 'mcp__claude_ai_Harvest__';
+    const after = (tool: string, tool_input: unknown, tool_response: unknown, agent_id?: string) =>
+      matcher.hooks[0]!(
+        {
+          hook_event_name: 'PostToolUse',
+          tool_name: `${H}${tool}`,
+          tool_input,
+          tool_response,
+          agent_id,
+        } as never,
+        't1',
+        { signal: new AbortController().signal },
+      );
+    // A read, by a subagent: no heads-up, but its entries are noted.
+    await after(
+      'list_time_entries',
+      { from: '2026-01-01' },
+      listedEntries([harvestEntry(101, 1.5, '2026-01-09'), harvestEntry(102, 2, '2026-01-10')]),
+      'agent-2',
+    );
+    await after('update_time_entry', { id: 101, hours: 2 }, updatedEntry(harvestEntry(101, 2, '2026-01-09')));
+    // Its own result is now what the entry was: a second update goes from there.
+    await after(
+      'update_time_entry',
+      { id: 101, spent_at: '2026-01-12' },
+      updatedEntry(harvestEntry(101, 2, '2026-01-12')),
+      'agent-2',
+    );
+    // A result that can't be made out: what the call set (hours as a string too) goes on from before.
+    await after('update_time_entry', { id: '102', hours: '2.5', spent_at: '2026-01-10' }, 'Updated.');
+    await after('update_time_entry', { id: 102, hours: 3 }, 'Updated.');
+    // That one's date is now unknown: it's forgotten, not taken as unchanged.
+    await after('update_time_entry', { id: 102, hours: 4 }, 'Updated.');
+    // Never read in this session: no hours before.
+    await after('update_time_entry', { id: 103, hours: 1 }, updatedEntry(harvestEntry(103, 1, '2026-01-11')));
+    // Hours set by a start and end time: the result gives them, and the times are named.
+    await after(
+      'update_time_entry',
+      { id: 101, started_time: '9:00am', ended_time: '10:30am' },
+      updatedEntry({
+        ...harvestEntry(101, 1.5, '2026-01-12'),
+        started_time: '9:00am',
+        ended_time: '10:30am',
+      }),
+    );
+    // Not one of HEADS_UP: no heads-up (a delete asks the person instead).
+    await after('delete_time_entry', { id: 101 }, harvestText({}));
+    await after('log_time', { hours: 1 }, updatedEntry(harvestEntry(104, 1, '2026-01-11')));
+    await session.stop();
+    const events: AgentEvent[] = [];
+    for await (const e of session.events) events.push(e);
+    const at = (id: string, hours: number, date: string) => ({ id, hours, date, notes: SAMPLE_NOTES });
+    expect(
+      events.flatMap((e) =>
+        e.kind === 'heads_up' ? [{ tool: e.tool.slice(H.length), entry: e.entry }] : [],
+      ),
+    ).toEqual([
+      {
+        tool: 'update_time_entry',
+        entry: {
+          id: '101',
+          before: at('101', 1.5, '2026-01-09'),
+          after: at('101', 2, '2026-01-09'),
+          others: [],
+        },
+      },
+      {
+        tool: 'update_time_entry',
+        entry: {
+          id: '101',
+          before: at('101', 2, '2026-01-09'),
+          after: at('101', 2, '2026-01-12'),
+          others: [],
+        },
+      },
+      {
+        tool: 'update_time_entry',
+        entry: {
+          id: '102',
+          before: at('102', 2, '2026-01-10'),
+          after: { hours: 2.5, date: '2026-01-10' },
+          others: [],
+        },
+      },
+      {
+        tool: 'update_time_entry',
+        entry: { id: '102', before: at('102', 2.5, '2026-01-10'), after: { hours: 3 }, others: [] },
+      },
+      { tool: 'update_time_entry', entry: { id: '102', after: { hours: 4 }, others: [] } },
+      { tool: 'update_time_entry', entry: { id: '103', after: at('103', 1, '2026-01-11'), others: [] } },
+      {
+        tool: 'update_time_entry',
+        entry: {
+          id: '101',
+          before: at('101', 2, '2026-01-12'),
+          after: at('101', 1.5, '2026-01-12'),
+          others: ['started_time', 'ended_time'],
+        },
+      },
+    ]);
+  });
+
+  it('reads Harvest entries from a result of any shape, and none from text that isn’t JSON', () => {
+    const log = new HeadsUpLog();
+    const H = 'mcp__claude_ai_Harvest__';
+    // Plain JSON, not in content blocks, and the entry id only in the result.
+    log.after(`${H}list_time_entries`, {}, { time_entries: [harvestEntry(7, 0.25, '2026-02-02')] });
+    expect(
+      log.after(`${H}update_time_entry`, { hours: 0.5 }, { time_entry: harvestEntry(7, 0.5, '2026-02-02') }),
+    ).toMatchObject({
+      entry: {
+        id: '7',
+        before: { id: '7', hours: 0.25, date: '2026-02-02' },
+        after: { id: '7', hours: 0.5, date: '2026-02-02' },
+        others: [],
+      },
+    });
+    // Prose, and fields it doesn't know: nothing read, and they're named, not taken as unchanged.
+    expect(
+      log.after(`${H}update_time_entry`, { id: 8, duration: 1, project_id: 3 }, [
+        { type: 'text', text: 'Updated.' },
+      ]),
+    ).toMatchObject({ entry: { id: '8', after: {}, others: ['duration', 'project_id'] } });
+    // A Linear result is never read for entries.
+    expect(
+      log.after('mcp__claude_ai_Linear__list_issues', {}, { time_entry: harvestEntry(9, 1, '2026-02-02') }),
+    ).toBeUndefined();
+    expect(log.after(`${H}update_time_entry`, { id: 9 }, [])).toMatchObject({
+      entry: { id: '9', after: {}, others: [] },
+    });
   });
 
   it('lets agents read Linear but refuses them every write, without a prompt; the majordomo keeps save_issue', async () => {
@@ -941,14 +1101,15 @@ describe('ClaudeEngine options', () => {
         (t) => t.startsWith('mcp__claude_ai_Linear') && !/^mcp__claude_ai_Linear__[a-z_]+$/.test(t),
       ),
     ).toEqual([]);
-    expect(LINEAR_HEADS_UP).toEqual([
+    expect(HEADS_UP).toEqual([
       `${L}save_comment`,
       `${L}create_attachment`,
       `${L}create_attachment_from_upload`,
+      'mcp__claude_ai_Harvest__update_time_entry',
     ]);
-    // Agents are still refused every one of them.
+    // Agents are still refused every Linear one, and have no Harvest.
     const agent = connectorSettings(false);
-    for (const t of LINEAR_HEADS_UP) {
+    for (const t of HEADS_UP.filter((t) => t.startsWith(L))) {
       expect(agent.permissions?.deny).toContain(t);
       expect(agent.permissions?.allow).not.toContain(t);
       expect(workerLinearWrite(t, false)).toBe(true);

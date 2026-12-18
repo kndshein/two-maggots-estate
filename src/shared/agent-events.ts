@@ -4,6 +4,23 @@
 
 import type { Question } from './questions';
 
+/** A Harvest time entry, as far as a heads-up tells of it. */
+export interface HarvestEntry {
+  id: string;
+  hours: number;
+  /** Its spent_at, YYYY-MM-DD. */
+  date: string;
+  notes?: string;
+}
+
+/** A Harvest entry update, as its heads-up tells of it (HeadsUpLog). */
+export interface EntryChange {
+  id?: string;
+  before?: HarvestEntry;
+  after: Partial<HarvestEntry>;
+  others: string[];
+}
+
 export type EngineId = 'claude' | 'codex' | 'antigravity';
 
 /**
@@ -86,10 +103,13 @@ export type AgentEvent =
       about?: ToolAbout;
     }
   /**
-   * A Linear write the person hears of (LINEAR_HEADS_UP) went through, made
-   * by the session or any of its subagents.
+   * A write the person hears of (HEADS_UP) went through, made by the session
+   * or any of its subagents. For a Harvest entry update, `entry`: as the
+   * session last saw it in a Harvest result before the update (`before`), as
+   * the update's result gives it or else as the call set it (`after`: a field
+   * neither gives isn't there), and the call's other fields, by name.
    */
-  | { kind: 'linear_write'; tool: string; input: unknown }
+  | { kind: 'heads_up'; tool: string; input: unknown; entry?: EntryChange }
   | ({ kind: 'permission_request' } & Omit<PermissionRequest, 'agentId'>)
   /** The engine stopped waiting on a prompt (say, Claude cancelled the call): it can't be answered any more. */
   | { kind: 'permission_cancelled'; requestId: string }
