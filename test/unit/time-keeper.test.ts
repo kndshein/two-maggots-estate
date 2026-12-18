@@ -460,6 +460,15 @@ describe('time kept per issue', () => {
     expect(repos.db.prepare('SELECT COUNT(*) AS n FROM issue_entries').get()).toEqual({ n: 1 });
   });
 
+  it('done in flight with no time kept: an entry, and it says none was kept', async () => {
+    task(pip, ISSUE);
+    time.about(ISSUE);
+    expect(await time.done(ISSUE.id, 'person')).toMatch(
+      /No time was kept for it, so there's nothing to log\.$/,
+    );
+    expect(repos.issueTime.entries()).toHaveLength(1);
+  });
+
   it('done twice at once logs once, though it looks for servers in between', async () => {
     task(pip, ISSUE);
     await agents.send(pip.id, FAKE_PROMPTS.background);
@@ -3798,11 +3807,18 @@ describe('time kept per issue', () => {
         await new Promise((r) => setTimeout(r, 20));
         expect(entriesOf().map((e) => e.held)).toEqual([true, true]);
         expect(sentFor(ISSUE.id)).toEqual([]);
-        time.deskAway(away.id); // At the desk: Pip's 40 minutes are the first's.
+        time.deskAway(away.id); // At the desk: Pip's 40 minutes bill, as desk rework, on the latest Done (assign).
         await until(() => sentFor(ISSUE.id).length > 1);
         expect([sentFor(ISSUE.id).length, sentLast()]).toEqual([2, 1]);
-        const lines = entriesOf().flatMap((e) => e.days.map((d) => d.hours));
-        expect(lines.reduce((t, h) => t + h, 0)).toBeCloseTo(0.72);
+        expect(state()).toEqual([
+          [false, [], true],
+          [false, [{ date: '2026-12-03', hours: 0.72 }], true],
+        ]);
+        // The first has none of it: it says its time logs with the next, not that none was kept.
+        expect(sentFor(ISSUE.id)[0]!.text).toMatch(
+          /Its time logs with its next Done, still held: .* nothing to log for this one\.$/,
+        );
+        expect(sentFor(ISSUE.id)[0]!.text).not.toMatch(/No time was kept/);
         expect([unlogged(), time.list()]).toEqual([0, []]);
       });
 
@@ -3883,6 +3899,10 @@ describe('time kept per issue', () => {
           [false, [{ date: '2026-12-03', hours: 0.21 }], true],
         ]);
         expect([sentFor(ISSUE.id).length, sentLast()]).toEqual([2, 1]);
+        // The first's time is on theirs, still held as the first logs: it says so, not that none was kept.
+        expect(sentFor(ISSUE.id)[0]!.text).toMatch(
+          /done in the app, .* Its time logs with its next Done, still held: .* nothing to log for this one\.$/,
+        );
         // Theirs, held: the majordomo still has to set it completed in Linear.
         expect(sentFor(ISSUE.id).at(-1)!.text).toContain("Set it to its team's completed status");
       });

@@ -1379,7 +1379,7 @@ export class TimeKeeper {
     this.publish();
     if (waits)
       return `${issueId} is done. The app logs its time once the person's input says what their time up to now was: it sends you what to log then. Don't log it now.`;
-    const text = logText(issue, entry, by, this.earlier(entry));
+    const text = this.logText(issue, entry, by);
     const lead = agents.lead();
     if (!lead) throw new Error('There is no majordomo to log it.');
     this.send(lead.id, entry.id, text, (at) => repos.issueTime.markSent(entry.id, at));
@@ -1427,7 +1427,7 @@ export class TimeKeeper {
       const entry = issueTime.setLines(held.id, this.linesOf(held), true);
       // Null: a held Done may be the person's, held behind the majordomo's (done), and the majordomo
       // has to know to set it completed in Linear.
-      const text = logText(issue, entry, null, this.earlier(entry));
+      const text = this.logText(issue, entry, null);
       // With no majordomo, or on a start, resendUnsent hands it over once there is one.
       if (lead && send) this.send(lead.id, entry.id, text, (at) => issueTime.markSent(entry.id, at));
     }
@@ -1442,6 +1442,17 @@ export class TimeKeeper {
       monthLines(dayMs(time.exactSpans, desk, time.adjustMs, entry.completedAt), entry.completedAt),
       this.earlier(entry).flatMap((e) => e.days),
     );
+  }
+
+  /**
+   * What the majordomo logs for the entry (logText). A Done of the issue still
+   * held after it takes its desk rework (assign), so what it has left may go there.
+   */
+  private logText(issue: IssueRef, entry: IssueEntry, by: DoneBy | null): string {
+    const next = this.deps.repos.issueTime
+      .heldEntries()
+      .some((e) => e.issueId === entry.issueId && e.id !== entry.id);
+    return logText(issue, entry, by, this.earlier(entry), next);
   }
 
   /** The issue's entries before this one. */
@@ -1481,7 +1492,7 @@ export class TimeKeeper {
     for (const entry of issueTime.unsent()) {
       const issue = issueTime.issue(entry.issueId);
       if (!issue) continue;
-      this.send(lead.id, entry.id, logText(issue, entry, null, this.earlier(entry)), (at) =>
+      this.send(lead.id, entry.id, this.logText(issue, entry, null), (at) =>
         issueTime.markSent(entry.id, at),
       );
     }
@@ -1685,13 +1696,15 @@ function quoteOf(m: ChatMessage): string {
 /**
  * What the majordomo logs for an entry: a line per month. Rework in a month an
  * earlier entry of the issue already has a Harvest entry for goes onto that
- * one, unless it's been invoiced; else it's a new entry.
+ * one, unless it's been invoiced; else it's a new entry. `next`: a later Done
+ * of the issue is still held, so what this one has none of may log with it.
  */
 function logText(
   issue: IssueRef,
   entry: IssueEntry,
   by: DoneBy | null,
   earlier: readonly IssueEntry[] = [],
+  next = false,
 ): string {
   const closed = `which has closed its time: don't call issue_done for it. Set it to its team's completed status in Linear if it isn't already.`;
   // Null: whose Done it was isn't known (sent again after a restart, or held: logHeld).
@@ -1701,7 +1714,10 @@ function logText(
       : by === 'majordomo'
         ? `${issue.id} is done.`
         : `${issue.id} "${issue.title}" was marked done in the app, ${closed}`;
-  if (!entry.days.length) return `${head} No time was kept for it, so there's nothing to log.`;
+  if (!entry.days.length)
+    return next
+      ? `${head} Its time logs with its next Done, still held: the app sends you what to log for that one once it logs, so there's nothing to log for this one.`
+      : `${head} No time was kept for it, so there's nothing to log.`;
   const note = `Each entry's notes: the issue's title, then its URL on the next line.`;
   const what = `${issue.id} "${issue.title}" (${issue.url})`;
   const had = earlier.flatMap((e) => e.days);
