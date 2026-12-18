@@ -6,7 +6,7 @@ import { createRepos, openDatabase, type Repos } from '../../src/core/db';
 import { realFolder } from '../../src/core/rooms/room-registry';
 import { DB_FILE } from '../../src/main/legacy-data';
 import { fillSample } from '../../src/main/sample-data';
-import type { IssueRef } from '../../src/shared/models';
+import { APP_SENDER, type IssueRef } from '../../src/shared/models';
 import type { NewThreadLink } from '../../src/shared/threads';
 
 const gate: IssueRef = {
@@ -351,6 +351,9 @@ describe('sample data with threads', () => {
         const open = repos.asks.open();
         expect(open.some((a) => a.agentId === lead?.id)).toBe(true);
         expect(open.some((a) => a.agentId !== lead?.id)).toBe(true);
+        // Something of each kind for the chat's bottom: a notice, and the app's own question.
+        expect(open.some((a) => a.kind === 'notice')).toBe(true);
+        expect(open.some((a) => a.agentId === APP_SENDER)).toBe(true);
         const details = threads
           .flatMap((t) => repos.threadLinks.inThread(t.id))
           .filter((l) => l.role === 'details');

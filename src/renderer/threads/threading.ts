@@ -3,7 +3,7 @@
 // agents' reports are folded as details under a message of its, so they never
 // show again beside it.
 
-import type { ChatMessage } from '../../shared/models';
+import { APP_SENDER, type ChatMessage } from '../../shared/models';
 import {
   answerOf,
   type Ask,
@@ -104,9 +104,40 @@ export function chatSaid(messages: readonly ChatMessage[], threading: ChatThread
 export const openAsks = (threads: readonly ThreadSummary[]): Map<string, Ask> =>
   new Map(threads.flatMap((s) => s.asks.map((a) => [a.id, a] as const)));
 
-/** The majordomo's message asks the person something still open (an `asks` or `updates` link). */
+/** What the majordomo's message asks the person that's still open and waiting on them (an `asks` or `updates` link). */
+export const personAsksOf = (t: MessageThreads | undefined, open: ReadonlyMap<string, Ask>): Ask[] =>
+  t?.role === 'asks' || t?.role === 'updates'
+    ? t.askIds.flatMap((id) => {
+        const a = open.get(id);
+        return a?.waitsOn === 'papa' ? [a] : [];
+      })
+    : [];
+
+/** The majordomo's message asks the person something still open (personAsksOf). */
 export const asksPerson = (t: MessageThreads | undefined, open: ReadonlyMap<string, Ask>): boolean =>
-  (t?.role === 'asks' || t?.role === 'updates') && t.askIds.some((id) => open.get(id)?.waitsOn === 'papa');
+  personAsksOf(t, open).length > 0;
+
+/**
+ * The asks a chat shows at its bottom, to answer there. An agent's own questions and notices, and
+ * its prompts once late (live ones show as the chat's own prompts). The majordomo's chat also has
+ * the app's (a plan to choose, queued work to start) and every agent's it has put to the person (a
+ * message of its asked it): all it waits on the person for. Crew offers stay in Needs-you and the
+ * room's crew thread: they're about a room, not the conversation.
+ */
+export function chatWaiting(asks: Iterable<Ask>, agentId: string, isLead: boolean): Ask[] {
+  return [...asks].filter((a) => {
+    if (a.waitsOn !== 'papa' || a.kind === 'crew') return false;
+    if (a.agentId === agentId) return a.kind !== 'permission' || Boolean(a.late);
+    return isLead && (a.agentId === APP_SENDER || a.messageId !== undefined);
+  });
+}
+
+/**
+ * Whether an ask takes an answer in words, as the chat's box can give it: a question, or a prompt
+ * that's gone (its form of questions aside, which wants an answer per question).
+ */
+export const answersInWords = (a: Ask): boolean =>
+  a.kind === 'question' || (a.kind === 'permission' && Boolean(a.late) && !a.questions?.length);
 
 /** Drawn above the chat's paged window: a message waiting on the person, or a run of those not drawn. */
 export type PinnedRow =

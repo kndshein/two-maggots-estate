@@ -148,3 +148,119 @@
   margin-top: var(--space-1);
   color: var(--ink-soft);
 }
+
+/* ---------- What waits on the person in the majordomo's chat ---------- */
+
+/* Folded under the message that asked it: one line until opened, then the form, which says it again. */
+details.thread-ask {
+  margin-top: var(--space-1);
+}
+details.thread-ask > summary {
+  cursor: pointer;
+  list-style: none;
+}
+details.thread-ask > summary::-webkit-details-marker {
+  display: none;
+}
+details.thread-ask > summary::before {
+  content: '▸';
+  font-weight: 400;
+  color: var(--ink-soft);
+}
+details.thread-ask[open] > summary::before {
+  content: '▾';
+}
+details.thread-ask[open] > summary {
+  margin-bottom: var(--space-2);
+}
+details.thread-ask[open] .thread-ask-line {
+  display: none;
+}
+
+/* What waits at the chat's bottom, together so its height can be watched (useBottomOnResize). Spaced
+   as the transcript's own children are; none takes no room, as no gap. */
+.waiting-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.waiting-list:empty {
+  display: none;
+}
+
+/* At the chat's bottom, as a bubble that waits is tinted: two lines. The first says what it asks,
+   cut short if long (whole on hover, and where it was asked: ↑), with its thread; the second holds
+   its buttons, all in one row, wrapping rather than hiding any when there are too many. */
+.waiting-ask {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-width: min(760px, 100%);
+  box-sizing: border-box;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--honey-line);
+  border-radius: 12px;
+  background: var(--honey-tint);
+  font-size: var(--text-2);
+}
+.waiting-ask-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.waiting-ask-q {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+/* Its thread gives way to the question, down to a little of its name. */
+.waiting-ask-thread {
+  flex: 0 1000 auto;
+  min-width: 4em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  font-size: var(--text-1);
+  color: var(--ink-soft);
+  text-align: left;
+  cursor: pointer;
+}
+.waiting-ask-thread:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
+.waiting-ask-head > .icon-btn {
+  flex: none;
+  margin-left: auto;
+}
+/* Who asks, the options and the box's own buttons, as one row of equal buttons. */
+.waiting-ask-do {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.waiting-ask-do > :is(.question-options, .ny-actions) {
+  display: contents;
+}
+.waiting-ask-do > .nyt-from {
+  margin: 0 var(--space-1) 0 0;
+}
+.waiting-ask-do :is(.question-option, .btn.small) {
+  min-height: var(--control-md);
+  height: auto;
+  padding: 0 var(--space-3);
+}
+/* What doesn't fit a row (a note; a worker's live tool prompt, whole) gets a line of its own. */
+.waiting-ask-do > :is(p, .permission) {
+  flex-basis: 100%;
+  margin: 0;
+}

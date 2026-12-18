@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { createRepos, openDatabase, openToRead, type Repos } from '../core/db';
 import { MAJORDOMO_NAME } from '../core/agents/agent-manager';
 import { realFolder } from '../core/rooms/room-registry';
-import type { IssueRef, MessageBody } from '../shared/models';
+import { APP_SENDER, type IssueRef, type MessageBody } from '../shared/models';
 import { isUsed, readMark, writeMark } from './data-folder';
 import { DB_FILE } from './legacy-data';
 
@@ -120,6 +120,13 @@ function fill(repos: Repos, dir: string): void {
     text: 'The gate needs a second coat. Which green should it be: Moss green or Fern green?',
     roomId: garden.id,
   });
+  // Enough since that the question above is older than the chat draws at first: it's still shown, as it waits.
+  for (let bed = 1; bed <= 60; bed++)
+    say(
+      lead.id,
+      { type: 'user', text: `Is bed ${bed} watered?` },
+      { type: 'assistant', text: `Bed ${bed} is watered.` },
+    );
 
   // The workers' chats.
   say(
@@ -178,7 +185,52 @@ function fill(repos: Repos, dir: string): void {
       under: null,
       part: null,
     });
+    const asking = (
+      agentId: string,
+      threadId: string,
+      text: string,
+      ask: Parameters<Repos['asks']['add']>[2],
+      // As tell_papa saves one about a room. Left out, the first start would add it (room-messages-backfill).
+      roomId?: string,
+    ) => {
+      const m = say(lead.id, { type: 'assistant', text, ...(roomId ? { roomId } : {}) });
+      const a = repos.asks.add(agentId, threadId, ask);
+      repos.threadLinks.add({
+        messageId: m.id,
+        role: 'asks',
+        threadId: null,
+        askId: a.id,
+        under: null,
+        part: null,
+      });
+    };
+    // A question to answer in words, and an agent's the majordomo puts to the person.
+    asking(lead.id, seeds.id, 'How many seed packets should I order? One sows about a metre of the bed.', {
+      kind: 'question',
+      question: 'How many seed packets should I order?',
+    });
+    asking(moss.id, seeds.id, 'Moss asks whether to sow the seeds in trays first.', {
+      kind: 'question',
+      question: 'Should the seeds start in trays?',
+      options: ['In trays', 'Straight into the beds'],
+    });
     const jarsThread = repos.threads.forIssue(jars);
+    // Something to know, not a question.
+    asking(
+      lead.id,
+      jarsThread.id,
+      'Heads up: the spice rack is full, so new jars go on the window sill.',
+      {
+        kind: 'notice',
+        notice: 'The spice rack is full: new jars go on the window sill.',
+      },
+      kitchen.id,
+    );
+    // The app's own question, which no message of the majordomo's has asked yet.
+    repos.asks.add(APP_SENDER, repos.threads.forIssue(path).id, {
+      kind: 'question',
+      question: `Start ${path.id} "${path.title}" in ${garden.name} now?`,
+    });
     repos.threadLinks.add({
       messageId: done.id,
       role: 'in',

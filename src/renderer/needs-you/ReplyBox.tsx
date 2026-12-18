@@ -5,9 +5,8 @@ import { useState } from 'react';
 import type { Ask } from '../../shared/threads';
 import { sendKey } from '../chat/composer-keys';
 import { summaryLine } from '../chat/report';
-import { estate } from '../estate';
-import { attempt } from '../store/app';
 import { answerInForm, cardDraftKey, useDrafts } from '../store/drafts';
+import { sendAnswer } from '../store/threads';
 
 /**
  * The answer goes through asks.answer, to whoever asked, and the ask closes
@@ -32,16 +31,9 @@ export function ReplyBox({
   const [sending, setSending] = useState(false);
 
   const send = async () => {
-    const answer = draft.trim();
-    if (!answer || sending) return;
+    if (!draft.trim() || sending) return;
     setSending(true);
-    setDraft(key, '');
-    const sent = await attempt(async () => {
-      await estate.invoke('asks.answer', { id: ask.id, answer });
-      return true;
-    });
-    // It didn't go: put the text back, unless something new was typed meanwhile.
-    if (!sent) setDraft(key, useDrafts.getState().drafts[key] || answer);
+    await sendAnswer(ask.id);
     setSending(false);
   };
 

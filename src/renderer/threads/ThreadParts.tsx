@@ -3,7 +3,7 @@
 
 import type { ChatMessage } from '../../shared/models';
 import { senders } from '../../shared/senders';
-import { papaAsks } from '../../shared/threads';
+import { papaAsks, type ThreadSummary } from '../../shared/threads';
 import { Report } from '../chat/report';
 import { WaitingMark } from '../rooms/RoomMessage';
 import { useRooms } from '../store/rooms';
@@ -44,8 +44,7 @@ export function ThreadTab({ threadId, waits }: { threadId: string; waits?: boole
         title="Open this thread’s whole history"
         onClick={() => showThread(threadId)}
       >
-        {summary.thread.issue && <span className="thread-tab-issue">{summary.thread.issue.id}</span>}
-        {summary.thread.title}
+        <ThreadName summary={summary} />
         {room && <span className="tab-linear">{room.name}</span>}
       </button>
       {open > 0 && (
@@ -55,5 +54,15 @@ export function ThreadTab({ threadId, waits }: { threadId: string; waits?: boole
       )}
       {waits && <WaitingMark />}
     </div>
+  );
+}
+
+/** What a thread is called: its issue's id, if it has one, and its title. */
+export function ThreadName({ summary: { thread } }: { summary: ThreadSummary }) {
+  return (
+    <>
+      {thread.issue && <span className="thread-tab-issue">{thread.issue.id}</span>}
+      {thread.title}
+    </>
   );
 }

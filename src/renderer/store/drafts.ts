@@ -101,6 +101,15 @@ export const threadDraftKey = (threadId: string) => `${THREAD}${threadId}`;
 /** The thread a draft's key is for, if it's a thread's. */
 export const draftThread = (key: string) => (key.startsWith(THREAD) ? key.slice(THREAD.length) : null);
 
+/**
+ * The ask the majordomo's chat box answers instead of messaging the majordomo ("Answer in chat"),
+ * kept beside the drafts so it lasts as they do. What's typed goes in the ask's own box
+ * (cardDraftKey), so it's the same half-typed answer wherever the ask shows.
+ */
+export const ANSWERING_KEY = 'answering';
+export const pinAsk = (askId: string) => useDrafts.getState().setDraft(ANSWERING_KEY, askId);
+export const unpinAsk = () => useDrafts.getState().setDraft(ANSWERING_KEY, '');
+
 function save(drafts: Record<string, string>): void {
   try {
     localStorage.setItem(KEY, JSON.stringify(drafts));
@@ -110,10 +119,10 @@ function save(drafts: Record<string, string>): void {
 }
 
 interface DraftState {
-  /** By agent id, cardDraftKey, askPicksKey, askBackKey or threadDraftKey. */
+  /** By agent id, cardDraftKey, askPicksKey, askBackKey, threadDraftKey or ANSWERING_KEY. */
   drafts: Record<string, string>;
   setDraft(key: string, text: string): void;
-  /** Drops the half-typed replies to cards no longer open. */
+  /** Drops the half-typed replies to cards no longer open, and the chat's pin on one. */
   keepCards(openIds: Iterable<string>): void;
 }
 
@@ -131,6 +140,8 @@ export const useDrafts = create<DraftState>((set) => ({
     set((s) => {
       const open = new Set(openIds);
       const closed = Object.keys(s.drafts).filter((k) => k.startsWith(CARD) && !open.has(cardOf(k)));
+      const pinned = s.drafts[ANSWERING_KEY];
+      if (pinned && !open.has(pinned)) closed.push(ANSWERING_KEY);
       if (!closed.length) return s;
       const drafts = { ...s.drafts };
       for (const k of closed) delete drafts[k];
