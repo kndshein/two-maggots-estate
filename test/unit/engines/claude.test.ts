@@ -881,6 +881,11 @@ describe('ClaudeEngine options', () => {
       onPermission: async () => ({ behavior: 'allow' }),
     });
     const matcher = query.calls[0]!.hooks!.PostToolUse![0]!;
+    // As Claude Code reads it: a regex that has every Harvest tool and the Linear heads-up ones.
+    const matches = new RegExp(`^(?:${matcher.matcher})$`);
+    for (const t of [...HEADS_UP, 'mcp__claude_ai_Harvest__list_time_entries'])
+      expect(matches.test(t)).toBe(true);
+    expect(matches.test('mcp__claude_ai_Linear__save_issue')).toBe(false);
     const H = 'mcp__claude_ai_Harvest__';
     const after = (tool: string, tool_input: unknown, tool_response: unknown, agent_id?: string) =>
       matcher.hooks[0]!(
@@ -896,11 +901,12 @@ describe('ClaudeEngine options', () => {
       );
     // As an MCP result: content blocks with the API's JSON in their text.
     const text = (o: unknown) => [{ type: 'text', text: JSON.stringify(o) }];
+    const notes = 'Sample widget\nhttps://linear.app/sample/issue/QQ-7';
     const entry = (id: number, hours: number, spent_date: string) => ({
       id,
       hours,
       spent_date,
-      notes: 'Sample widget\nhttps://linear.app/sample/issue/QQ-7',
+      notes,
       is_invoiced: false,
     });
     // A read, by a subagent: no heads-up, but its entries are noted.
@@ -918,37 +924,62 @@ describe('ClaudeEngine options', () => {
       text(entry(101, 2, '2026-01-12')),
       'agent-2',
     );
+    // A result that can't be made out: what the call set (hours as a string too) goes on from before.
+    await after(
+      'update_time_entry',
+      { time_entry_id: 102, hours: '2.5', spent_date: '2026-01-10' },
+      'Updated.',
+    );
+    await after('update_time_entry', { time_entry_id: 102, hours: 3 }, 'Updated.');
+    // That one's date is now unknown: it's forgotten, not taken as unchanged.
+    await after('update_time_entry', { time_entry_id: 102, hours: 4 }, 'Updated.');
     // Never read in this session: no hours before.
-    await after('update_time_entry', { time_entry_id: 103, hours: 1 }, text(entry(103, 1, '2026-01-11')));
+    await after('update_time_entry', { id: 103, hours: 1 }, text(entry(103, 1, '2026-01-11')));
     // Not one of HEADS_UP: no heads-up (a delete asks the person instead).
-    await after('delete_time_entry', { time_entry_id: 102 }, text({}));
+    await after('delete_time_entry', { time_entry_id: 101 }, text({}));
     await after('log_time', { hours: 1 }, text(entry(104, 1, '2026-01-11')));
     await session.stop();
     const events: AgentEvent[] = [];
     for await (const e of session.events) events.push(e);
-    const notes = 'Sample widget\nhttps://linear.app/sample/issue/QQ-7';
     const at = (id: string, hours: number, date: string) => ({ id, hours, date, notes });
-    expect(events.filter((e) => e.kind === 'heads_up')).toEqual([
+    expect(
+      events.flatMap((e) =>
+        e.kind === 'heads_up' ? [{ tool: e.tool.slice(H.length), entry: e.entry }] : [],
+      ),
+    ).toEqual([
       {
-        kind: 'heads_up',
-        tool: `${H}update_time_entry`,
-        input: { time_entry_id: 101, hours: 2 },
-        before: at('101', 1.5, '2026-01-09'),
-        after: at('101', 2, '2026-01-09'),
+        tool: 'update_time_entry',
+        entry: {
+          id: '101',
+          before: at('101', 1.5, '2026-01-09'),
+          after: at('101', 2, '2026-01-09'),
+          others: [],
+        },
       },
       {
-        kind: 'heads_up',
-        tool: `${H}update_time_entry`,
-        input: { time_entry_id: '101', spent_date: '2026-01-12' },
-        before: at('101', 2, '2026-01-09'),
-        after: at('101', 2, '2026-01-12'),
+        tool: 'update_time_entry',
+        entry: {
+          id: '101',
+          before: at('101', 2, '2026-01-09'),
+          after: at('101', 2, '2026-01-12'),
+          others: [],
+        },
       },
       {
-        kind: 'heads_up',
-        tool: `${H}update_time_entry`,
-        input: { time_entry_id: 103, hours: 1 },
-        after: at('103', 1, '2026-01-11'),
+        tool: 'update_time_entry',
+        entry: {
+          id: '102',
+          before: at('102', 2, '2026-01-10'),
+          after: { hours: 2.5, date: '2026-01-10' },
+          others: [],
+        },
       },
+      {
+        tool: 'update_time_entry',
+        entry: { id: '102', before: at('102', 2.5, '2026-01-10'), after: { hours: 3 }, others: [] },
+      },
+      { tool: 'update_time_entry', entry: { id: '102', after: { hours: 4 }, others: [] } },
+      { tool: 'update_time_entry', entry: { id: '103', after: at('103', 1, '2026-01-11'), others: [] } },
     ]);
   });
 
@@ -963,31 +994,26 @@ describe('ClaudeEngine options', () => {
     );
     expect(
       log.after(`${H}update_time_entry`, { hours: 0.5 }, { id: 7, hours: 0.5, spent_date: '2026-02-02' }),
-    ).toEqual({
-      kind: 'heads_up',
-      tool: `${H}update_time_entry`,
-      input: { hours: 0.5 },
-      before: { id: '7', hours: 0.25, date: '2026-02-02' },
-      after: { id: '7', hours: 0.5, date: '2026-02-02' },
+    ).toMatchObject({
+      entry: {
+        id: '7',
+        before: { id: '7', hours: 0.25, date: '2026-02-02' },
+        after: { id: '7', hours: 0.5, date: '2026-02-02' },
+        others: [],
+      },
     });
-    // Prose: nothing read, so the note has only what the call set.
+    // Prose, and fields it doesn't know: nothing read, and they're named, not taken as unchanged.
     expect(
-      log.after(`${H}update_time_entry`, { time_entry_id: 8, hours: 1 }, [
+      log.after(`${H}update_time_entry`, { time_entry_id: 8, duration: 1, project_id: 3 }, [
         { type: 'text', text: 'Updated.' },
       ]),
-    ).toEqual({
-      kind: 'heads_up',
-      tool: `${H}update_time_entry`,
-      input: { time_entry_id: 8, hours: 1 },
-    });
+    ).toMatchObject({ entry: { id: '8', after: {}, others: ['duration', 'project_id'] } });
     // A Linear result is never read for entries.
     expect(
       log.after('mcp__claude_ai_Linear__list_issues', {}, { id: 9, hours: 1, spent_date: '2026-02-02' }),
     ).toBeUndefined();
-    expect(log.after(`${H}update_time_entry`, { time_entry_id: 9 }, [])).toEqual({
-      kind: 'heads_up',
-      tool: `${H}update_time_entry`,
-      input: { time_entry_id: 9 },
+    expect(log.after(`${H}update_time_entry`, { time_entry_id: 9 }, [])).toMatchObject({
+      entry: { id: '9', after: {}, others: [] },
     });
   });
 

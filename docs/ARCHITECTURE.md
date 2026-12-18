@@ -252,10 +252,10 @@ Its app tools are served from an in-process MCP server named `estate`, so the mo
 | `ensureLead`                                              | `src/core/agents/agent-manager.ts:557-568`                                                                                         |
 | Session options: cwd, prompt, tools, shell guard, Harvest | `src/core/agents/agent-manager.ts:2094-2203` (Harvest only for the lead: `:2175`)                                                  |
 | Resume, fresh-session briefing                            | `src/core/agents/agent-manager.ts:2146-2160`, `src/core/lead/lead-service.ts:2589`                                                 |
-| `query()` call and options                                | `src/core/engines/claude/engine.ts:397-400`, `:679-741`                                                                            |
-| MCP server `estate`                                       | `src/core/engines/claude/engine.ts:323`, `:353-390`, `:734-738`                                                                    |
+| `query()` call and options                                | `src/core/engines/claude/engine.ts:397-400`, `:703-765`                                                                            |
+| MCP server `estate`                                       | `src/core/engines/claude/engine.ts:323`, `:353-390`, `:758-762`                                                                    |
 | Tool list                                                 | `src/core/lead/lead-service.ts:634-982` (thread tools from `:1098`, dev server tools from `:2009`), wired at `src/main/app.ts:301` |
-| Stop hook → `stopCheck`                                   | `src/core/engines/claude/engine.ts:724-728`, `src/core/lead/lead-service.ts:1079`                                                  |
+| Stop hook → `stopCheck`                                   | `src/core/engines/claude/engine.ts:748-752`, `src/core/lead/lead-service.ts:1079`                                                  |
 | Model and effort from settings                            | `src/main/app.ts:161-168`                                                                                                          |
 | Messages held while it's busy                             | `src/core/agents/agent-manager.ts:1269-1306`                                                                                       |
 
@@ -302,7 +302,7 @@ flowchart TB
 | `EngineInfo`, `StartOptions`, `AgentSession`           | `src/core/engines/types.ts:51-78`, `:90-130`, `:157-175`                                                                                                              |
 | `AgentEvent` union, read-only engines                  | `src/shared/agent-events.ts:74-121`, `:26`                                                                                                                            |
 | Engines built                                          | `src/main/app.ts:123-128`                                                                                                                                             |
-| Claude: options, `canUseTool`, hooks                   | `src/core/engines/claude/engine.ts:679-741`, `:693-700`, `:720-728`                                                                                                   |
+| Claude: options, `canUseTool`, hooks                   | `src/core/engines/claude/engine.ts:703-765`, `:717-724`, `:744-752`                                                                                                   |
 | Claude: shell guard hook                               | `src/core/engines/claude/engine.ts:546-565`                                                                                                                           |
 | Claude: event mapping, subscription check              | `src/core/engines/claude/mapper.ts:138-200`, `:204-215`, `:285-294`                                                                                                   |
 | Claude: sign-in                                        | `src/core/engines/claude/cli.ts:14-27`, `src/core/engines/claude/login.ts:19-33`                                                                                      |
@@ -661,7 +661,7 @@ flowchart TB
 | What's sent, sending                           | `src/core/time/time-keeper.ts:1701-1817`, `send` `:1559-1567`, `resendUnsent` `:1488-1500`      |
 | Business hand-over                             | `src/core/time/time-keeper.ts:1510-1533`                                                        |
 | `issue_done`, `harvest_logged`                 | `src/core/lead/lead-service.ts:902-950`                                                         |
-| Harvest connector for the majordomo only       | `src/core/engines/claude/engine.ts:86-103`, `:302-313`, `src/core/agents/agent-manager.ts:2175` |
+| Harvest connector for the majordomo only       | `src/core/engines/claude/engine.ts:88-103`, `:302-313`, `src/core/agents/agent-manager.ts:2175` |
 | Repos                                          | `src/core/db/index.ts:1273-2580` (`IssueTimeRepo`), `:2643` (`PersonTimeRepo`)                  |
 
 `src/core/time/server-time.ts` and `server-fix.ts` are a one-off data fix run by `scripts/fix-server-time.mjs`, not by the app.
@@ -803,8 +803,8 @@ flowchart LR
 | Linear secrets                    | `src/main/linear-secrets.ts:10-37`, wired `src/main/index.ts:119`                                                           |
 | Linear IPC                        | `src/main/ipc.ts:87-105`                                                                                                    |
 | Project names poller              | `src/core/linear/project-names.ts:9-43`, `src/main/app.ts:374-381`                                                          |
-| Connector allow / deny lists      | `src/core/engines/claude/engine.ts:86-313`                                                                                  |
-| Linear and Harvest heads-up       | `src/core/engines/claude/engine.ts:568-616`, `src/core/engines/claude/harvest-entries.ts`, `src/core/agents/heads-up.ts:70` |
+| Connector allow / deny lists      | `src/core/engines/claude/engine.ts:88-313`                                                                                  |
+| Linear and Harvest heads-up       | `src/core/engines/claude/engine.ts:568-640`, `src/core/engines/claude/harvest-entries.ts`, `src/core/agents/heads-up.ts:69` |
 | `gh pr list`                      | `src/core/linear/linear-service.ts:653-671`, `prLinks` `:365-396`                                                           |
 
 ---

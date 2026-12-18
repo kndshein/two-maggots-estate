@@ -693,12 +693,19 @@ describe('AgentManager', () => {
           response: text(entry(202, 0.75, '2026-01-12')),
           bySubagent: true,
         },
-        // Not read in this session.
+        // Not read in this session, and a result that can't be made out.
         {
           name: `${H}update_time_entry`,
           args: { time_entry_id: 203, hours: 1 },
           result: { ok: true },
           response: [{ type: 'text', text: 'Updated.' }],
+        },
+        // Read, then given a field it doesn't know, with a result that can't be made out.
+        {
+          name: `${H}update_time_entry`,
+          args: { time_entry_id: 201, project_id: 9 },
+          result: { ok: true },
+          response: 'Updated.',
         },
         // Refused (or failed), and a delete the person allowed: no heads-up.
         { name: `${H}update_time_entry`, args: { time_entry_id: 201, hours: 9 }, result: { ok: false } },
@@ -732,7 +739,11 @@ describe('AgentManager', () => {
       },
       {
         type: 'note',
-        text: 'Heads-up: Majordomo updated Harvest entry 203 to 1 h (its hours before aren’t known: it wasn’t read from Harvest in this session).',
+        text: 'Heads-up: Majordomo updated Harvest entry 203 to 1 h (its hours before aren’t known).',
+      },
+      {
+        type: 'note',
+        text: 'Heads-up: Majordomo updated Harvest entry 201 “Sample widget” of 2026-01-09 (it had 2 h; its hours now aren’t known), and set its project.',
       },
     ]);
   });

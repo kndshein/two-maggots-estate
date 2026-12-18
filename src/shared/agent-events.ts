@@ -13,6 +13,14 @@ export interface HarvestEntry {
   notes?: string;
 }
 
+/** A Harvest entry update, as its heads-up tells of it (HeadsUpLog). */
+export interface EntryChange {
+  id?: string;
+  before?: HarvestEntry;
+  after: Partial<HarvestEntry>;
+  others: string[];
+}
+
 export type EngineId = 'claude' | 'codex' | 'antigravity';
 
 /**
@@ -96,11 +104,12 @@ export type AgentEvent =
     }
   /**
    * A write the person hears of (HEADS_UP) went through, made by the session
-   * or any of its subagents. For a Harvest entry update, the entry as the
-   * session last saw it in a Harvest result before the update (`before`), and
-   * as the update's result gives it (`after`), each where known.
+   * or any of its subagents. For a Harvest entry update, `entry`: as the
+   * session last saw it in a Harvest result before the update (`before`), as
+   * the update's result gives it or else as the call set it (`after`: a field
+   * neither gives isn't there), and the call's other fields, by name.
    */
-  | { kind: 'heads_up'; tool: string; input: unknown; before?: HarvestEntry; after?: HarvestEntry }
+  | { kind: 'heads_up'; tool: string; input: unknown; entry?: EntryChange }
   | ({ kind: 'permission_request' } & Omit<PermissionRequest, 'agentId'>)
   /** The engine stopped waiting on a prompt (say, Claude cancelled the call): it can't be answered any more. */
   | { kind: 'permission_cancelled'; requestId: string }

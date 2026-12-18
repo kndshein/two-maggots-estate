@@ -50,13 +50,44 @@ export function harvestEntries(result: unknown): HarvestEntry[] {
   return out;
 }
 
+/** A tool call's input as an object, or an empty one. */
+export const asRecord = (v: unknown): Record<string, unknown> =>
+  (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;
+
+/** What an update_time_entry call set, as far as its input says. */
+export interface EntryUpdate {
+  id?: string;
+  hours?: number;
+  date?: string;
+  /** The other fields it set (notes, project_id…), by name. */
+  others: string[];
+}
+
+/** The id field: Harvest's API calls it time_entry_id; `id` too, in case the connector names it so. */
+const ID_FIELDS = ['time_entry_id', 'id'];
+
 /**
- * The entry an update_time_entry call names. Harvest's API calls it
- * time_entry_id; `id` too, in case the connector names it so.
+ * An update_time_entry call's input, by Harvest's API field names (the
+ * connector's aren't documented). A field it gives under another name isn't
+ * read, so it's never taken as unchanged: it shows among `others`.
  */
-export function updatedEntryId(input: unknown): string | undefined {
-  const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
-  for (const v of [i.time_entry_id, i.id])
-    if ((typeof v === 'string' && v.trim()) || typeof v === 'number') return String(v).trim();
-  return undefined;
+export function entryUpdate(input: unknown): EntryUpdate {
+  const i = asRecord(input);
+  const idField = ID_FIELDS.find(
+    (k) => (typeof i[k] === 'string' && i[k].trim()) || typeof i[k] === 'number',
+  );
+  const h = typeof i.hours === 'string' && i.hours.trim() ? Number(i.hours) : i.hours;
+  const hours = typeof h === 'number' && Number.isFinite(h) ? h : undefined;
+  const date = typeof i.spent_date === 'string' && DATE.test(i.spent_date) ? i.spent_date : undefined;
+  const read = new Set([
+    ...ID_FIELDS,
+    ...(hours !== undefined ? ['hours'] : []),
+    ...(date ? ['spent_date'] : []),
+  ]);
+  return {
+    ...(idField ? { id: String(i[idField]).trim() } : {}),
+    ...(hours !== undefined ? { hours } : {}),
+    ...(date ? { date } : {}),
+    others: Object.keys(i).filter((k) => !read.has(k) && i[k] !== undefined),
+  };
 }

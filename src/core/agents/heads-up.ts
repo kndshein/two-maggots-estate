@@ -1,7 +1,7 @@
-import type { AgentEvent, HarvestEntry } from '../../shared/agent-events';
+import type { AgentEvent, EntryChange } from '../../shared/agent-events';
 import { issueKey } from '../../shared/models';
-import { HEADS_UP } from '../engines/claude/engine';
-import { updatedEntryId } from '../engines/claude/harvest-entries';
+import { HARVEST_UPDATE, HEADS_UP } from '../engines/claude/engine';
+import { asRecord } from '../engines/claude/harvest-entries';
 
 /** A Linear or Harvest write the majordomo made without asking, as the person hears of it. */
 export interface HeadsUp {
@@ -31,37 +31,34 @@ const COMMENT_ON: ReadonlyArray<[key: string, label: string]> = [
 ];
 
 const hours = (h: number): string => `${Math.round(h * 100) / 100} h`;
+/** The other fields an update set, as the person knows them. */
+const FIELD: Record<string, string> = { notes: 'notes', project_id: 'project', task_id: 'task' };
 
 /**
  * A Harvest entry update: the entry (its id, the first line of its notes,
  * which is the issue's title or a description, and its date), its hours
- * before and after, and its date if that changed. After: as the update's
- * result gives it, else as the call set it, else unchanged from before.
+ * before and after, its date if that changed, and what else the call set.
+ * What isn't known is said so, never shown as unchanged.
  */
-function harvestUpdate(e: Extract<AgentEvent, { kind: 'heads_up' }>): HeadsUp {
-  const i = (e.input && typeof e.input === 'object' ? e.input : {}) as Record<string, unknown>;
-  const { before, after } = e;
-  const id = after?.id ?? before?.id ?? updatedEntryId(e.input);
-  const set = typeof i.hours === 'number' && Number.isFinite(i.hours) ? i.hours : undefined;
-  const hoursAfter = after?.hours ?? set ?? before?.hours;
-  const dateAfter = after?.date ?? str(i.spent_date) ?? before?.date;
-  const known: HarvestEntry | undefined = before ?? after;
-  const title = known?.notes?.split('\n')[0]?.trim();
-  const entry = [`Harvest entry ${id ?? ''}`.trim(), title && `“${title}”`].filter(Boolean).join(' ');
-  const on = before?.date ?? dateAfter;
-  const moved =
-    before && dateAfter && dateAfter !== before.date
-      ? `, and moved it from ${before.date} to ${dateAfter}`
-      : '';
+function harvestUpdate({ id, before, after, others }: EntryChange): HeadsUp {
+  const title = (after.notes ?? before?.notes)?.split('\n')[0]?.trim();
+  const entry = [`Harvest entry${id ? ` ${id}` : ''}`, title && `“${title}”`].filter(Boolean).join(' ');
+  const moved = before && after.date && after.date !== before.date;
+  const on = before?.date ?? after.date;
   const change =
-    hoursAfter === undefined
-      ? ''
-      : !before
-        ? ` to ${hours(hoursAfter)} (its hours before aren’t known: it wasn’t read from Harvest in this session)`
-        : before.hours === hoursAfter
-          ? `, still ${hours(hoursAfter)}`
-          : ` from ${hours(before.hours)} to ${hours(hoursAfter)}`;
-  return { what: `updated ${entry}${on && !moved ? ` of ${on}` : ''}${change}${moved}` };
+    before && after.hours !== undefined
+      ? before.hours === after.hours
+        ? `, still ${hours(after.hours)}`
+        : ` from ${hours(before.hours)} to ${hours(after.hours)}`
+      : after.hours !== undefined
+        ? ` to ${hours(after.hours)} (its hours before aren’t known)`
+        : before
+          ? ` (it had ${hours(before.hours)}; its hours now aren’t known)`
+          : ' (its hours aren’t known)';
+  const also = others.length ? `, and set its ${others.map((f) => FIELD[f] ?? f).join(', ')}` : '';
+  return {
+    what: `updated ${entry}${on && !moved ? ` of ${on}` : ''}${change}${moved ? `, and moved it from ${before.date} to ${after.date}` : ''}${also}`,
+  };
 }
 
 /**
@@ -72,8 +69,8 @@ function harvestUpdate(e: Extract<AgentEvent, { kind: 'heads_up' }>): HeadsUp {
 export function headsUpFor(e: Extract<AgentEvent, { kind: 'heads_up' }>): HeadsUp | undefined {
   const { tool, input } = e;
   if (!HEADS_UP.includes(tool)) return undefined;
-  if (tool.endsWith('__update_time_entry')) return harvestUpdate(e);
-  const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  if (tool === HARVEST_UPDATE) return harvestUpdate(e.entry ?? { after: {}, others: [] });
+  const i = asRecord(input);
   if (tool.endsWith('__save_comment')) {
     const on = COMMENT_ON.find(([key]) => str(i[key]));
     const issueId = on?.[0] === 'issueId' ? issueOf(i.issueId) : undefined;

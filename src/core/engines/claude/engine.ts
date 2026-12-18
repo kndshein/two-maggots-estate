@@ -48,7 +48,7 @@ import {
   type ToolAbout,
 } from '../types';
 import { resolveClaudeExecutable, runAuthStatus } from './cli';
-import { harvestEntries, updatedEntryId } from './harvest-entries';
+import { entryUpdate, harvestEntries } from './harvest-entries';
 import { parseAuthStatus } from './login';
 import { ClaudeEventMapper } from './mapper';
 
@@ -201,16 +201,17 @@ const LINEAR_READ = [
 ].map((t) => `${LINEAR}__${t}`);
 
 /** Harvest's time entry update: its heads-up says the hours before and after (HeadsUpLog). */
-const HARVEST_UPDATE = `${HARVEST}__update_time_entry`;
+export const HARVEST_UPDATE = `${HARVEST}__update_time_entry`;
 
 /**
  * Linear and Harvest writes the majordomo makes without asking, each told to
  * the person as it's made (headsUpHook). Named one by one, never by a pattern:
  * none deletes, unshares or retires anything (save_comment can rewrite a
- * comment, as save_issue can a description, and update_time_entry an entry's
- * hours, which its heads-up gives before and after), and one a connector adds
- * later asks the person until it's named here. Harvest's delete_time_entry
- * always asks: Harvest can't undo it.
+ * comment, as save_issue can a description, and update_time_entry an entry:
+ * its heads-up gives the hours before and after, the date if it moved, and
+ * the other fields it set), and one a connector adds later asks the person
+ * until it's named here. Harvest's delete_time_entry always asks: Harvest
+ * can't undo it.
  */
 export const HEADS_UP: readonly string[] = [
   ...['save_comment', 'create_attachment', 'create_attachment_from_upload'].map((t) => `${LINEAR}__${t}`),
@@ -571,7 +572,8 @@ function shellGuardHook(guard: (command: string) => string | null): HookCallback
  * after, and neither the app nor a hook can ask Harvest (only the connector,
  * inside Claude Code, can). The majordomo reads an entry before it changes it
  * (to check it isn't invoiced, as its instructions say), so that read is the
- * one used; an entry it didn't read in this session has no hours before.
+ * one used; an entry it didn't read in this session, or whose read couldn't
+ * be made out, has no hours before.
  */
 export class HeadsUpLog {
   private readonly seen = new Map<string, HarvestEntry>();
@@ -579,15 +581,38 @@ export class HeadsUpLog {
   /** The heads-up for a call that went through, if it's one of HEADS_UP. */
   after(tool: string, input: unknown, result: unknown): AgentEvent | undefined {
     const shown = tool.startsWith(`${HARVEST}__`) ? harvestEntries(result) : [];
-    let event: AgentEvent | undefined;
-    if (tool === HARVEST_UPDATE) {
-      const id = updatedEntryId(input) ?? (shown.length === 1 ? shown[0]!.id : undefined);
-      const before = id ? this.seen.get(id) : undefined;
-      const after = shown.find((e) => e.id === id);
-      event = { kind: 'heads_up', tool, input, ...(before ? { before } : {}), ...(after ? { after } : {}) };
-    } else if (HEADS_UP.includes(tool)) event = { kind: 'heads_up', tool, input };
+    if (tool === HARVEST_UPDATE) return this.update(tool, input, shown);
     for (const e of shown) this.seen.set(e.id, e);
-    return event;
+    return HEADS_UP.includes(tool) ? { kind: 'heads_up', tool, input } : undefined;
+  }
+
+  /**
+   * The entry after: as the result shows it, else what the call set; a field
+   * neither gives isn't known, never taken as unchanged. So an entry whose
+   * after isn't fully known is forgotten, rather than its next update going
+   * from a stale before.
+   */
+  private update(tool: string, input: unknown, shown: HarvestEntry[]): AgentEvent {
+    const set = entryUpdate(input);
+    const id = set.id ?? (shown.length === 1 ? shown[0]!.id : undefined);
+    const before = id ? this.seen.get(id) : undefined;
+    const now = shown.find((e) => e.id === id);
+    const after: Partial<HarvestEntry> = now ?? {
+      ...(set.hours !== undefined ? { hours: set.hours } : {}),
+      ...(set.date ? { date: set.date } : {}),
+    };
+    for (const e of shown) this.seen.set(e.id, e);
+    if (id && !now) {
+      const known = before && after.hours !== undefined && after.date && !set.others.includes('notes');
+      if (known) this.seen.set(id, { ...before, ...after });
+      else this.seen.delete(id);
+    }
+    return {
+      kind: 'heads_up',
+      tool,
+      input,
+      entry: { ...(id ? { id } : {}), ...(before ? { before } : {}), after, others: set.others },
+    };
   }
 }
 
