@@ -5,12 +5,12 @@
 // tokens are spent. Whether a room waits on the person isn't worked out here:
 // that's its threads' open asks.
 
-import { APP_MCP_NAME } from '../engines/claude/engine';
+import { appToolName } from '../engines/claude/engine';
 import type { Agent, ChatMessage, RoomMessage } from '../../shared/models';
 import type { Repos } from '../db';
 import type { EventHub } from '../events/event-hub';
 
-const ASK_PAPA = `mcp__${APP_MCP_NAME}__ask_papa`;
+const ASK_PAPA = appToolName('ask_papa');
 
 /** The rooms a message is about, and what it showed the person: none for anything else. */
 function shown(m: ChatMessage): { rooms: string[]; text: string } | undefined {

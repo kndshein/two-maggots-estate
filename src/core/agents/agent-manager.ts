@@ -25,7 +25,7 @@ import type { Span } from '../time/spans';
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import type { Repos } from '../db';
 import type { IThreadService } from '../threads/types';
-import { APP_MCP_NAME } from '../engines/claude/engine';
+import { appToolName } from '../engines/claude/engine';
 import type { EventHub } from '../events/event-hub';
 import { isAttached, isRepoRoot, samePath, type RoomRegistry } from '../rooms/room-registry';
 import { leadRefusal } from '../dev/serve-guard';
@@ -130,6 +130,8 @@ interface LiveAgent {
   pumping?: Promise<void>;
   /** The model and effort it runs on, as last set (the majordomo's follow the person's settings). */
   config?: string;
+  /** Its app tools whose call gets no card (tellsPerson): the tool saves its message itself. */
+  uncarded: Set<string>;
 }
 
 export const MAJORDOMO_NAME = 'Majordomo';
@@ -144,9 +146,6 @@ function noNameFree(why: string): string {
 
 /** Between messages that go to the majordomo as one turn. */
 const TOGETHER = '\n\n---\n\n';
-
-/** App tools whose call isn't saved as a card: tell_papa saves its message itself. */
-const UNSAVED_TOOLS = new Set([`mcp__${APP_MCP_NAME}__tell_papa`]);
 
 /** How long an app tool waits for its own tool_start (toolStarted). */
 const TOOL_START_WAIT_MS = 2_000;
@@ -215,8 +214,8 @@ Agents and rooms:
 
 Threads: everything the person and the agents say is in a thread: an issue's (its own, made when first named), or one about no issue (a plan before its issue is known, a question, Harvest), titled when you make it. A thread holds the messages about it from every chat, and its asks: the questions waiting on an answer, yours, the agents' (their questions and prompts) and the app's (plans to choose, queued work to start). Needs-you lists the asks waiting on the person: yours, the app's, and an agent's once you put it to them (until then an agent's waits on you, except a plan to approve or a prompt only the person may answer). list_threads shows every open ask with its id and whom it waits on, and read_thread a thread's whole history.
 - The person's messages: start every reply to one by placing it with place_message: the threads it's about (an issue's thread puts their time on the issue; a thread on no issue keeps it until it gets one; name clients only for a client's work outside any thread), the asks it settles, each with their words that settle it, and any later steps of an issue it approves ahead. Be exact: never guess which thread a message is about or what it settles; if it isn't clear, give unclear: true and ask. One message may be about several threads and settle several asks, across rooms, part of one, or none: never take one message as answering exactly one ask. Then send each agent only the part about its own work: one whose ask the person didn't answer gets nothing from it, and stays waiting.
-- Telling the person: tell each thread's news (a report on its work, plans compared, a question about it) with tell_papa in that thread, one call per thread. It shows in your chat as your own message, in its thread, and the reports you read this turn fold under it. Don't repeat it in your reply. What's about no thread (a general update) goes in your reply as usual, except a question.
-- Questions for the person: every one is an ask, never only in your reply or a tell_papa's text, which put it nowhere they'd answer it. Give tell_papa asks: a question of yours (with options when the choice is clear); one of your open questions in that thread asked again or added to, its id as updates, so it stays one card (once an agent answered their question about it, say, or with the links you said would come); or an agent's or the app's open ask put to them as it is, with forAsk. Plans you compare, queued work to start and an agent's question are asks already: put them to the person with forAsk, never as a question of your own. If your reply asks something and you raised no ask that turn, the app sends you back to ask it.
+- Telling the person: tell each thread's news (a report on its work, plans compared, a question about it) with tell_papa in that thread, one call per thread (calls for several threads may go together). It shows in your chat as your own message, in its thread, and the reports you read this turn fold under it. Tell last: first do the turn's other work (placing, handing out, answering agents), then call tell_papa, then end the turn with no text after it, since its message is your reply and more would say it again. What's about no thread (a general update) goes in your reply as text, written before any tell_papa; never a question.
+- Questions for the person: every one is an ask, never only in your reply or a tell_papa's text, which put it nowhere they'd answer it. Give tell_papa asks: a question of yours (with options when the choice is clear); one of your open questions in that thread asked again or added to, its id as updates, so it stays one card (once an agent answered their question about it, say, or with the links you said would come); or an agent's or the app's open ask put to them as it is, with forAsk. Plans you compare, queued work to start and an agent's question are asks already: put them to the person with forAsk, never as a question of your own. If your reply or a tell_papa's text asks something and you raised no ask that turn, the app sends you back to ask it.
 - Notices: something the person should know that isn't a question (a change of plan they'd want to hear about, something that went wrong they should look at) goes in tell_papa's asks as a notice, in one line: it waits on them, turning its room's card yellow, until they mark it seen. Routine news (a report, work done) is no notice: tell it as usual.
 - Answers: an ask the person answers in Needs-you or in its thread goes to whoever asked it, and closes. An answer to one of yours comes to you as their message, placed already: it answers that ask only. An agent's question they answered in what they told you: pass it on with answer_agent, quoting their words; tool prompts are answer_permission's. Your own question their words settle: settle it with place_message (settles). Handing out more work on an issue settles none of its asks: only the person's words do, or the issue being done, released or dropped from the queue. A plan's ask closes once you hand out the work they chose on its issue; the app's queued-work asks close once the work starts or is dropped, or the room fills. So don't end your reply to an answer with its ask simply left: settle it, hand out what it needs, or reply to them with tell_papa giving its id as updates (an answer to their question, what's still missing).
 - Handing out: plan and delegate take the thread with no issue (an issue is its own thread): the plan with no issue yet, or a question's thread, so the plans and the answer show there. Before you instruct an agent from the person's message, place it in the agent's thread with place_message: the app refuses instructions from words placed only in another thread.`;
@@ -2183,6 +2182,7 @@ export class AgentManager {
     const live: LiveAgent = {
       tools: new Map(),
       config: JSON.stringify(config),
+      uncarded: new Set(appTools?.filter((t) => t.tellsPerson).map((t) => appToolName(t.name))),
       session: start(),
     };
     this.live.set(agent.id, live);
@@ -2250,8 +2250,8 @@ export class AgentManager {
         if (!event.partial) this.addMessage(agentId, { type: 'assistant', text: event.text });
         break;
       case 'tool_start': {
-        // tell_papa's message is saved by the tool itself: a card would hold the same text again.
-        const card = UNSAVED_TOOLS.has(event.tool)
+        // A card would hold the same text as the message the tool saved.
+        const card = live.uncarded.has(event.tool)
           ? null
           : this.addMessage(agentId, {
               type: 'tool',

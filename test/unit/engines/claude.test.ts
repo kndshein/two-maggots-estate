@@ -2,7 +2,7 @@ import type { Options, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-a
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   ClaudeEngine,
   connectorSettings,
@@ -1052,6 +1052,42 @@ describe('ClaudeEngine options', () => {
     expect(query.calls[0]?.env?.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD).toBe('1');
     expect(query.calls[1]?.additionalDirectories).toBeUndefined();
     expect(query.calls[1]?.env?.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD).toBeUndefined();
+  });
+
+  it('lets a session that tells the person by a tool end a turn after it with no text, unnudged; others keep the nudges', async () => {
+    // As if the app itself ran without them, whatever the shell running the tests has.
+    vi.stubEnv('CLAUDE_CODE_TERMINAL_MCP_TOOLS', undefined);
+    vi.stubEnv('CLAUDE_CODE_SILENT_TURN_REMINDER', undefined);
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const query = fakeClaudeQuery();
+    const allow = async () => ({ behavior: 'allow' as const });
+    const tool = (name: string, tellsPerson?: boolean) => ({
+      name,
+      description: name,
+      input: {},
+      run: async () => 'ok',
+      ...(tellsPerson ? { tellsPerson } : {}),
+    });
+    await new ClaudeEngine({ query }).start({
+      agentId: 'lead',
+      cwd: process.cwd(),
+      appTools: [tool('list_rooms'), tool('tell_papa', true), tool('tell_room', true)],
+      onPermission: allow,
+    });
+    await new ClaudeEngine({ query }).start({
+      agentId: 'a2',
+      cwd: process.cwd(),
+      appTools: [tool('dev_server')],
+      onPermission: allow,
+    });
+    expect(query.calls[0]?.env).toMatchObject({
+      CLAUDE_CODE_TERMINAL_MCP_TOOLS: 'mcp__estate__tell_papa,mcp__estate__tell_room',
+      CLAUDE_CODE_SILENT_TURN_REMINDER: '0',
+    });
+    expect(query.calls[1]?.env?.CLAUDE_CODE_TERMINAL_MCP_TOOLS).toBeUndefined();
+    expect(query.calls[1]?.env?.CLAUDE_CODE_SILENT_TURN_REMINDER).toBeUndefined();
   });
 
   it('starts on the model and effort given, and switches them mid-session (unset: the defaults)', async () => {
