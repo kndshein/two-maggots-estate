@@ -91,7 +91,7 @@ describe('LeadService (the majordomo’s tools)', () => {
       asks: repos.asks,
       links: repos.threadLinks,
       peers: lead.threadPeers(),
-      message: (id) => repos.messages.get(id),
+      messages: (ids) => repos.messages.getMany(ids),
     });
     agents.setLeadTools(() => lead.tools());
     majordomo = agents.ensureLead();
@@ -1096,7 +1096,7 @@ describe('LeadService (the majordomo’s tools)', () => {
         asks: repos.asks,
         links: repos.threadLinks,
         peers: timed.threadPeers(),
-        message: (id) => repos.messages.get(id),
+        messages: (ids) => repos.messages.getMany(ids),
       });
       return timed;
     };

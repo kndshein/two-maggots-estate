@@ -299,7 +299,7 @@ describe.each([
     const changed = vi.fn();
     svc.onChange(changed);
     svc.neverWent(m!.id);
-    expect(changed).toHaveBeenCalledWith([m!.id]);
+    expect(changed).toHaveBeenCalledWith([m!.id], [t.id]);
     const [open] = svc.openAsks();
     expect(open).toMatchObject({
       id: q.id,
@@ -435,7 +435,7 @@ describe.each([
     const changed = vi.fn();
     svc.onChange(changed);
     svc.neverWent('p1');
-    expect(changed).toHaveBeenCalledWith(['p1']);
+    expect(changed).toHaveBeenCalledWith(['p1'], expect.arrayContaining([t.id, yard]));
     // b was settled by p2 too, w answered: they stay closed.
     expect(
       svc
@@ -538,7 +538,10 @@ describe.each([
     };
     const t = svc.resolve({ new: 'Mill' });
     const u = svc.resolve({ new: 'Weir' });
-    expect(changed.mock.calls).toEqual([[[]], [[]]]);
+    expect(changed.mock.calls).toEqual([
+      [[], [t.id]],
+      [[], [u.id]],
+    ]);
     messages.set('p1', said('p1', 'lead', 'Both', 10, 'user'));
     let q!: AskRow;
     expect(await told(() => (q = svc.raise('Madea', t.id, question('Wheel?'))))).toEqual([[]]);
@@ -563,6 +566,34 @@ describe.each([
     svc.onChange(gone)();
     expect(await told(() => svc.resolve({ new: 'Pond' }))).toEqual([[]]);
     expect(gone).not.toHaveBeenCalled();
+  });
+
+  it('tells which threads each change changed, where it was too, or that any may have', () => {
+    const { svc } = make(fakeThreadPeers().peers);
+    const t = svc.resolve({ new: 'Barn' });
+    const u = svc.resolve({ new: 'Byre' });
+    const changed = vi.fn<(ids: string[], threadIds: string[] | null) => void>();
+    svc.onChange(changed);
+    const told = (write: () => unknown) => {
+      changed.mockClear();
+      write();
+      return changed.mock.calls.map(([, threadIds]) => threadIds && [...threadIds].sort());
+    };
+    const q = svc.raise('lead', u.id, question('Roof it?'));
+    expect(told(() => svc.place('m1', [{ threadId: t.id }]))).toEqual([[t.id]]);
+    // An ask's message is in the ask's thread; one folded under it, in that message's.
+    expect(told(() => svc.asked('m1', [q.id]))).toEqual([[t.id, u.id].sort()]);
+    expect(told(() => svc.fold(['r1'], 'm1'))).toEqual([[t.id, u.id].sort()]);
+    // Moved, the thread it left changed too.
+    svc.place('p1', [{ threadId: t.id }]);
+    const w = svc.resolve({ new: 'Loft' });
+    expect(told(() => svc.move('p1', t.id, w.id))).toEqual([[t.id, w.id].sort()]);
+    expect(told(() => svc.dismissError('e1'))).toEqual([[]]);
+    expect(told(() => svc.roomRemoved())).toEqual([null]);
+    // Cut off, a prompt's thread changed (it's late now), though nothing closed.
+    svc.raise('agent-1', t.id, prompt('cut'));
+    expect(told(() => svc.promptCut('cut'))).toEqual([[t.id]]);
+    expect(told(() => svc.promptCut('gone'))).toEqual([]);
   });
 
   it('tells where each message sits: its threads, strongest role, asks and what it is folded under', () => {
@@ -656,7 +687,12 @@ describe.each([
 
     // A new service over the same repos is the app after a restart: nothing it held is left.
     const { threads, asks, links } = svc as TestThreads;
-    const after = testThreads(peers, { threads, asks, links, message: (id) => messages.get(id) });
+    const after = testThreads(peers, {
+      threads,
+      asks,
+      links,
+      messages: (ids) => ids.flatMap((id) => messages.get(id) ?? []),
+    });
     expect(after.get(plan.id)?.id).toBe(issued.id);
     expect(after.history(plan.id).entries.map((e) => [e.message.id, e.part])).toEqual([['p1', [0, 9]]]);
     await after.reply(plan.id, 'Pine, after all');
@@ -700,9 +736,11 @@ describe.each([
 
   it("works out an issue thread's title and room from the issue", () => {
     const { peers } = fakeThreadPeers({
-      issue: (id) =>
-        id === 'SAMPLE-3' ? { id, title: 'Mend the stile', url: 'https://example.com/3' } : undefined,
-      roomOfIssue: (id) => (id === 'SAMPLE-3' ? 'yard' : null),
+      issues: () => ({
+        issue: (id) =>
+          id === 'SAMPLE-3' ? { id, title: 'Mend the stile', url: 'https://example.com/3' } : undefined,
+        roomOf: (id) => (id === 'SAMPLE-3' ? 'yard' : null),
+      }),
     });
     const { svc } = make(peers);
     const t = svc.resolve({ issueId: 'SAMPLE-3' });

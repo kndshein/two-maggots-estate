@@ -163,6 +163,12 @@ export class FakeAskRepo implements IAskRepo {
   reopen(ids: readonly string[]) {
     for (const r of this.rows) if (ids.includes(r.id)) r.resolvedAt = null;
   }
+  lastAt() {
+    const at = new Map<string, number>();
+    for (const r of this.rows)
+      at.set(r.threadId, Math.max(at.get(r.threadId) ?? -Infinity, r.createdAt, r.resolvedAt ?? 0));
+    return at;
+  }
 }
 
 export class FakeThreadLinkRepo implements IThreadLinkRepo {
@@ -206,6 +212,9 @@ export class FakeThreadLinkRepo implements IThreadLinkRepo {
   lastSeq() {
     return this.seq;
   }
+  since(seq: number) {
+    return this.rows.filter((l) => l.seq > seq).sort((a, b) => a.seq - b.seq);
+  }
 }
 
 /** Peers that record what the service sent, with every answer settable. */
@@ -217,9 +226,8 @@ export function fakeThreadPeers(over: Partial<ThreadPeers> = {}) {
   let n = 0;
   const peers: ThreadPeers = {
     leadId: () => 'lead',
-    issue: () => undefined,
+    issues: () => ({ issue: () => undefined, roomOf: () => null }),
     roomName: () => undefined,
-    roomOfIssue: () => null,
     isLive: (ask) => ask.kind === 'permission',
     onlyThePerson: (ask) => ask.kind === 'permission' && Boolean(ask.plan || ask.personOnly),
     settled: () => false,
@@ -266,7 +274,7 @@ export function testThreads(
     threads: IThreadRepo;
     asks: IAskRepo;
     links: IThreadLinkRepo;
-    message?: (id: string) => ChatMessage | undefined;
+    messages?: (ids: readonly string[]) => ChatMessage[];
   },
 ): TestThreads {
   const now = fakeClock();
@@ -296,7 +304,11 @@ export function testThreads(
     asks,
     links,
     peers,
-    message: (id) => messages.get(id) ?? repos?.message?.(id),
+    messages: (ids) => {
+      const kept = ids.flatMap((id) => messages.get(id) ?? []);
+      const rest = ids.filter((id) => !messages.has(id));
+      return [...kept, ...(rest.length && repos?.messages ? repos.messages(rest) : [])];
+    },
   });
   return Object.assign(svc, { threads, asks, links, peers, messages });
 }

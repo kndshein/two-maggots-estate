@@ -18,6 +18,7 @@ import {
   type ThreadEntry,
   type ThreadHistory,
   type ThreadLink,
+  type ThreadRow,
   type ThreadSummary,
   type ThreadTarget,
   waitsOnPapa,
@@ -51,15 +52,33 @@ function canonical(v: unknown): string {
   return JSON.stringify(v);
 }
 
+/** What a thread's links give its summary: whether it has any, the newest one's time, and its latest message. */
+interface Linked {
+  any: boolean;
+  at: number;
+  latest: ThreadSummary['latest'];
+}
+
 const link = (l: Omit<NewThreadLink, 'threadId' | 'askId' | 'under' | 'part'> & Partial<NewThreadLink>) =>
   ({ threadId: null, askId: null, under: null, part: null, ...l }) as NewThreadLink;
 
 export class ThreadService implements IThreadService {
-  private readonly listeners = new Set<(messageIds: string[]) => void>();
+  private readonly listeners = new Set<(messageIds: string[], threadIds: string[] | null) => void>();
   /** Asks whose answer is on its way: a second answer meanwhile would go twice. */
   private readonly answering = new Set<string>();
   /** The majordomo's error the last Needs-you rows showed (null: none; undefined: not worked out yet). */
   private errorShown: string | null | undefined;
+  /**
+   * Each thread's Linked, kept until its links change: worked out
+   * afresh for every thread on every change, it read every message ever
+   * placed. Links added anywhere are found by seq (catchUp); one removed or
+   * moved forgets its threads where it's removed.
+   */
+  private readonly linked = new Map<string, Linked>();
+  /** The seq of the last link `linked` knows of. */
+  private linkedTo = 0;
+  /** The majordomo `linked` was worked out for: its messages are the ones a summary shows. */
+  private linkedLead: string | null | undefined;
 
   constructor(
     private readonly deps: {
@@ -67,10 +86,16 @@ export class ThreadService implements IThreadService {
       asks: IAskRepo;
       links: IThreadLinkRepo;
       peers: ThreadPeers;
-      /** A stored message (MessageRepo.get): the peers have no way to read one. */
-      message: (id: string) => ChatMessage | undefined;
+      /** Stored messages, in one read (MessageRepo.getMany): the peers have no way to read them. */
+      messages: (ids: readonly string[]) => ChatMessage[];
     },
   ) {}
+
+  /** These messages, in one read, in the order given: ones not stored are left out. */
+  private read(ids: readonly string[]): ChatMessage[] {
+    const byId = new Map(this.deps.messages(ids).map((m) => [m.id, m]));
+    return ids.flatMap((id) => byId.get(id) ?? []);
+  }
 
   /** The thread an id names now: the one it was merged into, if it was (IThreadRepo.get). */
   private row(threadId: string) {
@@ -79,15 +104,18 @@ export class ThreadService implements IThreadService {
 
   get(threadId: string): Thread | undefined {
     const row = this.row(threadId);
-    if (!row) return undefined;
+    return row && this.thread(row);
+  }
+
+  private thread(row: ThreadRow, issues = this.deps.peers.issues()): Thread {
     const { peers } = this.deps;
-    const issue = row.issueId ? (peers.issue(row.issueId) ?? null) : null;
+    const issue = row.issueId ? (issues.issue(row.issueId) ?? null) : null;
     const crewOf = row.crew && row.roomId ? crewTitle(peers.roomName(row.roomId) ?? row.roomId) : null;
     return {
       id: row.id,
       issue,
       title: issue?.title ?? crewOf ?? row.title ?? row.issueId ?? '',
-      roomId: row.issueId ? peers.roomOfIssue(row.issueId) : row.roomId,
+      roomId: row.issueId ? issues.roomOf(row.issueId) : row.roomId,
       ...(row.crew ? { crew: true as const } : {}),
       ...(row.billClient ? { billClient: true as const } : {}),
       createdAt: row.createdAt,
@@ -126,13 +154,12 @@ export class ThreadService implements IThreadService {
    * its box. Words of theirs that went after them mean it's been dealt with.
    */
   private lostAnswer(askId: string): Ask['unsent'] {
-    const said = this.deps.links
-      .forAsk(askId)
-      .filter((l) => l.role === 'answers' || l.role === 'settles')
-      .flatMap((l) => {
-        const m = this.deps.message(l.messageId);
-        return m ? [m] : [];
-      });
+    const said = this.read(
+      this.deps.links
+        .forAsk(askId)
+        .filter((l) => l.role === 'answers' || l.role === 'settles')
+        .map((l) => l.messageId),
+    );
     const last = said.reduce<ChatMessage | undefined>(
       (a, m) => (!a || m.createdAt >= a.createdAt ? m : a),
       undefined,
@@ -143,7 +170,7 @@ export class ThreadService implements IThreadService {
 
   /** Whether the message reached its agent: it's stored, and isn't a note that it never went. */
   private went(messageId: string): boolean {
-    const m = this.deps.message(messageId);
+    const [m] = this.read([messageId]);
     return !!m && !(m.body.type === 'note' && m.body.unsent);
   }
 
@@ -158,24 +185,77 @@ export class ThreadService implements IThreadService {
   }
 
   summaries(): ThreadSummary[] {
-    const { threads, asks: askRepo, links: linkRepo } = this.deps;
+    const { threads, asks } = this.deps;
+    this.catchUp();
     const open = new Map<string, Ask[]>();
     for (const a of this.openAsks()) open.set(a.threadId, [...(open.get(a.threadId) ?? []), a]);
+    const asked = asks.lastAt();
+    const issues = this.deps.peers.issues();
     const out: ThreadSummary[] = [];
     for (const row of threads.list()) {
-      const links = linkRepo.inThread(row.id);
-      const all = askRepo.inThread(row.id);
-      if (!links.length && !all.length) continue;
-      const thread = this.get(row.id);
-      if (!thread) continue;
-      const lastAt = Math.max(
-        row.createdAt,
-        ...links.map((l) => l.at),
-        ...all.flatMap((a) => (a.resolvedAt === null ? [a.createdAt] : [a.createdAt, a.resolvedAt])),
-      );
-      out.push({ thread, asks: open.get(row.id) ?? [], latest: this.latest(links), lastAt });
+      const linked = this.linkedIn(row.id);
+      const askedAt = asked.get(row.id);
+      if (!linked.any && askedAt === undefined) continue;
+      out.push({
+        thread: this.thread(row, issues),
+        asks: open.get(row.id) ?? [],
+        latest: linked.latest,
+        lastAt: Math.max(row.createdAt, linked.at, askedAt ?? -Infinity),
+      });
     }
     return out.sort((a, b) => b.lastAt - a.lastAt);
+  }
+
+  /** The thread's Linked, worked out if its links changed since it last was. */
+  private linkedIn(threadId: string): Linked {
+    const had = this.linked.get(threadId);
+    if (had) return had;
+    const links = this.deps.links.inThread(threadId);
+    const linked = {
+      any: links.length > 0,
+      at: links.reduce((at, l) => Math.max(at, l.at), -Infinity),
+      latest: this.latest(links),
+    };
+    this.linked.set(threadId, linked);
+    return linked;
+  }
+
+  /** Forgets the Linked of the threads that links added since it last looked are in, or all if the majordomo changed. */
+  private catchUp() {
+    const { links, peers } = this.deps;
+    const lead = peers.leadId();
+    if (lead !== this.linkedLead) {
+      this.linked.clear();
+      this.linkedLead = lead;
+    }
+    if (!this.linked.size) {
+      this.linkedTo = links.lastSeq();
+      return;
+    }
+    for (const l of links.since(this.linkedTo)) {
+      this.forget(this.threadsOf(l));
+      this.linkedTo = l.seq;
+    }
+  }
+
+  /** Forgets these threads' Linked, or every thread's. */
+  private forget(threadIds?: Iterable<string>) {
+    if (!threadIds) return this.linked.clear();
+    for (const id of threadIds) this.linked.delete(id);
+  }
+
+  /** The threads a link puts its message in: its own, its ask's, or, folded under one, that message's. */
+  private threadsOf(l: ThreadLink): string[] {
+    if (l.threadId) return [l.threadId];
+    if (l.askId) {
+      const threadId = this.deps.asks.get(l.askId)?.threadId;
+      return threadId ? [threadId] : [];
+    }
+    return l.under ? this.threadsOfMessage(l.under) : [];
+  }
+
+  private threadsOfMessage(messageId: string): string[] {
+    return [...new Set(this.deps.links.of(messageId).flatMap((l) => this.threadsOf(l)))];
   }
 
   /** The thread's latest message from the majordomo, else the person's latest. Reports folded under one don't count. */
@@ -184,12 +264,8 @@ export class ThreadService implements IThreadService {
     let mine: ChatMessage | undefined;
     let theirs: ChatMessage | undefined;
     const later = (m: ChatMessage, than: ChatMessage | undefined) => !than || m.createdAt >= than.createdAt;
-    const seen = new Set<string>();
-    for (const l of links) {
-      if (l.role === 'details' || seen.has(l.messageId)) continue;
-      seen.add(l.messageId);
-      const m = this.deps.message(l.messageId);
-      if (!m) continue;
+    const ids = new Set(links.flatMap((l) => (l.role === 'details' ? [] : [l.messageId])));
+    for (const m of this.read([...ids])) {
       if (m.body.type === 'assistant' && m.agentId === lead) {
         if (later(m, mine)) mine = m;
       } else if (m.body.type === 'user' && !m.body.from && later(m, theirs)) theirs = m;
@@ -225,10 +301,11 @@ export class ThreadService implements IThreadService {
     const thread = this.get(threadId);
     if (!thread) throw new Error(`No thread ${threadId}.`);
     const links = this.deps.links.inThread(thread.id);
+    const messages = new Map(this.read([...new Set(links.map((l) => l.messageId))]).map((m) => [m.id, m]));
     const entries = new Map<string, ThreadEntry & { seq: number }>();
     for (const l of links) {
       if (l.role === 'details') continue;
-      const message = this.deps.message(l.messageId);
+      const message = messages.get(l.messageId);
       if (!message) continue;
       const e = entries.get(l.messageId) ?? {
         message,
@@ -247,7 +324,7 @@ export class ThreadService implements IThreadService {
     const details = new Map<string, ChatMessage[]>();
     for (const l of links) {
       if (l.role !== 'details' || !l.under || !entries.has(l.under)) continue;
-      const m = this.deps.message(l.messageId);
+      const m = messages.get(l.messageId);
       if (m) details.set(l.under, [...(details.get(l.under) ?? []), m]);
     }
     const byTime = (a: ChatMessage, b: ChatMessage) => a.createdAt - b.createdAt;
@@ -271,10 +348,10 @@ export class ThreadService implements IThreadService {
       if (had) return this.get(had.id)!;
       // Not known to the app yet (the majordomo named it from Linear): its title is its id until it is.
       const key = issueKey(target.issueId);
-      const issue: IssueRef = peers.issue(key) ?? { id: key, title: key, url: '' };
+      const issue: IssueRef = peers.issues().issue(key) ?? { id: key, title: key, url: '' };
       id = threads.forIssue(issue).id;
     } else id = threads.create({ title: target.new, roomId: target.room ?? null }).id;
-    this.changed();
+    this.changed([], [id]);
     return this.get(id)!;
   }
 
@@ -282,7 +359,7 @@ export class ThreadService implements IThreadService {
     const { threads } = this.deps;
     const had = threads.list().some((r) => r.crew && r.roomId === roomId);
     const id = threads.forCrew(roomId).id;
-    if (!had) this.changed();
+    if (!had) this.changed([], [id]);
     return this.get(id)!;
   }
 
@@ -290,8 +367,12 @@ export class ThreadService implements IThreadService {
     const was = this.row(threadId);
     if (!was) throw new Error(`There's no thread ${threadId}.`);
     const row = this.deps.threads.setIssue(was.id, issue);
-    if (row.id !== was.id) this.deps.peers.merged();
-    this.changed();
+    if (row.id !== was.id) {
+      this.deps.peers.merged();
+      // Its links and asks moved into the issue's thread.
+      this.forget([was.id, row.id]);
+    }
+    this.changed([], [was.id, row.id]);
     return this.get(row.id)!;
   }
 
@@ -300,7 +381,7 @@ export class ThreadService implements IThreadService {
     if (!row) throw new Error(`No thread ${threadId}.`);
     if (row.issueId) throw new Error(`Thread ${threadId} is about ${row.issueId}: its time is the issue's.`);
     this.deps.threads.setBillClient(row.id, on);
-    this.changed();
+    this.changed([], [row.id]);
     return this.get(row.id)!;
   }
 
@@ -321,7 +402,7 @@ export class ThreadService implements IThreadService {
     );
     if (same) return this.shown(same);
     const row = this.deps.asks.add(agentId, threadId, payload);
-    this.changed();
+    this.changed([], [threadId]);
     return this.shown(row);
   }
 
@@ -373,7 +454,11 @@ export class ThreadService implements IThreadService {
   settleMoot() {
     const { asks, peers } = this.deps;
     const moot = asks.open().filter((a) => !this.answering.has(a.id) && peers.settled(a));
-    if (moot.length && this.settled(moot) > 0) this.changed();
+    if (moot.length && this.settled(moot) > 0)
+      this.changed(
+        [],
+        moot.map((a) => a.threadId),
+      );
   }
 
   /** An open ask no answer is on its way to; throws otherwise. */
@@ -395,7 +480,7 @@ export class ThreadService implements IThreadService {
     const row = this.openAsk(askId);
     if (!(row.kind === 'question' && row.settle) && this.deps.peers.settled(row)) {
       this.settled([row]);
-      this.changed();
+      this.changed([], [row.threadId]);
       throw new Error('That has closed: there is nothing left to answer.');
     }
     return row;
@@ -407,23 +492,24 @@ export class ThreadService implements IThreadService {
    * null if the person took the answer back (it stays open, and nothing failed).
    */
   private async forward(row: AskRow, answer: string | string[], send: () => Promise<string[] | null>) {
+    const at = [row.threadId];
     this.answering.add(row.id);
     // Needs-you and the thread hear at once that it's in hand, and again if it comes back.
-    this.changed();
+    this.changed([], at);
     let linked: string[] | null;
     try {
       linked = await send();
     } catch (err) {
       this.answering.delete(row.id);
-      this.changed();
+      this.changed([], at);
       throw err;
     }
     this.answering.delete(row.id);
-    if (!linked) return this.changed();
+    if (!linked) return this.changed([], at);
     // Closed meanwhile (its prompt answered in its chat): the answer that went is still kept.
     if (isAnswered(row.kind)) this.deps.asks.setAnswer(row.id, asText(answer));
     this.deps.asks.resolve([row.id]);
-    this.changed(linked);
+    this.changed(linked, at);
   }
 
   async answer(askId: string, answer: string | string[]) {
@@ -459,12 +545,17 @@ export class ThreadService implements IThreadService {
   }
 
   roomRemoved() {
-    this.changed();
+    // Its messages, their links and its crew thread went with it.
+    this.forget();
+    this.changed([], null);
   }
 
   neverWent(messageId: string) {
     const { asks, links } = this.deps;
     const own = links.of(messageId);
+    // Where it was, before what it settled is taken back: its words there are a note now.
+    const were = this.threadsOfMessage(messageId);
+    this.forget(were);
     // Its answer links stay: they're how the ask's form finds the words to put back (lostAnswer).
     const answered = new Set(own.flatMap((l) => (l.role === 'answers' && l.askId ? [l.askId] : [])));
     for (const askId of new Set([...links.removeSettles(messageId), ...answered])) {
@@ -482,15 +573,26 @@ export class ThreadService implements IThreadService {
       if (row.kind === 'crew') asks.update(askId, { kind: 'crew', agentIds: row.agentIds });
       asks.reopen([askId]);
     }
-    if (own.length) this.changed([messageId]);
+    if (own.length) this.changed([messageId], were);
+  }
+
+  promptCut(requestId: string) {
+    this.settleMoot();
+    const late = this.deps.asks.open().filter((a) => a.kind === 'permission' && a.requestId === requestId);
+    if (late.length)
+      this.changed(
+        [],
+        late.map((a) => a.threadId),
+      );
   }
 
   closePrompt(requestId: string) {
-    const ids = this.deps.asks
-      .open()
-      .filter((a) => a.kind === 'permission' && a.requestId === requestId)
-      .map((a) => a.id);
-    if (ids.length && this.deps.asks.resolve(ids) > 0) this.changed();
+    const closing = this.deps.asks.open().filter((a) => a.kind === 'permission' && a.requestId === requestId);
+    if (closing.length && this.deps.asks.resolve(closing.map((a) => a.id)) > 0)
+      this.changed(
+        [],
+        closing.map((a) => a.threadId),
+      );
   }
 
   dismiss(askId: string) {
@@ -500,14 +602,15 @@ export class ThreadService implements IThreadService {
     if (row.kind === 'crew')
       this.deps.asks.update(askId, { kind: 'crew', agentIds: row.agentIds, kept: true });
     this.deps.asks.resolve([askId]);
-    this.changed();
+    this.changed([], [row.threadId]);
   }
 
   withdraw(askId: string) {
-    if (!this.deps.asks.get(askId)) throw new Error(`No ask ${askId}.`);
+    const row = this.deps.asks.get(askId);
+    if (!row) throw new Error(`No ask ${askId}.`);
     // Else the answer on its way would be kept on an ask that was withdrawn.
     if (this.answering.has(askId)) throw new Error('An answer to that is on its way already.');
-    if (this.deps.asks.resolve([askId]) > 0) this.changed();
+    if (this.deps.asks.resolve([askId]) > 0) this.changed([], [row.threadId]);
   }
 
   update(askId: string, payload: AskPayload): Ask {
@@ -517,7 +620,7 @@ export class ThreadService implements IThreadService {
       throw new Error('An ask is answered or kept as it closes, not as it changes.');
     if (canonical(payloadOf(row)) === canonical(payload)) return this.shown(row);
     this.deps.asks.update(askId, payload);
-    this.changed();
+    this.changed([], [row.threadId]);
     return this.shown(this.deps.asks.get(askId)!);
   }
 
@@ -530,7 +633,7 @@ export class ThreadService implements IThreadService {
     // Lost, its words are kept as a note that it never went, which the thread shows.
     void went.then(
       (m) => m && this.changed([m.id]),
-      () => this.changed(),
+      () => this.changed([], [thread.id]),
     );
   }
 
@@ -542,8 +645,9 @@ export class ThreadService implements IThreadService {
     const had = this.deps.links.of(messageId).find((l) => l.role === 'in' && l.threadId === from);
     if (!had) throw new Error(`That message isn't in thread ${from}.`);
     this.deps.links.removeIn(messageId, from);
+    this.forget([from]);
     this.deps.links.add(link({ messageId, role: 'in', threadId: to, part: had.part, at: had.at }));
-    this.changed([messageId]);
+    this.changed([messageId], [from]);
   }
 
   dismissError(messageId: string) {
@@ -571,13 +675,26 @@ export class ThreadService implements IThreadService {
     });
   }
 
-  onChange(listener: (messageIds: string[]) => void) {
+  onChange(listener: (messageIds: string[], threadIds: string[] | null) => void) {
     this.listeners.add(listener);
     return () => void this.listeners.delete(listener);
   }
 
-  /** `messageIds`: the messages whose links this change added or removed. */
-  private changed(messageIds: string[] = []) {
-    for (const l of this.listeners) l(messageIds);
+  /**
+   * `messageIds`: the messages whose links this change added or removed;
+   * `threadIds`: the threads it changed besides those messages' (null: any may have).
+   */
+  private changed(messageIds: string[] = [], threadIds: Iterable<string> | null = []) {
+    if (!this.listeners.size) return;
+    // A thread merged away by its old id too: the window may show it by that.
+    const changed = threadIds && [
+      ...new Set(
+        [...threadIds, ...messageIds.flatMap((id) => this.threadsOfMessage(id))].flatMap((id) => [
+          id,
+          this.row(id)?.id ?? id,
+        ]),
+      ),
+    ];
+    for (const l of this.listeners) l(messageIds, changed);
   }
 }

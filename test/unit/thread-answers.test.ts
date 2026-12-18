@@ -650,6 +650,8 @@ describe('what the person’s messages and answers settle', () => {
     });
     await app.agents.send(lead.id, FAKE_PROMPTS.fail);
     await settled();
+    // Changes are told together once the tick they were made in is over.
+    await tick();
     // Its ending is the turn's row: no error came before it.
     expect(rows.at(-1)).toEqual(['API Error: overloaded']);
     expect(app.threads.waiting()[0]).toMatchObject({ kind: 'error' });

@@ -96,7 +96,7 @@ import { writtenAt } from '../../shared/replied';
 import { DEFAULT_LIMIT, MAX_LIMIT, chatPage, readMessage, searchChats, type Chat } from './chat-reader';
 import { BackgroundWatch, CHECK_EVERY_MS, type LongRunningWork } from '../agents/background-watch';
 import { asksPerson } from './asks-person';
-import type { IThreadService, ThreadPeers } from '../threads/types';
+import type { IssueLookup, IThreadService, ThreadPeers } from '../threads/types';
 import {
   answerOf,
   type Ask,
@@ -1779,16 +1779,50 @@ export class LeadService {
     return this.deps.threads?.();
   }
 
-  /** The issue as handed out, queued, named or kept, for its thread's title and room. */
+  /** The issue as handed out, queued, named or kept, for its thread's title. */
   private knownIssue(issueId: string): IssueRef | undefined {
+    return this.issueLookup().issue(issueId);
+  }
+
+  /**
+   * Each table read once, when first looked in: read again for each
+   * lookup, a rebuild of the threads read them all for every issue thread.
+   */
+  private issueLookup(): IssueLookup {
     const { delegations, workQueue } = this.deps.repos;
-    const id = issueKey(issueId);
-    return (
-      delegations.list().find((d) => sameIssue(d.issue?.id, id))?.issue ??
-      workQueue.list().find((q) => sameIssue(q.args.issue?.id, id))?.args.issue ??
-      this.namedIssues.get(id) ??
-      this.savedIssue(id)
-    );
+    const once = <T>(read: () => T) => {
+      let had: { v: T } | undefined;
+      return () => (had ??= { v: read() }).v;
+    };
+    /** The first row per issue, as the rows are ordered. */
+    const byIssue = <T>(rows: T[], idOf: (r: T) => string | undefined) => {
+      const first = new Map<string, T>();
+      for (const r of rows) {
+        const id = idOf(r);
+        if (id && !first.has(issueKey(id))) first.set(issueKey(id), r);
+      }
+      return first;
+    };
+    const handed = once(() => byIssue(delegations.list(), (d) => d.issue?.id));
+    const queued = once(() => byIssue(workQueue.list(), (q) => q.args.issue?.id));
+    const flying = once(() => byIssue(delegations.issuesInFlight(), (f) => f.issue?.id));
+    const lastRooms = once(() => delegations.lastRooms());
+    return {
+      issue: (issueId) => {
+        const id = issueKey(issueId);
+        return (
+          handed().get(id)?.issue ??
+          queued().get(id)?.args.issue ??
+          this.namedIssues.get(id) ??
+          this.savedIssue(id)
+        );
+      },
+      // Done or released, its thread stays in the room its work was in, so its open asks still show there.
+      roomOf: (issueId) => {
+        const id = issueKey(issueId);
+        return flying().get(id)?.roomId ?? queued().get(id)?.roomId ?? lastRooms().get(id) ?? null;
+      },
+    };
   }
 
   /**
@@ -1853,16 +1887,8 @@ export class LeadService {
     const live = (ask: AskRow) => this.livePrompt(ask);
     return {
       leadId: () => agents.lead()?.id ?? null,
-      issue: (issueId) => this.knownIssue(issueId),
+      issues: () => this.issueLookup(),
       roomName: (roomId) => rooms.get(roomId)?.name,
-      // Done or released, its thread stays in the room its work was in, so its open asks still show there.
-      roomOfIssue: (issueId) => {
-        return (
-          repos.delegations.issuesInFlight().find((f) => sameIssue(f.issue?.id, issueId))?.roomId ??
-          repos.workQueue.list().find((q) => sameIssue(q.args.issue?.id, issueId))?.roomId ??
-          repos.delegations.lastRoom(issueId)
-        );
-      },
       isLive: (ask) => !!live(ask),
       onlyThePerson: (ask) => ask.kind === 'permission' && (!!ask.plan || !!ask.personOnly),
       settled: (ask) => this.askSettled(ask),
