@@ -14,6 +14,7 @@ import {
   type NeedsYouRow,
   type ThreadSummary,
 } from '../../shared/threads';
+import { answersInWords } from '../threads/threading';
 import { describePermission } from '../chat/permission-format';
 import { PermissionPrompt } from '../chat/PermissionPrompt';
 import { QuestionForm } from '../chat/QuestionForm';
@@ -24,7 +25,7 @@ import { useAgents } from '../store/agents';
 import { attempt } from '../store/app';
 import { useRooms } from '../store/rooms';
 import { saveSetting, useSettings } from '../store/settings';
-import { useThreads } from '../store/threads';
+import { answerAsk as answer, useThreads } from '../store/threads';
 import { useView } from '../store/view';
 import { showInChat } from '../rooms/RoomMessage';
 import { NamePill } from '../rooms/AgentPill';
@@ -53,19 +54,24 @@ function DoNotDisturbSwitch() {
 
 const LATE_NOTE = 'Its turn has ended since, so your answer goes to it as a message.';
 
-/** Whether the answer went (or was queued): a failure shows, and is false. */
-const answer = async (id: string, a: string | string[]) =>
-  (await attempt(async () => {
-    await estate.invoke('asks.answer', { id, answer: a });
-    return true;
-  })) ?? false;
 const dismiss = (id: string) => attempt(() => estate.invoke('asks.dismiss', { id }));
 
-/** A question in words: options to pick (or type over), or a box to answer in. */
-function QuestionAsk({ ask, to }: { ask: Ask & { kind: 'question' }; to: string }) {
+/**
+ * A question in words: options to pick (or type over), or a box to answer in. `compact`: only its
+ * options (the box is the chat's, AskAnswer).
+ */
+function QuestionAsk({
+  ask,
+  to,
+  compact,
+}: {
+  ask: Ask & { kind: 'question' };
+  to: string;
+  compact?: boolean;
+}) {
   const unsent = useUnsentLine(ask);
   if (!ask.options?.length)
-    return (
+    return compact ? null : (
       <>
         {/* Folded when tall, so one long question doesn't push the rest of the list away. */}
         <div className="ny-question">
@@ -80,6 +86,7 @@ function QuestionAsk({ ask, to }: { ask: Ask & { kind: 'question' }; to: string 
       onAnswer={([a]) => answer(ask.id, a!)}
       note={unsent}
       draftId={ask.id}
+      compact={compact}
     />
   );
 }
@@ -89,7 +96,16 @@ function QuestionAsk({ ask, to }: { ask: Ask & { kind: 'question' }; to: string 
  * not); a tool or plan to allow, while live, through the chat's own prompt
  * (its ask closes as it's answered); once late, in words.
  */
-function PermissionAsk({ ask, to }: { ask: Ask & { kind: 'permission' }; to: string }) {
+function PermissionAsk({
+  ask,
+  to,
+  compact,
+}: {
+  ask: Ask & { kind: 'permission' };
+  to: string;
+  /** Its form's options alone, or the live prompt; once late, nothing (AskAnswer's buttons). */
+  compact?: boolean;
+}) {
   const unsent = useUnsentLine(ask);
   if (ask.questions)
     return (
@@ -108,9 +124,11 @@ function PermissionAsk({ ask, to }: { ask: Ask & { kind: 'permission' }; to: str
         }
         note={unsent ?? (ask.late ? LATE_NOTE : undefined)}
         draftId={ask.id}
+        compact={compact}
       />
     );
   if (!ask.late) return <PermissionPrompt p={ask} />;
+  if (compact) return null;
   return (
     <>
       <p className="ny-question">
@@ -171,11 +189,11 @@ function CrewAsk({ ask, roomName }: { ask: Ask & { kind: 'crew' }; roomName: str
   );
 }
 
-/** Something the majordomo wants the person to know: closed once they've seen it. */
-function NoticeAsk({ ask }: { ask: Ask & { kind: 'notice' } }) {
+/** Something the majordomo wants the person to know: closed once they've seen it. `compact`: its box says it. */
+function NoticeAsk({ ask, compact }: { ask: Ask & { kind: 'notice' }; compact?: boolean }) {
   return (
     <>
-      <p>{ask.notice}</p>
+      {!compact && <p>{ask.notice}</p>}
       <div className="ny-actions">
         <button className="btn small" onClick={() => void dismiss(ask.id)}>
           Got it
@@ -187,11 +205,25 @@ function NoticeAsk({ ask }: { ask: Ask & { kind: 'notice' } }) {
 
 /**
  * How to answer an ask waiting on the person, with who asked it when it's an
- * agent's: the same, wherever the ask shows (Needs-you, a thread).
+ * agent's: the same, wherever the ask shows (Needs-you, a thread, the chat).
+ * `compact` (at the bottom of the majordomo's chat): only its buttons, the
+ * one-click ones that answer it and `answerInChat` for one taken in words; the
+ * box that asks it says what it asks.
  */
-export function AskAnswer({ ask, roomName }: { ask: Ask; roomName: string | null }) {
+export function AskAnswer({
+  ask,
+  roomName,
+  compact,
+  answerInChat,
+}: {
+  ask: Ask;
+  roomName: string | null;
+  compact?: boolean;
+  answerInChat?: () => void;
+}) {
   const agent = useAgents((s) => s.agents.find((a) => a.id === ask.agentId));
   const loaded = useAgents((s) => s.loaded);
+  const unsent = useUnsentLine(ask);
   // The threads can load before the agents do: till then nobody is known archived.
   if (!loaded) return null;
   // Agents lists only those not archived: an ask whose agent is missing has
@@ -210,6 +242,8 @@ export function AskAnswer({ ask, roomName }: { ask: Ask; roomName: string | null
     );
   const fromAgent = agent && agent.role !== 'lead' && ask.kind !== 'crew';
   const to = fromAgent ? agent.name : 'the majordomo';
+  const inWords = compact && answerInChat && answersInWords(ask);
+  const late = ask.kind === 'permission' && ask.late && !ask.questions;
   return (
     <>
       {fromAgent && (
@@ -217,10 +251,25 @@ export function AskAnswer({ ask, roomName }: { ask: Ask; roomName: string | null
           <NamePill agent={agent} /> <span className="muted">asks</span>
         </div>
       )}
-      {ask.kind === 'question' && <QuestionAsk ask={ask} to={to} />}
-      {ask.kind === 'permission' && <PermissionAsk ask={ask} to={to} />}
+      {ask.kind === 'question' && <QuestionAsk ask={ask} to={to} compact={compact} />}
+      {ask.kind === 'permission' && <PermissionAsk ask={ask} to={to} compact={compact} />}
       {ask.kind === 'crew' && <CrewAsk ask={ask} roomName={roomName} />}
-      {ask.kind === 'notice' && <NoticeAsk ask={ask} />}
+      {ask.kind === 'notice' && <NoticeAsk ask={ask} compact={compact} />}
+      {compact && (inWords || late) && (
+        <div className="ny-actions">
+          {inWords && (
+            <button className="btn small" onClick={answerInChat}>
+              Answer in chat
+            </button>
+          )}
+          {late && (
+            <button className="link" data-intent="danger" onClick={() => void dismiss(ask.id)}>
+              Dismiss
+            </button>
+          )}
+        </div>
+      )}
+      {compact && unsent && <p className="muted">{unsent}</p>}
     </>
   );
 }

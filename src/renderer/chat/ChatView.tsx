@@ -13,7 +13,7 @@ import type { Agent, ChatMessage, IssueRef, QueuedMessage, Room } from '../../sh
 import { APP_SENDER, sameIssue } from '../../shared/models';
 import { READ_ONLY_ENGINES } from '../../shared/agent-events';
 import { useTimeNow } from '../issue-time';
-import { NEAR_BOTTOM } from '../follow-bottom';
+import { NEAR_BOTTOM, useBottomOnResize } from '../follow-bottom';
 import { useAgents } from '../store/agents';
 import { AskAnswer } from '../needs-you/NeedsYouView';
 import { attempt, useAppState } from '../store/app';
@@ -32,22 +32,27 @@ import { Report, summaryLine } from './report';
 import { senderLabel } from '../../shared/senders';
 import { repliedByThreads, repliedInWorkersChat } from '../../shared/replied';
 import type { MessageThreads } from '../../shared/threads';
-import { takeBack, useThreads } from '../store/threads';
+import { sendAnswer, takeBack, useThreads } from '../store/threads';
+import { AskInline } from '../threads/ThreadView';
+import { WaitingAsk } from './WaitingAsk';
 import { Details, ThreadTab } from '../threads/ThreadParts';
 import {
+  answersInWords,
   askLine,
   asksPerson,
   chatSaid,
+  chatWaiting,
   drawnHeaders,
   foldDetails,
   NONE_PINNED,
   openAsks,
+  personAsksOf,
   pinnedBefore,
   type ChatThreading,
 } from '../threads/threading';
 import { useShallow } from 'zustand/react/shallow';
 import { sendKey } from './composer-keys';
-import { useDrafts } from '../store/drafts';
+import { ANSWERING_KEY, cardDraftKey, pinAsk, unpinAsk, useDrafts } from '../store/drafts';
 import { BUSY_STATUSES } from '../status';
 import { Icon } from '../icons';
 import { ChatHeader } from './ChatHeader';
@@ -329,13 +334,6 @@ export function ChatView({ agent }: { agent: Agent }) {
     s.devServers.some((d) => d.agentId === agent.id && d.name === DEV_SCRIPT_NAME),
   );
   const [tab, setTab] = useState<'chat' | 'terminal'>(terminal ? 'terminal' : 'chat');
-  const draft = useDrafts((s) => s.drafts[agent.id] ?? '');
-  const setDraftText = useDrafts((s) => s.setDraft);
-  const setDraft = (next: string | ((d: string) => string)) =>
-    setDraftText(
-      agent.id,
-      typeof next === 'function' ? next(useDrafts.getState().drafts[agent.id] ?? '') : next,
-    );
   const queued = useChat((s) => s.queued[agent.id] ?? NO_QUEUE);
   // Compared item by item, so agents' status changes don't re-render the chat.
   const queueLabels = useAgents(
@@ -355,18 +353,21 @@ export function ChatView({ agent }: { agent: Agent }) {
   const threads = useThreads((s) => s.threads);
   const threadsLoaded = useThreads((s) => s.loaded);
   const asks = useMemo(() => openAsks(threads), [threads]);
-  // Answered here as well as in Needs-you and the thread: its own questions and notices, and its
-  // prompts that are gone (its turn ended), no longer among `permissions`.
-  const waiting = useMemo(
-    () =>
-      [...asks.values()].filter(
-        (a) =>
-          a.agentId === agent.id &&
-          a.waitsOn === 'papa' &&
-          (a.kind === 'question' || a.kind === 'notice' || (a.kind === 'permission' && a.late)),
-      ),
-    [asks, agent.id],
-  );
+  // Answered here as well as in Needs-you and the thread.
+  const waiting = useMemo(() => chatWaiting(asks.values(), agent.id, isLead), [asks, agent.id, isLead]);
+  // The ask the box answers ("Answer in chat"), while it's at the bottom to answer: one on its way
+  // (queued, say) isn't, until it's taken back.
+  const pinnedId = useDrafts((s) => (isLead ? s.drafts[ANSWERING_KEY] : undefined));
+  const answering = waiting.find((a) => a.id === pinnedId && answersInWords(a));
+  // Its words go in the ask's own box, so they're the same half-typed answer wherever it shows.
+  const draftKey = answering ? cardDraftKey(answering.id) : agent.id;
+  const draft = useDrafts((s) => s.drafts[draftKey] ?? '');
+  const setDraftText = useDrafts((s) => s.setDraft);
+  const setDraft = (next: string | ((d: string) => string)) =>
+    setDraftText(
+      draftKey,
+      typeof next === 'function' ? next(useDrafts.getState().drafts[draftKey] ?? '') : next,
+    );
   const { listed, details } = useMemo(() => foldDetails(messages, threading), [messages, threading]);
   // What each queued answer and each of the person's answers here answers, if it's still open.
   const askText = (id: string | undefined) => {
@@ -490,6 +491,8 @@ export function ChatView({ agent }: { agent: Agent }) {
   const lastStart = useRef(start);
   // The last one's id as well as the count: a message coming in as a report folds under it keeps the count.
   const lastListed = listed.at(-1)?.id;
+  // By id, not count: one answered as another comes keeps the count, and the new one can be taller.
+  const waitingIds = waiting.map((a) => a.id).join(' ');
   useLayoutEffect(() => {
     const el = scroller.current;
     const shifted = lastStart.current !== start;
@@ -502,7 +505,9 @@ export function ChatView({ agent }: { agent: Agent }) {
       return;
     }
     toBottom();
-  }, [pin, toBottom, listed.length, lastListed, start, pinned, writing, permissions?.length, waiting.length]);
+  }, [pin, toBottom, listed.length, lastListed, start, pinned, writing, permissions?.length, waitingIds]);
+  // The queue, the ask being answered or a taller box opening below the chat shortens it.
+  useBottomOnResize(scroller, () => viewRef.current.following, toBottom);
 
   // Opening the chat (it mounts per agent) and coming back from the terminal tab start at the latest.
   useLayoutEffect(() => {
@@ -518,6 +523,9 @@ export function ChatView({ agent }: { agent: Agent }) {
     const target = el.querySelector<HTMLElement>(`[data-msg="${CSS.escape(focus)}"]`);
     useView.getState().setFocusMessage(null);
     if (!target) return;
+    // What it asks that waits on the person is folded under it: open, as that's what it's gone to for.
+    for (const d of rowOf(el, focus)?.querySelectorAll<HTMLDetailsElement>('details.thread-ask') ?? [])
+      d.open = true;
     target.scrollIntoView({ block: 'center' });
     lastTop.current = el.scrollTop;
     // Drawn only for it, above the first otherwise drawn: kept drawn, which following would let go.
@@ -555,7 +563,8 @@ export function ChatView({ agent }: { agent: Agent }) {
     lastTop.current = top;
   }, []);
 
-  // Esc interrupts, after a second press to confirm.
+  // Esc interrupts, after a second press to confirm. While the box answers an ask, Esc stops that
+  // instead, and never interrupts.
   useEffect(() => {
     if (!escArmed) return;
     const t = setTimeout(() => setEscArmed(false), 2500);
@@ -564,7 +573,13 @@ export function ChatView({ agent }: { agent: Agent }) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || !busy) return;
+      if (e.key !== 'Escape') return;
+      if (answering) {
+        unpinAsk();
+        setEscArmed(false);
+        return;
+      }
+      if (!busy) return;
       if (escArmed) {
         setEscArmed(false);
         void attempt(() => estate.invoke('agents.interrupt', { id: agent.id }));
@@ -574,7 +589,7 @@ export function ChatView({ agent }: { agent: Agent }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [agent.id, busy, escArmed]);
+  }, [agent.id, busy, escArmed, answering]);
 
   const row = (m: ChatMessage, meta: (typeof rows)[number]['meta']) => (
     <TranscriptRow key={m.id} meta={meta} row={m.id}>
@@ -586,15 +601,20 @@ export function ChatView({ agent }: { agent: Agent }) {
         details={details.get(m.id)}
         answers={threading[m.id]?.role === 'answers' ? answerText(threading[m.id]!) : undefined}
       />
+      {personAsksOf(threading[m.id], asks).map((a) => (
+        <AskInline key={a.id} ask={a} roomName={null} collapsed />
+      ))}
     </TranscriptRow>
   );
 
   const send = async (now = false) => {
     const text = draft.trim();
     if (!text) return;
-    setDraft('');
     // Their own message is what they want to see next.
     toBottom();
+    // Stays pinned: answered, it waits on nobody (it's on its way) and drops out of `waiting`; taken back, it's answered here again.
+    if (answering) return void sendAnswer(answering.id);
+    setDraft('');
     // agents.send returns nothing, so success is marked explicitly.
     const sent = await attempt(async () => {
       await estate.invoke('agents.send', { id: agent.id, text, now });
@@ -695,9 +715,21 @@ export function ChatView({ agent }: { agent: Agent }) {
           {permissions?.map((p) => (
             <PermissionPrompt key={p.requestId} p={p} />
           ))}
-          {waiting.map((a) => (
-            <AskAnswer key={a.id} ask={a} roomName={null} />
-          ))}
+          {waiting.map((a) =>
+            isLead ? (
+              <WaitingAsk
+                key={a.id}
+                ask={a}
+                asked={a.messageId !== undefined && listed.some((m) => m.id === a.messageId)}
+                answerInChat={() => {
+                  pinAsk(a.id);
+                  input.current?.focus();
+                }}
+              />
+            ) : (
+              <AskAnswer key={a.id} ask={a} roomName={null} />
+            ),
+          )}
         </div>
         {!view.following && (
           <button className="btn small jump-latest" onClick={toBottom}>
@@ -738,7 +770,7 @@ export function ChatView({ agent }: { agent: Agent }) {
                   className="icon"
                   aria-label="Take it back to edit"
                   title={
-                    q.answering && asks.has(q.answering)
+                    q.answering && asks.has(q.answering) && !answersInWords(asks.get(q.answering)!)
                       ? 'Take it back to edit in Needs-you'
                       : 'Take it back to edit'
                   }
@@ -748,6 +780,7 @@ export function ChatView({ agent }: { agent: Agent }) {
                         agent.id,
                         q,
                         q.answering ? asks.get(q.answering) : undefined,
+                        { inChat: true },
                       );
                       if (here) input.current?.focus();
                     })
@@ -761,13 +794,39 @@ export function ChatView({ agent }: { agent: Agent }) {
         </div>
       )}
 
+      {answering && tab === 'chat' && (
+        <div className="queue answering" aria-label="Answering a question">
+          <div className="queue-item">
+            <span className="queue-from">
+              You<span className="queue-answering"> answering</span>
+            </span>
+            <span className="queue-text queue-preview" title={askLine(answering)}>
+              {summaryLine(askLine(answering))}
+            </span>
+            <button
+              className="icon"
+              aria-label="Stop answering it"
+              title="Stop answering it here (Esc). What you typed stays with it."
+              onClick={unpinAsk}
+            >
+              <Icon name="close" />
+            </button>
+          </div>
+        </div>
+      )}
+
       <footer className="composer" hidden={tab !== 'chat' || Boolean(terminal)}>
         {escArmed && <div className="esc-hint">Press Esc again to interrupt</div>}
         <textarea
           ref={input}
           value={draft}
+          aria-label={answering ? `Your answer: ${askLine(answering)}` : undefined}
           placeholder={
-            replying && isLead ? 'Replying: Enter queues · Ctrl+Enter sends now' : `Message ${agent.name}…`
+            answering
+              ? 'Your answer… (Enter sends it, Esc stops answering)'
+              : replying && isLead
+                ? 'Replying: Enter queues · Ctrl+Enter sends now'
+                : `Message ${agent.name}…`
           }
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {

@@ -1,6 +1,7 @@
 // What the majordomo's chat and a thread's history share (ME-224): the reports
 // folded as details under a message, and the thread's tab that opens its history.
 
+import type { ReactNode } from 'react';
 import type { ChatMessage } from '../../shared/models';
 import { senders } from '../../shared/senders';
 import { papaAsks } from '../../shared/threads';
@@ -29,9 +30,17 @@ export function Details({ reports }: { reports: readonly ChatMessage[] }) {
 /**
  * A thread's tab, on the majordomo's message that starts a run about it: its
  * title, its room, and how many asks are open in it. Opens its history.
- * `waits`: the message asks something still waiting on the person.
+ * `waits`: the message asks something still waiting on the person. `children`: beside it, last.
  */
-export function ThreadTab({ threadId, waits }: { threadId: string; waits?: boolean }) {
+export function ThreadTab({
+  threadId,
+  waits,
+  children,
+}: {
+  threadId: string;
+  waits?: boolean;
+  children?: ReactNode;
+}) {
   const summary = useThreads(selectThread(threadId));
   const room = useRooms((s) => s.rooms.find((r) => r.id === summary?.thread.roomId));
   const showThread = useView((s) => s.showThread);
@@ -54,6 +63,7 @@ export function ThreadTab({ threadId, waits }: { threadId: string; waits?: boole
         </span>
       )}
       {waits && <WaitingMark />}
+      {children}
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, type RefObject } from 'react';
 
 /** Within this many pixels of the end, a list counts as at the bottom and follows what's added. */
 export const NEAR_BOTTOM = 40;
@@ -20,6 +20,7 @@ export function useFollowBottom<T extends HTMLElement>(opened: unknown, added: u
   useLayoutEffect(() => {
     following.current = true;
   }, [opened]);
+  useBottomOnResize(ref, () => following.current, toEnd);
   useLayoutEffect(() => {
     const el = ref.current;
     if (el !== shownRef.current) {
@@ -29,4 +30,46 @@ export function useFollowBottom<T extends HTMLElement>(opened: unknown, added: u
     if (el && following.current) el.scrollTop = el.scrollHeight;
   }, [opened, added]);
   return { ref, following, onScroll };
+}
+
+const toEnd = (el: HTMLElement) => {
+  el.scrollTop = el.scrollHeight;
+};
+
+/**
+ * Keeps a following list at its end when its own box changes height: something opening below it (a
+ * queue, the box a question is answered in, a taller composer) shortens it with no scroll or
+ * content change to tell. `following` and `toBottom` are read as it changes, so needn't be stable.
+ */
+export function useBottomOnResize<T extends HTMLElement>(
+  ref: RefObject<T | null>,
+  following: () => boolean,
+  toBottom: (el: T) => void,
+): void {
+  const latest = useRef({ following, toBottom });
+  const observed = useRef<{ el: T; observer: ResizeObserver } | null>(null);
+  // Each render: the list's element can come and go (a view shown afresh) with nothing else changing.
+  useLayoutEffect(() => {
+    latest.current = { following, toBottom };
+    const el = ref.current;
+    if (observed.current?.el === el) return;
+    observed.current?.observer.disconnect();
+    observed.current = null;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let height = el.clientHeight;
+    const observer = new ResizeObserver(() => {
+      if (el.clientHeight === height) return;
+      height = el.clientHeight;
+      if (latest.current.following()) latest.current.toBottom(el);
+    });
+    observer.observe(el);
+    observed.current = { el, observer };
+  });
+  useLayoutEffect(
+    () => () => {
+      observed.current?.observer.disconnect();
+      observed.current = null;
+    },
+    [],
+  );
 }

@@ -148,3 +148,55 @@
   margin-top: var(--space-1);
   color: var(--ink-soft);
 }
+
+/* ---------- What waits on the person in the majordomo's chat ---------- */
+
+/* Folded under the message that asked it: one line until opened, then the form, which says it again. */
+details.thread-ask {
+  margin-top: var(--space-1);
+}
+details.thread-ask > summary {
+  cursor: pointer;
+  list-style: none;
+}
+details.thread-ask > summary::-webkit-details-marker {
+  display: none;
+}
+details.thread-ask > summary::before {
+  content: '▸';
+  font-weight: 400;
+  color: var(--ink-soft);
+}
+details.thread-ask[open] > summary::before {
+  content: '▾';
+}
+details.thread-ask[open] > summary {
+  margin-bottom: var(--space-2);
+}
+details.thread-ask[open] .thread-ask-line {
+  display: none;
+}
+
+/* At the chat's bottom: its thread's tab over a tinted box, as a bubble that waits is. Its
+   question is one line or two, the rest is where it was asked (↑). */
+.waiting-ask {
+  margin-top: var(--space-2);
+}
+.waiting-ask > .thread-ask {
+  align-self: stretch;
+  border: 1px solid var(--honey-line);
+  border-radius: 0 12px 12px 12px;
+  background: var(--honey-tint);
+}
+.waiting-ask .thread-ask-q {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.waiting-ask .question-options {
+  margin: var(--space-2) 0 0;
+}
+.waiting-ask .room-chips > .icon-btn {
+  margin-left: var(--space-2);
+}

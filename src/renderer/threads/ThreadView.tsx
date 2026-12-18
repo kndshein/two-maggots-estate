@@ -237,20 +237,35 @@ function EntryBody({ m, part }: { m: ChatMessage; part: ThreadEntry['part'] }) {
  * given. `answeredHere`: a message of the person's in the thread answers it,
  * which shows the answer already. While it waits on the person it's answered
  * here as in Needs-you, going by the threads' list (fresher than the history,
- * which loads again after it).
+ * which loads again after it). `collapsed` (under the majordomo's message
+ * that asked it, in its chat): only while it waits on the person, folded to
+ * what it asks until opened.
  */
 export function AskInline({
   ask,
   answeredHere,
   roomName,
+  collapsed,
 }: {
   ask: Ask;
   answeredHere?: boolean;
   roomName: string | null;
+  collapsed?: boolean;
 }) {
   const live = useThreads((s) =>
     s.threads.find((t) => t.thread.id === ask.threadId)?.asks.find((a) => a.id === ask.id),
   );
+  if (live?.waitsOn === 'papa' && collapsed)
+    return (
+      <details className="thread-ask waits">
+        <summary className="thread-ask-q">
+          <span className="thread-ask-line">{askLine(live)}</span>
+          <span className="waiting-mark">Waits on you</span>
+        </summary>
+        <AskAnswer ask={live} roomName={roomName} />
+      </details>
+    );
+  if (collapsed) return null;
   if (live?.waitsOn === 'papa')
     return (
       <div className="thread-ask waits">

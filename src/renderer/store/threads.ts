@@ -4,7 +4,8 @@
 import { create } from 'zustand';
 import { estate } from '../estate';
 import { attempt } from './app';
-import { draftThread, putAnswerBack, threadDraftKey, useDrafts } from './drafts';
+import { cardDraftKey, draftThread, pinAsk, putAnswerBack, threadDraftKey, useDrafts } from './drafts';
+import { answersInWords } from '../threads/threading';
 import { useView } from './view';
 import type { Ask, NeedsYouRow, ThreadHistory, ThreadSummary } from '../../shared/threads';
 import type { QueuedMessage } from '../../shared/models';
@@ -69,22 +70,58 @@ export const useThreads = create<ThreadsState>((set) => ({
   },
 }));
 
+/** Answers an ask, to whoever asked it; it closes everywhere. Whether it went (or was queued): a failure shows, and is false. */
+export const answerAsk = async (id: string, answer: string | string[]): Promise<boolean> =>
+  (await attempt(async () => {
+    await estate.invoke('asks.answer', { id, answer });
+    return true;
+  })) ?? false;
+
+/**
+ * Sends what's typed in an ask's box (cardDraftKey: a reply box's, or the chat's while it answers
+ * the ask) as its answer. Out of the box as it goes; back if it couldn't go, unless something new
+ * was typed meanwhile.
+ */
+export async function sendAnswer(askId: string): Promise<boolean> {
+  const key = cardDraftKey(askId);
+  const text = useDrafts.getState().drafts[key]?.trim();
+  if (!text) return false;
+  useDrafts.getState().setDraft(key, '');
+  const sent = await answerAsk(askId, text);
+  if (!sent) useDrafts.getState().setDraft(key, useDrafts.getState().drafts[key] || text);
+  return sent;
+}
+
+/** What's typed in a box, with `text` put before it. */
+function prepend(key: string, text: string): void {
+  const { drafts, setDraft } = useDrafts.getState();
+  setDraft(key, drafts[key] ? `${text}\n${drafts[key]}` : text);
+}
+
 /**
  * Takes the person's message back from the majordomo's queue, to edit, into
  * the box it was written in, before what's there: an answer's into its ask's
  * form while the ask is open (`ask`, so it still goes as the answer), a thread
  * reply's into its thread's, else the majordomo's own. Shows that box: true
- * when it's the majordomo's, which the chat then focuses.
+ * when it's the majordomo's, which the chat then focuses. `inChat`: taken back
+ * in the majordomo's chat, an answer in words goes back into the chat's box,
+ * which answers the ask again (pinAsk), rather than to Needs-you.
  */
-export async function takeBack(majordomoId: string, q: QueuedMessage, ask?: Ask): Promise<boolean> {
+export async function takeBack(
+  majordomoId: string,
+  q: QueuedMessage,
+  ask?: Ask,
+  { inChat = false }: { inChat?: boolean } = {},
+): Promise<boolean> {
   const text = await estate.invoke('agents.unqueue', { id: majordomoId, queuedId: q.id });
   const answers = q.answering && ask?.id === q.answering;
-  if (answers) putAnswerBack(ask, text);
-  else {
-    const key = q.inThread ? threadDraftKey(q.inThread) : majordomoId;
-    const { drafts, setDraft } = useDrafts.getState();
-    setDraft(key, drafts[key] ? `${text}\n${drafts[key]}` : text);
+  if (answers && inChat && answersInWords(ask)) {
+    prepend(cardDraftKey(ask.id), text);
+    pinAsk(ask.id);
+    return true;
   }
+  if (answers) putAnswerBack(ask, text);
+  else prepend(q.inThread ? threadDraftKey(q.inThread) : majordomoId, text);
   const view = useView.getState();
   if (answers) view.show('needs-you');
   else if (q.inThread) {
