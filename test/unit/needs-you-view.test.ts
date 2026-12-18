@@ -4,7 +4,7 @@
 
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APP_SENDER, type Agent, type Room } from '../../src/shared/models';
 import type { Ask, NeedsYouRow, ThreadSummary } from '../../src/shared/threads';
 
@@ -22,7 +22,6 @@ type Renderer = {
   view_: typeof import('../../src/renderer/store/view');
   drafts: typeof import('../../src/renderer/store/drafts');
 };
-let r: Renderer;
 
 const agent = (id: string, name: string, over: Partial<Agent> = {}): Agent =>
   ({
@@ -113,33 +112,32 @@ function withDrafts(el: Parameters<typeof renderToStaticMarkup>[0]) {
   return html(el);
 }
 
-beforeAll(async () => {
-  // The renderer reads the preload API, and local storage for drafts, as it loads.
-  const store = new Map<string, string>();
-  vi.stubGlobal('window', { estate: {} });
-  vi.stubGlobal('localStorage', {
-    getItem: (k: string) => store.get(k) ?? null,
-    setItem: (k: string, v: string) => void store.set(k, v),
-  });
-  r = {
-    view: await import('../../src/renderer/needs-you/NeedsYouView'),
-    pill: await import('../../src/renderer/rooms/AgentPill'),
-    room: await import('../../src/renderer/rooms/RoomPage'),
-    card: await import('../../src/renderer/rooms/RoomCard'),
-    work: await import('../../src/renderer/rooms/RoomWork'),
-    sidebar: await import('../../src/renderer/rooms/Sidebar'),
-    store: await import('../../src/renderer/store/needs-you'),
-    threads: await import('../../src/renderer/store/threads'),
-    agents: await import('../../src/renderer/store/agents'),
-    rooms: await import('../../src/renderer/store/rooms'),
-    view_: await import('../../src/renderer/store/view'),
-    drafts: await import('../../src/renderer/store/drafts'),
-  };
-  Object.assign(r.agents.useAgents.getInitialState(), { agents: AGENTS, loaded: true });
-  Object.assign(r.rooms.useRooms.getInitialState(), { rooms: ROOMS });
-  return () => vi.unstubAllGlobals();
-  // Loading the renderer's views takes seconds on a busy machine.
-}, 60_000);
+// Loaded as the file is, not in a hook: under a full run's load, loading the renderer's views can
+// outlast a hook's timeout, and collecting a file has none.
+// The renderer reads the preload API, and local storage for drafts, as it loads.
+const store = new Map<string, string>();
+vi.stubGlobal('window', { estate: {} });
+vi.stubGlobal('localStorage', {
+  getItem: (k: string) => store.get(k) ?? null,
+  setItem: (k: string, v: string) => void store.set(k, v),
+});
+const r: Renderer = {
+  view: await import('../../src/renderer/needs-you/NeedsYouView'),
+  pill: await import('../../src/renderer/rooms/AgentPill'),
+  room: await import('../../src/renderer/rooms/RoomPage'),
+  card: await import('../../src/renderer/rooms/RoomCard'),
+  work: await import('../../src/renderer/rooms/RoomWork'),
+  sidebar: await import('../../src/renderer/rooms/Sidebar'),
+  store: await import('../../src/renderer/store/needs-you'),
+  threads: await import('../../src/renderer/store/threads'),
+  agents: await import('../../src/renderer/store/agents'),
+  rooms: await import('../../src/renderer/store/rooms'),
+  view_: await import('../../src/renderer/store/view'),
+  drafts: await import('../../src/renderer/store/drafts'),
+};
+Object.assign(r.agents.useAgents.getInitialState(), { agents: AGENTS, loaded: true });
+Object.assign(r.rooms.useRooms.getInitialState(), { rooms: ROOMS });
+afterAll(() => vi.unstubAllGlobals());
 
 beforeEach(() => seed([]));
 

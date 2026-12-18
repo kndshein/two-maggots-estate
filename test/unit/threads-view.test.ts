@@ -1,6 +1,6 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage, MessageBody } from '../../src/shared/models';
 import type { Ask, MessageThreads, ThreadHistory, ThreadSummary } from '../../src/shared/threads';
 import { repliedByThreads, repliedInThread } from '../../src/shared/replied';
@@ -25,30 +25,29 @@ type Renderer = {
   app: typeof import('../../src/renderer/store/app');
   drafts: typeof import('../../src/renderer/store/drafts');
 };
-let r: Renderer;
 const invoke = vi.fn();
 const stored = new Map<string, string>();
 
-beforeAll(async () => {
-  // The renderer reads the preload API, and local storage for drafts, as it loads.
-  vi.stubGlobal('window', { estate: { invoke } });
-  vi.stubGlobal('localStorage', {
-    getItem: (k: string) => stored.get(k) ?? null,
-    setItem: (k: string, v: string) => void stored.set(k, v),
-  });
-  r = {
-    view: await import('../../src/renderer/threads/ThreadView'),
-    parts: await import('../../src/renderer/threads/ThreadParts'),
-    threads: await import('../../src/renderer/store/threads'),
-    chat: await import('../../src/renderer/store/chat'),
-    viewStore: await import('../../src/renderer/store/view'),
-    bridge: await import('../../src/renderer/store/bridge'),
-    agents: await import('../../src/renderer/store/agents'),
-    app: await import('../../src/renderer/store/app'),
-    drafts: await import('../../src/renderer/store/drafts'),
-  };
-  return () => vi.unstubAllGlobals();
+// Loaded as the file is, not in a hook: under a full run's load, loading the renderer's views can
+// outlast a hook's timeout, and collecting a file has none.
+// The renderer reads the preload API, and local storage for drafts, as it loads.
+vi.stubGlobal('window', { estate: { invoke } });
+vi.stubGlobal('localStorage', {
+  getItem: (k: string) => stored.get(k) ?? null,
+  setItem: (k: string, v: string) => void stored.set(k, v),
 });
+const r: Renderer = {
+  view: await import('../../src/renderer/threads/ThreadView'),
+  parts: await import('../../src/renderer/threads/ThreadParts'),
+  threads: await import('../../src/renderer/store/threads'),
+  chat: await import('../../src/renderer/store/chat'),
+  viewStore: await import('../../src/renderer/store/view'),
+  bridge: await import('../../src/renderer/store/bridge'),
+  agents: await import('../../src/renderer/store/agents'),
+  app: await import('../../src/renderer/store/app'),
+  drafts: await import('../../src/renderer/store/drafts'),
+};
+afterAll(() => vi.unstubAllGlobals());
 
 const msg = (id: string, body: MessageBody, createdAt: number): ChatMessage => ({
   id,

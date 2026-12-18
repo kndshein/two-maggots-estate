@@ -686,6 +686,20 @@ describe('database', () => {
     expect(issueTime.issues([]).size).toBe(0);
   });
 
+  it("reads what a Done still held doesn't take as open only for the next Done, and cuts nothing otherwise", () => {
+    const { issueTime } = repos;
+    issueTime.upsertIssue({ id: 'ZZ-1', title: 'ZZ-1', url: 'u' });
+    issueTime.complete('ZZ-1', 300_000, [], [], new Map(), true);
+    // A time away put down after the Done: the held one takes what's before it as it logs.
+    issueTime.addAwayTime('ZZ-1', [[100_000, 200_000]]);
+    issueTime.addAwayTime('ZZ-1', [[250_000, 400_000]]);
+    expect(issueTime.openOf(['ZZ-1'], true).get('ZZ-1')?.awaySpans).toEqual([[300_000, 400_000]]);
+    expect(issueTime.open('ZZ-1').awaySpans).toEqual([
+      [100_000, 200_000],
+      [250_000, 400_000],
+    ]);
+  });
+
   it('takes time on an issue it keeps unless that issue is done (logged, nothing open on it since)', () => {
     const { issueTime } = repos;
     for (const id of ['ZZ-1', 'ZZ-2', 'ZZ-3']) issueTime.upsertIssue({ id, title: id, url: 'u' });

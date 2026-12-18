@@ -1249,12 +1249,24 @@ const toAway = (r: AwayRow): AwayRecord => ({
 /** An issue the app keeps time for. */
 export type KnownIssue = IssueRef & { waitingSince: number | null; project: string | null };
 
+/** When the issue's latest Done still held (complete's `waits`) was: null if none is. */
+const heldAt = (issue: string) =>
+  `(SELECT MAX(e.completed_at) FROM issue_entries e WHERE e.issue_id = ${issue} AND e.held = 1)`;
+
+/**
+ * The open issue_time row (unqualified) is after `at`, the issue's latest Done
+ * still held (heldAt), or there's none. What's before it, and its desk rework,
+ * goes on that one as it logs (assign), so no new Done takes it.
+ */
+const afterHeld = (at: string) =>
+  `(${at} IS NULL OR (NOT ${DESK_REWORK} AND (start_at >= ${at} OR (kind = 'activity' AND end_at > ${at}))))`;
+
 /**
  * An issue with time not logged yet, or waiting on the person. Its open desk
  * rework counts only if it makes a line to log (openRework): changes that net
- * to nothing leave nothing to do.
+ * to nothing leave nothing to do. Time a Done still held takes isn't open (afterHeld).
  */
-const OPEN_ISSUE = `waiting_since IS NOT NULL OR EXISTS (SELECT 1 FROM issue_time t WHERE t.issue_id = issues.id AND t.entry_id IS NULL AND NOT ${DESK_REWORK}) OR id IN (SELECT value FROM json_each(?))`;
+const OPEN_ISSUE = `waiting_since IS NOT NULL OR EXISTS (SELECT 1 FROM issue_time t WHERE t.issue_id = issues.id AND t.entry_id IS NULL AND NOT ${DESK_REWORK} AND ${afterHeld(heldAt('issues.id'))}) OR id IN (SELECT value FROM json_each(?))`;
 
 /** Time per Linear issue. Rows with no entry are the time not yet logged. */
 /** Every issue id given is taken as issueKey has it, the form issues are kept in: "me-4 " finds ME-4's time. */
@@ -1321,7 +1333,8 @@ export class IssueTimeRepo {
   private openRework(): string[] {
     const rows = this.db
       .prepare(
-        `SELECT issue_id, start_at, adjust_ms FROM issue_time WHERE ${DESK_REWORK} AND entry_id IS NULL`,
+        `SELECT issue_id, start_at, adjust_ms FROM issue_time WHERE ${DESK_REWORK} AND entry_id IS NULL
+           AND ${heldAt('issue_time.issue_id')} IS NULL`,
       )
       .all() as Array<{ issue_id: string; start_at: number; adjust_ms: number }>;
     const days = new Map<string, Map<string, number>>();
@@ -1350,9 +1363,7 @@ export class IssueTimeRepo {
         .prepare(
           `SELECT 1 FROM issues WHERE id = ? AND (waiting_since IS NOT NULL OR EXISTS (SELECT 1 FROM issue_time t
              WHERE t.issue_id = issues.id AND t.entry_id IS NULL AND NOT ${DESK_REWORK}
-               AND NOT (t.source = 'uat' AND t.end_at <= :done)
-               AND NOT COALESCE(t.end_at <= (SELECT MAX(e.completed_at) FROM issue_entries e
-                 WHERE e.issue_id = issues.id AND e.held = 1), 0)))`,
+               AND NOT (t.source = 'uat' AND t.end_at <= :done) AND ${afterHeld(heldAt('issues.id'))}))`,
         )
         .get(id, { done }),
     );
@@ -1504,20 +1515,28 @@ export class IssueTimeRepo {
    * those that join nothing (see spans.ts), the UAT timer's and time away counted
    * on their own too, and the net manual adjustment.
    */
-  open(issueId: string): OpenTime {
+  open(issueId: string, next = false): OpenTime {
     issueId = issueKey(issueId);
-    return this.openOf([issueId]).get(issueId)!;
+    return this.openOf([issueId], next).get(issueId)!;
   }
 
-  /** `open` for each of these issues, in one query: the Time tab and each time away's offers need many at once. */
-  openOf(ids: readonly string[]): Map<string, OpenTime> {
+  /**
+   * `open` for each of these issues, in one query: the Time tab and each time
+   * away's offers need many at once. `next`: only what the issue's next Done
+   * would take (afterHeld), a stretch across a Done still held from that on.
+   */
+  openOf(ids: readonly string[], next = false): Map<string, OpenTime> {
     ids = ids.map(issueKey);
     const rows = ids.length
       ? (this.db
           .prepare(
-            'SELECT issue_id, kind, source, start_at, end_at, exact, adjust_ms FROM issue_time WHERE issue_id IN (SELECT value FROM json_each(?)) AND entry_id IS NULL',
+            `SELECT issue_id, kind, source, CASE WHEN ? AND kind = 'activity' AND h > start_at THEN h ELSE start_at END AS start_at,
+               end_at, exact, adjust_ms
+             FROM (SELECT *, ${heldAt('issue_time.issue_id')} AS h FROM issue_time
+               WHERE issue_id IN (SELECT value FROM json_each(?)) AND entry_id IS NULL)
+             WHERE NOT ? OR ${afterHeld('h')}`,
           )
-          .all(JSON.stringify(ids)) as TimeRow[])
+          .all(next ? 1 : 0, JSON.stringify(ids), next ? 1 : 0) as TimeRow[])
       : [];
     const of = byIssue(rows);
     return new Map(ids.map((id) => [id, timeOf(of.get(id) ?? [])]));
@@ -2315,8 +2334,8 @@ export class IssueTimeRepo {
    * time on it the person hasn't said was testing (a time away's): it stays
    * open, to go as their answer says. `desk`: what its runs bill as desk time,
    * per day (TimeKeeper's clock has agents at work now in it; by default, from
-   * what's saved). `waits`: the majordomo's Done, held for the person's next
-   * input (setLines logs it).
+   * what's saved). `waits`: held for the person's next input (setLines logs
+   * it): the majordomo's Done, or one after a Done of the issue still held.
    */
   complete(
     issueId: string,
@@ -2355,11 +2374,13 @@ export class IssueTimeRepo {
   /**
    * Puts the issue's open time on the entry, but `held` (complete). `upTo`:
    * only what's before then, and desk rework (what logged runs bill, whenever).
-   * Neither is its if an earlier Done of the issue is still held: what's
-   * before that one is that one's, and so is the desk rework, which may be
-   * what bill found for its runs. A stretch across either is cut there, as whatever
-   * put it down (a time away counted, a message placed) needn't have known of
-   * the Done.
+   * What's before an earlier Done of the issue still held is that one's. A
+   * stretch across either is cut there, as whatever put it down (a time away
+   * counted, a message placed) needn't have known of the Done. Desk rework goes
+   * on the issue's latest Done, once no later one is held: it's of the issue,
+   * not of a run, so it may take off what a later one's runs billed, and only
+   * the latest can take that off the ones before it (takeOffs; logHeld logs
+   * them in order).
    */
   private assign(entryId: string, issueId: string, held: readonly Span[], upTo: number | null): void {
     const kept = this.splitUat(issueId, held);
@@ -2370,14 +2391,20 @@ export class IssueTimeRepo {
       )
       .pluck()
       .get(entryId) as number | null;
+    const latest = !this.db
+      .prepare(
+        `SELECT 1 FROM issue_entries e, issue_entries own WHERE own.id = ?
+           AND e.issue_id = own.issue_id AND e.held = 1 AND (e.completed_at, e.rowid) > (own.completed_at, own.rowid)`,
+      )
+      .get(entryId);
     for (const at of [from, upTo]) if (at !== null) this.cutAt(issueId, at, kept);
     this.db
       .prepare(
         `UPDATE issue_time SET entry_id = ? WHERE issue_id = ? AND entry_id IS NULL AND id NOT IN (SELECT value FROM json_each(?))
-           AND CASE WHEN ${DESK_REWORK} THEN :from IS NULL
+           AND CASE WHEN ${DESK_REWORK} THEN :latest
              ELSE (:upTo IS NULL OR end_at <= :upTo) AND (:from IS NULL OR start_at >= :from) END`,
       )
-      .run(entryId, issueId, JSON.stringify(kept), { from, upTo });
+      .run(entryId, issueId, JSON.stringify(kept), { from, upTo, latest: latest ? 1 : 0 });
   }
 
   /** Cuts the issue's open stretches across `at` in two, but `kept` (splitUat's), so each side can go on its own entry. */

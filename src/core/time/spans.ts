@@ -81,8 +81,15 @@ export function dayStart(date: string): number {
   return new Date(y!, m! - 1, d!).getTime();
 }
 
-/** Harvest stores hundredths of an hour. */
-export const hours = (ms: number) => Math.round((ms / 3_600_000) * 100) / 100;
+/**
+ * Harvest stores hundredths of an hour. Halves go to the even hundredth:
+ * time shared evenly lands on them (7.5 minutes is 0.125 h), and rounding
+ * each line up would bill every one over.
+ */
+export const hours = (ms: number) => {
+  const c = ms / 36_000;
+  return (Math.abs(c % 1) === 0.5 ? 2 * Math.round(c / 2) : Math.round(c)) / 100;
+};
 
 /**
  * The rule before ME-224 (see stretches): time per local day. Manual adjustments

@@ -382,7 +382,7 @@ export class TimeKeeper {
     logging = false,
   ): Map<string, IssueClock> {
     const { issueTime } = this.deps.repos;
-    const opens = issueTime.openOf(ids);
+    const opens = issueTime.openOf(ids, true);
     const t = issueTime.uatTimer();
     const uat = this.timerSpans(t, now);
     const live = this.liveRuns(now);
@@ -1318,6 +1318,9 @@ export class TimeKeeper {
     if (by === 'person') {
       this.active();
       this.person.respond([issueId], this.now());
+      // Their click is their input: a Done held that it says their time up to logs first, with what
+      // respond put on the issue from before it.
+      this.logHeld();
     }
     // Once logged, time spent waiting on a server can't come off any more: last chance to find one.
     this.save();
@@ -1344,7 +1347,8 @@ export class TimeKeeper {
     // The majordomo logging it isn't working on it any more.
     this.leadTurn.delete(issueId);
     this.leadNext.delete(issueId);
-    const open = repos.issueTime.open(issueId);
+    // A Done of the issue still held (the majordomo's, waiting on a time away's answer, say) takes what's before it.
+    const open = repos.issueTime.open(issueId, true);
     const held = this.unconfirmedUat(issueId, now);
     const clock = this.clocks([issueId], now, held, true).get(issueId)!;
     // No time open and not in flight (say, the Done button, then the majordomo closing it in
@@ -1360,8 +1364,9 @@ export class TimeKeeper {
     ) {
       return logged;
     }
-    // The majordomo's waits for their next input to say what their time since their last was (logHeld).
-    const waits = by === 'majordomo';
+    // The majordomo's waits for their next input to say what their time since their last was (logHeld),
+    // and one after a Done still held waits for that one, to log after it.
+    const waits = by === 'majordomo' || repos.issueTime.heldEntries().some((e) => e.issueId === issueId);
     // At once: a crash between the two would leave the person's held, to log as the majordomo's.
     const entry = repos.db.transaction(() => {
       const made = repos.issueTime.complete(issueId, now, [], held, clock.runDesk, true);
@@ -1373,7 +1378,7 @@ export class TimeKeeper {
     for (const agentId of still) this.startOn(agentId, issueId, now);
     this.publish();
     if (waits)
-      return `${issueId} is done. The app logs its time at the person's next input, which says what their time since their last was: it sends you what to log then. Don't log it now.`;
+      return `${issueId} is done. The app logs its time once the person's input says what their time up to now was: it sends you what to log then. Don't log it now.`;
     const text = logText(issue, entry, by, this.earlier(entry));
     const lead = agents.lead();
     if (!lead) throw new Error('There is no majordomo to log it.');
@@ -1396,13 +1401,23 @@ export class TimeKeeper {
     const seen = issueTime.lastSeen();
     const lead = agents.lead();
     const now = this.now();
+    // An issue's log in order: a later one's lines take off the ones before it (takeOffs), and it has the desk rework (assign).
+    const waiting = new Set<string>();
     for (const held of issueTime.heldEntries()) {
-      if (seen === null || seen < held.completedAt) continue;
       const asked = issueTime
         .openAways()
         .some((a) => a.uatAnsweredAt === null && a.startAt < held.completedAt && a.endAt > held.completedAt);
       // Time before the Done that a message of theirs took may be the issue's: known once the majordomo says.
-      if (asked || repos.personTime.awaitsPlacing(held.completedAt)) continue;
+      if (
+        waiting.has(held.issueId) ||
+        seen === null ||
+        seen < held.completedAt ||
+        asked ||
+        repos.personTime.awaitsPlacing(held.completedAt)
+      ) {
+        waiting.add(held.issueId);
+        continue;
+      }
       const issue = issueTime.issue(held.issueId);
       if (!issue) continue;
       repos.db.transaction(() => {
@@ -1410,7 +1425,9 @@ export class TimeKeeper {
         issueTime.fold(held.id, this.unconfirmedUat(held.issueId, now));
       })();
       const entry = issueTime.setLines(held.id, this.linesOf(held), true);
-      const text = logText(issue, entry, 'majordomo', this.earlier(entry));
+      // Null: a held Done may be the person's, held behind the majordomo's (done), and the majordomo
+      // has to know to set it completed in Linear.
+      const text = logText(issue, entry, null, this.earlier(entry));
       // With no majordomo, or on a start, resendUnsent hands it over once there is one.
       if (lead && send) this.send(lead.id, entry.id, text, (at) => issueTime.markSent(entry.id, at));
     }
@@ -1677,7 +1694,7 @@ function logText(
   earlier: readonly IssueEntry[] = [],
 ): string {
   const closed = `which has closed its time: don't call issue_done for it. Set it to its team's completed status in Linear if it isn't already.`;
-  // Null: sent again after a restart, which doesn't know whose Done it was.
+  // Null: whose Done it was isn't known (sent again after a restart, or held: logHeld).
   const head =
     by === 'person'
       ? `The person marked ${issue.id} "${issue.title}" done in the app, ${closed}`

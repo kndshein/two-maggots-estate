@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { byDay, firstOf, LEGACY_JOIN_MS, totalMs, type Span } from '../../src/core/time/spans';
+import { byDay, firstOf, hours, LEGACY_JOIN_MS, totalMs, type Span } from '../../src/core/time/spans';
 
 const MIN = 60_000;
 const H = 60 * MIN;
@@ -67,6 +67,17 @@ describe('time from activity', () => {
 
   it('a lone moment of activity is no time at all', () => {
     expect(totalMs([[5, 5]])).toBe(0);
+  });
+});
+
+describe('hours', () => {
+  it('rounds to hundredths, halves to the even one, so even splits bill no more than they had', () => {
+    expect([hours(7.5 * MIN), hours(22.5 * MIN), hours(-7.5 * MIN), hours(-22.5 * MIN)]).toEqual([
+      0.12, 0.38, -0.12, -0.38,
+    ]);
+    // Two lines of 7.5 minutes: no more than the 15 they split.
+    expect(hours(7.5 * MIN) * 2).toBeLessThanOrEqual(hours(15 * MIN));
+    expect([hours(20 * MIN), hours(40 * MIN), hours(7.6 * MIN), hours(0)]).toEqual([0.33, 0.67, 0.13, 0]);
   });
 });
 

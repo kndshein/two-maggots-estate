@@ -1,6 +1,6 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Agent, ChatMessage, MessageBody } from '../../src/shared/models';
 import type { Ask, MessageThreads, ThreadSummary } from '../../src/shared/threads';
 import { firstDrawn, newestShown, SHOWN_PAGE } from '../../src/renderer/chat/transcript';
@@ -18,20 +18,19 @@ type Renderer = {
   threads: typeof import('../../src/renderer/store/threads');
   view: typeof import('../../src/renderer/store/view');
 };
-let r: Renderer;
 
-beforeAll(async () => {
-  // The renderer reads the preload API, and local storage for drafts, as it loads.
-  vi.stubGlobal('window', { estate: { invoke: vi.fn() } });
-  vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => undefined });
-  r = {
-    chatView: await import('../../src/renderer/chat/ChatView'),
-    chat: await import('../../src/renderer/store/chat'),
-    threads: await import('../../src/renderer/store/threads'),
-    view: await import('../../src/renderer/store/view'),
-  };
-  return () => vi.unstubAllGlobals();
-});
+// Loaded as the file is, not in a hook: under a full run's load, loading the renderer's views can
+// outlast a hook's timeout, and collecting a file has none.
+// The renderer reads the preload API, and local storage for drafts, as it loads.
+vi.stubGlobal('window', { estate: { invoke: vi.fn() } });
+vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => undefined });
+const r: Renderer = {
+  chatView: await import('../../src/renderer/chat/ChatView'),
+  chat: await import('../../src/renderer/store/chat'),
+  threads: await import('../../src/renderer/store/threads'),
+  view: await import('../../src/renderer/store/view'),
+};
+afterAll(() => vi.unstubAllGlobals());
 
 const msg = (id: string, body: MessageBody, createdAt: number): ChatMessage => ({
   id,

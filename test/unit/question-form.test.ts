@@ -1,6 +1,6 @@
 import * as React from 'react';
 import type { ReactElement } from 'react';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 /** Hooks as a component called outside a render reads them: state as it starts, stores as they are. */
 const hooks = {
@@ -15,27 +15,27 @@ const internals = (React as unknown as Record<string, { H: unknown }>)[
   '__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE'
 ]!;
 
-let r: {
+type Renderer = {
   form: typeof import('../../src/renderer/chat/QuestionForm');
   drafts: typeof import('../../src/renderer/store/drafts');
   threads: typeof import('../../src/renderer/store/threads');
 };
 const invoke = vi.fn();
 
-beforeAll(async () => {
-  internals.H = hooks;
-  const store = new Map<string, string>();
-  vi.stubGlobal('window', { estate: { invoke } });
-  vi.stubGlobal('localStorage', {
-    getItem: (k: string) => store.get(k) ?? null,
-    setItem: (k: string, v: string) => void store.set(k, v),
-  });
-  r = {
-    form: await import('../../src/renderer/chat/QuestionForm'),
-    drafts: await import('../../src/renderer/store/drafts'),
-    threads: await import('../../src/renderer/store/threads'),
-  };
+// Loaded as the file is, not in a hook: under a full run's load, loading the renderer's views can
+// outlast a hook's timeout, and collecting a file has none.
+internals.H = hooks;
+const store = new Map<string, string>();
+vi.stubGlobal('window', { estate: { invoke } });
+vi.stubGlobal('localStorage', {
+  getItem: (k: string) => store.get(k) ?? null,
+  setItem: (k: string, v: string) => void store.set(k, v),
 });
+const r: Renderer = {
+  form: await import('../../src/renderer/chat/QuestionForm'),
+  drafts: await import('../../src/renderer/store/drafts'),
+  threads: await import('../../src/renderer/store/threads'),
+};
 
 afterAll(() => {
   internals.H = null;

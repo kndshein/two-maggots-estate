@@ -3657,6 +3657,10 @@ describe('time kept per issue', () => {
         status(pip, 'idle');
         await time.done(ISSUE.id, 'majordomo');
       };
+      /** Each entry of the issue: whether it's held, its lines, and whether it was sent. */
+      const state = () => entriesOf().map((e) => [e.held, e.days, e.sentAt !== null]);
+      /** Which of the issue's entries went to the majordomo last (one with nothing to log names none). */
+      const sentLast = () => entriesOf().findIndex((e) => sentFor(ISSUE.id).at(-1)?.text.includes(e.id));
 
       it("desk time: Pip's minutes in the gap go in, and it logs once, with no rework (rule 8)", async () => {
         await doneAfter(15);
@@ -3697,14 +3701,14 @@ describe('time kept per issue', () => {
         status(bo, 'idle');
         await time.done(OTHER.id, 'majordomo');
         expect([entriesOf()[0]?.held, entriesOf(OTHER.id)[0]?.held]).toEqual([true, true]);
-        back(5 * MIN); // At the desk: the 15 minutes both ran split evenly between them.
+        back(5 * MIN); // At the desk: the 15 minutes both ran split evenly between them, a half that rounds to even.
         await until(() => sentFor(ISSUE.id).length > 0 && sentFor(OTHER.id).length > 0);
         for (const id of [ISSUE.id, OTHER.id]) {
           expect(repos.issueTime.entryTime(entriesOf(id)[0]!.id).time.deskDays).toEqual(
             new Map([['2026-12-03', 7.5 * MIN]]),
           );
           expect(entriesOf(id)).toEqual([
-            expect.objectContaining({ held: false, days: [{ date: '2026-12-03', hours: 0.13 }] }),
+            expect.objectContaining({ held: false, days: [{ date: '2026-12-03', hours: 0.12 }] }),
           ]);
           expect(sentFor(id)).toHaveLength(1);
         }
@@ -3782,7 +3786,7 @@ describe('time kept per issue', () => {
         expect([unlogged(), time.list()]).toEqual([0, []]);
       });
 
-      it("done again while the first still waits on a time away: the second logs at once, with none of the first's time", async () => {
+      it('done again while the first still waits on a time away: the second waits for it, and they log in order', async () => {
         await doneAfter(40);
         back(5 * MIN);
         const away = only(); // Across the first Done: it waits for the answer.
@@ -3790,19 +3794,114 @@ describe('time kept per issue', () => {
         tick(3 * MIN);
         status(pip, 'idle');
         await time.done(ISSUE.id, 'majordomo');
-        back(MIN); // Past the second Done, with no time away across it.
-        await until(() => sentFor(ISSUE.id).length > 0);
-        expect(entriesOf().map((e) => [e.held, e.days])).toEqual([
-          [true, []],
-          [false, [{ date: '2026-12-03', hours: 0.05 }]],
-        ]);
+        back(MIN); // Past the second Done, with no time away across it: it waits for the first all the same.
+        await new Promise((r) => setTimeout(r, 20));
+        expect(entriesOf().map((e) => e.held)).toEqual([true, true]);
+        expect(sentFor(ISSUE.id)).toEqual([]);
         time.deskAway(away.id); // At the desk: Pip's 40 minutes are the first's.
         await until(() => sentFor(ISSUE.id).length > 1);
-        expect(entriesOf().map((e) => [e.held, e.days])).toEqual([
-          [false, [{ date: '2026-12-03', hours: 0.67 }]],
-          [false, [{ date: '2026-12-03', hours: 0.05 }]],
-        ]);
+        expect([sentFor(ISSUE.id).length, sentLast()]).toEqual([2, 1]);
+        const lines = entriesOf().flatMap((e) => e.days.map((d) => d.hours));
+        expect(lines.reduce((t, h) => t + h, 0)).toBeCloseTo(0.72);
         expect([unlogged(), time.list()]).toEqual([0, []]);
+      });
+
+      it("their Done while the majordomo's waits on a time away: no empty entry, and none of its time shows as open", async () => {
+        await doneAfter(40);
+        back(5 * MIN); // Across the Done: it waits for the answer.
+        const away = only();
+        expect(time.list()).toEqual([]); // What's before it is the held Done's: nothing to be done again.
+        const said = await time.done(ISSUE.id, 'person');
+        expect(said).toMatch(/nothing to log/);
+        expect(state()).toEqual([[true, [], false]]);
+        time.deskAway(away.id);
+        await until(() => sentFor(ISSUE.id).length > 0);
+        expect(state()).toEqual([[false, [{ date: '2026-12-03', hours: 0.67 }], true]]);
+        expect(sentFor(ISSUE.id)).toHaveLength(1);
+        expect([unlogged(), time.list()]).toEqual([0, []]);
+      });
+
+      it("their Done once their click answers the majordomo's: that one logs first, then theirs with what's since", async () => {
+        await doneAfter(15);
+        status(pip, 'thinking'); // Rework, with them here.
+        tick(5 * MIN);
+        status(pip, 'idle');
+        await time.done(ISSUE.id, 'person');
+        await until(() => sentFor(ISSUE.id).length > 1);
+        expect(state()).toEqual([
+          [false, [{ date: '2026-12-03', hours: 0.25 }], true],
+          [false, [{ date: '2026-12-03', hours: 0.08 }], true],
+        ]);
+        expect([sentFor(ISSUE.id).length, sentLast()]).toEqual([2, 1]);
+        expect([unlogged(), time.list()]).toEqual([0, []]);
+      });
+
+      it("their Done with rework since, while the majordomo's waits on a time away: theirs waits too, and they log in order", async () => {
+        await doneAfter(40);
+        status(pip, 'thinking'); // Rework, with them still away.
+        tick(10 * MIN);
+        status(pip, 'idle');
+        back(5 * MIN);
+        const away = only();
+        await time.done(ISSUE.id, 'person');
+        await new Promise((r) => setTimeout(r, 20));
+        expect(entriesOf().map((e) => e.held)).toEqual([true, true]);
+        expect(sentFor(ISSUE.id)).toEqual([]);
+        time.deskAway(away.id); // At the desk: Pip's 50 minutes bill.
+        await until(() => sentFor(ISSUE.id).length > 1);
+        expect([sentFor(ISSUE.id).length, sentLast()]).toEqual([2, 1]);
+        // Desk rework is the issue's, not a run's: the latest Done has it (assign).
+        const lines = entriesOf().flatMap((e) => e.days.map((d) => d.hours));
+        expect(lines.reduce((t, h) => t + h, 0)).toBeCloseTo(0.83);
+        expect(entriesOf().every((e) => !e.held)).toBe(true);
+        expect([unlogged(), time.list()]).toEqual([0, []]);
+      });
+
+      it("desk time their Done billed, taken back while the majordomo's waits: it comes off theirs, not as more than the first has", async () => {
+        await doneAfter(5);
+        back(35 * MIN); // Across the Done, unanswered: it waits.
+        const first = only();
+        const bo = await agents.create({ roomId: pip.roomId!, name: 'Bo' });
+        task(bo, OTHER);
+        status(bo, 'thinking');
+        status(pip, 'thinking'); // Rework, the desk shared with Bo's.
+        tick(40 * MIN);
+        status(pip, 'idle');
+        status(bo, 'idle');
+        back(5 * MIN);
+        const second = time.aways().find((a) => a.id !== first.id)!;
+        time.deskAway(second.id);
+        await time.done(ISSUE.id, 'person'); // Pip's half of the 40 minutes at the desk, billed.
+        expect(entriesOf().map((e) => e.held)).toEqual([true, true]);
+        time.undeskAway(second.id); // Not at the desk after all: that half comes off.
+        time.deskAway(first.id);
+        await until(() => sentFor(ISSUE.id).length > 1);
+        // Only Pip's 5 minutes before the Done, with the desk's tail, bill: none of the 20 taken back.
+        // Desk rework goes on the latest Done (assign): theirs has it all, with nothing to take off.
+        expect(state()).toEqual([
+          [false, [], true],
+          [false, [{ date: '2026-12-03', hours: 0.21 }], true],
+        ]);
+        expect([sentFor(ISSUE.id).length, sentLast()]).toEqual([2, 1]);
+        // Theirs, held: the majordomo still has to set it completed in Linear.
+        expect(sentFor(ISSUE.id).at(-1)!.text).toContain("Set it to its team's completed status");
+      });
+
+      it('time from before the first of two held Dones, put down after the second, goes on the first', async () => {
+        await doneAfter(40);
+        status(pip, 'thinking'); // Rework, then done again, with them still away.
+        tick(3 * MIN);
+        status(pip, 'idle');
+        await time.done(ISSUE.id, 'majordomo');
+        back(5 * MIN);
+        time.countAway(only().id, ISSUE.id); // On it all along: put down now, across both Dones.
+        await until(() => sentFor(ISSUE.id).length > 1);
+        expect(state()).toEqual([
+          [false, [{ date: '2026-12-03', hours: 0.67 }], true],
+          [false, [{ date: '2026-12-03', hours: 0.05 }], true],
+        ]);
+        expect([sentFor(ISSUE.id).length, sentLast()]).toEqual([2, 1]);
+        expect(own()).toBe(5); // Since the second: rework.
       });
 
       it('work on it after the Done stays rework: only what came before goes in', async () => {
