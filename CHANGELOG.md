@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.30.0 — The app no longer lags when messages arrive
+
+- **No lag when messages arrive.** Each new message used to make the app rebuild every thread's summary from scratch, several times over, so the chat stuttered and typing stalled as messages came in. Now changes made together cause one rebuild, and only the threads that changed are redone. With 5,000 messages across 200 threads, the work per arriving message went from about 380 ms to about 4 ms.
+- **Open threads reload less.** An open thread reloads its history only when something in it changed, not on every change in any thread.
+
 ## 0.29.0 — Waiting questions are compact at the bottom of the Majordomo's chat, and it updates Harvest entries with a heads-up
 
 - **Waiting questions at the bottom of the chat** are small boxes of two lines.
