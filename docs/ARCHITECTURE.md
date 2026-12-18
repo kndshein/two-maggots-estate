@@ -653,13 +653,13 @@ flowchart TB
 | Part | Where |
 |---|---|
 | Spans, joins, rounding, desk time, month lines | `src/core/time/spans.ts:30-92`, `:213-323`, `:330-384` |
-| Agent status → time | `src/core/time/time-keeper.ts:90`, `:1589-1610` |
+| Agent status → time | `src/core/time/time-keeper.ts:90`, `:1600-1621` |
 | Papa's activity, away | `src/core/time/time-keeper.ts:626-651`, `src/core/time/person-time.ts:118-159` |
 | Save, app ran / closed | `src/core/time/time-keeper.ts:200-247`, `src/core/db/index.ts:2177-2206` |
 | Waiting on a server taken off | `src/core/time/time-keeper.ts:184-191`, `src/core/db/index.ts:1443-1463` |
 | `done`, held, `logHeld` | `src/core/time/time-keeper.ts:1311-1387`, `:1398-1434` |
-| What's sent, sending | `src/core/time/time-keeper.ts:1690-1801`, `send` `:1548-1556`, `resendUnsent` `:1477-1489` |
-| Business hand-over | `src/core/time/time-keeper.ts:1499-1522` |
+| What's sent, sending | `src/core/time/time-keeper.ts:1701-1817`, `send` `:1559-1567`, `resendUnsent` `:1488-1500` |
+| Business hand-over | `src/core/time/time-keeper.ts:1510-1533` |
 | `issue_done`, `harvest_logged` | `src/core/lead/lead-service.ts:902-950` |
 | Harvest connector for the majordomo only | `src/core/engines/claude/engine.ts:84-101`, `:296-307`, `src/core/agents/agent-manager.ts:2175` |
 | Repos | `src/core/db/index.ts:1273-2580` (`IssueTimeRepo`), `:2643` (`PersonTimeRepo`) |
