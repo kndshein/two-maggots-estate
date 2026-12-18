@@ -39,31 +39,37 @@ const toEnd = (el: HTMLElement) => {
 /**
  * Keeps a following list at its end when its own box changes height: something opening below it (a
  * queue, the box a question is answered in, a taller composer) shortens it with no scroll or
- * content change to tell. `following` and `toBottom` are read as it changes, so needn't be stable.
+ * content change to tell. `content`: a part of the list that can grow or shrink in place, likewise
+ * untold (what waits at the bottom of a chat). `following` and `toBottom` are read as it changes, so
+ * needn't be stable.
  */
 export function useBottomOnResize<T extends HTMLElement>(
   ref: RefObject<T | null>,
   following: () => boolean,
   toBottom: (el: T) => void,
+  content?: RefObject<HTMLElement | null>,
 ): void {
   const latest = useRef({ following, toBottom });
-  const observed = useRef<{ el: T; observer: ResizeObserver } | null>(null);
+  const observed = useRef<{ el: T; part: HTMLElement | null; observer: ResizeObserver } | null>(null);
   // Each render: the list's element can come and go (a view shown afresh) with nothing else changing.
   useLayoutEffect(() => {
     latest.current = { following, toBottom };
     const el = ref.current;
-    if (observed.current?.el === el) return;
+    const part = content?.current ?? null;
+    if (observed.current?.el === el && observed.current.part === part) return;
     observed.current?.observer.disconnect();
     observed.current = null;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    let height = el.clientHeight;
+    const watched = part ? [el, part] : [el];
+    const heights = watched.map((w) => w.clientHeight);
     const observer = new ResizeObserver(() => {
-      if (el.clientHeight === height) return;
-      height = el.clientHeight;
+      const now = watched.map((w) => w.clientHeight);
+      if (now.every((h, i) => h === heights[i])) return;
+      heights.splice(0, heights.length, ...now);
       if (latest.current.following()) latest.current.toBottom(el);
     });
-    observer.observe(el);
-    observed.current = { el, observer };
+    for (const w of watched) observer.observe(w);
+    observed.current = { el, part, observer };
   });
   useLayoutEffect(
     () => () => {

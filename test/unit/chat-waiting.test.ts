@@ -150,6 +150,9 @@ describe('the majordomo’s chat', () => {
     expect(row).toContain('Which shed, pick?');
     expect(row).not.toMatch(/<details[^>]* open/);
     expect(h.slice(h.indexOf('data-row="m0"'), h.indexOf('data-row="m1"'))).not.toContain('thread-ask');
+    // Under the message and its time, not on their line beside them.
+    expect(row.indexOf('class="msg-side-time"')).toBeGreaterThan(-1);
+    expect(row.indexOf('<details')).toBeGreaterThan(row.indexOf('class="msg-side-time"'));
   });
 
   it('answers a pinned ask in the chat’s box, with what’s typed for it', () => {
@@ -235,6 +238,20 @@ describe('answering in the chat', () => {
     invoke.mockRejectedValueOnce(new Error('offline'));
     expect(await r.threads.sendAnswer('a')).toBe(false);
     expect(drafts()[key]).toBe('Three');
+  });
+
+  it('lets go of the chat’s box once its ask is answered, however it was answered', async () => {
+    r.drafts.pinAsk('a');
+    invoke.mockRejectedValueOnce(new Error('offline'));
+    expect(await r.threads.answerAsk('a', 'Two metres')).toBe(false);
+    expect(drafts()[r.drafts.ANSWERING_KEY]).toBe('a');
+    invoke.mockResolvedValueOnce(undefined);
+    expect(await r.threads.answerAsk('b', ['Yes'])).toBe(true);
+    expect(drafts()[r.drafts.ANSWERING_KEY]).toBe('a');
+    r.drafts.useDrafts.getState().setDraft(r.drafts.cardDraftKey('a'), 'Two metres');
+    invoke.mockResolvedValueOnce(undefined);
+    expect(await r.threads.sendAnswer('a')).toBe(true);
+    expect(drafts()[r.drafts.ANSWERING_KEY]).toBeUndefined();
   });
 
   it('takes an answer back from the queue into the chat’s box, answering its ask again', async () => {

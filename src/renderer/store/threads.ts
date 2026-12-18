@@ -4,7 +4,16 @@
 import { create } from 'zustand';
 import { estate } from '../estate';
 import { attempt } from './app';
-import { cardDraftKey, draftThread, pinAsk, putAnswerBack, threadDraftKey, useDrafts } from './drafts';
+import {
+  ANSWERING_KEY,
+  cardDraftKey,
+  draftThread,
+  pinAsk,
+  putAnswerBack,
+  threadDraftKey,
+  unpinAsk,
+  useDrafts,
+} from './drafts';
 import { answersInWords } from '../threads/threading';
 import { useView } from './view';
 import type { Ask, NeedsYouRow, ThreadHistory, ThreadSummary } from '../../shared/threads';
@@ -70,12 +79,21 @@ export const useThreads = create<ThreadsState>((set) => ({
   },
 }));
 
-/** Answers an ask, to whoever asked it; it closes everywhere. Whether it went (or was queued): a failure shows, and is false. */
-export const answerAsk = async (id: string, answer: string | string[]): Promise<boolean> =>
-  (await attempt(async () => {
-    await estate.invoke('asks.answer', { id, answer });
-    return true;
-  })) ?? false;
+/**
+ * Answers an ask, to whoever asked it; it closes everywhere. Whether it went (or was queued): a
+ * failure shows, and is false. Gone, it lets go of the chat's box if that was answering it: should
+ * the answer be dropped and the ask open again, the box mustn't turn back to it unasked, maybe
+ * mid-message. Answering it again starts afresh (Answer in chat, or takeBack).
+ */
+export async function answerAsk(id: string, answer: string | string[]): Promise<boolean> {
+  const sent =
+    (await attempt(async () => {
+      await estate.invoke('asks.answer', { id, answer });
+      return true;
+    })) ?? false;
+  if (sent && useDrafts.getState().drafts[ANSWERING_KEY] === id) unpinAsk();
+  return sent;
+}
 
 /**
  * Sends what's typed in an ask's box (cardDraftKey: a reply box's, or the chat's while it answers

@@ -163,8 +163,21 @@ export function useTranscriptMeta(
   }, [messages, replied, now, made]);
 }
 
-/** A message with its time beside it. `row`: its id, for the chat to find the row by. */
-export function TranscriptRow({ meta, row, children }: { meta: RowMeta; row?: string; children: ReactNode }) {
+/**
+ * A message with its time beside it. `row`: its id, for the chat to find the row by.
+ * `below`: what goes under the message, past its time, and so stays out of the line it's on.
+ */
+export function TranscriptRow({
+  meta,
+  row,
+  below,
+  children,
+}: {
+  meta: RowMeta;
+  row?: string;
+  below?: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <div className={`msg-row from-${meta.side}${meta.replied ? ' replied' : ''}`} data-row={row}>
       {meta.time ? (
@@ -177,6 +190,7 @@ export function TranscriptRow({ meta, row, children }: { meta: RowMeta; row?: st
       ) : (
         children
       )}
+      {below}
     </div>
   );
 }

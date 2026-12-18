@@ -177,6 +177,17 @@ details.thread-ask[open] .thread-ask-line {
   display: none;
 }
 
+/* What waits at the chat's bottom, together so its height can be watched (useBottomOnResize). Spaced
+   as the transcript's own children are; none takes no room, as no gap. */
+.waiting-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.waiting-list:empty {
+  display: none;
+}
+
 /* At the chat's bottom: its thread's tab over a tinted box, as a bubble that waits is. Its
    question is one line or two, the rest is where it was asked (↑). */
 .waiting-ask {

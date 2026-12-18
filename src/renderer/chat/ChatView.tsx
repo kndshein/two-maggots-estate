@@ -428,6 +428,7 @@ export function ChatView({ agent }: { agent: Agent }) {
   const pinnedMeta = useTranscriptMeta(pinnedMessages, replied);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+  const waitingList = useRef<HTMLDivElement>(null);
   const busy = BUSY_STATUSES.includes(agent.status);
   // Waiting on background work counts as busy (Interrupt stops it), but a message starts a turn at once.
   const replying = busy && agent.status !== 'waiting_background';
@@ -506,8 +507,9 @@ export function ChatView({ agent }: { agent: Agent }) {
     }
     toBottom();
   }, [pin, toBottom, listed.length, lastListed, start, pinned, writing, permissions?.length, waitingIds]);
-  // The queue, the ask being answered or a taller box opening below the chat shortens it.
-  useBottomOnResize(scroller, () => viewRef.current.following, toBottom);
+  // The queue, the ask being answered or a taller box opening below the chat shortens it; what waits
+  // at its bottom can grow in place (a note that an answer didn't go, say).
+  useBottomOnResize(scroller, () => viewRef.current.following, toBottom, waitingList);
 
   // Opening the chat (it mounts per agent) and coming back from the terminal tab start at the latest.
   useLayoutEffect(() => {
@@ -575,6 +577,11 @@ export function ChatView({ agent }: { agent: Agent }) {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (answering) {
+        // Only an Esc meant for the chat: not one closing a menu, leaving another field or ending an IME's word.
+        const t = e.target;
+        const here =
+          t === document.body || t === input.current || (t instanceof Node && scroller.current?.contains(t));
+        if (e.isComposing || !here) return;
         unpinAsk();
         setEscArmed(false);
         return;
@@ -592,7 +599,14 @@ export function ChatView({ agent }: { agent: Agent }) {
   }, [agent.id, busy, escArmed, answering]);
 
   const row = (m: ChatMessage, meta: (typeof rows)[number]['meta']) => (
-    <TranscriptRow key={m.id} meta={meta} row={m.id}>
+    <TranscriptRow
+      key={m.id}
+      meta={meta}
+      row={m.id}
+      below={personAsksOf(threading[m.id], asks).map((a) => (
+        <AskInline key={a.id} ask={a} roomName={null} collapsed />
+      ))}
+    >
       <Message
         m={m}
         thread={headers.get(m.id)}
@@ -601,9 +615,6 @@ export function ChatView({ agent }: { agent: Agent }) {
         details={details.get(m.id)}
         answers={threading[m.id]?.role === 'answers' ? answerText(threading[m.id]!) : undefined}
       />
-      {personAsksOf(threading[m.id], asks).map((a) => (
-        <AskInline key={a.id} ask={a} roomName={null} collapsed />
-      ))}
     </TranscriptRow>
   );
 
@@ -612,7 +623,7 @@ export function ChatView({ agent }: { agent: Agent }) {
     if (!text) return;
     // Their own message is what they want to see next.
     toBottom();
-    // Stays pinned: answered, it waits on nobody (it's on its way) and drops out of `waiting`; taken back, it's answered here again.
+    // Gone, it lets go of the box (answerAsk); taken back from the queue, it's answered here again.
     if (answering) return void sendAnswer(answering.id);
     setDraft('');
     // agents.send returns nothing, so success is marked explicitly.
@@ -715,21 +726,23 @@ export function ChatView({ agent }: { agent: Agent }) {
           {permissions?.map((p) => (
             <PermissionPrompt key={p.requestId} p={p} />
           ))}
-          {waiting.map((a) =>
-            isLead ? (
-              <WaitingAsk
-                key={a.id}
-                ask={a}
-                asked={a.messageId !== undefined && listed.some((m) => m.id === a.messageId)}
-                answerInChat={() => {
-                  pinAsk(a.id);
-                  input.current?.focus();
-                }}
-              />
-            ) : (
-              <AskAnswer key={a.id} ask={a} roomName={null} />
-            ),
-          )}
+          <div className="waiting-list" ref={waitingList}>
+            {waiting.map((a) =>
+              isLead ? (
+                <WaitingAsk
+                  key={a.id}
+                  ask={a}
+                  asked={a.messageId !== undefined && listed.some((m) => m.id === a.messageId)}
+                  answerInChat={() => {
+                    pinAsk(a.id);
+                    input.current?.focus();
+                  }}
+                />
+              ) : (
+                <AskAnswer key={a.id} ask={a} roomName={null} />
+              ),
+            )}
+          </div>
         </div>
         {!view.following && (
           <button className="btn small jump-latest" onClick={toBottom}>
@@ -794,7 +807,7 @@ export function ChatView({ agent }: { agent: Agent }) {
         </div>
       )}
 
-      {answering && tab === 'chat' && (
+      {answering && tab === 'chat' && !terminal && (
         <div className="queue answering" aria-label="Answering a question">
           <div className="queue-item">
             <span className="queue-from">
