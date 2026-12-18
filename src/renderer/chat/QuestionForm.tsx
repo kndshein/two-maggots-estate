@@ -24,8 +24,9 @@ export function QuestionForm({
   /** The Needs-you ask it answers: what's typed in each question's box is kept as its draft until the ask closes. */
   draftId?: string;
   /**
-   * Only its options, as buttons that answer it (at the bottom of the majordomo’s chat): a form
-   * that wants more than one click (several questions, or several choices) shows nothing.
+   * Only its options, as one-line buttons that answer it (at the bottom of the majordomo’s chat),
+   * each saying what it means on hover: a form that wants more than one click (several questions,
+   * or several choices) shows nothing.
    */
   compact?: boolean;
 }) {
@@ -107,9 +108,11 @@ export function QuestionForm({
               aria-pressed={oneClick ? undefined : on}
               disabled={busy}
               onClick={() => choose(i, o.label)}
+              // Compact, a button stays one line: what it means shows on hover.
+              title={compact ? o.description : undefined}
             >
               <span className="question-label">{o.label}</span>
-              {o.description && <span className="question-desc">{o.description}</span>}
+              {o.description && !compact && <span className="question-desc">{o.description}</span>}
             </button>
           );
         })}

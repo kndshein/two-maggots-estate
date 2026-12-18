@@ -120,7 +120,42 @@ describe('the majordomo’s chat', () => {
   beforeEach(() => seed());
 
   /** The boxes at the bottom, in order, by what each says. */
-  const boxes = (h: string): string[] => h.split('class="msg-about waiting-ask"').slice(1);
+  const boxes = (h: string): string[] => h.split('<div class="waiting-ask">').slice(1);
+
+  it('lays each box out in two lines: what it asks, then what to do about it', () => {
+    const [pick] = boxes(html());
+    const [head, act] = pick!.split('<div class="waiting-ask-do">');
+    // Cut short on screen, so said whole on hover.
+    expect(head).toContain('<span class="waiting-ask-q" title="Which shed, pick?">Which shed, pick?</span>');
+    expect(head).toMatch(/<button class="waiting-ask-thread"[^>]*>Fix the shed<\/button>/);
+    expect(head).toContain('aria-label="Go to where it was asked"');
+    expect(act).toContain('>Red</span>');
+    expect(act).toContain('Answer in chat');
+  });
+
+  it('keeps an option to one line, with what it means on hover', () => {
+    const q = {
+      question: 'Which lock?',
+      options: [{ label: 'Padlock', description: 'Cheap, and quick to fit' }],
+    };
+    Object.assign(r.threads.useThreads.getInitialState(), {
+      threads: summary([
+        ask('perm', {
+          kind: 'permission',
+          tool: 'AskUserQuestion',
+          input: {},
+          requestId: 'r',
+          late: true,
+          questions: [q],
+        } as Partial<Ask>),
+      ]),
+    });
+    const [perm] = boxes(html());
+    expect(perm).toMatch(
+      /<button[^>]*title="Cheap, and quick to fit"[^>]*><span class="question-label">Padlock<\/span><\/button>/,
+    );
+    expect(perm).not.toContain('question-desc');
+  });
 
   it('shows each ask at its bottom compact: its buttons, not its form', () => {
     const [pick, words, notice] = boxes(html());
@@ -145,7 +180,7 @@ describe('the majordomo’s chat', () => {
 
   it('folds the question under the message that asked it', () => {
     const h = html();
-    const row = h.slice(h.indexOf('data-row="m1"'), h.indexOf('class="msg-about waiting-ask"'));
+    const row = h.slice(h.indexOf('data-row="m1"'), h.indexOf('<div class="waiting-ask">'));
     expect(row).toMatch(/<details class="thread-ask waits"><summary class="thread-ask-q">/);
     expect(row).toContain('Which shed, pick?');
     expect(row).not.toMatch(/<details[^>]* open/);
