@@ -1,4 +1,4 @@
-// How an issue's time grows between updates from main, for the Time tab and the chat header.
+// How an issue's time grows between updates from main, and how time is written, for the Time tab and the chat header.
 
 import { uatEnd, type IssueTime, type UatRun } from '../shared/models';
 
@@ -13,8 +13,32 @@ export function uatGrowth(t: IssueTime, uat: UatRun | null, now: number): number
   return uat?.issue.id === t.issue.id ? uatEnd(uat, now) - uatEnd(uat, t.asOf) : 0;
 }
 
-/** The issue's time by `now`: an agent's work grows it up to now, the UAT timer's as uatGrowth says. */
+/**
+ * The issue's two kinds of time by `now`: the person's own (hands-on), which the
+ * UAT timer grows as uatGrowth says, and desk time, which agents' work grows at
+ * `share` (main's rate as of `asOf`, sent again each minute agents work).
+ */
+export function issueParts(
+  t: IssueTime,
+  now: number,
+  uat: UatRun | null,
+): { handsOnMs: number; deskMs: number } {
+  return {
+    handsOnMs: Math.max(0, t.handsOnMs + (t.growing ? uatGrowth(t, uat, now) : 0)),
+    deskMs: t.deskMs + Math.max(0, now - t.asOf) * t.share,
+  };
+}
+
+/** The issue's time by `now`: what it would log as of main's update, and how both kinds grew since. */
 export function issueMs(t: IssueTime, now: number, uat: UatRun | null): number {
-  const growth = t.working ? Math.max(0, now - t.asOf) : t.growing ? uatGrowth(t, uat, now) : 0;
-  return Math.max(0, t.trackedMs + t.adjustMs + growth);
+  const { handsOnMs, deskMs } = issueParts(t, now, uat);
+  return t.totalMs + handsOnMs - t.handsOnMs + deskMs - t.deskMs;
+}
+
+/** Whole minutes, as "1h 05m" or "5m"; below 0, "−1h 15m" (desk rework can take an issue there). */
+export function formatMs(ms: number): string {
+  const minutes = Math.floor(Math.abs(ms) / 60_000);
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return `${ms <= -60_000 ? '−' : ''}${h ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m`}`;
 }

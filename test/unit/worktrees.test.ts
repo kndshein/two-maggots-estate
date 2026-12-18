@@ -20,6 +20,7 @@ import { RoomRegistry } from '../../src/core/rooms/room-registry';
 import { slug } from '../../src/core/rooms/worktrees';
 import { FAKE_PROMPTS, FAKE_REVIEWER, FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
+import { REAL_WORK_MS } from '../real-work';
 
 // Each git command is a new process, which on Windows costs ~50ms idle and
 // several times that while the rest of the suite runs alongside. So repos are
@@ -154,7 +155,7 @@ describe('worker hooks (dev servers and leftovers)', () => {
   });
 });
 
-describe.skipIf(!hasGit)('worktrees', () => {
+describe.skipIf(!hasGit)('worktrees', { timeout: REAL_WORK_MS }, () => {
   /** Holds `plain/repo` (one commit on main) and `remote/{repo,origin.git}`. */
   let fixtures: string;
   let dir: string;
@@ -201,7 +202,8 @@ describe.skipIf(!hasGit)('worktrees', () => {
     git(local, 'remote', 'add', 'origin', '../origin.git');
     git(local, 'update-ref', 'refs/remotes/origin/main', lastFetched);
     git(local, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
-  });
+    // About ten git runs in a row.
+  }, REAL_WORK_MS);
 
   afterAll(() => {
     vi.unstubAllEnvs();
@@ -373,7 +375,10 @@ describe.skipIf(!hasGit)('worktrees', () => {
       const turns = () => repos.messages.list(agentId).filter((m) => m.body.type === 'turn_end').length;
       const ended = turns();
       await manager.send(agentId, PROMPTS.hello);
-      await until(() => engine.started.length > before && turns() > ended && !manager.isBusy(agentId));
+      await until(
+        () => engine.started.length > before && turns() > ended && !manager.isBusy(agentId),
+        REAL_WORK_MS,
+      );
       return engine.started.at(-1)!;
     }
 
@@ -649,6 +654,22 @@ describe.skipIf(!hasGit)('worktrees', () => {
       expect(existsSync(wt('pip', 'my-api'))).toBe(false);
     });
 
+    it('keeps every worktree, and the room, when the database can’t let the room go', async () => {
+      const a = await manager.create({ roomId, name: 'Pip' });
+      await startSession(a.id);
+      vi.spyOn(rooms, 'remove').mockImplementationOnce(() => {
+        throw new Error('FOREIGN KEY constraint failed');
+      });
+      await expect(manager.removeRoom(roomId)).rejects.toThrow(/FOREIGN KEY/);
+      expect(existsSync(wt('pip', 'app'))).toBe(true);
+      expect(existsSync(wt('pip', 'my-api'))).toBe(true);
+      expect(repos.agents.get(a.id)?.repoWorktrees).toHaveLength(2);
+      // Tried again once the cause is gone, it goes as it would have.
+      await manager.removeRoom(roomId);
+      expect(existsSync(wt('pip', 'app'))).toBe(false);
+      expect(rooms.get(roomId)).toBeUndefined();
+    });
+
     it('names a file in a worktree of an attached repo with the repo, and one in the person’s checkout as such, in a permission prompt', async () => {
       const a = await manager.create({ roomId, name: 'Pip' });
       const opts = await startSession(a.id);
@@ -861,7 +882,7 @@ describe.skipIf(!hasGit)('worktrees', () => {
           expect(git(repo, 'log', '-1', '--format=%s', 'papa/grn-7-remote').trim()).toBe('local work');
           expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('estate/pip');
           // It waits out every retry, as in the test for a branch the switch made itself.
-        }, 20_000);
+        });
       });
 
       it("starts a new branch, rather than bring back a copy left from a fetch, when the remote says it doesn't have it", async () => {
@@ -891,7 +912,10 @@ describe.skipIf(!hasGit)('worktrees', () => {
         writeFileSync(configLock(), '');
         const switching = manager.useBranch(a.id, 'papa/grn-7-remote');
         // The branch is made before its upstream is set: the config is let go of just after.
-        await until(() => existsSync(join(repo, '.git', 'refs', 'heads', 'papa', 'grn-7-remote')), 8000);
+        await until(
+          () => existsSync(join(repo, '.git', 'refs', 'heads', 'papa', 'grn-7-remote')),
+          REAL_WORK_MS,
+        );
         await new Promise((r) => setTimeout(r, 200));
         rmSync(configLock());
         await switching;
@@ -909,8 +933,8 @@ describe.skipIf(!hasGit)('worktrees', () => {
         expect(git(a.worktreePath!, 'branch', '--show-current').trim()).toBe('estate/pip');
         // So a second try makes it again, tracked, rather than switching to it as it is.
         expect(git(repo, 'branch', '--list', 'papa/grn-7-remote').trim()).toBe('');
-        // It waits out every retry (1.5 s of pauses between git runs), on top of the usual git under load.
-      }, 20_000);
+        // It waits out every retry (1.5 s of pauses between git runs), on top of the usual git.
+      });
 
       describe("finding the remote's default branch when the remote can't be reached", () => {
         beforeEach(() => removeDir(join(dir, 'origin.git')));

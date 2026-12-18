@@ -9,6 +9,7 @@ import {
   windowsProcesses,
   type ProcessInfo,
 } from '../../src/core/util/processes';
+import { REAL_WORK_MS } from '../real-work';
 
 const ps = () => parsePs(execFileSync('ps', PS_ARGS, { encoding: 'utf8' }));
 
@@ -19,13 +20,13 @@ const running = (procs: ProcessInfo[]) => {
 };
 
 /** Real processes, so only where ps and signals are (CI's Ubuntu, macOS). */
-describe.skipIf(process.platform === 'win32')('killTree off Windows', () => {
+describe.skipIf(process.platform === 'win32')('killTree off Windows', { timeout: REAL_WORK_MS }, () => {
   /** A shell with two `sleep 30` children; returns once both have exec'd. */
   const start = async (script: string) => {
     const child = spawn('sh', ['-c', script], { stdio: 'ignore' });
     const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
     let sleeps: ProcessInfo[] = [];
-    for (let i = 0; i < 100 && sleeps.length < 2; i++) {
+    for (const end = Date.now() + REAL_WORK_MS; Date.now() < end && sleeps.length < 2;) {
       await new Promise((r) => setTimeout(r, 50));
       sleeps = descendants(child.pid!, ps()).filter((p) => p.commandLine === 'sleep 30');
     }
@@ -47,14 +48,14 @@ describe.skipIf(process.platform === 'win32')('killTree off Windows', () => {
     await killTree(s.pid);
     expect(running(s.sleeps)).toEqual([]);
     await s.exited;
-  }, 10_000);
+  });
 
   it('blocks until the tree has gone when quitting', async () => {
     const s = await start('trap "" TERM; sleep 30 & sleep 30; wait');
     killTreeSync(s.pid);
     expect(running(s.sleeps)).toEqual([]);
     await s.exited;
-  }, 10_000);
+  });
 
   it('leaves alone a process given the pid since the scan', async () => {
     const s = await start('sleep 30 & sleep 30; wait');
@@ -108,7 +109,7 @@ describe('taskkill runs on Windows', () => {
 });
 
 /** Real processes, started here, so only on Windows (CI's Windows runner). */
-describe.runIf(process.platform === 'win32')('killTree on Windows', () => {
+describe.runIf(process.platform === 'win32')('killTree on Windows', { timeout: REAL_WORK_MS }, () => {
   const pidsOf = async (...pids: number[]) =>
     (await windowsProcesses(pids.map((pid) => `ProcessId=${pid}`).join(' OR '))).map((p) => p.pid);
 
@@ -131,14 +132,14 @@ describe.runIf(process.platform === 'win32')('killTree on Windows', () => {
     await killTree(s.pid);
     await s.exited;
     expect(await pidsOf(s.pid, s.child)).toEqual([]);
-  }, 30_000);
+  });
 
   it('blocks until the tree has gone when quitting', async () => {
     const s = await start();
     killTreeSync(s.pid);
     await s.exited;
     expect(await pidsOf(s.pid, s.child)).toEqual([]);
-  }, 30_000);
+  });
 
   it('leaves alone a process given the pid since the scan', async () => {
     const s = await start();
@@ -148,5 +149,5 @@ describe.runIf(process.platform === 'win32')('killTree on Windows', () => {
     await killTree(s.pid, root);
     await s.exited;
     expect(await pidsOf(s.pid, s.child)).toEqual([]);
-  }, 30_000);
+  });
 });

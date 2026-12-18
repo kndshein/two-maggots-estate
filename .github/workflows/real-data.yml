@@ -1,0 +1,22 @@
+name: Real data
+
+# No real data in the repo (scripts/real-data.mjs), on every change: ci.yml
+# skips changes that only touch docs, but Markdown can hold real data as well
+# as code can. It needs no install: the check uses Node's own modules only.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The lines a change adds are counted from its merge base with main.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node scripts/real-data.mjs

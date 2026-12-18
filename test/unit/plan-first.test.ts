@@ -8,7 +8,8 @@ import { AntigravityEngine } from '../../src/core/engines/antigravity/engine';
 import { EventHub } from '../../src/core/events/event-hub';
 import { LeadService } from '../../src/core/lead/lead-service';
 import { RoomRegistry } from '../../src/core/rooms/room-registry';
-import type { Agent, Decision, IssueRef, MessageBody } from '../../src/shared/models';
+import { APP_SENDER, type Agent, type IssueRef, type MessageBody } from '../../src/shared/models';
+import { ThreadService } from '../../src/core/threads/thread-service';
 import { fakeAcpAgent } from '../fakes/fake-acp-agent';
 import { FakeEngine } from '../fakes/fake-engine';
 import { PROMPTS } from '../fakes/scripts';
@@ -37,11 +38,7 @@ describe('plan first, then Claude works', () => {
   let lead: LeadService;
   let majordomo: Agent;
   let agyReady: boolean;
-  let answer: string;
-  /** The decisions the majordomo's replies leave to the person (Needs-you hears these). */
-  let comparing: Decision[];
-  /** The message that raised each, as LeadService passes it on. */
-  let raisedBy: Array<string | undefined>;
+  let threads: ThreadService;
   let nameModel: ReturnType<typeof fakeNameModel>;
   /** Asks of the name model wait on it; `asking`: one is waiting or done. */
   let modelGate: Promise<void>;
@@ -53,9 +50,6 @@ describe('plan first, then Claude works', () => {
     mkdirSync(join(dir, 'garden'));
     repos = createRepos(openDatabase(':memory:'));
     agyReady = true;
-    answer = 'Go with Pip.';
-    comparing = [];
-    raisedBy = [];
     nameModel = fakeNameModel();
     modelGate = Promise.resolve();
     asking = false;
@@ -90,18 +84,14 @@ describe('plan first, then Claude works', () => {
       agents,
       repos,
       rooms,
-      ask: async () => answer,
-      decisions: {
-        coming: (_id, d, by) => {
-          comparing.push(d);
-          raisedBy.push(by.raisedBy);
-          return 'd1';
-        },
-        asking: () => [],
-        hasComing: () => comparing.length > 0,
-        open: () => [],
-        decided: () => {},
-      },
+      threads: () => threads,
+    });
+    threads = new ThreadService({
+      threads: repos.threads,
+      asks: repos.asks,
+      links: repos.threadLinks,
+      peers: lead.threadPeers(),
+      message: (id) => repos.messages.get(id),
     });
     agents.setLeadTools(() => lead.tools());
     majordomo = agents.ensureLead();
@@ -121,13 +111,27 @@ describe('plan first, then Claude works', () => {
   const worker = (engine: string) =>
     agents.list().find((a) => a.role !== 'lead' && a.engine === engine) as Agent;
   const personSays = (text: string) => agents.send(majordomo.id, text);
-  /** The majordomo matches their latest message to Garden, as about_issue does. */
+  /** A thread of its own in Garden, for a plan handed out here by hand. */
+  const gardenThread = () => threads.resolve({ new: 'Plan', room: repos.rooms.list()[0]!.id }).id;
+  /** The majordomo places their latest message in the plans' threads, as place_message does. */
   const aboutGarden = async (text: string) => {
     const said = () =>
       repos.messages.list(majordomo.id).findLast((m) => m.body.type === 'user' && m.body.text === text);
     await until(() => Boolean(said()), 5000);
-    repos.links.setAbout(said()!.id, [{ roomId: repos.rooms.list()[0]!.id }]);
+    const planThreads = new Set(
+      repos.delegations
+        .list()
+        .filter((d) => d.phase === 'plan')
+        .map((d) => (d.issue ? threads.resolve({ issueId: d.issue.id }).id : d.threadId))
+        .filter((id): id is string => !!id),
+    );
+    threads.place(
+      said()!.id,
+      [...planThreads].map((threadId) => ({ threadId })),
+    );
   };
+  /** The app's open ask to choose a plan. */
+  const planAsks = () => threads.openAsks({ agentId: APP_SENDER });
   /** The majordomo's turn after the latest report ended: its comparison is shown. */
   const majordomoReplied = () =>
     until(() => {
@@ -248,12 +252,11 @@ describe('plan first, then Claude works', () => {
     expect(bodies.slice(first, first + 2).every((b) => b.type === 'user' && b.from)).toBe(true);
     const replies = bodies.slice(first).filter((b) => b.type === 'turn_end' || b.type === 'user');
     expect(replies.map((b) => b.type)).toEqual(['user', 'user', 'turn_end']);
-    expect(comparing).toEqual([
+    expect(planAsks()).toMatchObject([
       {
-        room: { id: pip.roomId, name: 'Garden' },
+        kind: 'question',
         question: 'Choose a plan for "Add a footer"',
-        handOut: expect.any(String),
-        plan: true,
+        settle: { room: { id: pip.roomId, name: 'Garden' }, handOut: expect.any(String), plan: true },
       },
     ]);
     await new Promise((r) => setTimeout(r, 5));
@@ -262,32 +265,24 @@ describe('plan first, then Claude works', () => {
     await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);
   });
 
-  it('counts an answer from Needs-you as choosing the plan only when it answers the plan’s own decision', async () => {
+  it('counts an answer from Needs-you as choosing the plan only when it answers the plan’s own ask', async () => {
     await lead.plan({ room: 'Garden', task: 'Add a footer' });
     await until(() => fromWorkers().length === 1);
     const pip = worker('claude');
     await majordomoReplied();
     await new Promise((r) => setTimeout(r, 5));
-    // Raised by the report of the plans, as it went into the majordomo's chat.
-    const report = repos.messages.list(majordomo.id).find((m) => m.body.type === 'user' && !!m.body.from);
-    expect(raisedBy).toEqual([report!.id]);
-    const garden = { id: pip.roomId!, name: 'Garden' };
-    const other = repos.needsYou.add(majordomo.id, {
-      kind: 'decision',
-      room: garden,
-      question: 'Water the plants?',
-    });
-    const plans = repos.needsYou.add(majordomo.id, { kind: 'decision', ...comparing[0]! });
-    await agents.send(majordomo.id, 'Yes', { answering: other.id });
+    // Raised by the app as the report of the plans went into the majordomo's chat, in the plan's thread.
+    const [plans] = planAsks();
+    const threadId = repos.delegations.list({ workerAgentId: pip.id })[0]!.threadId!;
+    expect(plans?.threadId).toBe(threadId);
+    // The majordomo's own question in the same thread, answered from its card.
+    const other = threads.raise(majordomo.id, threadId, { kind: 'question', question: 'Water the plants?' });
+    await threads.answer(other.id, 'Yes');
     await expect(lead.delegate({ agent: pip.id, task: 'Build it' })).rejects.toThrow(
       /seen a plan and replied/,
     );
-    await agents.send(majordomo.id, "Claude's", { answering: plans.id });
-    // It waits behind the majordomo's reply to the first, until that ends.
-    await until(
-      () => repos.messages.list(majordomo.id).some((m) => repos.links.answering(m.id) === plans.id),
-      5000,
-    );
+    await threads.answer(plans!.id, "Claude's");
+    expect(planAsks()).toEqual([]);
     await expect(lead.delegate({ agent: pip.id, task: PROMPTS.hello })).resolves.toMatch(/Delegated to Pip/);
   });
 
@@ -425,6 +420,7 @@ describe('plan first, then Claude works', () => {
       goalId: 'g',
       task: 'Plan',
       phase: 'plan',
+      threadId: gardenThread(),
     });
     repos.delegations.finish(d.id, 'done', 'Plan A');
     repos.messages.add(majordomo.id, { type: 'user', text: 'Pip finished the plan.', from: 'Pip' });
@@ -474,6 +470,7 @@ describe('plan first, then Claude works', () => {
         goalId: 'g',
         task: 'Plan',
         phase: 'plan',
+        threadId: gardenThread(),
         planGroup: 'grp',
       });
     const mine = plan(pip.id);
@@ -620,18 +617,6 @@ describe('plan first, then Claude works', () => {
     );
   });
 
-  it('an ask_papa answer doesn’t count as choosing: it may be about something else', async () => {
-    await lead.plan({ room: 'Garden', task: 'Add a footer' });
-    await until(() => fromWorkers().length === 1);
-    await until(() => repos.delegations.list().every((d) => d.reportedAt !== null));
-    const pip = worker('claude');
-    const askPapa = lead.tools().find((t) => t.name === 'ask_papa')!;
-    await askPapa.run({ question: 'Which Harvest project?' }, toolCall());
-    await expect(lead.delegate({ agent: pip.id, task: 'Build it' })).rejects.toThrow(
-      /seen a plan and replied/,
-    );
-  });
-
   it('sends plans lost to a quit again on the next start, and only then can work begin', async () => {
     const garden = repos.rooms.list()[0]!;
     const pip = await agents.create({ roomId: garden.id, name: 'Pip' });
@@ -641,6 +626,7 @@ describe('plan first, then Claude works', () => {
       goalId: 'g',
       task: 'Plan the footer',
       phase: 'plan',
+      threadId: gardenThread(),
       planGroup: 'lost',
     });
     // The plan came in, but the app quit before the majordomo was told.

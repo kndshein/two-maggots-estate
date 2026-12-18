@@ -4,16 +4,9 @@ import { useEffect, useState } from 'react';
 import { ADJUST_STEPS, type IssueTime } from '../shared/models';
 import { midnight } from '../shared/days';
 import { clientCode } from '../shared/linear';
-import { issueMs, uatGrowth } from './issue-clock';
+import { formatMs, issueMs, issueParts, uatGrowth } from './issue-clock';
 import { attempt, useAppState } from './store/app';
 import { estate } from './estate';
-
-export function formatMs(ms: number): string {
-  const minutes = Math.floor(ms / 60_000);
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  return h ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m`;
-}
 
 /** The clock for showing open time: it ticks while something grows it between updates from main (an agent at work, the UAT timer). */
 export function useTimeNow(issues: IssueTime[]): number {
@@ -69,6 +62,7 @@ export function TimeControls({ time, now }: { time: IssueTime; now: number }) {
   const done = () => run(() => estate.invoke('time.done', { issueId: time.issue.id }));
   const uat = useAppState((s) => s.uat);
   const uatMs = Math.max(0, time.uatMs + uatGrowth(time, uat, now));
+  const { handsOnMs, deskMs } = issueParts(time, now, uat);
   const notes = [
     uatMs >= 60_000 && `${formatMs(uatMs)} UAT`,
     time.awayMs >= 60_000 && `${formatMs(time.awayMs)} away`,
@@ -80,6 +74,9 @@ export function TimeControls({ time, now }: { time: IssueTime; now: number }) {
       <p className="time-total">
         {formatMs(issueMs(time, now, uat))}
         {notes.length > 0 && <span className="muted"> (incl. {notes.join(', ')})</span>}
+      </p>
+      <p className="time-parts muted">
+        Yours: {formatMs(handsOnMs)} · Agents while you were at your desk: {formatMs(deskMs)}
       </p>
       <p className="muted">
         The app asks about time you spend away from it. These are for anything else: add time it couldn&apos;t
@@ -101,8 +98,9 @@ export function TimeControls({ time, now }: { time: IssueTime; now: number }) {
         Done: log to Harvest
       </button>
       <p className="muted">
-        The majordomo marks the issue done in Linear and logs this time, one Harvest entry per day worked.
-        Work on it after that is logged separately.
+        The majordomo marks the issue done in Linear and logs this time as one Harvest entry, dated today (one
+        per month, if it ran over a month&apos;s end). Work on it after that is added to that entry, or logged
+        as a new one if it&apos;s been invoiced.
       </p>
     </>
   );

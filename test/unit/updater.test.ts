@@ -20,10 +20,10 @@ const entry = (version: string, size = 1000) => `ABC123 ${APP}-${version}-full.n
 
 describe('newestRelease', () => {
   it("reads GitHub's RELEASES file, byte-order mark and all", () => {
-    expect(newestRelease(releases(entry('0.15.0', 161431477)), APP)).toEqual({
+    expect(newestRelease(releases(entry('0.15.0', 150_000_000)), APP)).toEqual({
       version: '0.15.0',
       file: `${APP}-0.15.0-full.nupkg`,
-      size: 161431477,
+      size: 150_000_000,
     });
   });
 

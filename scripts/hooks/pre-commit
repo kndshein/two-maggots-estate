@@ -1,0 +1,6 @@
+#!/bin/sh
+# Blocks a commit whose staged files look like real data, or hold an entry of
+# the deny-list kept outside the repo, or whose added lines bring in a real
+# issue id, comments included. See the top of scripts/real-data.mjs;
+# install with `git config core.hooksPath scripts/hooks`.
+exec node scripts/real-data.mjs --staged

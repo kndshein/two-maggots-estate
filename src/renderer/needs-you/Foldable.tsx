@@ -1,4 +1,4 @@
-// A message on a Needs-you card, folded when tall.
+// A message or question on a Needs-you row, folded when tall.
 
 import { useLayoutEffect, useRef, useState } from 'react';
 import { Markdown } from '../chat/Markdown';

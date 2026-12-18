@@ -354,7 +354,7 @@
 - Kept quiet: no "finished" item for the agent you're looking at, opening an agent's chat clears its finished and error items, and work the majordomo handed out reports to the majordomo instead of to you.
 - Do-not-disturb hours (set at the top of the Needs-you panel): notifications wait silently, the badge still counts, and one summary follows when the hours end.
 - The majordomo's `ask_papa` tool: asks you a question (with optional choices), notifies you, and waits for the answer, from the Needs-you panel or its chat.
-- Rooms and the data folder are stored as full real paths. On Windows, short names like `AURARO~1` made Claude Code treat files in the agent's own folder as outside it, so even "Accept file edits" asked about every write.
+- Rooms and the data folder are stored as full real paths. On Windows, short names like `JOHNDO~1` made Claude Code treat files in the agent's own folder as outside it, so even "Accept file edits" asked about every write.
 
 ## 0.4.0 — Majordomo and roaming agents
 

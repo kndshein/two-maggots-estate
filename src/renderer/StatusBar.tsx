@@ -6,7 +6,7 @@ import { useRestartToUpdate } from './update-actions';
 import { current, loginLabel, loginTooltip, nextReset, resetClock } from './usage-format';
 import { ENGINE_LABEL } from './status';
 import { ENGINE_ICON, Icon } from './icons';
-import { formatMs } from './issue-time';
+import { formatMs } from './issue-clock';
 import { UAT_MAX_MS, uatEnd } from '../shared/models';
 
 export function StatusBar() {

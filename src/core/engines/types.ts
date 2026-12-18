@@ -64,6 +64,8 @@ export interface EngineInfo {
     interrupt: boolean;
     resume: boolean;
     mcpTools: boolean; // can be the lead / receive app MCP tools
+    /** Reads Linear itself (the person's connector); without it, an agent has only the issue its task carries. */
+    linear: boolean;
   };
   /**
    * Command + args to open the real TUI in a PTY, resuming a session if given,
@@ -144,6 +146,12 @@ export interface AppTool {
   run(args: Record<string, unknown>, call: ToolCall): Promise<string>;
   /** Asks like any other tool (by the agent's mode) instead of running without asking. */
   ask?: boolean;
+  /**
+   * A call is a message to the person, which the tool saves itself (tell_papa):
+   * the call gets no card of its own, and a turn that ends after it with no
+   * text has said what it had to.
+   */
+  tellsPerson?: boolean;
 }
 
 export interface AgentSession {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SERVING_EVERY_MS, Waits } from '../../src/core/agents/waits';
+import { SERVING_EVERY_MS, Waits, isWatcher } from '../../src/core/agents/waits';
 
 const MIN = 60_000;
 const dev = { id: 'dev', description: 'Dev server', command: 'npm run dev' };
@@ -45,6 +45,61 @@ describe('what an agent waits on', () => {
     waits.forget('b');
     vi.advanceTimersByTime(60 * MIN);
     expect(checks).toHaveLength(1);
+  });
+
+  it('takes a watcher (no port to find) as a server from the start: it never gets anywhere', () => {
+    const watcher = { id: 'w', description: 'Types', command: 'npx tsc --noEmit -w' };
+    waits.update('a', [watcher], false);
+    vi.advanceTimersByTime(60 * MIN);
+    expect(checks).toEqual([]);
+    expect(waits.isServer('a', 'w')).toBe(true);
+    expect(waits.backgroundWorks('a')).toBe(false);
+    waits.update('a', [watcher], true);
+    expect(waits.heldBy('a')).toBe('servers');
+    for (const c of [
+      'vitest --watch',
+      'npm run watch',
+      'tail -f out.log',
+      'watchexec -e ts make',
+      'jest --watchAll',
+    ])
+      expect(isWatcher(c), c).toBe(true);
+    for (const c of ['npx vitest run', 'npm run build', 'grep -w watch src', 'git log -5', 'npm run dev'])
+      expect(isWatcher(c), c).toBe(false);
+  });
+
+  it('takes a watch flag turned off as no watcher, and one turned on as one', () => {
+    for (const c of [
+      'jest --watchAll=false',
+      'vitest --watch=false',
+      'vitest --watch=0 run',
+      'vitest --watch false',
+      'vitest --watch=FALSE',
+      'jest --watchAll FALSE',
+      'vitest --watch 0 run',
+      'vitest --watch=no',
+      'vitest --watch=off',
+      'vitest --no-watch',
+      'vitest --watch --watch=false', // The last one given wins.
+      'vitest --watch="false"', // Quoted values are read as written.
+      "jest --watchAll 'FALSE'",
+      'git commit -m "Run vitest --watch" && vitest run', // A flag inside quotes isn't one.
+      'gh pr checks 12 --watch', // It waits for checks, then ends.
+      'jest --watchman', // Another flag: how jest finds files.
+    ])
+      expect(isWatcher(c), c).toBe(false);
+    for (const c of [
+      'jest --watchAll',
+      'vitest --watch',
+      'vitest --watch=true',
+      'jest --watchAll=true',
+      'vitest --watch=TRUE',
+      'vitest --watch 1',
+      'vitest --watch src', // A word after it that isn't true or false is another argument.
+      'node --watch-path=src server.js',
+      'vitest --watch=false --watch',
+    ])
+      expect(isWatcher(c), c).toBe(true);
   });
 
   it('isn’t checked as it starts when it holds a turn, as most commands end within seconds', () => {

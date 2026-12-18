@@ -15,8 +15,6 @@ import {
   AWAY_STEPS,
   PANELS,
   type Agent,
-  type AskedDecision,
-  type ChatLinks,
   type ChatMessage,
   type Hold,
   type IssueRef,
@@ -24,8 +22,6 @@ import {
   type AwayOffer,
   type IssueTime,
   type LongRunningWork,
-  type MessageLink,
-  type NeedsYouItem,
   type OwnTime,
   type PermissionContext,
   type QueuedMessage,
@@ -37,6 +33,7 @@ import {
   type RoomLoad,
   type RoomMessage,
 } from './models';
+import type { MessageThreads, NeedsYouRow, ThreadHistory, ThreadSummary } from './threads';
 import { SETTING_KEYS, roomLimitOverride, type SettingKey, type Settings } from './settings';
 import type { IssueSearch, LinearSignIn, LinearSourceOption, PrLink, RoomIssues } from './linear';
 import { roomDevPatch, type DevServerInfo, type DevSetupInfo } from './dev-servers';
@@ -115,8 +112,6 @@ export const schemas = {
     engine: z.enum(AVAILABLE_ENGINES).optional(),
   }),
   'agents.messages': z.object({ id }),
-  /** What the messages in its chat are about: the majordomo's only, none for other agents. */
-  'agents.links': z.object({ id }),
   /** `now`: to the majordomo mid-reply, straight in (steering) instead of queued. */
   'agents.send': z.object({ id, text: z.string().min(1).max(200_000), now: z.boolean().optional() }),
   'agents.queued': z.object({ id }),
@@ -145,17 +140,40 @@ export const schemas = {
   'devServers.open': z.object({ agentId: id, name: z.string().max(40) }),
   /** How the room's server would start, for its settings. */
   'devServers.setup': z.object({ roomId: id }),
-  'needsYou.list': z.object({}),
-  /** Decisions by id, open or closed: what the person's answers in chat were to. */
-  'needsYou.decisions': z.object({ ids: z.array(id).max(500) }),
-  'needsYou.dismiss': z.object({ id }),
-  'needsYou.answer': z.object({ id, answer: z.string().trim().min(1).max(20_000) }),
-  'needsYou.reply': z.object({ id, text: z.string().trim().min(1).max(20_000) }),
+  /** Threads (ME-224): every thread with anything in it, newest first. */
+  'threads.list': z.object({}),
+  /** A thread's whole history, from every chat. */
+  'threads.history': z.object({ id }),
+  /** The person writes in a thread (its reply box): to the majordomo, already placed in it. */
+  'threads.reply': z.object({ id, text: z.string().trim().min(1).max(20_000) }),
+  /** The person moves a message the majordomo placed in the wrong thread. */
+  'threads.move': z.object({ messageId: id, from: id, to: id }),
+  /** What Needs-you shows: a row per thread waiting on the person, and the majordomo's error. */
+  'threads.waiting': z.object({}),
+  /** Where each of these messages of a chat sits (MessageThreads), for grouping it by thread. */
+  'threads.links': z.object({ ids: z.array(id).max(5_000) }),
+  /**
+   * The person answers one ask (a question's text, or one answer per question
+   * of an AskUserQuestion): it closes, and goes to whoever asked.
+   */
+  'asks.answer': z.object({
+    id,
+    answer: z.union([
+      z.string().trim().min(1).max(20_000),
+      z.array(z.string().trim().min(1).max(20_000)).min(1).max(10),
+    ]),
+  }),
+  /** Closes an ask unanswered (a crew offer: keeps the agents). Not a live prompt. */
+  'asks.dismiss': z.object({ id }),
+  /** Clears the majordomo's error row from Needs-you (`messageId`: the error's message). */
+  'majordomo.dismissError': z.object({ messageId: id }),
   /** Which agent's chat the person has open, or the panel showing in its place (and whose, if a room's), and whether the window has focus. */
   'ui.viewing': z.object({
     agentId: id.nullable(),
     panel: z.enum(PANELS).nullable(),
     roomId: id.nullable(),
+    /** The thread showing, with the 'thread' panel. */
+    threadId: id.nullable().optional(),
     focused: z.boolean(),
   }),
   /** The person used the window (sent at most every so often while they do). */
@@ -203,9 +221,9 @@ export const schemas = {
   'time.uat': z.object({}),
   /**
    * Starts the UAT timer: on an issue the app keeps time for, or on what a
-   * Needs-you card is about (its decision's issue, else its agent's latest task's).
+   * Needs-you ask is about (TimeKeeper.askIssue).
    */
-  'time.uatStart': z.union([z.object({ issueId: id }), z.object({ needsYouId: id })]),
+  'time.uatStart': z.union([z.object({ issueId: id }), z.object({ askId: id })]),
   'time.uatStop': z.object({}),
   /** Issues the person can put time on (a UAT timer, an unplaced message): in flight, open, then the latest. */
   'time.issues': z.object({}),
@@ -222,6 +240,24 @@ export const schemas = {
       .refine((m) => AWAY_STEPS.includes(m), `Count ${AWAY_STEPS.join(', ')} minutes, or all of it.`)
       .optional(),
   }),
+  /** "Testing <issue>": the UAT timer's time in a time away was testing, all of it or its first `minutes`. */
+  'time.keepUat': z.object({
+    awayId: id,
+    minutes: z
+      .number()
+      .refine((m) => AWAY_STEPS.includes(m), `Keep ${AWAY_STEPS.join(', ')} minutes, or all of it.`)
+      .optional(),
+  }),
+  /** "At my desk": a time away, all of it or its first `minutes`, was desk time. */
+  'time.deskAway': z.object({
+    awayId: id,
+    minutes: z
+      .number()
+      .refine((m) => AWAY_STEPS.includes(m), `Count ${AWAY_STEPS.join(', ')} minutes, or all of it.`)
+      .optional(),
+  }),
+  /** Undoes "at my desk" for a time away. */
+  'time.undeskAway': z.object({ awayId: id }),
   /** Takes off what was counted on the issue from a time away. */
   'time.uncountAway': z.object({ awayId: id, issueId: id }),
   /** "Not work": stops asking about a time away. */
@@ -292,7 +328,6 @@ export interface Outputs {
   'issues.release': void;
   'agents.create': Agent;
   'agents.messages': ChatMessage[];
-  'agents.links': ChatLinks;
   'agents.send': void;
   'agents.queued': QueuedMessage[];
   'agents.issue': IssueRef | null;
@@ -315,11 +350,16 @@ export interface Outputs {
   'devServers.logs': string;
   'devServers.open': void;
   'devServers.setup': DevSetupInfo;
-  'needsYou.list': NeedsYouItem[];
-  'needsYou.decisions': Record<string, AskedDecision>;
-  'needsYou.dismiss': void;
-  'needsYou.answer': void;
-  'needsYou.reply': void;
+  'threads.list': ThreadSummary[];
+  /** Under the id it has now (a thread merged into its issue's has that one's), or null for one that's gone. */
+  'threads.history': ThreadHistory | null;
+  'threads.reply': void;
+  'threads.move': void;
+  'threads.waiting': NeedsYouRow[];
+  'threads.links': MessageThreads[];
+  'asks.answer': void;
+  'asks.dismiss': void;
+  'majordomo.dismissError': void;
   'ui.viewing': void;
   'ui.activity': void;
   'ui.setBadge': void;
@@ -338,7 +378,7 @@ export interface Outputs {
   'time.adjust': void;
   'time.done': void;
   'time.uat': UatRun | null;
-  /** The issue it started on, or null if the card is about none (pick one instead). */
+  /** The issue it started on, or null if the ask is about none (pick one instead). */
   'time.uatStart': IssueRef | null;
   'time.uatStop': void;
   'time.issues': PickIssue[];
@@ -346,6 +386,9 @@ export interface Outputs {
   'time.awayOffer': AwayOffer;
   'time.countAway': void;
   'time.uncountAway': void;
+  'time.keepUat': void;
+  'time.deskAway': void;
+  'time.undeskAway': void;
   'time.dismissAway': void;
   'time.own': OwnTime;
   'time.place': void;
@@ -367,7 +410,6 @@ export type AppEvent =
   /** A transcript entry was added or changed. Upsert by id. */
   | { type: 'message'; message: ChatMessage }
   /** What a message is about changed: these are all its links now. */
-  | { type: 'links-changed'; agentId: string; messageId: string; links: MessageLink[] }
   | {
       type: 'permission-resolved';
       agentId: string;
@@ -395,8 +437,12 @@ export type AppEvent =
   | { type: 'dev-servers-changed'; servers: DevServerInfo[] }
   /** Background work past a check changed (ME-117). */
   | { type: 'long-running-changed'; work: LongRunningWork[] }
-  /** The open Needs-you items changed. */
-  | { type: 'needs-you-changed'; items: NeedsYouItem[] }
+  /** The threads, or what waits on the person in them, changed: all of each, as listed now. */
+  | { type: 'threads-changed'; threads: ThreadSummary[]; waiting: NeedsYouRow[] }
+  /** These messages' thread links changed: each as it now is (threadIds empty once it has none). */
+  | { type: 'thread-links-changed'; links: MessageThreads[] }
+  /** Show this thread (a notification about it was clicked). */
+  | { type: 'show-thread'; threadId: string }
   /** Show this agent (a notification was clicked). */
   | { type: 'open-agent'; agentId: string }
   /** Show the Needs-you panel (the app was launched again, e.g. from a notification). */

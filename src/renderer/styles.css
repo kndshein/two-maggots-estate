@@ -883,9 +883,9 @@ code {
   max-width: 320px;
 }
 
-/* Agents' time already covers it: listed so the person sees why it can't count. */
-.away-offer.covered {
-  opacity: 0.6;
+/* Which answer a row is: Testing, At my desk, Working on. */
+.away-choice {
+  font-weight: 600;
 }
 
 /* The client's code from an issue's Linear project (ME-205) */
@@ -1274,9 +1274,6 @@ code.branch {
 }
 .ny-item.ny-error {
   border-left-color: var(--berry);
-}
-.ny-item.ny-done {
-  border-left-color: var(--leaf);
 }
 .ny-head {
   display: flex;
@@ -1943,7 +1940,8 @@ code.branch {
 }
 
 .time-view a,
-.ny-body a {
+.ny-body a,
+.nyt-title a {
   color: var(--sky);
 }
 
@@ -2550,11 +2548,6 @@ code.branch {
 .room-card.selected {
   box-shadow: inset 0 0 0 1px var(--paper-dim);
 }
-/* The room waits on a decision: the whole card goes honey. */
-.room-card.waits {
-  background: var(--honey);
-  color: var(--ink);
-}
 .room-card-head {
   display: flex;
   align-items: center;
@@ -2704,9 +2697,6 @@ code.branch {
   opacity: 0.75;
   font-variant-numeric: tabular-nums;
 }
-.waits .icon-btn:hover {
-  background: rgb(59 42 30 / 0.12);
-}
 .room-card form {
   cursor: default;
 }
@@ -2732,9 +2722,6 @@ code.branch {
 }
 .room-acronym.on {
   box-shadow: inset 0 0 0 1px var(--paper-dim);
-}
-.room-acronym.waits {
-  background: var(--honey);
 }
 
 /* ---------- A time beside every message ---------- */
@@ -2957,6 +2944,51 @@ code.branch {
 .waits .room-card-title,
 .room-acronym.waits {
   color: #f6e2a0;
+}
+/* On top of a waiting card, joined to it: a deeper yellow strip with the ways to what
+   waits. #8e6b01 is the waiting pill's yellow (white reads on it, 4.5:1 or better). */
+.room-card-waiting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* Out to the card's edges, over its padding: one piece with it. */
+  margin: -8px -8px 0 -10px;
+  padding: 2px 6px 2px 10px;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: #8e6b01;
+  /* As the waiting pill's: --cream turns dark with the dark theme, and the sidebar doesn't. */
+  color: #fffcf0;
+  font-size: 12px;
+}
+.room-card.selected .room-card-waiting {
+  /* The selected card's outline, which the strip would cover. */
+  box-shadow:
+    inset 1px 1px 0 var(--paper-dim),
+    inset -1px 0 0 var(--paper-dim);
+}
+.room-card-waiting-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.room-card-waiting-go {
+  display: flex;
+  gap: 2px;
+}
+.room-card-waiting .icon-btn {
+  opacity: 0.9;
+}
+.room-card-waiting .icon-btn:hover {
+  opacity: 1;
+  background: rgb(255 255 255 / 0.18);
+}
+.room-card-waiting .crown {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  vertical-align: 0;
 }
 
 /* ---------- The sidebar slides between full and its strip ---------- */

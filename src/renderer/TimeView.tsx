@@ -9,11 +9,12 @@ import { OwnTimeSection, clientName } from './OwnTime';
 
 const hours = (h: number) => `${h.toFixed(2)} h`;
 
-/** What was handed over to log, newest first: a line per day, and per client for Business Operations. */
+/** What was handed over to log, newest first: a line per issue (per month), and per client for Business Operations. */
 function loggedLines(history: TimeHistory) {
   const issues = history.entries.map((e) => ({
     ...e,
     at: e.completedAt,
+    held: e.held,
     lines: (e.days.length ? e.days : [{ date: '', hours: 0 }]).map((d) => ({
       ...d,
       what: <IssueLink issue={e.issue} />,
@@ -22,11 +23,12 @@ function loggedLines(history: TimeHistory) {
   const business = history.business.map((e) => ({
     ...e,
     at: e.createdAt,
+    held: false,
     lines: e.days.map((d) => ({ ...d, what: <>Business Operations: {clientName(d.client)}</> })),
   }));
   return [...issues, ...business]
     .sort((a, b) => b.at - a.at)
-    .flatMap((e) => e.lines.map((l, i) => ({ ...l, key: `${e.id}-${i}`, sentAt: e.sentAt })));
+    .flatMap((e) => e.lines.map((l, i) => ({ ...l, key: `${e.id}-${i}`, sentAt: e.sentAt, held: e.held })));
 }
 
 /** The Time tab: today so far, issues with time still open, and what's been handed over to log. */
@@ -93,8 +95,8 @@ export function TimeView() {
       <h3>Logged</h3>
       {!logged.length ? (
         <p className="muted">
-          Nothing yet. When an issue is done, its time shows here, one line per day, as does each day&apos;s
-          Business Operations time.
+          Nothing yet. When an issue is done, its time shows here, one line for it (one per month, if it ran
+          over a month&apos;s end), as does your Business Operations time.
         </p>
       ) : (
         <table className="time-table">
@@ -112,7 +114,13 @@ export function TimeView() {
                 <td>{l.date || '—'}</td>
                 <td>{l.what}</td>
                 <td className="num">{l.date ? hours(l.hours) : 'nothing to log'}</td>
-                <td>{l.sentAt ? new Date(l.sentAt).toLocaleString() : 'Not yet: on the next start'}</td>
+                <td>
+                  {l.sentAt
+                    ? new Date(l.sentAt).toLocaleString()
+                    : l.held
+                      ? 'Not yet: at your next input'
+                      : 'Not yet: on the next start'}
+                </td>
               </tr>
             ))}
           </tbody>

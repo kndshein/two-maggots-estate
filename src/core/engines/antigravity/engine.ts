@@ -78,6 +78,7 @@ export class AntigravityEngine implements EngineInfo {
     resume: true,
     // The majordomo's tools are served in-process, which only the Claude engine can do.
     mcpTools: false,
+    linear: false,
   };
 
   private executable: Promise<string | null> | undefined;

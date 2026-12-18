@@ -85,6 +85,11 @@ export type AgentEvent =
       blocked?: string;
       about?: ToolAbout;
     }
+  /**
+   * A Linear write the person hears of (LINEAR_HEADS_UP) went through, made
+   * by the session or any of its subagents.
+   */
+  | { kind: 'linear_write'; tool: string; input: unknown }
   | ({ kind: 'permission_request' } & Omit<PermissionRequest, 'agentId'>)
   /** The engine stopped waiting on a prompt (say, Claude cancelled the call): it can't be answered any more. */
   | { kind: 'permission_cancelled'; requestId: string }

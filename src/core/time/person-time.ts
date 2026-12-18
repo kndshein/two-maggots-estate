@@ -1,40 +1,53 @@
 // The person's time in the app, as one timeline (ME-186): every minute they're
 // active lands in exactly one place, so nothing counts twice and nothing is
-// lost. Time runs from one bit of activity to the next if it's within IDLE_MS
-// (a longer gap is time away, which the app asks about: see time-keeper.ts).
-// - In an agent's chat with an issue open: that issue.
-// - On the Time page or in Settings: Business Operations.
+// lost. Time runs from one bit of activity to the next on what they have in
+// front of them if it's within HANDS_ON_JOIN_MS; a longer gap, up to IDLE_MS,
+// is desk time (see spans.ts), and a longer one still is time away, which the
+// app asks about (see time-keeper.ts).
+// - In an agent's chat, or a thread, with an issue open: that issue.
+// - In a thread with no issue: the thread's, moved onto its issue if it gets
+//   one; tagged bill_client, its room's client's Business Operations.
+// - On the Time page or in Settings: on no issue (loose), which is desk time.
 // - Anywhere else (the majordomo's chat, a room's page, Needs-you): held until
 //   they respond to something, then on the issue that's about. So what they
 //   read before a response counts with it, wherever they read it. If they leave
 //   without one, see placeLeftover.
+// - Unless the majordomo says a message is about a client (Business
+//   Operations) or a thread, what's on no issue in the end is loose: desk time.
 // - A message to the majordomo claims the time up to when they wrote it, and
 //   the majordomo says what it was about by the end of its reply: issues,
-//   clients (Business Operations) or neither. Several share it evenly. If it
+//   clients (Business Operations) or threads with no issue (held there until
+//   one gets an issue). Several share it evenly. If it
 //   doesn't say, what the message answers or what the majordomo did with it
 //   tells; then the issues it names; else it's unplaced, and the person or the
 //   majordomo can still place it.
 // - Time with the UAT timer running is the timer's.
 
-import type { Reading, Repos } from '../db';
-import type { ChatMessage, IssueRef } from '../../shared/models';
+import { rebilled, type Reading, type Repos } from '../db';
+import { issueKey, sameIssue, type ChatMessage, type IssueRef } from '../../shared/models';
 import { writtenAt } from '../../shared/replied';
-import { IDLE_MS, shares, subtract, type Span } from './spans';
+import { HANDS_ON_JOIN_MS, IDLE_MS, intersect, lengthMs, shares, subtract, type Span } from './spans';
 
 /**
  * What the person has in front of them: an agent's chat, a room's page, or the
  * estate's own pages (the Time page, Settings). Null: nothing known. Stored
  * (024_person_time.sql), so don't rename one.
  */
-export type View = 'majordomo' | 'needs-you' | 'estate' | `agent:${string}` | `room:${string}` | null;
+export type View =
+  'majordomo' | 'needs-you' | 'estate' | `agent:${string}` | `room:${string}` | `thread:${string}` | null;
 
-/** What a piece of the person's time is for: an issue, or Business Operations (null: their own). */
-export type Target = { issueId: string } | { client: string | null };
+/**
+ * What a piece of the person's time is for: an issue, Business Operations
+ * (null: their own), or a thread with no issue (its time waits there for one).
+ */
+export type Target = { issueId: string } | { client: string | null } | { threadId: string };
 
 /** The person's messages the majordomo is replying to, and what's known of their subject so far. */
 interface Batch {
   /** Each with the issue it answers, if any. */
   messages: Map<string, Set<string>>;
+  /** Threads on no issue the person wrote them in (from the thread's own form). */
+  threads: Set<string>;
   /** When they wrote the latest. */
   at: number;
   /** What the majordomo says they're about: only this counts, if it does. */
@@ -46,10 +59,15 @@ interface Batch {
 /** Issues the app knows the replied-to messages led to or answer. */
 const knownIn = (b: Batch) => new Set([...[...b.messages.values()].flatMap((on) => [...on]), ...b.known]);
 
+const known = (issueIds: Iterable<string>): Target[] =>
+  [...issueIds].map((issueId) => ({ issueId: issueKey(issueId) }));
+
 const sameTarget = (a: Target, b: Target) =>
   'issueId' in a
-    ? 'issueId' in b && a.issueId === b.issueId
-    : !('issueId' in b) && a.client?.toLowerCase() === b.client?.toLowerCase();
+    ? 'issueId' in b && sameIssue(a.issueId, b.issueId)
+    : 'threadId' in a
+      ? 'threadId' in b && a.threadId === b.threadId
+      : 'client' in b && a.client?.toLowerCase() === b.client?.toLowerCase();
 
 export class PersonTime {
   /** When they last used the app, since it started. */
@@ -72,6 +90,8 @@ export class PersonTime {
       queuedAt: () => number[];
       /** The client whose room it is (or is in), if the app knows. */
       clientOf: (view: View) => string | null;
+      /** A thread's issue, and whether its time is its room's client's (bill_client). */
+      threadOf: (threadId: string) => { issueId: string | null; billClient: boolean; crew: boolean } | null;
     },
   ) {}
 
@@ -81,20 +101,48 @@ export class PersonTime {
   }
 
   /**
+   * The clock reads `now`. An input seen later was seen before the clock was
+   * set back: from now on, as the clock has it, or none would count until it
+   * caught up. So with what they had in front of them: what they had from
+   * later would count nothing to it until then.
+   */
+  clockAt(now: number): void {
+    if (this.last !== null && this.last > now) this.last = now;
+    for (const v of this.views) if (v.from > now) v.from = now;
+  }
+
+  /**
    * They used the app at `at`: the time since they last did counts. Returns
    * the time away that ended, if they were gone longer than IDLE_MS.
    */
   input(at: number): Span | null {
-    const { issueTime, personTime } = this.deps.repos;
+    const { db, issueTime, personTime } = this.deps.repos;
     if (this.last !== null && at <= this.last) return null;
-    const seen = issueTime.seen(at);
-    const away: Span | null = seen !== null && at - seen > IDLE_MS ? [seen, at] : null;
-    const from = this.last;
-    personTime.change(() => {
-      if (away) personTime.leave(this.lastQueued(at));
-      else if (from !== null) this.count(from, at);
-      this.placeLeftover();
-    });
+    // Seen and counted together: a crash between them would leave the time it counts uncounted.
+    const away = db.transaction(() => {
+      const seen = issueTime.seen(at);
+      // The first since the app started: from when they were last seen before (stored), so a
+      // restart, or a crash that cut off counting the time since, loses none.
+      const from = this.last ?? seen;
+      // But for the time the app was closed: they can't have been using it then, nor away from it.
+      const closed = from === null ? [] : issueTime.closedIn(from, at);
+      const open = from === null ? [] : subtract([[from, at]], closed);
+      const away: Span | null =
+        seen !== null && from !== null && lengthMs(open) > IDLE_MS ? [seen, at] : null;
+      // What it counts changes what logged runs bill then (an issue done while they were here, say).
+      rebilled(db, from ?? at, () =>
+        personTime.change(() => {
+          if (away) personTime.leave(this.lastQueued(at));
+          // Hands-on or desk by the whole gap since they were last seen, open time only: that's
+          // what they did. Present only until the app closed, though: from when it started again,
+          // nothing showed they were there until now.
+          else if (from !== null && (closed[0]?.[0] ?? at) > from)
+            this.count(from, closed[0]?.[0] ?? at, from, lengthMs(open) > HANDS_ON_JOIN_MS);
+          this.placeLeftover();
+        }),
+      );
+      return away;
+    })();
     this.last = at;
     const since = Math.min(at, ...this.deps.queuedAt());
     this.views = this.views.slice(
@@ -123,9 +171,8 @@ export class PersonTime {
    */
   respond(issueIds: readonly string[], at: number, opts: { rework?: boolean } = {}): void {
     const { issueTime, personTime } = this.deps.repos;
-    const on = [...new Set(issueIds)].filter(
-      (id) =>
-        issueTime.issue(id) && (opts.rework || this.isOpen(id) || issueTime.lastCompletedAt(id) === null),
+    const on = [...new Set(issueIds.map(issueKey))].filter((id) =>
+      opts.rework ? Boolean(issueTime.issue(id)) : this.takesTime(id),
     );
     if (!on.length) return;
     const targets = on.map((issueId) => ({ issueId }));
@@ -144,12 +191,13 @@ export class PersonTime {
    * (`messageId`: the question's card in the chat, if it has one, else it goes
    * with what the majordomo is replying to).
    */
-  toMajordomo(messageId: string | null, at: number, known: readonly string[]): void {
+  toMajordomo(messageId: string | null, at: number, known: readonly string[], threadId?: string): void {
     const { personTime } = this.deps.repos;
     const id = messageId ?? [...(this.batch?.messages.keys() ?? [])].at(-1);
     if (!id) return;
-    this.batch ??= { messages: new Map(), at, said: [], known: new Set() };
-    this.batch.messages.set(id, new Set([...(this.batch.messages.get(id) ?? []), ...known]));
+    this.batch ??= { messages: new Map(), threads: new Set(), at, said: [], known: new Set() };
+    this.batch.messages.set(id, new Set([...(this.batch.messages.get(id) ?? []), ...known.map(issueKey)]));
+    if (threadId) this.batch.threads.add(threadId);
     this.batch.at = Math.max(this.batch.at, at);
     personTime.change(() => {
       personTime.responded(this.viewAt(at), at, { messageId: id });
@@ -179,13 +227,14 @@ export class PersonTime {
 
   /** What the majordomo is replying to led to this issue (it planned it, say). */
   known(issueId: string): void {
-    this.batch?.known.add(issueId);
+    this.batch?.known.add(issueKey(issueId));
   }
 
   /** The majordomo says what it's replying to is about these (more than one call adds up). */
   say(targets: readonly Target[]): void {
     for (const t of targets)
-      if (this.batch && !this.batch.said.some((s) => sameTarget(s, t))) this.batch.said.push(t);
+      if (this.batch && !this.batch.said.some((s) => sameTarget(s, t)))
+        this.batch.said.push('issueId' in t ? { issueId: issueKey(t.issueId) } : t);
   }
 
   /**
@@ -194,10 +243,11 @@ export class PersonTime {
    * (it's the one closing it).
    */
   closing(issueId: string, assume: boolean): void {
+    issueId = issueKey(issueId);
     const b = this.batch;
     if (!b) return;
     const on = b.said.length
-      ? b.said.some((t) => 'issueId' in t && t.issueId === issueId)
+      ? b.said.some((t) => 'issueId' in t && sameIssue(t.issueId, issueId))
       : knownIn(b).has(issueId) || assume;
     if (!on) return;
     b.known.add(issueId);
@@ -209,15 +259,20 @@ export class PersonTime {
     const b = this.batch;
     if (!b) return;
     this.batch = null;
-    this.placeMessages([...b.messages.keys()], b.said, [...knownIn(b)], b.at);
+    this.placeMessages(
+      [...b.messages.keys()],
+      b.said,
+      [...known(knownIn(b)), ...[...b.threads].map((threadId) => ({ threadId }))],
+      b.at,
+    );
   }
 
   /** The app quit in the middle of a reply: its messages' time goes by what they say themselves. */
-  settleLeft(known: (messageId: string) => string[]): void {
+  settleLeft(about: (messageId: string) => Target[]): void {
     for (const id of this.deps.repos.personTime.waitingMessages()) {
       if (this.replying(id)) continue;
       const m = this.deps.repos.messages.get(id);
-      this.placeMessages([id], [], known(id), m ? writtenAt(m) : Infinity);
+      this.placeMessages([id], [], about(id), m ? writtenAt(m) : Infinity);
     }
   }
 
@@ -239,24 +294,29 @@ export class PersonTime {
     });
   }
 
-  /** Done since `at`: what they wrote then is about the work logged with it, not new work. */
+  /**
+   * Done since `at`: what they wrote then is about the work logged with it, not
+   * new work. Open again since (an agent's rework started) doesn't change that.
+   */
   doneSince(t: Target, at: number): boolean {
-    if (!('issueId' in t) || this.isOpen(t.issueId)) return false;
+    if (!('issueId' in t)) return false;
     return (this.deps.repos.issueTime.lastCompletedAt(t.issueId) ?? -1) >= at;
   }
 
-  private placeMessages(ids: string[], said: readonly Target[], known: string[], at: number): void {
+  /** `known`: what the app knows they're about, when the majordomo says nothing. */
+  private placeMessages(ids: string[], said: readonly Target[], known: readonly Target[], at: number): void {
     const { issueTime, personTime, messages } = this.deps.repos;
     const named = () =>
       ids.flatMap((id) => {
         const m = messages.get(id);
-        return [...(m ? messageText(m) : '').matchAll(/\b[A-Z][A-Z0-9]*-\d+\b/g)].map((x) => x[0]);
+        // Any case ("me-4" is ME-4); only ids of issues the app keeps count.
+        return [...(m ? messageText(m) : '').matchAll(/\b[A-Z][A-Z0-9]*-\d+\b/gi)].map((x) => issueKey(x[0]));
       });
     const first = said.length
       ? said
-      : (known.length ? known : [...new Set(named())].filter((id) => issueTime.issue(id))).map((issueId) => ({
-          issueId,
-        }));
+      : known.length
+        ? known
+        : [...new Set(named())].filter((id) => issueTime.issue(id)).map((issueId) => ({ issueId }));
     const targets = first.filter((t) => !this.doneSince(t, at));
     personTime.change(() => {
       if (targets.length) {
@@ -277,8 +337,28 @@ export class PersonTime {
     targets.forEach((t, i) => {
       const part = parts[i]!;
       if ('issueId' in t) issueTime.addPersonTime(t.issueId, at === null ? part : [...part, [at, at]]);
+      else if ('threadId' in t) this.onThread(part, t.threadId);
       else personTime.add(part, { place: 'business', client: t.client && this.spelled(t.client) });
     });
+  }
+
+  /**
+   * Time on a thread: on its issue if it has one by now (done: it's loose),
+   * its room's client's Business Operations if tagged bill_client, else held
+   * on the thread until it gets an issue, or till the day is over
+   * (PersonTimeRepo.settleThreads). A room's crew thread never gets
+   * one, so its time is loose.
+   */
+  private onThread(spans: readonly Span[], threadId: string): void {
+    const { issueTime, personTime } = this.deps.repos;
+    const thread = this.deps.threadOf(threadId);
+    if (thread?.issueId) {
+      if (this.takesTime(thread.issueId)) issueTime.addPersonTime(thread.issueId, spans);
+      else personTime.add(spans, { place: 'loose' });
+    } else if (thread?.billClient)
+      personTime.add(spans, { place: 'business', client: this.deps.clientOf(`thread:${threadId}`) });
+    else if (thread && !thread.crew) personTime.add(spans, { place: 'thread', threadId });
+    else personTime.add(spans, { place: 'loose' });
   }
 
   /** The client as it's been written before, so one doesn't become two. */
@@ -303,22 +383,23 @@ export class PersonTime {
 
   /**
    * They left (over IDLE_MS) without responding to what they'd been reading:
-   * each place's goes to what they last responded to there, if it's still
-   * open (with a message nothing is known about yet, if that's what it was).
-   * Else it's Business Operations: of the client whose room it is, if known.
+   * each place's goes to what they last responded to there, unless that's
+   * done (with a message nothing is known about yet, if that's what it was).
+   * Else it's desk time on nothing (loose): it bills only the agents running then.
    * The one place this rule is. If a message they wrote before leaving is
    * still in the majordomo's queue, it waits for that: it may be the last.
    */
   private placeLeftover(): void {
     const { personTime } = this.deps.repos;
-    personTime.change(() => {
-      for (const reading of personTime.takeLeft(Math.min(...this.deps.queuedAt()))) this.placeLeft(reading);
+    const upTo = Math.min(...this.deps.queuedAt());
+    personTime.placingLeft(upTo, () => {
+      for (const reading of personTime.takeLeft(upTo)) this.placeLeft(reading);
     });
   }
 
   private placeLeft({ span, ...readIn }: Reading): void {
     const { personTime } = this.deps.repos;
-    const { seenIn, client } = readIn;
+    const { seenIn } = readIn;
     const last = personTime.lastResponse(seenIn, span[1]);
     if (last?.messageId && !last.on) {
       const { messageId } = last;
@@ -327,21 +408,43 @@ export class PersonTime {
       else personTime.add([span], { place: 'unplaced', messageId, ...readIn });
       return;
     }
-    const on = (last?.on ?? []).filter((t) => !('issueId' in t) || this.isOpen(t.issueId));
-    this.place([span], on.length ? on : [{ client: client ?? this.deps.clientOf(seenIn) }], null);
+    const on = (last?.on ?? []).filter((t) => !('issueId' in t) || this.takesTime(t.issueId));
+    if (on.length) this.place([span], on, null);
+    else personTime.add([span], { place: 'loose' });
   }
 
-  /** Counts the time from `from` to `to` on what they had in front of them, but for UAT. */
-  private count(from: number, to: number): void {
+  /**
+   * Counts the time from `from` to `to` on what they had in front of them, but
+   * for UAT; at the desk instead if the gap since their input before (`since`)
+   * was too long for hands-on.
+   */
+  private count(from: number, to: number, since: number, desk: boolean): void {
     const { issueTime, personTime } = this.deps.repos;
     const uat = [...issueTime.uatTimeIn(from, to), ...this.deps.liveUat()];
+    if (desk) {
+      const spans = subtract([[from, to]], uat).filter(([s, e]) => e > s);
+      if (spans.length) personTime.add(spans, { place: 'desk' });
+      return;
+    }
     this.views.forEach(({ view, from: start }, i) => {
       const end = Math.min(to, this.views[i + 1]?.from ?? to);
-      const spans = subtract([[Math.max(from, start), end]], uat).filter(([s, e]) => e > s);
+      let spans = subtract([[Math.max(from, start), end]], uat).filter(([s, e]) => e > s);
       if (!spans.length) return;
+      // Up to its Done, an issue done since their last input (the majordomo's Done) was what they
+      // were on: its entry waits for this input to say they were here (TimeKeeper.logHeld), even
+      // if an agent is at work on it again since; after, it's rework, or looking back.
+      const was = this.issueIn(view);
+      const doneAt = was ? issueTime.lastCompletedAt(was) : null;
+      if (was && doneAt !== null && doneAt > since) {
+        issueTime.addPersonTime(was, intersect(spans, [[since, doneAt]]));
+        spans = subtract(spans, [[since, doneAt]]);
+        if (!spans.length) return;
+      }
       const issue = this.openIssueIn(view);
+      const thread = view?.startsWith('thread:') ? this.deps.threadOf(view.slice('thread:'.length)) : null;
       if (issue) issueTime.addPersonTime(issue, spans);
-      else if (view === 'estate') personTime.add(spans, { place: 'business', client: null });
+      else if (view === 'estate') personTime.add(spans, { place: 'loose' });
+      else if (thread && !thread.issueId) this.onThread(spans, view!.slice('thread:'.length));
       // The client as of now: after a restart, Linear may not have told it yet.
       else
         personTime.add(spans, {
@@ -354,10 +457,19 @@ export class PersonTime {
     });
   }
 
-  /** The issue of the chat they have open, if it's still open: looking back at a done one isn't rework. */
+  /** The issue of the chat or thread they have open, unless it's done: looking back at a done one isn't rework. */
   private openIssueIn(view: View): string | null {
-    const id = view?.startsWith('agent:') ? this.deps.issueOf(view.slice('agent:'.length)) : null;
-    return id && this.isOpen(id) ? id : null;
+    const id = this.issueIn(view);
+    return id && this.takesTime(id) ? id : null;
+  }
+
+  /** The issue of the chat or thread, done or not. */
+  private issueIn(view: View): string | null {
+    return view?.startsWith('agent:')
+      ? this.deps.issueOf(view.slice('agent:'.length))
+      : view?.startsWith('thread:')
+        ? (this.deps.threadOf(view.slice('thread:'.length))?.issueId ?? null)
+        : null;
   }
 
   /** What they had in front of them at `at`. */
@@ -365,12 +477,12 @@ export class PersonTime {
     return (this.views.findLast((v) => v.from <= at) ?? this.views[0]!).view;
   }
 
-  private isOpen(issueId: string): boolean {
-    return this.deps.repos.issueTime.isOpen(issueId);
+  private takesTime(issueId: string): boolean {
+    return this.deps.repos.issueTime.takesTime(issueId);
   }
 }
 
-/** The person's words, or the question they answered (its ask_papa card). */
+/** The person's words, or the question they answered (an ask_papa card, in chats from before ME-224). */
 export function messageText(m: ChatMessage): string {
   if (m.body.type === 'user') return m.body.text;
   const input = m.body.type === 'tool' ? (m.body.input as { question?: unknown } | null) : null;
@@ -378,4 +490,4 @@ export function messageText(m: ChatMessage): string {
 }
 
 /** An issue as the app keeps it, without its time. */
-export const refOf = (i: IssueRef): IssueRef => ({ id: i.id, title: i.title, url: i.url });
+export const refOf = (i: IssueRef): IssueRef => ({ id: issueKey(i.id), title: i.title, url: i.url });

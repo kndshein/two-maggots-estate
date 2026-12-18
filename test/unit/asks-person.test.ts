@@ -3,18 +3,18 @@ import { asksPerson } from '../../src/core/lead/asks-person';
 
 describe('asksPerson', () => {
   it.each([
-    ['a sentence ending in "?"', 'Should I start ME-4 now?'],
+    ['a sentence ending in "?"', 'Should I start QQ-4 now?'],
     ['a question in an earlier paragraph', 'Shall I go on with the footer?\n\nMoss is still on the header.'],
-    ['a list item ending in "?"', 'Two things:\n\n- Moss is done.\n- Start Fern on ME-7?'],
+    ['a list item ending in "?"', 'Two things:\n\n- Moss is done.\n- Start Fern on QQ-7?'],
     ['a "?" after inline code', 'Run `npm ci`?'],
     ['a "?" inside emphasis', 'Is it **ready?**'],
-    ['a "?" before a closing bracket', 'Go on (with ME-4?) now.'],
+    ['a "?" before a closing bracket', 'Go on (with QQ-4?) now.'],
   ])('counts %s', (_, text) => {
     expect(asksPerson(text)).toBe(true);
   });
 
   it.each([
-    ['no question at all', 'Moss finished ME-4. The PR is open.'],
+    ['no question at all', 'Moss finished QQ-4. The PR is open.'],
     ['a "?" in a fenced code block', 'I ran:\n\n```\nwhat?\n```\n\nIt passed.'],
     ['a "?" in inline code', 'It matches `a?` now.'],
     ['a URL query string', 'See https://example.com/x?y=1 for it.'],

@@ -23,11 +23,11 @@ const run = (messages: ChatMessage[]) => roomMessages(messages, ROOMS);
 
 describe('the majordomo’s latest message per room', () => {
   it('is each room’s latest message about it, so one turn can tell two rooms apart', () => {
-    const hall = say('Hall: Pip finished ME-1.', 2, 'r1');
+    const hall = say('Hall: Pip finished QQ-1.', 2, 'r1');
     const yard = say('Yard: Bo needs a choice.', 3, 'r2');
     const got = run([report(['a1', 'a2'], 1), hall, yard, say('Anything else?', 4), end(5)]);
     expect(got).toEqual([
-      { roomId: 'r1', messageId: hall.id, text: 'Hall: Pip finished ME-1.', createdAt: 2 },
+      { roomId: 'r1', messageId: hall.id, text: 'Hall: Pip finished QQ-1.', createdAt: 2 },
       { roomId: 'r2', messageId: yard.id, text: 'Yard: Bo needs a choice.', createdAt: 3 },
     ]);
   });

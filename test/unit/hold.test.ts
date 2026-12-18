@@ -3,6 +3,7 @@
 // if it were taken for the app's own; `on its own folder` shows that it would.
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import {
   cpSync,
   existsSync,
@@ -25,6 +26,7 @@ import {
   type ProcessScanner,
 } from '../../src/core/util/processes';
 import { createApp, type App } from '../../src/main/app';
+import { OPENED_KEY } from '../../src/core/db/backup';
 import {
   chooseFolder,
   DEV_DIR_NAME,
@@ -39,6 +41,7 @@ import { fillSample } from '../../src/main/sample-data';
 import { schemas, type Channel, type IpcResult } from '../../src/shared/ipc';
 import { FakeEngine } from '../fakes/fake-engine';
 import { fakeNameModel } from '../fakes/fake-names';
+import { REAL_WORK_MS } from '../real-work';
 
 const main = vi.hoisted(() => ({
   invoke: undefined as unknown as (event: null, channel: string, input: unknown) => Promise<unknown>,
@@ -72,7 +75,8 @@ const { registerIpc } = await import('../../src/main/ipc');
 const windows = process.platform === 'win32';
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-describe('a data folder', () => {
+// Each test opens the app on real data, and some start, scan for and end real processes.
+describe('a data folder', { timeout: REAL_WORK_MS }, () => {
   let top: string;
   /** Stands in for the installed app's usual folder. Never the real one. */
   let usual: string;
@@ -243,8 +247,12 @@ describe('a data folder', () => {
         expect(app.live).not.toBeNull();
         expect(app.dataDir).toBe(usual);
         expect(readMark(app.repos)).toEqual({ folder: usual });
+        // Live, it marks when (backUp): a backup from before then misses what changes now.
+        expect(app.repos.settings.get(OPENED_KEY)).toBeGreaterThanOrEqual(Date.now() - 60_000);
         await close(app);
-        withData(usual, (repos) => repos.db.prepare("DELETE FROM settings WHERE key = 'data.folder'").run());
+        withData(usual, (repos) =>
+          repos.db.prepare('DELETE FROM settings WHERE key IN (?, ?)').run('data.folder', OPENED_KEY),
+        );
       }
       const after = withData(usual, everything);
       for (const table of ['rooms', 'work_queue', 'issues', 'agent_repo_worktrees', 'settings', 'token_use'])
@@ -261,8 +269,8 @@ describe('a data folder', () => {
       oldData(usual);
       const app = open(usual);
       await app.live!.carryOn();
-      await vi.waitFor(() => expect(exited()).toBe(true), 5000);
-      await vi.waitFor(() => expect(engine.started.length).toBeGreaterThan(0), 5000);
+      if (!exited()) await once(standIn!, 'exit');
+      await vi.waitFor(() => expect(engine.started.length).toBeGreaterThan(0), REAL_WORK_MS);
     });
 
     it('opens live again once marked, and when a backup is put back in the same place', async () => {
@@ -373,7 +381,6 @@ describe('a data folder', () => {
         'agents.list': {},
         'agents.create': { roomId: room, name: 'Sage' },
         'agents.messages': { id },
-        'agents.links': { id },
         'agents.send': { id, text: 'Hello' },
         'agents.queued': { id },
         'agents.issue': { id },
@@ -395,11 +402,15 @@ describe('a data folder', () => {
         'devServers.logs': { agentId: id, name: 'dev' },
         'devServers.open': { agentId: id, name: 'dev' },
         'devServers.setup': { roomId: room },
-        'needsYou.list': {},
-        'needsYou.decisions': { ids: ['d'] },
-        'needsYou.dismiss': { id: app.needsYou.waiting()[0]!.id },
-        'needsYou.answer': { id: app.needsYou.waiting()[0]!.id, answer: 'Yes' },
-        'needsYou.reply': { id: app.needsYou.waiting()[0]!.id, text: 'Yes' },
+        'threads.list': {},
+        'threads.history': { id: app.repos.threads.list()[0]!.id },
+        'threads.reply': { id: 'thread', text: 'Yes' },
+        'threads.move': { messageId: 'm', from: 'thread', to: 'other' },
+        'threads.waiting': {},
+        'threads.links': { ids: ['m'] },
+        'asks.answer': { id: 'ask', answer: 'Yes' },
+        'asks.dismiss': { id: 'ask' },
+        'majordomo.dismissError': { messageId: 'm' },
         'ui.viewing': { agentId: id, panel: null, roomId: null, focused: true },
         'ui.activity': {},
         'ui.setBadge': { count: 0, image: null },
@@ -426,6 +437,9 @@ describe('a data folder', () => {
         'time.countAway': { awayId: 'a', issueId },
         'time.uncountAway': { awayId: 'a', issueId },
         'time.dismissAway': { awayId: 'a' },
+        'time.keepUat': { awayId: 'a' },
+        'time.deskAway': { awayId: 'a' },
+        'time.undeskAway': { awayId: 'a' },
         'time.own': {},
         'time.place': { messageId: 'm', to: { issueId } },
         'settings.list': {},
@@ -460,7 +474,9 @@ describe('a data folder', () => {
           'settings.set',
         ]),
       );
-      expect(answered).toEqual(expect.arrayContaining(['agents.messages', 'needsYou.list', 'updates.check']));
+      expect(answered).toEqual(
+        expect.arrayContaining(['agents.messages', 'threads.waiting', 'updates.check']),
+      );
       const listed = await ask(app, 'agents.list');
       expect(listed.ok && (listed.value as { status: string }[]).every((a) => a.status === 'idle')).toBe(
         true,
@@ -482,7 +498,7 @@ describe('a data folder', () => {
       const again = open(copy);
       expect(again.hold).toBeNull();
       await again.live!.carryOn();
-      await vi.waitFor(() => expect(engine.started.length).toBeGreaterThan(0), 5000);
+      await vi.waitFor(() => expect(engine.started.length).toBeGreaterThan(0), REAL_WORK_MS);
       expect(exited()).toBe(false);
       await close(again);
       // The original is still the app's own too.
@@ -519,7 +535,7 @@ describe('a data folder', () => {
       fillSample(join(top, 'sample'));
       const app = open(join(top, 'sample'));
       expect(app.hold).toEqual({ why: 'sample', canUse: false, from: null });
-      expect(app.needsYou.waiting().length).toBeGreaterThan(0);
+      expect(app.needsYou.count()).toBeGreaterThan(0);
       expect(await ask(app, 'hold.use')).toMatchObject({ ok: false });
     });
 

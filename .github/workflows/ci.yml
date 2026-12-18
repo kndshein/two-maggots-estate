@@ -1,7 +1,8 @@
 name: CI
 
 # A branch is checked once it has a pull request, so pushes to a branch with no
-# PR yet don't run it twice over. Changes that only touch docs can't break the build.
+# PR yet don't run it twice over. Changes that only touch docs can't break the build
+# (real-data.yml still checks them for real data).
 on:
   push:
     branches: [main]
@@ -18,6 +19,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # npm test's real-data check counts the lines a change adds from its merge base with main.
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24

@@ -19,6 +19,7 @@ import {
   lowIntegrityUnsupported,
   type RunProgram,
 } from '../../../src/core/engines/antigravity/low-integrity';
+import { REAL_WORK_MS } from '../../real-work';
 
 describe('low-integrity agy', () => {
   let tmp: string;
@@ -27,7 +28,9 @@ describe('low-integrity agy', () => {
   let calls: string[][];
   let labelled: Map<string, string>;
   // As on Windows, a label belongs to the file, not its name: it moves with a rename, and a new file has none.
-  const key = (path: string): string => (existsSync(path) ? `ino:${statSync(path).ino}` : path);
+  // A bigint: NTFS file ids pass 2^53, so as numbers two files can round to the same one.
+  const key = (path: string): string =>
+    existsSync(path) ? `ino:${statSync(path, { bigint: true }).ino}` : path;
   const label = (path: string, level: string) => labelled.set(key(path), level);
   const run: RunProgram = async (_file, args) => {
     calls.push(args);
@@ -230,5 +233,7 @@ describe('low-integrity agy', () => {
       await low.prepare();
       expect(readFileSync(settings, 'utf8')).toBe(AGENT_SETTINGS);
     },
+    // It runs icacls and cmd.exe for real.
+    REAL_WORK_MS,
   );
 });

@@ -5,6 +5,8 @@ import { useView } from './view';
 
 interface AgentsState {
   agents: Agent[];
+  /** Whether the list has come from main: till then, an agent missing from it may only not be in yet. */
+  loaded: boolean;
   selectedId: string | null;
   setAgents(agents: Agent[]): void;
   setStatus(agentId: string, status: AgentStatus): void;
@@ -13,11 +15,13 @@ interface AgentsState {
 
 export const useAgents = create<AgentsState>((set) => ({
   agents: [],
+  loaded: false,
   selectedId: null,
   // With nothing else picked, the majordomo is.
   setAgents: (agents) =>
     set((s) => ({
       agents,
+      loaded: true,
       selectedId:
         s.selectedId && agents.some((a) => a.id === s.selectedId)
           ? s.selectedId

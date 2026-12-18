@@ -1,0 +1,150 @@
+/* Threads (ME-224): the thread's tab on the majordomo's messages, the reports
+   folded under them as details, and a thread's whole history. Built on the
+   chat's own classes (.msg-about, .room-chip, .msg-report, .composer); only what
+   those don't cover is here. */
+
+/* ---------- The thread's tab ---------- */
+
+.thread-tab-issue {
+  margin-right: 6px;
+  color: var(--ink-soft);
+  font-weight: 400;
+}
+.thread-open {
+  align-self: center;
+  padding: 0 8px;
+  font-size: var(--text-1);
+  color: var(--ink-soft);
+}
+
+/* ---------- Reports folded under the majordomo's message ---------- */
+
+.thread-details {
+  align-self: flex-start;
+  max-width: min(760px, 100%);
+  margin-top: var(--space-1);
+  font-size: var(--text-2);
+}
+.thread-details > summary {
+  cursor: pointer;
+  color: var(--ink-soft);
+  width: fit-content;
+}
+.thread-details > summary:hover {
+  color: var(--ink);
+}
+.thread-details[open] > summary {
+  margin-bottom: var(--space-1);
+}
+.thread-details > .msg-report + .msg-report {
+  margin-top: var(--space-1);
+}
+
+/* ---------- A thread's history ---------- */
+
+/* A narrow window cuts the title short first (a block, as a flex box's text can't take
+   an ellipsis), and only once it's gone the room's name, at its end: the details don't
+   shrink, so not a pixel of theirs goes while the title has any left, but they're held
+   to the header, less the gap. Lined up at the start, they clip at their end, not their
+   first letters. The gap keeps a cut title's ellipsis off the room's name. */
+.thread-header {
+  gap: var(--space-3);
+}
+.thread-header .header-name {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.thread-header .header-details {
+  flex: none;
+  max-width: calc(100% - var(--space-3));
+  color: var(--ink-soft);
+  font-size: var(--text-2);
+}
+.thread-header .thread-room {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.thread-header .thread-open {
+  padding: 0;
+  font-size: inherit;
+}
+
+/* A message with what goes under it: its details. */
+.thread-entry {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.msg-row.from-user .thread-entry {
+  align-items: flex-end;
+}
+.thread-entry > .msg-answer-to {
+  margin-bottom: 2px;
+}
+/* Beside the message, by its time, and like it shown only on hover; hidden, not removed, so nothing shifts. */
+.thread-move {
+  flex: none;
+  /* As wide as "Move to…", not its longest thread title, so the message beside it keeps its width. */
+  field-sizing: content;
+  font: inherit;
+  font-size: 11px;
+  color: var(--ink-soft);
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  opacity: 0;
+}
+.msg-row:is(:hover, :focus-within) .thread-move {
+  opacity: 1;
+}
+
+/* The person's message about several threads: their words about this one stand out. */
+.thread-parts .thread-aside {
+  opacity: 0.65;
+}
+.thread-parts .thread-part {
+  background: rgb(255 255 255 / 0.22);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+/* An ask, inline where it was asked. */
+.thread-ask {
+  align-self: flex-start;
+  max-width: min(760px, 100%);
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid var(--paper-dim);
+  font-size: var(--text-2);
+}
+.thread-ask.waits {
+  border-left-color: var(--honey);
+}
+.thread-ask-q {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-weight: 600;
+}
+.thread-ask-q > .waiting-mark,
+.thread-ask-q > .hint {
+  padding: 0;
+  font-weight: 400;
+  font-size: var(--text-1);
+}
+.thread-ask-options {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-4);
+}
+.thread-ask-answer {
+  margin-top: var(--space-1);
+  color: var(--ink-soft);
+}

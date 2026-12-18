@@ -1,5 +1,6 @@
-// The Electron side of Needs-you: native notifications that open the agent
-// when clicked, and the taskbar overlay badge with the open count.
+// The Electron side of Needs-you: native notifications that open the thread
+// or agent they're about when clicked, and the taskbar overlay badge with the
+// count of what waits (NeedsYouService.count).
 
 import { BrowserWindow, nativeImage, Notification } from 'electron';
 import type { Notice } from '../core/notify/needs-you';
@@ -8,8 +9,15 @@ function mainWindow(): BrowserWindow | undefined {
   return BrowserWindow.getAllWindows()[0];
 }
 
-/** Shows a notice; clicking it brings the app forward and opens the agent. */
-export function showNotice(notice: Notice, openAgent: (agentId: string) => void): void {
+/**
+ * Shows a notice; clicking it brings the app forward and opens its thread
+ * (with `openThread`), else its agent.
+ */
+export function showNotice(
+  notice: Notice,
+  openAgent: (agentId: string) => void,
+  openThread?: (threadId: string) => void,
+): void {
   const win = mainWindow();
   if (win && !win.isFocused()) win.flashFrame(true);
   if (!Notification.isSupported()) return;
@@ -21,7 +29,8 @@ export function showNotice(notice: Notice, openAgent: (agentId: string) => void)
       w.show();
       w.focus();
     }
-    if (notice.agentId) openAgent(notice.agentId);
+    if (notice.threadId && openThread) openThread(notice.threadId);
+    else if (notice.agentId) openAgent(notice.agentId);
   });
   n.show();
 }

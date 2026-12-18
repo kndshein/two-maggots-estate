@@ -128,12 +128,14 @@ export function personOnly(tool: string, details: PromptDetails): string | undef
 
 /**
  * The person's claude.ai Linear and Harvest connectors: these tools run
- * without asking, so agents can look things up and update issues on their own,
- * and the majordomo (the only one with Harvest) log time. Listed one by one
- * rather than the whole connector, so anything else (deleting, comments and
- * other things that notify people, money, projects, clients, timers, editing
- * entries, sharing, merging) and any tool a connector adds later asks the
- * person, even in auto mode (askFirstServers). The person's own deny and ask
+ * without asking, so agents can look things up, and the majordomo (the only
+ * one with Harvest) update issues, comment and attach files (LINEAR_HEADS_UP,
+ * each told to the person) and log time. Listed one by one rather than the
+ * whole connector, so anything else the majordomo tries (deleting, money,
+ * projects, clients, documents, timers, editing entries, sharing, merging),
+ * and any tool a connector adds
+ * later, asks the person, even in auto mode (askFirstServers); for agents,
+ * Linear's writes are refused instead (LINEAR_WRITES). The person's own deny and ask
  * rules still win. These go in each session's own settings layer: the
  * person's settings files aren't touched.
  */
@@ -158,7 +160,8 @@ const HARVEST_ALLOW = [
   'log_time',
 ].map((t) => `${HARVEST}__${t}`);
 
-const LINEAR_ALLOW = [
+/** Linear's reads: they run without asking, for every session. */
+const LINEAR_READ = [
   'extract_images',
   'get_attachment',
   'get_diff',
@@ -192,19 +195,115 @@ const LINEAR_ALLOW = [
   'list_users',
   'search_documentation',
   'whoami',
-  // Creating and updating issues (status, branch, the monthly upkeep ones).
-  'save_issue',
 ].map((t) => `${LINEAR}__${t}`);
+
+/**
+ * Linear writes the majordomo makes without asking, each told to the person
+ * as it's made (linearHeadsUp). Named one by one, never by a pattern: none
+ * deletes, unshares or retires anything (save_comment can rewrite a comment,
+ * as save_issue can a description), and one the connector adds later asks
+ * the person until it's named here.
+ */
+export const LINEAR_HEADS_UP: readonly string[] = [
+  'save_comment',
+  'create_attachment',
+  'create_attachment_from_upload',
+].map((t) => `${LINEAR}__${t}`);
+
+/**
+ * The majordomo's: creating and updating issues (status, branch, the monthly
+ * upkeep ones), the writes the person hears of (LINEAR_HEADS_UP), and the
+ * uploads those use, which change nothing in Linear by themselves.
+ */
+const LINEAR_ALLOW = [
+  ...LINEAR_READ,
+  `${LINEAR}__save_issue`,
+  ...LINEAR_HEADS_UP,
+  `${LINEAR}__prepare_attachment_upload`,
+  `${LINEAR}__prepare_file_upload`,
+];
+
+/**
+ * Linear's writes as the connector has them now, refused outright for agents:
+ * changes to issues go through the majordomo, so there's one voice and no
+ * duplicate issues, and a refusal (unlike a prompt only the person may answer)
+ * never stalls an unattended run. One it adds later is refused by
+ * `workerLinearWrite` instead.
+ */
+const LINEAR_WRITES = [
+  'create_attachment',
+  'create_attachment_from_upload',
+  'create_initiative_label',
+  'create_issue_label',
+  'delete_attachment',
+  'delete_comment',
+  'delete_diff_comment',
+  'delete_home_resource',
+  'delete_review_criterion',
+  'delete_status_update',
+  'mark_notification',
+  'merge_diff',
+  'prepare_attachment_upload',
+  'prepare_file_upload',
+  'request_linear_review',
+  'resolve_diff_thread',
+  'restore_initiative_label',
+  'restore_issue_label',
+  'restore_project_label',
+  'retire_initiative_label',
+  'retire_issue_label',
+  'retire_project_label',
+  'save_comment',
+  'save_diff_comment',
+  'save_document',
+  'save_home_pin',
+  'save_home_section',
+  'save_initiative',
+  'save_initiative_label',
+  'save_issue',
+  'save_issue_label',
+  'save_milestone',
+  'save_project',
+  'save_project_label',
+  'save_release',
+  'save_release_note',
+  'save_review_criterion',
+  'save_status_update',
+  'share_document',
+  'share_issue',
+  'submit_diff_review',
+  'unshare_document',
+  'unshare_issue',
+  'update_diff',
+  'update_diff_finding',
+].map((t) => `${LINEAR}__${t}`);
+
+/** What an agent is told when it tries a Linear write. */
+export const WORKER_LINEAR_WRITE =
+  "Agents don't change anything in Linear: say what should change (a status, a comment, a new issue) in your report, and the majordomo does it.";
+
+/**
+ * Whether this is a Linear tool an agent (not the majordomo) may not use: any
+ * but the reads, so a write the connector adds later is refused too rather
+ * than asking the person.
+ */
+export function workerLinearWrite(tool: string, majordomo: boolean): boolean {
+  return !majordomo && tool.startsWith(`${LINEAR}__`) && !LINEAR_READ.includes(tool);
+}
 
 /**
  * The connector settings for a session. Only the majordomo (`harvest`) has
  * Harvest, so time is logged once; other sessions don't load it at all, so
- * its tools and instructions cost them nothing.
+ * its tools and instructions cost them nothing. Only the majordomo writes to
+ * Linear: agents read it, and every write is refused for them.
  */
 export function connectorSettings(harvest: boolean): Pick<Settings, 'permissions' | 'deniedMcpServers'> {
   return harvest
     ? { permissions: { allow: [...LINEAR_ALLOW, ...HARVEST_ALLOW] } }
-    : { permissions: { allow: LINEAR_ALLOW }, deniedMcpServers: [{ serverName: HARVEST_SERVER }] };
+    : {
+        permissions: { allow: LINEAR_READ, deny: LINEAR_WRITES },
+        deniedMcpServers: [{ serverName: HARVEST_SERVER }],
+      };
 }
 
 /**
@@ -216,6 +315,25 @@ export const AUTO_COMPACT_WINDOW = 200_000;
 
 /** The name app tools are served under: the model sees them as `mcp__estate__<tool>`. */
 export const APP_MCP_NAME = 'estate';
+
+/** An app tool's name as the model calls it, and as its tool_start event carries it. */
+export function appToolName(name: string): string {
+  return `mcp__${APP_MCP_NAME}__${name}`;
+}
+
+/**
+ * For a session that tells the person through an app tool (tellsPerson): a
+ * turn that ends after one with no text has said what it had to, and its
+ * turns aren't silent. Without this Claude Code, seeing no text, sends the
+ * model back for more (a second message, saying it again) and, after
+ * a while of such turns, nudges it to keep the person updated.
+ */
+export function tellsPersonEnv(tools: AppTool[] | undefined): Record<string, string> {
+  const names = (tools ?? []).filter((t) => t.tellsPerson).map((t) => appToolName(t.name));
+  return names.length
+    ? { CLAUDE_CODE_TERMINAL_MCP_TOOLS: names.join(','), CLAUDE_CODE_SILENT_TURN_REMINDER: '0' }
+    : {};
+}
 
 interface AppMcp {
   name: string;
@@ -260,7 +378,7 @@ async function appMcp(tools: AppTool[]): Promise<AppMcp> {
   return {
     name: APP_MCP_NAME,
     server,
-    allowed: tools.filter((t) => !t.ask).map((t) => `mcp__${APP_MCP_NAME}__${t.name}`),
+    allowed: tools.filter((t) => !t.ask).map((t) => appToolName(t.name)),
     abouts,
   };
 }
@@ -286,6 +404,7 @@ export class ClaudeEngine implements EngineInfo {
     interrupt: true,
     resume: true,
     mcpTools: true,
+    linear: true,
   };
 
   private executable: Promise<string | null> | undefined;
@@ -440,6 +559,27 @@ function shellGuardHook(guard: (command: string) => string | null): HookCallback
 }
 
 /**
+ * Tells of each LINEAR_HEADS_UP write that went through (PostToolUse fires
+ * only then), whoever in the session made it: the session itself or a
+ * subagent at any depth, in the foreground or the background. A hook, not the
+ * message stream: Claude Code sends only its direct subagents' calls there,
+ * not those of subagents they start (forwardNestedSubagentToolCalls, which
+ * isn't in the SDK's Options), while it runs hooks for every call.
+ */
+function linearWriteHook(emit: (ev: AgentEvent) => void): HookCallbackMatcher {
+  return {
+    matcher: LINEAR_HEADS_UP.join('|'),
+    hooks: [
+      async (input) => {
+        if (input.hook_event_name === 'PostToolUse' && LINEAR_HEADS_UP.includes(input.tool_name))
+          emit({ kind: 'linear_write', tool: input.tool_name, input: input.tool_input });
+        return {};
+      },
+    ],
+  };
+}
+
+/**
  * Keeps a turn going when the check gives a reason, the model told why. Never
  * once the session is stopping, or the hook's call was cancelled.
  */
@@ -502,7 +642,7 @@ class ClaudeSession implements AgentSession {
 
     const options: Options = {
       cwd: opts.cwd,
-      env: buildAgentEnv(process.env, addDirsEnv(opts.addDirs)),
+      env: buildAgentEnv(process.env, { ...addDirsEnv(opts.addDirs), ...tellsPersonEnv(opts.appTools) }),
       abortController: this.abort,
       // Never omit this: without it Claude Code would pick the person's own
       // default mode. The mapper checks the CLI really runs in it.
@@ -514,12 +654,14 @@ class ClaudeSession implements AgentSession {
         ...connectorSettings(Boolean(opts.harvest)),
         autoCompactWindow: AUTO_COMPACT_WINDOW,
       },
-      canUseTool: (toolName, input, ctx) =>
-        this.askPermission(toolName, input, ctx.signal, {
-          title: ctx.title,
-          reason: ctx.decisionReason,
-          personOnly: personOnly(toolName, ctx),
-        }),
+      canUseTool: async (toolName, input, ctx) =>
+        workerLinearWrite(toolName, Boolean(opts.harvest))
+          ? { behavior: 'deny', message: WORKER_LINEAR_WRITE }
+          : this.askPermission(toolName, input, ctx.signal, {
+              title: ctx.title,
+              reason: ctx.decisionReason,
+              personOnly: personOnly(toolName, ctx),
+            }),
       // Its own spawn, to know the CLI's pid: what it starts is stopped with it (stop()).
       spawnClaudeCodeProcess: (o) => {
         const from = Date.now();
@@ -540,6 +682,9 @@ class ClaudeSession implements AgentSession {
       },
     };
     if (opts.shellGuard) options.hooks = { PreToolUse: [shellGuardHook(opts.shellGuard)] };
+    // Only the majordomo's writes go through: an agent's are refused.
+    if (opts.harvest)
+      options.hooks = { ...options.hooks, PostToolUse: [linearWriteHook((ev) => this.emit([ev]))] };
     if (opts.onStop)
       options.hooks = {
         ...options.hooks,
