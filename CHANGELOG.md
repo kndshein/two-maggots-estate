@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.28.0 — Talking to the Majordomo happens in threads, and each question is asked once
+
+- **Threads.** Each issue has one thread, work with no issue gets a titled thread of its own, and each room has a crew thread for its agent offers. The Majordomo places your messages and its own in them, and agents' reports fold under the message they answer.
+  - A thread opens from its tab on the Majordomo's message in its chat, from **Needs you**, from a room's page, or from a notification. It shows its history, oldest first, with its open asks, and a box to write in it. **Move to…** moves a message to another thread.
+  - Messages and asks from before are carried over into threads as the app updates.
+- **Each question is asked once.** An ask is in one thread. It shows with the same answer controls there, in **Needs you**, on the room's page and in the asking agent's chat, and answering it in any of them closes it everywhere. An agent's asks and tool prompts wait on the Majordomo, which puts them to you.
+- **Needs you** has one row per thread waiting on you, oldest first, with **Open thread** and **Time UAT**, and the Majordomo's errors.
+- **Rooms.** A room card with a thread waiting on you turns yellow, with a **Waiting on you** strip: its arrow opens the thread at the ask, and its crown opens the Majordomo's chat at it. A room's page shows the latest in its threads, what waits on you, and its other threads.
+- **Time.**
+  - A Done the Majordomo marks is held until your next input, so the time since your last input goes where that input says. Under **Logged** it reads **Not yet: at your next input** until then. Your own Done logs at once, and an issue's entries log in order.
+  - A time away asks what you were doing: an issue, **At my desk** or **Testing**, with **Undo** on what you counted. Time while the app was closed counts for nobody.
+  - Hours round half to even, so time shared evenly doesn't bill every line over.
+- **Linear.** The Majordomo may comment on issues and attach files to them without asking. Each one gives you a heads-up note in its chat, and in the issue's thread, with **Open in Linear**. Agents' Linear writes go through the Majordomo.
+- **No real data in the repo.** `npm test` and a CI check refuse real issue ids in added lines, comments and Markdown included, and the git hooks also check a deny-list kept outside the repo.
+
 ## 0.27.0 — Agents run their servers through the app, test runs aren't stopped mid-command, and the window stays light
 
 - **Every server goes through the app.** Agents now run anything that keeps running (dev servers, watchers, webhook listeners, static servers, Electron dev builds) through the app's dev server hosting, never in their shell. So none outlives a task or holds one open, and the app can see and stop all of them.
