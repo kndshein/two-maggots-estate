@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type RefObject,
 } from 'react';
 import type { Agent, ChatMessage, IssueRef, QueuedMessage, Room } from '../../shared/models';
@@ -31,7 +32,7 @@ import { NoteText } from './NoteText';
 import { Report, summaryLine } from './report';
 import { senderLabel } from '../../shared/senders';
 import { repliedByThreads, repliedInWorkersChat } from '../../shared/replied';
-import type { MessageThreads } from '../../shared/threads';
+import type { Ask, MessageThreads } from '../../shared/threads';
 import { sendAnswer, takeBack, useThreads } from '../store/threads';
 import { AskInline } from '../threads/ThreadView';
 import { WaitingAsk } from './WaitingAsk';
@@ -39,7 +40,6 @@ import { Details, ThreadTab } from '../threads/ThreadParts';
 import {
   answersInWords,
   askLine,
-  asksPerson,
   chatSaid,
   chatWaiting,
   drawnHeaders,
@@ -66,6 +66,7 @@ import {
   SHOWN_PAGE,
   TranscriptRow,
   useTranscriptMeta,
+  type RowMeta,
 } from './transcript';
 import { DEV_SCRIPT_NAME } from '../../shared/dev-servers';
 
@@ -73,6 +74,7 @@ const NO_MESSAGES: ChatMessage[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
 const NO_ROOMS: Room[] = [];
 const NO_THREADING: ChatThreading = {};
+const NO_ASKS: Ask[] = [];
 
 /** A path's last folder, on either platform's separators. */
 const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
@@ -136,6 +138,28 @@ const Message = memo(function Message({
       <MessageBody m={m} nameBeside={nameBeside} />
       {folded}
     </div>
+  );
+});
+
+/**
+ * A message's row, with the person's asks it puts to them below it. Each a
+ * row the threads changing leaves as it was isn't drawn again.
+ */
+const Row = memo(function Row({
+  meta,
+  below,
+  ...message
+}: { meta: RowMeta; below: Ask[] } & ComponentProps<typeof Message>) {
+  return (
+    <TranscriptRow
+      meta={meta}
+      row={message.m.id}
+      below={below.map((a) => (
+        <AskInline key={a.id} ask={a} roomName={null} collapsed />
+      ))}
+    >
+      <Message {...message} />
+    </TranscriptRow>
   );
 });
 
@@ -598,25 +622,23 @@ export function ChatView({ agent }: { agent: Agent }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [agent.id, busy, escArmed, answering]);
 
-  const row = (m: ChatMessage, meta: (typeof rows)[number]['meta']) => (
-    <TranscriptRow
-      key={m.id}
-      meta={meta}
-      row={m.id}
-      below={personAsksOf(threading[m.id], asks).map((a) => (
-        <AskInline key={a.id} ask={a} roomName={null} collapsed />
-      ))}
-    >
-      <Message
+  const row = (m: ChatMessage, meta: RowMeta) => {
+    const t = threading[m.id];
+    const below = personAsksOf(t, asks);
+    return (
+      <Row
+        key={m.id}
+        meta={meta}
+        below={below.length ? below : NO_ASKS}
         m={m}
         thread={headers.get(m.id)}
-        inThread={Boolean(threading[m.id]?.threadIds.length)}
-        waits={asksPerson(threading[m.id], asks)}
+        inThread={Boolean(t?.threadIds.length)}
+        waits={below.length > 0}
         details={details.get(m.id)}
-        answers={threading[m.id]?.role === 'answers' ? answerText(threading[m.id]!) : undefined}
+        answers={t?.role === 'answers' ? answerText(t) : undefined}
       />
-    </TranscriptRow>
-  );
+    );
+  };
 
   const send = async (now = false) => {
     const text = draft.trim();

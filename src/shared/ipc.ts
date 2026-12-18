@@ -437,8 +437,11 @@ export type AppEvent =
   | { type: 'dev-servers-changed'; servers: DevServerInfo[] }
   /** Background work past a check changed (ME-117). */
   | { type: 'long-running-changed'; work: LongRunningWork[] }
-  /** The threads, or what waits on the person in them, changed: all of each, as listed now. */
-  | { type: 'threads-changed'; threads: ThreadSummary[]; waiting: NeedsYouRow[] }
+  /**
+   * The threads, or what waits on the person in them, changed: all of each, as listed now.
+   * `changed`: the threads whose history changed; absent, any may have.
+   */
+  | { type: 'threads-changed'; threads: ThreadSummary[]; waiting: NeedsYouRow[]; changed?: string[] }
   /** These messages' thread links changed: each as it now is (threadIds empty once it has none). */
   | { type: 'thread-links-changed'; links: MessageThreads[] }
   /** Show this thread (a notification about it was clicked). */

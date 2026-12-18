@@ -33,6 +33,8 @@ function startNeedsYou(deps: ConstructorParameters<typeof NeedsYouService>[0]): 
 }
 
 const at = (hh: number, mm = 0) => new Date(2026, 11, 3, hh, mm);
+/** The changes made so far this tick have been told: they're told together, once it ends. */
+const told = () => new Promise<void>((r) => setImmediate(r));
 
 describe('do-not-disturb hours', () => {
   it('handles windows inside a day and across midnight', () => {
@@ -85,7 +87,7 @@ describe('NeedsYouService', () => {
       threads: repos.threads,
       asks: repos.asks,
       links: repos.threadLinks,
-      message: (id) => repos.messages.get(id),
+      messages: (ids) => repos.messages.getMany(ids),
     });
     notices = [];
     now = at(12);
@@ -415,6 +417,7 @@ describe('NeedsYouService', () => {
 
     settings.set('notify.dnd', { enabled: true, start: '22:00', end: '08:00' });
     threads.raise('lead', threads.resolve({ new: 'Hedge' }).id, { kind: 'question', question: 'How tall?' });
+    await told();
     // Still in the hours: changing them to others that hold doesn't send it.
     settings.set('notify.dnd', { enabled: true, start: '21:00', end: '08:00' });
     expect(notices).toEqual([]);
@@ -530,6 +533,7 @@ describe('NeedsYouService', () => {
       events = [];
       await agents.send(pip.id, PROMPTS.hello, { from: 'Majordomo' });
       expect(offers()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
+      await told();
       expect(events.some((e) => e.type === 'threads-changed')).toBe(true);
       await agents.send(moss.id, PROMPTS.hello, { from: APP_SENDER });
       expect(offers()).toEqual([expect.objectContaining({ agentIds: [moss.id] })]);
@@ -637,29 +641,63 @@ describe('NeedsYouService with threads', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("notifies of an agent's ask once the majordomo puts it to the person, and only once", () => {
+  it("notifies of an agent's ask once the majordomo puts it to the person, and only once", async () => {
     const t = threads.resolve({ new: 'Gate colour' });
     const q = threads.raise('Madea', t.id, { kind: 'question', question: 'Green or grey?' });
+    await told();
     expect(notices).toEqual([]);
     threads.asked('m1', [q.id]);
+    await told();
     expect(notices).toEqual([{ title: 'Gate colour waits on you', body: 'Green or grey?', threadId: t.id }]);
     threads.asked('m2', [q.id], true);
     threads.raise('Madea', t.id, { kind: 'question', question: 'Green or grey?' });
+    await told();
     expect(notices).toHaveLength(1);
   });
 
-  it('works out the threads once for each change, not again for what waits', () => {
+  it('works out the threads once for the changes made together, not again for what waits', async () => {
     const t = threads.resolve({ new: 'Shed' });
+    await told();
     const worked = vi.spyOn(threads, 'summaries');
-    threads.raise('lead', t.id, { kind: 'question', question: 'Which roof?' });
-    expect(events.filter((e) => e.type === 'threads-changed').length).toBeGreaterThan(0);
+    const changes = () => events.filter((e) => e.type === 'threads-changed');
+    const before = changes().length;
+    const q = threads.raise('lead', t.id, { kind: 'question', question: 'Which roof?' });
+    threads.place('m1', [{ threadId: t.id }]);
+    threads.asked('m1', [q.id]);
+    threads.fold(['r1', 'r2'], 'm1');
+    expect(changes()).toHaveLength(before);
+    await told();
+    expect(changes()).toHaveLength(before + 1);
     expect(worked).toHaveBeenCalledTimes(1);
   });
 
-  it('publishes the threads and what waits as they change, and counts that for the badge', () => {
+  it('tells the window which threads changed, or that any may have', async () => {
+    const t = threads.resolve({ new: 'Stable' });
+    const u = threads.resolve({ new: 'Paddock' });
+    await told();
+    const last = () => events.filter((e) => e.type === 'threads-changed').at(-1);
+    threads.place('m1', [{ threadId: t.id }]);
+    threads.raise('lead', u.id, { kind: 'question', question: 'Which gate?' });
+    await told();
+    expect(last()).toMatchObject({ changed: expect.arrayContaining([t.id, u.id]) });
+    threads.roomRemoved();
+    await told();
+    expect(last()).not.toHaveProperty('changed');
+  });
+
+  it('tells nothing of changes made just before it closes', async () => {
+    threads.resolve({ new: 'Coop' });
+    needsYou.close();
+    events = [];
+    await told();
+    expect(events).toEqual([]);
+  });
+
+  it('publishes the threads and what waits as they change, and counts that for the badge', async () => {
     const t = threads.resolve({ new: 'Porch' });
     threads.raise('lead', t.id, { kind: 'question', question: 'Which wood?' });
     threads.raise('lead', t.id, { kind: 'question', question: 'Which stain?' });
+    await told();
     const last = events.filter((e) => e.type === 'threads-changed').at(-1);
     expect(last).toMatchObject({ type: 'threads-changed', threads: [{ thread: { id: t.id } }] });
     expect(last?.type === 'threads-changed' && last.waiting).toHaveLength(1);
@@ -670,6 +708,7 @@ describe('NeedsYouService with threads', () => {
     const linked = () => events.filter((e) => e.type === 'thread-links-changed');
     expect(linked()).toEqual([]);
     threads.place('p1', [{ threadId: t.id, part: [0, 4] }]);
+    await told();
     expect(linked()).toEqual([
       {
         type: 'thread-links-changed',
@@ -678,54 +717,62 @@ describe('NeedsYouService with threads', () => {
     ]);
   });
 
-  it("notifies of the majordomo's new error once", () => {
+  it("notifies of the majordomo's new error once", async () => {
     const lead = agents.ensureLead();
     threads.peers.leadId = () => lead.id;
     error = { messageId: 'e1', message: 'Overloaded', at: 1 };
     threads.resolve({ new: 'Anything' });
+    await told();
     expect(notices).toEqual([{ title: `${lead.name} hit an error`, body: 'Overloaded', agentId: lead.id }]);
     threads.resolve({ new: 'More' });
+    await told();
     expect(notices).toHaveLength(1);
   });
 
-  it('notifies of each new error and thread at once, but not of crew offers nor of an error in the chat being read', () => {
+  it('notifies of each new error and thread at once, but not of crew offers nor of an error in the chat being read', async () => {
     const lead = agents.ensureLead();
     threads.peers.leadId = () => lead.id;
     threads.raise(lead.id, threads.crew('yard').id, { kind: 'crew', agentIds: ['x'] });
+    await told();
     expect(notices).toEqual([]);
 
     needsYou.setViewing(lead.id, true);
     error = { messageId: 'e1', message: 'Overloaded', at: 1 };
     threads.resolve({ new: 'Quiet' });
+    await told();
     expect(notices).toEqual([]);
 
     needsYou.setViewing(null, false);
     const b = threads.resolve({ new: 'Pond' });
     error = { messageId: 'e2', message: 'Timed out', at: 2 };
     threads.raise(lead.id, b.id, { kind: 'question', question: 'How deep?' });
+    await told();
     expect(notices).toEqual([
       { title: `${lead.name} hit an error`, body: 'Timed out', agentId: lead.id },
       { title: 'Pond waits on you', body: 'How deep?', threadId: b.id },
     ]);
   });
 
-  it("doesn't notify of a thread the person is reading, nor of what waited before it started", () => {
+  it("doesn't notify of a thread the person is reading, nor of what waited before it started", async () => {
     const t = threads.resolve({ new: 'Shed' });
     needsYou.setViewing(null, true, t.id);
     threads.raise('lead', t.id, { kind: 'question', question: 'Paint it?' });
+    await told();
     expect(notices).toEqual([]);
 
     needsYou.close();
     threads.raise('lead', t.id, { kind: 'question', question: 'Which colour?' });
     needsYou = make();
     threads.resolve({ new: 'Other' });
+    await told();
     expect(notices).toEqual([]);
   });
 
-  it('holds thread notices in do-not-disturb hours, then sums them up', () => {
+  it('holds thread notices in do-not-disturb hours, then sums them up', async () => {
     settings.set('notify.dnd', { enabled: true, start: '11:00', end: '13:00' });
     const t = threads.resolve({ new: 'Roof' });
     threads.raise('lead', t.id, { kind: 'question', question: 'Tiles?' });
+    await told();
     expect(notices).toEqual([]);
     now = at(13, 30);
     // Saving it again tells the services, as the hours ending is heard.

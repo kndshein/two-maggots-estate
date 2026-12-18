@@ -102,7 +102,7 @@ export function whenShort(at: number, now = Date.now(), zone = currentZone()): s
 const full = (at: number, zone: string) =>
   dateFormat('full', { dateStyle: 'full', timeStyle: 'medium' }, undefined, zone).format(at);
 
-interface RowMeta {
+export interface RowMeta {
   side: 'user' | 'agent' | 'other';
   /** The exact time, on hover: a queued message's writing time too. */
   title: string;

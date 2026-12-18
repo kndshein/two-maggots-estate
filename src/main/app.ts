@@ -181,7 +181,7 @@ export function createApp(opts: {
     asks: repos.asks,
     links: repos.threadLinks,
     peers: lazyPeers,
-    message: (id) => repos.messages.get(id),
+    messages: (ids) => repos.messages.getMany(ids),
   });
   agents.setThreads(threads);
   // The majordomo is always there, and it alone gets the app's tools.

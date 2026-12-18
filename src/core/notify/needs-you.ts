@@ -81,8 +81,18 @@ export class NeedsYouService {
   /** What waited on the person in the threads when they last changed (ask ids, and the error's message): to notify of what's new. */
   private threadsWaiting = new Set<string>();
   private unsubscribeThreads: (() => void) | undefined;
-  /** Agents with an ask open when the threads last changed, to tell when one has none left. */
+  /**
+   * Agents with an ask open when the threads were last told, or left out of an
+   * offer for one since: to tell when one has none left. One raised and closed
+   * between two tellings is seen only by the offer it kept the agent out of.
+   */
   private asking = new Set<string>();
+  /**
+   * The changes to the threads not yet told, told together once what changed
+   * them is done: one tell_papa is several changes, and each worked
+   * out and sent every thread anew. `threadIds` null: any may have changed.
+   */
+  private pending: { messageIds: Set<string>; threadIds: Set<string> | null } | undefined;
 
   /** Reads only: nothing is changed, watched or timed until start(). */
   constructor(
@@ -114,8 +124,10 @@ export class NeedsYouService {
     this.unsubscribe = hub.subscribe((e) => this.handle(e));
     // What waits already was notified of in the run before.
     this.threadsWaiting = waitingKeys(threads.waiting());
-    this.asking = askingAgents(threads);
-    this.unsubscribeThreads = threads.onChange((ids) => this.threadsChanged(ids));
+    this.asking = askingAgents(threads.openAsks());
+    this.unsubscribeThreads = threads.onChange((messageIds, threadIds) =>
+      this.threadsChanged(messageIds, threadIds),
+    );
     this.timer = setInterval(() => this.flushHeld(), 60_000);
     this.timer.unref?.();
   }
@@ -137,12 +149,28 @@ export class NeedsYouService {
    * ask the majordomo just put to them counts as new: until then it waited on
    * the majordomo. Crew offers wait quietly (see reviewCrew).
    */
-  private threadsChanged(messageIds: string[]): void {
-    const { threads, hub } = this.deps;
+  private threadsChanged(messageIds: string[], threadIds: string[] | null): void {
     if (this.closed) return;
+    if (!this.pending) {
+      this.pending = { messageIds: new Set(), threadIds: new Set() };
+      setImmediate(() => this.tell());
+    }
+    const { pending } = this;
+    for (const id of messageIds) pending.messageIds.add(id);
+    if (!threadIds) pending.threadIds = null;
+    else for (const id of threadIds) pending.threadIds?.add(id);
+  }
+
+  private tell(): void {
+    const { threads, hub } = this.deps;
+    const pending = this.pending!;
+    this.pending = undefined;
+    if (this.closed) return;
+    const messageIds = [...pending.messageIds];
     const summaries = threads.summaries();
     const waiting = threads.waiting(summaries);
-    hub.publish({ type: 'threads-changed', threads: summaries, waiting });
+    const changed = pending.threadIds && [...pending.threadIds];
+    hub.publish({ type: 'threads-changed', threads: summaries, waiting, ...(changed ? { changed } : {}) });
     if (messageIds.length) {
       const now = new Map(threads.messageThreads(messageIds).map((m) => [m.messageId, m]));
       // One whose links all went is told too, in no thread.
@@ -154,7 +182,8 @@ export class NeedsYouService {
     }
     const before = this.threadsWaiting;
     // An answer on its way waits on the majordomo till it's delivered; dropped, it waits on them again, as it did, not anew.
-    const inHand = threads.openAsks().filter((a) => a.inHand && before.has(a.id));
+    const open = summaries.flatMap((s) => s.asks);
+    const inHand = open.filter((a) => a.inHand && before.has(a.id));
     this.threadsWaiting = new Set([...waitingKeys(waiting), ...inHand.map((a) => a.id)]);
     for (const row of waiting) {
       if (row.kind === 'error') {
@@ -185,7 +214,7 @@ export class NeedsYouService {
     }
     // With nothing left open from them, the agents whose last ask closed may be spare.
     const wasAsking = this.asking;
-    this.asking = askingAgents(threads);
+    this.asking = askingAgents(open);
     for (const id of wasAsking) if (!this.asking.has(id)) this.reviewCrewOf(id, true);
   }
 
@@ -234,7 +263,7 @@ export class NeedsYouService {
       // Cut off (its turn ended) isn't answered: its questions stay, late, to answer with a message,
       // and a tool prompt has nothing left to allow (settled by itself).
       if (e.outcome !== 'cancelled') this.deps.threads.closePrompt(e.requestId);
-      else this.deps.threads.settleMoot();
+      else this.deps.threads.promptCut(e.requestId);
       return;
     }
     // New work for an agent (a task handed out, or the person writing to it): archiving it
@@ -393,7 +422,8 @@ export class NeedsYouService {
 
   /** The room's spare agents, by engine, without those with an ask open (the person hasn't seen to it yet). */
   private spare(crew: LeadWatch, roomId: string): Array<{ surplus: number; agents: Agent[] }> {
-    const asking = askingAgents(this.deps.threads);
+    const asking = askingAgents(this.deps.threads.openAsks());
+    for (const id of asking) this.asking.add(id);
     return crew.spare(roomId).map((g) => ({ ...g, agents: g.agents.filter((a) => !asking.has(a.id)) }));
   }
 
@@ -487,8 +517,8 @@ function lastKept(threads: IThreadService, crewThreadId: string): string[] {
 }
 
 /** Agents with an ask open, besides the app's crew offers. */
-function askingAgents(threads: IThreadService): Set<string> {
-  return new Set(threads.openAsks().flatMap((a) => (a.kind === 'crew' ? [] : [a.agentId])));
+function askingAgents(open: Ask[]): Set<string> {
+  return new Set(open.flatMap((a) => (a.kind === 'crew' ? [] : [a.agentId])));
 }
 
 /** What waits on the person, by key: each ask's id, and the error's message. */

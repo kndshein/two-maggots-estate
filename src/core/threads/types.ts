@@ -51,6 +51,8 @@ export interface IAskRepo {
   open(): AskRow[];
   /** A thread's, open and closed, oldest first. */
   inThread(threadId: string): AskRow[];
+  /** Per thread with any ask, when an ask in it was last raised or closed. */
+  lastAt(): Map<string, number>;
   update(id: string, payload: AskPayload): void;
   /** Keeps the answer with the ask (its payload's `answer`), of a kind that's answered; null takes it off. */
   setAnswer(id: string, answer: string | null): void;
@@ -76,19 +78,27 @@ export interface IThreadLinkRepo {
   inThread(threadId: string): ThreadLink[];
   /** The links to an ask, by seq. */
   forAsk(askId: string): ThreadLink[];
+  /** The links added after this seq, by seq. */
+  since(seq: number): ThreadLink[];
   /** The highest seq ever given (removing a link doesn't lower it). */
   lastSeq(): number;
+}
+
+/** The issues as the app knows them now, read once to look up many (every issue thread's). */
+export interface IssueLookup {
+  /** As handed out, queued, named or kept, for its thread's title. */
+  issue(issueId: string): IssueRef | undefined;
+  /** Where an issue is in flight or queued, else the room it was last handed out to (null: none). */
+  roomOf(issueId: string): string | null;
 }
 
 /** What the threads service needs from the rest of the app (the agents, the majordomo's service). */
 export interface ThreadPeers {
   /** The majordomo's agent id, if there is one. */
   leadId(): string | null;
-  issue(issueId: string): IssueRef | undefined;
+  issues(): IssueLookup;
   /** A room's name as it is now, for its crew thread's title. */
   roomName(roomId: string): string | undefined;
-  /** Where an issue is in flight or queued, else the room it was last handed out to (null: none). */
-  roomOfIssue(issueId: string): string | null;
   /** An agent's prompt is still open (else its ask is late). */
   isLive(ask: AskRow): boolean;
   /** Only the person may answer it (a plan to approve, `personOnly`, or the app's own say). */
@@ -137,7 +147,7 @@ export interface IThreadService {
   summaries(): ThreadSummary[];
   /**
    * What Needs-you shows. `summaries`: this change's, when the caller has them
-   * already: working them out reads every thread's links, asks and messages.
+   * already, as working them out goes over every thread's asks again.
    */
   waiting(summaries?: ThreadSummary[]): NeedsYouRow[];
   history(threadId: string): ThreadHistory;
@@ -207,6 +217,11 @@ export interface IThreadService {
   majordomoWrote(): void;
   /** An agent's prompt was answered where it showed (its chat): its ask closes. */
   closePrompt(requestId: string): void;
+  /**
+   * An agent's prompt was cut off with its turn: what that settled closes, and
+   * its questions stay open, late, for the window to show as such.
+   */
+  promptCut(requestId: string): void;
   /** Closes one unanswered (a crew offer kept). Throws for a live prompt, or an unknown or closed ask. */
   dismiss(askId: string): void;
   /**
@@ -232,7 +247,9 @@ export interface IThreadService {
 
   /**
    * Called with each change, to publish threads-changed, with the messages
-   * whose links changed (none if only asks did), to publish thread-links-changed.
+   * whose links changed (none if only asks did), to publish thread-links-changed,
+   * and the threads it changed (null: any may have), so a thread's history
+   * that shows loads again only when it changed.
    */
-  onChange(listener: (messageIds: string[]) => void): () => void;
+  onChange(listener: (messageIds: string[], threadIds: string[] | null) => void): () => void;
 }

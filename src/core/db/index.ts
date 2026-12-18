@@ -77,6 +77,20 @@ import {
 import type { IAskRepo, IThreadLinkRepo, IThreadRepo } from '../threads/types';
 
 type Db = Database.Database;
+type Statement = Database.Statement;
+
+/**
+ * Each statement prepared once, for repos read on every change: preparing
+ * it again on each call was most of what reading one message cost.
+ */
+function statements(db: Db): (sql: string) => Statement {
+  const made = new Map<string, Statement>();
+  return (sql) => {
+    let stmt = made.get(sql);
+    if (!stmt) made.set(sql, (stmt = db.prepare(sql)));
+    return stmt;
+  };
+}
 
 const migrations = import.meta.glob('./migrations/*.sql', {
   query: '?raw',
@@ -522,12 +536,16 @@ export class AgentRepo {
 }
 
 export class MessageRepo {
-  constructor(private readonly db: Db) {}
+  private readonly sql: (sql: string) => Statement;
+
+  constructor(private readonly db: Db) {
+    this.sql = statements(db);
+  }
 
   list(agentId: string): ChatMessage[] {
-    const rows = this.db
-      .prepare('SELECT * FROM messages WHERE agent_id = ? ORDER BY created_at, rowid')
-      .all(agentId) as MessageRow[];
+    const rows = this.sql('SELECT * FROM messages WHERE agent_id = ? ORDER BY created_at, rowid').all(
+      agentId,
+    ) as MessageRow[];
     return rows.map(toMessage);
   }
 
@@ -537,21 +555,29 @@ export class MessageRepo {
    * already, so the turn is the one before that.
    */
   thisTurn(agentId: string, ended = false): ChatMessage[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM messages WHERE agent_id = @agentId AND rowid > COALESCE((
+    const rows = this.sql(
+      `SELECT * FROM messages WHERE agent_id = @agentId AND rowid > COALESCE((
            SELECT rowid FROM messages WHERE agent_id = @agentId
              AND json_extract(body_json, '$.type') = 'turn_end'
            ORDER BY rowid DESC LIMIT 1 OFFSET @skip), 0)
          ORDER BY rowid`,
-      )
-      .all({ agentId, skip: ended ? 1 : 0 }) as MessageRow[];
+    ).all({ agentId, skip: ended ? 1 : 0 }) as MessageRow[];
     return rows.map(toMessage);
   }
 
   get(id: string): ChatMessage | undefined {
-    const row = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as MessageRow | undefined;
+    const row = this.sql('SELECT * FROM messages WHERE id = ?').get(id) as MessageRow | undefined;
     return row && toMessage(row);
+  }
+
+  /** These messages, in no set order: one read for many (a thread's). Ids not stored are left out. */
+  getMany(ids: readonly string[]): ChatMessage[] {
+    if (!ids.length) return [];
+    return (
+      this.sql('SELECT * FROM messages WHERE id IN (SELECT value FROM json_each(?))').all(
+        JSON.stringify(ids),
+      ) as MessageRow[]
+    ).map(toMessage);
   }
 
   /**
@@ -575,11 +601,9 @@ export class MessageRepo {
       where.push('(created_at, rowid) < (SELECT created_at, rowid FROM messages WHERE id = ?)');
       params.push(opts.before);
     }
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM messages ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
-      )
-      .all(...params, opts.limit) as MessageRow[];
+    const rows = this.sql(
+      `SELECT * FROM messages ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+    ).all(...params, opts.limit) as MessageRow[];
     return rows.map(toMessage);
   }
 
@@ -603,53 +627,45 @@ export class MessageRepo {
       outcome: `${type} IN ('assistant', 'error', 'turn_end')`,
     }[kind];
     const room = roomId === undefined ? '' : " AND json_extract(body_json, '$.roomId') = ?";
-    const row = this.db
-      .prepare(
-        `SELECT rowid AS seq, * FROM messages WHERE agent_id = ? AND ${which}${room} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-      )
-      .get(agentId, ...(roomId === undefined ? [] : [roomId])) as (MessageRow & { seq: number }) | undefined;
+    const row = this.sql(
+      `SELECT rowid AS seq, * FROM messages WHERE agent_id = ? AND ${which}${room} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+    ).get(agentId, ...(roomId === undefined ? [] : [roomId])) as (MessageRow & { seq: number }) | undefined;
     return row && { ...toMessage(row), seq: row.seq };
   }
 
   /** Where a message stands among all stored (`latest`'s seq); 0 for none. */
   seq(id: string | null): number {
-    const row = this.db.prepare('SELECT rowid AS seq FROM messages WHERE id = ?').get(id) as
+    const row = this.sql('SELECT rowid AS seq FROM messages WHERE id = ?').get(id) as
       { seq: number } | undefined;
     return row?.seq ?? 0;
   }
 
   /** The agent's last turn to end: how, and its seq (see latest). */
   lastTurnEnd(agentId: string): { result: TurnResult; seq: number } | undefined {
-    return this.db
-      .prepare(
-        `SELECT json_extract(body_json, '$.result') AS result, rowid AS seq FROM messages
+    return this.sql(
+      `SELECT json_extract(body_json, '$.result') AS result, rowid AS seq FROM messages
          WHERE agent_id = ? AND json_extract(body_json, '$.type') = 'turn_end' ORDER BY rowid DESC LIMIT 1`,
-      )
-      .get(agentId) as { result: TurnResult; seq: number } | undefined;
+    ).get(agentId) as { result: TurnResult; seq: number } | undefined;
   }
 
   /** What the person wrote to the agent after the message with this seq. */
   fromPersonAfter(agentId: string, seq: number): Array<{ id: string; text: string }> {
-    return this.db
-      .prepare(
-        `SELECT id, json_extract(body_json, '$.text') AS text FROM messages
+    return this.sql(
+      `SELECT id, json_extract(body_json, '$.text') AS text FROM messages
          WHERE agent_id = @agentId AND json_extract(body_json, '$.type') = 'user'
            AND COALESCE(json_extract(body_json, '$.from'), '') = ''
            AND rowid > @seq
          ORDER BY rowid`,
-      )
-      .all({ agentId, seq }) as Array<{ id: string; text: string }>;
+    ).all({ agentId, seq }) as Array<{ id: string; text: string }>;
   }
 
   /** Whether the message was the last its agent had been sent by then, by anyone: what it was on. */
   lastSentBy(id: string, at: number): boolean {
-    const row = this.db
-      .prepare(
-        `SELECT 1 FROM messages m WHERE m.id = ? AND NOT EXISTS (
+    const row = this.sql(
+      `SELECT 1 FROM messages m WHERE m.id = ? AND NOT EXISTS (
            SELECT 1 FROM messages x WHERE x.agent_id = m.agent_id AND x.rowid > m.rowid
              AND x.created_at >= m.created_at AND x.created_at <= ? AND json_extract(x.body_json, '$.type') = 'user')`,
-      )
-      .get(id, at);
+    ).get(id, at);
     return row !== undefined;
   }
 
@@ -661,16 +677,22 @@ export class MessageRepo {
       body,
       createdAt: Date.now(),
     };
-    this.db
-      .prepare('INSERT INTO messages (id, agent_id, role, body_json, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(msg.id, agentId, msg.role, JSON.stringify(body), msg.createdAt);
+    this.sql('INSERT INTO messages (id, agent_id, role, body_json, created_at) VALUES (?, ?, ?, ?, ?)').run(
+      msg.id,
+      agentId,
+      msg.role,
+      JSON.stringify(body),
+      msg.createdAt,
+    );
     return msg;
   }
 
   updateBody(id: string, body: MessageBody): void {
-    this.db
-      .prepare('UPDATE messages SET role = ?, body_json = ? WHERE id = ?')
-      .run(roleForBody(body), JSON.stringify(body), id);
+    this.sql('UPDATE messages SET role = ?, body_json = ? WHERE id = ?').run(
+      roleForBody(body),
+      JSON.stringify(body),
+      id,
+    );
   }
 }
 
@@ -808,18 +830,21 @@ export class DelegationRepo {
   }
 
   /**
-   * The room the issue was last handed out to (failed hand-outs aside), in
+   * By issue, the room it was last handed out to (failed hand-outs aside), in
    * flight or not: where its work happened, after it's done or released too.
    */
-  lastRoom(issueId: string): string | null {
-    const row = this.db
+  lastRooms(): Map<string, string | null> {
+    const rows = this.db
       .prepare(
-        `SELECT a.room_id FROM delegations d JOIN agents a ON a.id = d.worker_agent_id
-         WHERE d.status <> 'failed' AND json_extract(d.issue_json, '$.id') = ?
-         ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1`,
+        `SELECT issue_id, room_id FROM (
+           SELECT json_extract(d.issue_json, '$.id') AS issue_id, a.room_id,
+             ROW_NUMBER() OVER (PARTITION BY json_extract(d.issue_json, '$.id') ORDER BY d.created_at DESC, d.rowid DESC) AS n
+           FROM delegations d JOIN agents a ON a.id = d.worker_agent_id
+           WHERE d.status <> 'failed' AND d.issue_json IS NOT NULL)
+         WHERE n = 1`,
       )
-      .get(issueKey(issueId)) as { room_id: string } | undefined;
-    return row?.room_id ?? null;
+      .all() as Array<{ issue_id: string; room_id: string | null }>;
+    return new Map(rows.map((r) => [r.issue_id, r.room_id]));
   }
 
   /** Newest first. */
@@ -3399,19 +3424,21 @@ const toThread = (r: ThreadDbRow): ThreadRow => ({
 
 /** Threads (see 031_threads.sql). */
 export class ThreadRepo implements IThreadRepo {
-  constructor(private readonly db: Db) {}
+  private readonly sql: (sql: string) => Statement;
+
+  constructor(private readonly db: Db) {
+    this.sql = statements(db);
+  }
 
   get(id: string): ThreadRow | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT * FROM threads WHERE id = COALESCE((SELECT into_id FROM thread_merges WHERE from_id = @id), @id)',
-      )
-      .get({ id }) as ThreadDbRow | undefined;
+    const row = this.sql(
+      'SELECT * FROM threads WHERE id = COALESCE((SELECT into_id FROM thread_merges WHERE from_id = @id), @id)',
+    ).get({ id }) as ThreadDbRow | undefined;
     return row && toThread(row);
   }
 
   private ofIssue(issueId: string): ThreadRow | undefined {
-    const row = this.db.prepare('SELECT * FROM threads WHERE issue_id = ?').get(issueKey(issueId)) as
+    const row = this.sql('SELECT * FROM threads WHERE issue_id = ?').get(issueKey(issueId)) as
       ThreadDbRow | undefined;
     return row && toThread(row);
   }
@@ -3428,30 +3455,37 @@ export class ThreadRepo implements IThreadRepo {
       const had = this.ofIssue(issue.id);
       if (had) return had;
       const id = randomUUID();
-      this.db
-        .prepare('INSERT INTO threads (id, issue_id, created_at) VALUES (?, ?, ?)')
-        .run(id, issue.id, Date.now());
+      this.sql('INSERT INTO threads (id, issue_id, created_at) VALUES (?, ?, ?)').run(
+        id,
+        issue.id,
+        Date.now(),
+      );
       return this.get(id) as ThreadRow;
     })();
   }
 
   create(input: { title: string; roomId: string | null }): ThreadRow {
     const id = randomUUID();
-    this.db
-      .prepare('INSERT INTO threads (id, title, room_id, created_at) VALUES (?, ?, ?, ?)')
-      .run(id, input.title, input.roomId, Date.now());
+    this.sql('INSERT INTO threads (id, title, room_id, created_at) VALUES (?, ?, ?, ?)').run(
+      id,
+      input.title,
+      input.roomId,
+      Date.now(),
+    );
     return this.get(id) as ThreadRow;
   }
 
   forCrew(roomId: string): ThreadRow {
     return this.db.transaction(() => {
-      const had = this.db.prepare('SELECT * FROM threads WHERE crew = 1 AND room_id = ?').get(roomId) as
+      const had = this.sql('SELECT * FROM threads WHERE crew = 1 AND room_id = ?').get(roomId) as
         ThreadDbRow | undefined;
       if (had) return toThread(had);
       const id = randomUUID();
-      this.db
-        .prepare('INSERT INTO threads (id, room_id, crew, created_at) VALUES (?, ?, 1, ?)')
-        .run(id, roomId, Date.now());
+      this.sql('INSERT INTO threads (id, room_id, crew, created_at) VALUES (?, ?, 1, ?)').run(
+        id,
+        roomId,
+        Date.now(),
+      );
       return this.get(id) as ThreadRow;
     })();
   }
@@ -3468,33 +3502,33 @@ export class ThreadRepo implements IThreadRepo {
       new PersonTimeRepo(this.db).threadGotIssue(threadId, issue.id);
       const into = this.ofIssue(issue.id);
       if (!into) {
-        this.db
-          .prepare('UPDATE threads SET issue_id = ?, title = NULL, room_id = NULL WHERE id = ?')
-          .run(issue.id, threadId);
+        this.sql('UPDATE threads SET issue_id = ?, title = NULL, room_id = NULL WHERE id = ?').run(
+          issue.id,
+          threadId,
+        );
         return this.get(threadId) as ThreadRow;
       }
       // Merges into the issue's thread. A message in both stays in it once.
-      this.db.prepare('UPDATE needs_you SET thread_id = ? WHERE thread_id = ?').run(into.id, threadId);
-      this.db.prepare('UPDATE delegations SET thread_id = ? WHERE thread_id = ?').run(into.id, threadId);
-      this.db
-        .prepare('UPDATE OR IGNORE message_links SET thread_id = ? WHERE thread_id = ?')
-        .run(into.id, threadId);
-      this.db.prepare('DELETE FROM message_links WHERE thread_id = ?').run(threadId);
-      this.db
-        .prepare('UPDATE threads SET created_at = MIN(created_at, ?) WHERE id = ?')
-        .run(thread.createdAt, into.id);
-      this.db.prepare('INSERT INTO thread_merges (from_id, into_id) VALUES (?, ?)').run(threadId, into.id);
-      this.db.prepare('DELETE FROM threads WHERE id = ?').run(threadId);
+      this.sql('UPDATE needs_you SET thread_id = ? WHERE thread_id = ?').run(into.id, threadId);
+      this.sql('UPDATE delegations SET thread_id = ? WHERE thread_id = ?').run(into.id, threadId);
+      this.sql('UPDATE OR IGNORE message_links SET thread_id = ? WHERE thread_id = ?').run(into.id, threadId);
+      this.sql('DELETE FROM message_links WHERE thread_id = ?').run(threadId);
+      this.sql('UPDATE threads SET created_at = MIN(created_at, ?) WHERE id = ?').run(
+        thread.createdAt,
+        into.id,
+      );
+      this.sql('INSERT INTO thread_merges (from_id, into_id) VALUES (?, ?)').run(threadId, into.id);
+      this.sql('DELETE FROM threads WHERE id = ?').run(threadId);
       return this.get(into.id) as ThreadRow;
     })();
   }
 
   setBillClient(threadId: string, on: boolean): void {
-    this.db.prepare('UPDATE threads SET bill_client = ? WHERE id = ?').run(on ? 1 : 0, threadId);
+    this.sql('UPDATE threads SET bill_client = ? WHERE id = ?').run(on ? 1 : 0, threadId);
   }
 
   list(): ThreadRow[] {
-    return (this.db.prepare('SELECT * FROM threads ORDER BY created_at, rowid').all() as ThreadDbRow[]).map(
+    return (this.sql('SELECT * FROM threads ORDER BY created_at, rowid').all() as ThreadDbRow[]).map(
       toThread,
     );
   }
@@ -3532,67 +3566,72 @@ function storedAsk(payload: AskPayload): { kind: AskPayload['kind']; json: strin
 
 /** needs_you rows, as asks: each in a thread (see 031_threads.sql). */
 export class AskRepo implements IAskRepo {
-  constructor(private readonly db: Db) {}
+  private readonly sql: (sql: string) => Statement;
+
+  constructor(private readonly db: Db) {
+    this.sql = statements(db);
+  }
 
   add(agentId: string, threadId: string, payload: AskPayload, id: string = randomUUID()): AskRow {
     const { kind, json } = storedAsk(payload);
-    this.db
-      .prepare(
-        'INSERT INTO needs_you (id, agent_id, thread_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-      )
-      .run(id, agentId, threadId, kind, json, Date.now());
+    this.sql(
+      'INSERT INTO needs_you (id, agent_id, thread_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(id, agentId, threadId, kind, json, Date.now());
     return this.get(id) as AskRow;
   }
 
   get(id: string): AskRow | undefined {
-    const row = this.db.prepare('SELECT * FROM needs_you WHERE id = ?').get(id) as AskDbRow | undefined;
+    const row = this.sql('SELECT * FROM needs_you WHERE id = ?').get(id) as AskDbRow | undefined;
     return row && toAsk(row);
   }
 
   open(): AskRow[] {
     return (
-      this.db
-        .prepare('SELECT * FROM needs_you WHERE resolved_at IS NULL ORDER BY created_at, rowid')
-        .all() as AskDbRow[]
+      this.sql(
+        'SELECT * FROM needs_you WHERE resolved_at IS NULL ORDER BY created_at, rowid',
+      ).all() as AskDbRow[]
     ).map(toAsk);
   }
 
   inThread(threadId: string): AskRow[] {
     return (
-      this.db
-        .prepare('SELECT * FROM needs_you WHERE thread_id = ? ORDER BY created_at, rowid')
-        .all(threadId) as AskDbRow[]
+      this.sql('SELECT * FROM needs_you WHERE thread_id = ? ORDER BY created_at, rowid').all(
+        threadId,
+      ) as AskDbRow[]
     ).map(toAsk);
+  }
+
+  lastAt(): Map<string, number> {
+    const rows = this.sql(
+      'SELECT thread_id AS threadId, MAX(MAX(created_at), COALESCE(MAX(resolved_at), 0)) AS at FROM needs_you GROUP BY thread_id',
+    ).all() as Array<{ threadId: string; at: number }>;
+    return new Map(rows.map((r) => [r.threadId, r.at]));
   }
 
   update(id: string, payload: AskPayload): void {
     const { kind, json } = storedAsk(payload);
-    this.db.prepare('UPDATE needs_you SET kind = ?, payload_json = ? WHERE id = ?').run(kind, json, id);
+    this.sql('UPDATE needs_you SET kind = ?, payload_json = ? WHERE id = ?').run(kind, json, id);
   }
 
   setAnswer(id: string, answer: string | null): void {
     const kinds = ANSWERED_KINDS.map((k) => `'${k}'`).join(', ');
     if (answer === null)
-      this.db
-        .prepare(
-          `UPDATE needs_you SET payload_json = json_remove(payload_json, '$.answer') WHERE id = ? AND kind IN (${kinds})`,
-        )
-        .run(id);
+      this.sql(
+        `UPDATE needs_you SET payload_json = json_remove(payload_json, '$.answer') WHERE id = ? AND kind IN (${kinds})`,
+      ).run(id);
     else
-      this.db
-        .prepare(
-          `UPDATE needs_you SET payload_json = json_set(payload_json, '$.answer', ?) WHERE id = ? AND kind IN (${kinds})`,
-        )
-        .run(answer, id);
+      this.sql(
+        `UPDATE needs_you SET payload_json = json_set(payload_json, '$.answer', ?) WHERE id = ? AND kind IN (${kinds})`,
+      ).run(answer, id);
   }
 
   resolve(ids: readonly string[], at: number = Date.now()): number {
-    const stmt = this.db.prepare('UPDATE needs_you SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL');
+    const stmt = this.sql('UPDATE needs_you SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL');
     return this.db.transaction(() => ids.reduce((n, id) => n + stmt.run(at, id).changes, 0))();
   }
 
   reopen(ids: readonly string[]): void {
-    const stmt = this.db.prepare('UPDATE needs_you SET resolved_at = NULL WHERE id = ?');
+    const stmt = this.sql('UPDATE needs_you SET resolved_at = NULL WHERE id = ?');
     this.db.transaction(() => {
       for (const id of ids) stmt.run(id);
     })();
@@ -3624,89 +3663,92 @@ const toThreadLink = (r: ThreadLinkDbRow): ThreadLink => ({
 
 /** message_links, with threads (see 031_threads.sql). */
 export class ThreadLinkRepo implements IThreadLinkRepo {
-  constructor(private readonly db: Db) {}
+  private readonly sql: (sql: string) => Statement;
+
+  constructor(private readonly db: Db) {
+    this.sql = statements(db);
+  }
 
   /** `at` left out: when the message was written (before it waited in a queue), else now. */
   add(link: NewThreadLink): ThreadLink {
     const key = [link.messageId, link.role, link.threadId ?? '', link.askId ?? '', link.under ?? ''];
     return this.db.transaction(() => {
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO message_links (message_id, role, thread_id, ask_id, under, part_start, part_end, at)
+      this.sql(
+        `INSERT OR IGNORE INTO message_links (message_id, role, thread_id, ask_id, under, part_start, part_end, at)
            VALUES (@messageId, @role, @threadId, @askId, @under, @start, @end, COALESCE(@at,
              (SELECT COALESCE(json_extract(body_json, '$.queuedAt'), created_at) FROM messages WHERE id = @messageId),
              @now))`,
-        )
-        .run({
-          messageId: link.messageId,
-          role: link.role,
-          threadId: link.threadId,
-          askId: link.askId,
-          under: link.under,
-          start: link.part?.[0] ?? null,
-          end: link.part?.[1] ?? null,
-          at: link.at ?? null,
-          now: Date.now(),
-        });
+      ).run({
+        messageId: link.messageId,
+        role: link.role,
+        threadId: link.threadId,
+        askId: link.askId,
+        under: link.under,
+        start: link.part?.[0] ?? null,
+        end: link.part?.[1] ?? null,
+        at: link.at ?? null,
+        now: Date.now(),
+      });
       return toThreadLink(
-        this.db
-          .prepare(
-            `SELECT * FROM message_links WHERE message_id = ? AND role = ?
+        this.sql(
+          `SELECT * FROM message_links WHERE message_id = ? AND role = ?
                AND COALESCE(thread_id, '') = ? AND COALESCE(ask_id, '') = ? AND COALESCE(under, '') = ?`,
-          )
-          .get(...key) as ThreadLinkDbRow,
+        ).get(...key) as ThreadLinkDbRow,
       );
     })();
   }
 
   removeIn(messageId: string, threadId: string): void {
-    this.db
-      .prepare("DELETE FROM message_links WHERE message_id = ? AND role = 'in' AND thread_id = ?")
-      .run(messageId, threadId);
+    this.sql("DELETE FROM message_links WHERE message_id = ? AND role = 'in' AND thread_id = ?").run(
+      messageId,
+      threadId,
+    );
   }
 
   removeSettles(messageId: string): string[] {
     return (
-      this.db
-        .prepare("DELETE FROM message_links WHERE message_id = ? AND role = 'settles' RETURNING ask_id")
-        .all(messageId) as Array<{ ask_id: string }>
+      this.sql("DELETE FROM message_links WHERE message_id = ? AND role = 'settles' RETURNING ask_id").all(
+        messageId,
+      ) as Array<{ ask_id: string }>
     ).map((r) => r.ask_id);
   }
 
   of(messageId: string): ThreadLink[] {
     return (
-      this.db
-        .prepare('SELECT * FROM message_links WHERE message_id = ? ORDER BY seq')
-        .all(messageId) as ThreadLinkDbRow[]
+      this.sql('SELECT * FROM message_links WHERE message_id = ? ORDER BY seq').all(
+        messageId,
+      ) as ThreadLinkDbRow[]
     ).map(toThreadLink);
   }
 
   inThread(threadId: string): ThreadLink[] {
     return (
-      this.db
-        .prepare(
-          `WITH own AS (
+      this.sql(
+        `WITH own AS (
              SELECT * FROM message_links
              WHERE thread_id = @threadId OR ask_id IN (SELECT id FROM needs_you WHERE thread_id = @threadId))
            SELECT * FROM own
            UNION
            SELECT * FROM message_links WHERE under IN (SELECT message_id FROM own)
            ORDER BY seq`,
-        )
-        .all({ threadId }) as ThreadLinkDbRow[]
+      ).all({ threadId }) as ThreadLinkDbRow[]
     ).map(toThreadLink);
   }
 
   forAsk(askId: string): ThreadLink[] {
     return (
-      this.db
-        .prepare('SELECT * FROM message_links WHERE ask_id = ? ORDER BY seq')
-        .all(askId) as ThreadLinkDbRow[]
+      this.sql('SELECT * FROM message_links WHERE ask_id = ? ORDER BY seq').all(askId) as ThreadLinkDbRow[]
+    ).map(toThreadLink);
+  }
+
+  since(seq: number): ThreadLink[] {
+    return (
+      this.sql('SELECT * FROM message_links WHERE seq > ? ORDER BY seq').all(seq) as ThreadLinkDbRow[]
     ).map(toThreadLink);
   }
 
   lastSeq(): number {
-    const row = this.db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'message_links'").get() as
+    const row = this.sql("SELECT seq FROM sqlite_sequence WHERE name = 'message_links'").get() as
       { seq: number } | undefined;
     return row?.seq ?? 0;
   }

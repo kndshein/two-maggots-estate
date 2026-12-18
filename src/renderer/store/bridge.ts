@@ -52,9 +52,10 @@ export function handleEvent(e: AppEvent): void {
     case 'threads-changed': {
       threadsChanged = true;
       useThreads.getState().set(e.threads, e.waiting);
-      // The history showing is kept fresh; the rest load again as they're opened.
+      // The history showing is kept fresh, loaded again only when it changed; the rest load again as they're opened.
       const { panel, threadId } = useView.getState();
-      if (panel === 'thread' && threadId) void attempt(() => useThreads.getState().load(threadId));
+      if (panel === 'thread' && threadId && (!e.changed || e.changed.includes(threadId)))
+        void attempt(() => useThreads.getState().load(threadId));
       retryLinks();
       break;
     }
