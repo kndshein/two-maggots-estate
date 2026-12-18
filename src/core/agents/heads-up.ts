@@ -32,7 +32,13 @@ const COMMENT_ON: ReadonlyArray<[key: string, label: string]> = [
 
 const hours = (h: number): string => `${Math.round(h * 100) / 100} h`;
 /** The other fields an update set, as the person knows them. */
-const FIELD: Record<string, string> = { notes: 'notes', project_id: 'project', task_id: 'task' };
+const FIELD: Record<string, string> = {
+  notes: 'notes',
+  project_id: 'project',
+  task_id: 'task',
+  started_time: 'start time',
+  ended_time: 'end time',
+};
 
 /**
  * A Harvest entry update: the entry (its id, the first line of its notes,
@@ -55,7 +61,10 @@ function harvestUpdate({ id, before, after, others }: EntryChange): HeadsUp {
         : before
           ? ` (it had ${hours(before.hours)}; its hours now aren’t known)`
           : ' (its hours aren’t known)';
-  const also = others.length ? `, and set its ${others.map((f) => FIELD[f] ?? f).join(', ')}` : '';
+  const set = others.map((f) => FIELD[f] ?? f);
+  const also = set.length
+    ? `, and set its ${[set.slice(0, -1).join(', '), set.at(-1)].filter(Boolean).join(' and ')}`
+    : '';
   return {
     what: `updated ${entry}${on && !moved ? ` of ${on}` : ''}${change}${moved ? `, and moved it from ${before.date} to ${after.date}` : ''}${also}`,
   };

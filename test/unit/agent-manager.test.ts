@@ -13,6 +13,7 @@ import type { AppEvent } from '../../src/shared/ipc';
 import { roleForBody } from '../../src/shared/models';
 import type { EffortLevel } from '../../src/shared/settings';
 import { FAKE_PROMPTS, FAKE_REVIEWER, FAKE_SERVER, FakeEngine, type FakeScript } from '../fakes/fake-engine';
+import { harvestEntry, listedEntries, updatedEntry } from '../fakes/fake-harvest';
 import { PROMPTS } from '../fakes/scripts';
 
 async function until(pred: () => boolean, ms = 2000): Promise<void> {
@@ -668,48 +669,59 @@ describe('AgentManager', () => {
 
   it('gives the person a heads-up for each Harvest entry update the majordomo makes, with its hours before and after', async () => {
     const H = 'mcp__claude_ai_Harvest__';
-    const notes = 'Sample widget\nhttps://linear.app/sample/issue/QQ-7';
-    const entry = (id: number, hours: number, spent_date: string) => ({ id, hours, spent_date, notes });
-    const text = (o: unknown) => [{ type: 'text', text: JSON.stringify(o) }];
     const script: FakeScript = {
       tools: [
         {
           name: `${H}list_time_entries`,
           args: {},
           result: { ok: true },
-          response: text({ time_entries: [entry(201, 1.5, '2026-01-09'), entry(202, 0.75, '2026-01-10')] }),
+          response: listedEntries([
+            harvestEntry(201, 1.5, '2026-01-09'),
+            harvestEntry(202, 0.75, '2026-01-10'),
+          ]),
         },
         {
           name: `${H}update_time_entry`,
-          args: { time_entry_id: 201, hours: 2 },
+          args: { id: 201, hours: 2 },
           result: { ok: true },
-          response: text(entry(201, 2, '2026-01-09')),
+          response: updatedEntry(harvestEntry(201, 2, '2026-01-09')),
         },
         // A subagent's, moving the entry: told the same.
         {
           name: `${H}update_time_entry`,
-          args: { time_entry_id: 202, spent_date: '2026-01-12' },
+          args: { id: 202, spent_at: '2026-01-12' },
           result: { ok: true },
-          response: text(entry(202, 0.75, '2026-01-12')),
+          response: updatedEntry(harvestEntry(202, 0.75, '2026-01-12')),
           bySubagent: true,
         },
         // Not read in this session, and a result that can't be made out.
         {
           name: `${H}update_time_entry`,
-          args: { time_entry_id: 203, hours: 1 },
+          args: { id: 203, hours: 1 },
           result: { ok: true },
           response: [{ type: 'text', text: 'Updated.' }],
         },
         // Read, then given a field it doesn't know, with a result that can't be made out.
         {
           name: `${H}update_time_entry`,
-          args: { time_entry_id: 201, project_id: 9 },
+          args: { id: 201, project_id: 9 },
           result: { ok: true },
           response: 'Updated.',
         },
+        // Hours set by a start and end time.
+        {
+          name: `${H}update_time_entry`,
+          args: { id: 202, started_time: '9:00am', ended_time: '10:30am' },
+          result: { ok: true },
+          response: updatedEntry({
+            ...harvestEntry(202, 1.5, '2026-01-12'),
+            started_time: '9:00am',
+            ended_time: '10:30am',
+          }),
+        },
         // Refused (or failed), and a delete the person allowed: no heads-up.
-        { name: `${H}update_time_entry`, args: { time_entry_id: 201, hours: 9 }, result: { ok: false } },
-        { name: `${H}delete_time_entry`, args: { time_entry_id: 201 }, result: { ok: true } },
+        { name: `${H}update_time_entry`, args: { id: 201, hours: 9 }, result: { ok: false } },
+        { name: `${H}delete_time_entry`, args: { id: 201 }, result: { ok: true } },
       ],
       say: 'Done.',
     };
@@ -744,6 +756,10 @@ describe('AgentManager', () => {
       {
         type: 'note',
         text: 'Heads-up: Majordomo updated Harvest entry 201 “Sample widget” of 2026-01-09 (it had 2 h; its hours now aren’t known), and set its project.',
+      },
+      {
+        type: 'note',
+        text: 'Heads-up: Majordomo updated Harvest entry 202 “Sample widget” of 2026-01-12 from 0.75 h to 1.5 h, and set its start time and end time.',
       },
     ]);
   });

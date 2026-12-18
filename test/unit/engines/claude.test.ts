@@ -20,6 +20,13 @@ import { ClaudeEventMapper } from '../../../src/core/engines/claude/mapper';
 import type { AgentEvent, PermissionRequest } from '../../../src/core/engines/types';
 import { statusForTool } from '../../../src/core/engines/types';
 import { fakeClaudeQuery } from '../../fakes/fake-claude-query';
+import {
+  harvestEntry,
+  harvestText,
+  listedEntries,
+  SAMPLE_NOTES,
+  updatedEntry,
+} from '../../fakes/fake-harvest';
 import { PROMPTS } from '../../fakes/scripts';
 
 const m = (x: Record<string, unknown>) => x as unknown as SDKMessage;
@@ -899,49 +906,45 @@ describe('ClaudeEngine options', () => {
         't1',
         { signal: new AbortController().signal },
       );
-    // As an MCP result: content blocks with the API's JSON in their text.
-    const text = (o: unknown) => [{ type: 'text', text: JSON.stringify(o) }];
-    const notes = 'Sample widget\nhttps://linear.app/sample/issue/QQ-7';
-    const entry = (id: number, hours: number, spent_date: string) => ({
-      id,
-      hours,
-      spent_date,
-      notes,
-      is_invoiced: false,
-    });
     // A read, by a subagent: no heads-up, but its entries are noted.
     await after(
       'list_time_entries',
       { from: '2026-01-01' },
-      text({ time_entries: [entry(101, 1.5, '2026-01-09'), entry(102, 2, '2026-01-10')] }),
+      listedEntries([harvestEntry(101, 1.5, '2026-01-09'), harvestEntry(102, 2, '2026-01-10')]),
       'agent-2',
     );
-    await after('update_time_entry', { time_entry_id: 101, hours: 2 }, text(entry(101, 2, '2026-01-09')));
+    await after('update_time_entry', { id: 101, hours: 2 }, updatedEntry(harvestEntry(101, 2, '2026-01-09')));
     // Its own result is now what the entry was: a second update goes from there.
     await after(
       'update_time_entry',
-      { time_entry_id: '101', spent_date: '2026-01-12' },
-      text(entry(101, 2, '2026-01-12')),
+      { id: 101, spent_at: '2026-01-12' },
+      updatedEntry(harvestEntry(101, 2, '2026-01-12')),
       'agent-2',
     );
     // A result that can't be made out: what the call set (hours as a string too) goes on from before.
+    await after('update_time_entry', { id: '102', hours: '2.5', spent_at: '2026-01-10' }, 'Updated.');
+    await after('update_time_entry', { id: 102, hours: 3 }, 'Updated.');
+    // That one's date is now unknown: it's forgotten, not taken as unchanged.
+    await after('update_time_entry', { id: 102, hours: 4 }, 'Updated.');
+    // Never read in this session: no hours before.
+    await after('update_time_entry', { id: 103, hours: 1 }, updatedEntry(harvestEntry(103, 1, '2026-01-11')));
+    // Hours set by a start and end time: the result gives them, and the times are named.
     await after(
       'update_time_entry',
-      { time_entry_id: 102, hours: '2.5', spent_date: '2026-01-10' },
-      'Updated.',
+      { id: 101, started_time: '9:00am', ended_time: '10:30am' },
+      updatedEntry({
+        ...harvestEntry(101, 1.5, '2026-01-12'),
+        started_time: '9:00am',
+        ended_time: '10:30am',
+      }),
     );
-    await after('update_time_entry', { time_entry_id: 102, hours: 3 }, 'Updated.');
-    // That one's date is now unknown: it's forgotten, not taken as unchanged.
-    await after('update_time_entry', { time_entry_id: 102, hours: 4 }, 'Updated.');
-    // Never read in this session: no hours before.
-    await after('update_time_entry', { id: 103, hours: 1 }, text(entry(103, 1, '2026-01-11')));
     // Not one of HEADS_UP: no heads-up (a delete asks the person instead).
-    await after('delete_time_entry', { time_entry_id: 101 }, text({}));
-    await after('log_time', { hours: 1 }, text(entry(104, 1, '2026-01-11')));
+    await after('delete_time_entry', { id: 101 }, harvestText({}));
+    await after('log_time', { hours: 1 }, updatedEntry(harvestEntry(104, 1, '2026-01-11')));
     await session.stop();
     const events: AgentEvent[] = [];
     for await (const e of session.events) events.push(e);
-    const at = (id: string, hours: number, date: string) => ({ id, hours, date, notes });
+    const at = (id: string, hours: number, date: string) => ({ id, hours, date, notes: SAMPLE_NOTES });
     expect(
       events.flatMap((e) =>
         e.kind === 'heads_up' ? [{ tool: e.tool.slice(H.length), entry: e.entry }] : [],
@@ -980,6 +983,15 @@ describe('ClaudeEngine options', () => {
       },
       { tool: 'update_time_entry', entry: { id: '102', after: { hours: 4 }, others: [] } },
       { tool: 'update_time_entry', entry: { id: '103', after: at('103', 1, '2026-01-11'), others: [] } },
+      {
+        tool: 'update_time_entry',
+        entry: {
+          id: '101',
+          before: at('101', 2, '2026-01-12'),
+          after: at('101', 1.5, '2026-01-12'),
+          others: ['started_time', 'ended_time'],
+        },
+      },
     ]);
   });
 
@@ -987,13 +999,9 @@ describe('ClaudeEngine options', () => {
     const log = new HeadsUpLog();
     const H = 'mcp__claude_ai_Harvest__';
     // Plain JSON, not in content blocks, and the entry id only in the result.
-    log.after(
-      `${H}list_time_entries`,
-      {},
-      { time_entries: [{ id: 7, hours: 0.25, spent_date: '2026-02-02' }] },
-    );
+    log.after(`${H}list_time_entries`, {}, { time_entries: [harvestEntry(7, 0.25, '2026-02-02')] });
     expect(
-      log.after(`${H}update_time_entry`, { hours: 0.5 }, { id: 7, hours: 0.5, spent_date: '2026-02-02' }),
+      log.after(`${H}update_time_entry`, { hours: 0.5 }, { time_entry: harvestEntry(7, 0.5, '2026-02-02') }),
     ).toMatchObject({
       entry: {
         id: '7',
@@ -1004,15 +1012,15 @@ describe('ClaudeEngine options', () => {
     });
     // Prose, and fields it doesn't know: nothing read, and they're named, not taken as unchanged.
     expect(
-      log.after(`${H}update_time_entry`, { time_entry_id: 8, duration: 1, project_id: 3 }, [
+      log.after(`${H}update_time_entry`, { id: 8, duration: 1, project_id: 3 }, [
         { type: 'text', text: 'Updated.' },
       ]),
     ).toMatchObject({ entry: { id: '8', after: {}, others: ['duration', 'project_id'] } });
     // A Linear result is never read for entries.
     expect(
-      log.after('mcp__claude_ai_Linear__list_issues', {}, { id: 9, hours: 1, spent_date: '2026-02-02' }),
+      log.after('mcp__claude_ai_Linear__list_issues', {}, { time_entry: harvestEntry(9, 1, '2026-02-02') }),
     ).toBeUndefined();
-    expect(log.after(`${H}update_time_entry`, { time_entry_id: 9 }, [])).toMatchObject({
+    expect(log.after(`${H}update_time_entry`, { id: 9 }, [])).toMatchObject({
       entry: { id: '9', after: {}, others: [] },
     });
   });

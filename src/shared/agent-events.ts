@@ -8,7 +8,7 @@ import type { Question } from './questions';
 export interface HarvestEntry {
   id: string;
   hours: number;
-  /** Its spent_date, YYYY-MM-DD. */
+  /** Its spent_at, YYYY-MM-DD. */
   date: string;
   notes?: string;
 }

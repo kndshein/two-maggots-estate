@@ -804,7 +804,7 @@ flowchart LR
 | Linear IPC                        | `src/main/ipc.ts:87-105`                                                                                                    |
 | Project names poller              | `src/core/linear/project-names.ts:9-43`, `src/main/app.ts:374-381`                                                          |
 | Connector allow / deny lists      | `src/core/engines/claude/engine.ts:88-313`                                                                                  |
-| Linear and Harvest heads-up       | `src/core/engines/claude/engine.ts:568-640`, `src/core/engines/claude/harvest-entries.ts`, `src/core/agents/heads-up.ts:69` |
+| Linear and Harvest heads-up       | `src/core/engines/claude/engine.ts:568-640`, `src/core/engines/claude/harvest-entries.ts`, `src/core/agents/heads-up.ts:78` |
 | `gh pr list`                      | `src/core/linear/linear-service.ts:653-671`, `prLinks` `:365-396`                                                           |
 
 ---
