@@ -316,6 +316,25 @@ export const AUTO_COMPACT_WINDOW = 200_000;
 /** The name app tools are served under: the model sees them as `mcp__estate__<tool>`. */
 export const APP_MCP_NAME = 'estate';
 
+/** An app tool's name as the model calls it, and as its tool_start event carries it. */
+export function appToolName(name: string): string {
+  return `mcp__${APP_MCP_NAME}__${name}`;
+}
+
+/**
+ * For a session that tells the person through an app tool (tellsPerson): a
+ * turn that ends after one with no text has said what it had to, and its
+ * turns aren't silent. Without this Claude Code, seeing no text, sends the
+ * model back for more (a second message, saying it again) and, after
+ * a while of such turns, nudges it to keep the person updated.
+ */
+export function tellsPersonEnv(tools: AppTool[] | undefined): Record<string, string> {
+  const names = (tools ?? []).filter((t) => t.tellsPerson).map((t) => appToolName(t.name));
+  return names.length
+    ? { CLAUDE_CODE_TERMINAL_MCP_TOOLS: names.join(','), CLAUDE_CODE_SILENT_TURN_REMINDER: '0' }
+    : {};
+}
+
 interface AppMcp {
   name: string;
   server: NonNullable<Options['mcpServers']>[string];
@@ -359,7 +378,7 @@ async function appMcp(tools: AppTool[]): Promise<AppMcp> {
   return {
     name: APP_MCP_NAME,
     server,
-    allowed: tools.filter((t) => !t.ask).map((t) => `mcp__${APP_MCP_NAME}__${t.name}`),
+    allowed: tools.filter((t) => !t.ask).map((t) => appToolName(t.name)),
     abouts,
   };
 }
@@ -623,7 +642,7 @@ class ClaudeSession implements AgentSession {
 
     const options: Options = {
       cwd: opts.cwd,
-      env: buildAgentEnv(process.env, addDirsEnv(opts.addDirs)),
+      env: buildAgentEnv(process.env, { ...addDirsEnv(opts.addDirs), ...tellsPersonEnv(opts.appTools) }),
       abortController: this.abort,
       // Never omit this: without it Claude Code would pick the person's own
       // default mode. The mapper checks the CLI really runs in it.

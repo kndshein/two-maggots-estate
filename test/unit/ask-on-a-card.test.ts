@@ -276,6 +276,22 @@ describe('tell_papa without an ask', () => {
     expect(sent).toEqual([ASK_ON_A_CARD]);
   });
 
+  it('ends a turn with no text after it, and only its call gets no card', async () => {
+    const sent = await plays({
+      tools: [
+        { name: 'list_threads' },
+        tellPapa({ text: 'Moss is done; the PR is open.', thread: { new: 'Moss', room: 'Garden' } }),
+      ],
+    });
+    expect(sent).toEqual([]);
+    const said = app.repos.messages.list(lead.id).map((m) => m.body);
+    expect(said).toContainEqual(expect.objectContaining({ type: 'tool', tool: 'mcp__estate__list_threads' }));
+    expect(said.some((b) => b.type === 'tool' && b.tool === 'mcp__estate__tell_papa')).toBe(false);
+    expect(said).toContainEqual(
+      expect.objectContaining({ type: 'assistant', text: 'Moss is done; the PR is open.' }),
+    );
+  });
+
   it('is not when its text asks nothing', async () => {
     const sent = await plays({
       tools: [tellPapa({ text: 'Moss is done; the PR is open.', thread: { new: 'Moss', room: 'Garden' } })],
@@ -399,7 +415,7 @@ describe('the majordomo’s instructions', () => {
       "Questions for the person: every one is an ask, never only in your reply or a tell_papa's text",
     );
     expect(prompt).toContain(
-      'If your reply asks something and you raised no ask that turn, the app sends you back',
+      "If your reply or a tell_papa's text asks something and you raised no ask that turn, the app sends you back",
     );
     expect(prompt).not.toContain('ask_papa');
   });

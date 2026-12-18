@@ -11,7 +11,7 @@
 // (but not an agent whose chat it only read), or for an issue alone, where it
 // was handed out. Not the app's notes, which come between turns too.
 
-import { APP_MCP_NAME } from '../engines/claude/engine';
+import { appToolName } from '../engines/claude/engine';
 import { runOnce, type Repos } from '../db';
 import type { Agent, ChatMessage, MessageBody } from '../../shared/models';
 
@@ -28,7 +28,7 @@ interface Turn {
   reply: ChatMessage | undefined;
 }
 
-const APP_TOOL = `mcp__${APP_MCP_NAME}__`;
+const APP_TOOL = appToolName('');
 
 /** Tools that name an agent only to look at it. */
 const LOOKING_ONLY = new Set(['read_chat']);
